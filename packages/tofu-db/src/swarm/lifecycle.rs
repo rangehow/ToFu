@@ -8,8 +8,9 @@
 
 use super::*;
 use crate::generated_tofudb_ir::{
-    RECORD_DOCUMENT_NAMESPACE, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE,
-    SWARM_RUN_LIFECYCLE_NAMESPACE,
+    MAX_ENTITY_INLINE_VALUE_BYTES, RECORD_DOCUMENT_NAMESPACE,
+    SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, SWARM_RUN_LIFECYCLE_NAMESPACE,
+    SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
 };
 
 /// Application record namespaces shared verbatim with the SQL authority
@@ -846,15 +847,203 @@ struct LifecycleRow {
     receipt: Value,
 }
 
+/// On-disk shape of a lifecycle row. Small receipts keep the exact inline
+/// `{swarm_key, owner_id, receipt}` document. A receipt whose row would cross
+/// the 8 KiB entity bound is published as an owner-bound versioned document at
+/// `sha256(run) || 0`, and the row retains only the identity needed to find it.
+enum StoredLifecycleRow {
+    Inline(LifecycleRow),
+    Document {
+        swarm_key: String,
+        owner_id: u64,
+        run_id: String,
+    },
+}
+
+fn lifecycle_document_key(tx: &AuthorityTransaction, run: &str) -> io::Result<EntityKey> {
+    global_key(
+        tx,
+        SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
+        &run_digest(run),
+    )
+}
+
+fn decode_stored_row(raw: &[u8]) -> io::Result<StoredLifecycleRow> {
+    let value: Value = decode(raw, "swarm run lifecycle")?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_data("swarm run lifecycle is not an object"))?;
+    let swarm_key = object
+        .get("swarm_key")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid_data("swarm run lifecycle key is malformed"))?
+        .to_owned();
+    let owner_id = object
+        .get("owner_id")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| invalid_data("swarm run lifecycle owner is malformed"))?;
+    if let Some(receipt) = object.get("receipt") {
+        if !receipt.is_object() {
+            return Err(invalid_data("swarm run lifecycle receipt is malformed"));
+        }
+        return Ok(StoredLifecycleRow::Inline(LifecycleRow {
+            swarm_key,
+            owner_id,
+            receipt: receipt.clone(),
+        }));
+    }
+    let run_id = object
+        .get("runId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid_data("swarm run lifecycle document identity is malformed"))?
+        .to_owned();
+    Ok(StoredLifecycleRow::Document {
+        swarm_key,
+        owner_id,
+        run_id,
+    })
+}
+
+fn put_lifecycle_row(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &str,
+    row: &LifecycleRow,
+) -> io::Result<()> {
+    let inline = encode(
+        &json!({
+            "swarm_key": &row.swarm_key,
+            "owner_id": row.owner_id,
+            "receipt": &row.receipt,
+        }),
+        "swarm run lifecycle",
+    )?;
+    let row_key = lifecycle_receipt_key(tx, run)?;
+    if inline.len() <= MAX_ENTITY_INLINE_VALUE_BYTES {
+        let document_key = lifecycle_document_key(tx, run)?;
+        if database.entity_get(tx, &document_key)?.is_some() {
+            database.entity_delete(tx, document_key)?;
+        }
+        return database.entity_put(tx, row_key, inline);
+    }
+    let receipt_json = encode(&row.receipt, "swarm run lifecycle receipt")?;
+    let updated_at_ms = row
+        .receipt
+        .get("updated_at")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .unwrap_or(1);
+    versioned_document::put_with_blob_owner_bounded(
+        database,
+        tx,
+        PutRequest {
+            key: lifecycle_document_key(tx, run)?,
+            namespace: SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE.to_owned(),
+            logical_key: run.to_owned(),
+            value_json: receipt_json,
+            expected_version: None,
+            updated_at_ms,
+        },
+        crate::conversation_header::TENANT_GLOBAL_OWNER_ID,
+        MAX_SWARM_AGENT_CORE_BYTES,
+    )?;
+    let compact = encode(
+        &json!({
+            "swarm_key": &row.swarm_key,
+            "owner_id": row.owner_id,
+            "runId": run,
+        }),
+        "swarm run lifecycle",
+    )?;
+    if compact.len() > MAX_ENTITY_INLINE_VALUE_BYTES {
+        return Err(invalid_data("swarm run lifecycle identity exceeds its bound"));
+    }
+    database.entity_put(tx, row_key, compact)
+}
+
 fn read_lifecycle_row(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     run: &str,
 ) -> io::Result<Option<LifecycleRow>> {
-    database
-        .entity_get(tx, &lifecycle_receipt_key(tx, run)?)?
-        .map(|raw| decode(&raw, "swarm run lifecycle"))
-        .transpose()
+    Ok(read_lifecycle_row_with_form(database, tx, run)?
+        .map(|(row, _)| row))
+}
+
+/// Returns the row and whether it was read through the legacy owner-scoped
+/// receipt blob. A restore of that form must rewrite and commit.
+fn read_lifecycle_row_with_form(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &str,
+) -> io::Result<Option<(LifecycleRow, bool)>> {
+    let Some(raw) = database.entity_get(tx, &lifecycle_receipt_key(tx, run)?)? else {
+        return Ok(None);
+    };
+    match decode_stored_row(&raw)? {
+        StoredLifecycleRow::Inline(row) => Ok(Some((row, false))),
+        StoredLifecycleRow::Document {
+            swarm_key,
+            owner_id,
+            run_id,
+        } => {
+            if run_id != run {
+                return Err(invalid_data("swarm run lifecycle document identity differs"));
+            }
+            let key = lifecycle_document_key(tx, run)?;
+            // Current rows publish a tenant-global receipt blob. Rows written
+            // before that ownership rule (2026-11-30 migration repair) carry
+            // an owner-scoped blob; read them through the transaction owner
+            // until restore rewrites the document.
+            let mut normalized = false;
+            let receipt = match versioned_document::get_value_with_version_for_owner(
+                database,
+                tx,
+                &key,
+                SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
+                run,
+                crate::conversation_header::TENANT_GLOBAL_OWNER_ID,
+                MAX_SWARM_AGENT_CORE_BYTES,
+            ) {
+                Ok(Some((receipt, _))) => receipt,
+                Ok(None) => {
+                    return Err(invalid_data(
+                        "swarm run lifecycle receipt document is missing",
+                    ))
+                }
+                Err(global_error) => {
+                    match versioned_document::get_value_with_version_for_owner(
+                        database,
+                        tx,
+                        &key,
+                        SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
+                        run,
+                        tx.owner_user_id(),
+                        MAX_SWARM_AGENT_CORE_BYTES,
+                    ) {
+                        Ok(Some((receipt, _))) => {
+                            normalized = true;
+                            receipt
+                        }
+                        _ => return Err(global_error),
+                    }
+                }
+            };
+            let receipt = serde_json::from_slice(&receipt)
+                .map_err(|_| invalid_data("swarm run lifecycle receipt document is malformed"))?;
+            Ok(Some((
+                LifecycleRow {
+                    swarm_key,
+                    owner_id,
+                    receipt,
+                },
+                normalized,
+            )))
+        }
+    }
 }
 
 /// Owner-fenced receipt read, mirroring `_swarm_teardown.lifecycle_row`.
@@ -1071,7 +1260,7 @@ pub(super) fn reserve_lifecycle(
         owner_id: owner,
         receipt: receipt.clone(),
     };
-    database.entity_put(tx, key, encode(&row, "swarm run lifecycle")?)?;
+    put_lifecycle_row(database, tx, run, &row)?;
     database.entity_put(tx, lifecycle_index_key(tx, swarm_key)?, vec![1])?;
     Ok(receipt)
 }
@@ -1086,11 +1275,7 @@ pub(super) fn update_lifecycle(
         return Err(invalid_data("swarm run lifecycle is missing"));
     };
     row.receipt = receipt.clone();
-    database.entity_put(
-        tx,
-        lifecycle_receipt_key(tx, run)?,
-        encode(&row, "swarm run lifecycle")?,
-    )
+    put_lifecycle_row(database, tx, run, &row)
 }
 
 /// Migration insert-or-match restore of a durable run receipt. The run digest
@@ -1112,10 +1297,14 @@ pub(super) fn restore_receipt(
     {
         return Err(invalid_data("swarm lifecycle receipt identity mismatch"));
     }
-    let key = lifecycle_receipt_key(tx, run)?;
-    if let Some(raw) = database.entity_get(tx, &key)? {
-        let row: LifecycleRow = decode(&raw, "swarm run lifecycle")?;
+    if let Some((row, normalized)) = read_lifecycle_row_with_form(database, tx, run)? {
         if row.swarm_key == swarm_key && row.owner_id == owner && row.receipt == *receipt {
+            if normalized {
+                // Rewrite the legacy owner-scoped receipt blob as the current
+                // tenant-global document and let the caller commit the repair.
+                put_lifecycle_row(database, tx, run, &row)?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         return Err(conflict("swarm run lifecycle snapshot conflict"));
@@ -1125,7 +1314,7 @@ pub(super) fn restore_receipt(
         owner_id: owner,
         receipt: receipt.clone(),
     };
-    database.entity_put(tx, key, encode(&row, "swarm run lifecycle")?)?;
+    put_lifecycle_row(database, tx, run, &row)?;
     database.entity_put(tx, lifecycle_index_key(tx, swarm_key)?, vec![1])?;
     Ok(true)
 }
@@ -1157,10 +1346,13 @@ pub(super) fn scan_receipts(
     let page = database.entity_scan(tx, &start, &end, MAX_ENTITY_RANGE_ROWS)?;
     let mut rows = Vec::with_capacity(page.len());
     for (_, raw) in &page {
-        let row: LifecycleRow = decode(raw, "swarm run lifecycle")?;
-        let run = row.receipt["identity"]["run_id"]
-            .as_str()
-            .ok_or_else(|| invalid_data("swarm lifecycle catalog receipt is malformed"))?;
+        let run = match decode_stored_row(raw)? {
+            StoredLifecycleRow::Inline(row) => row.receipt["identity"]["run_id"]
+                .as_str()
+                .ok_or_else(|| invalid_data("swarm lifecycle catalog receipt is malformed"))?
+                .to_owned(),
+            StoredLifecycleRow::Document { run_id, .. } => run_id,
+        };
         rows.push(json!({"run_id": run}));
     }
     let cursor = if page.len() == MAX_ENTITY_RANGE_ROWS {

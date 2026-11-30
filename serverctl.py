@@ -1242,6 +1242,9 @@ class _StartupProgress:
         self._partial = ''
         self.phase_total = 0
         self.phases: dict[int, dict[str, object]] = {}
+        # A retried phase must not make the human-facing bar move backwards.
+        self.completed_high_water = 0
+        self.worker_pid: int | None = None
 
     @property
     def elapsed(self) -> float:
@@ -1378,6 +1381,16 @@ class _StartupProgress:
     def tick(self, status: dict | None = None) -> None:
         if not self.enabled:
             return
+        pid = status.get('pid') if isinstance(status, dict) else None
+        if isinstance(pid, int) and pid != self.worker_pid:
+            # A new worker is a new boot attempt; a retry inside one worker is
+            # not. Reset only at the generation boundary.
+            if self.worker_pid is not None:
+                self.phases = {}
+                self.phase_total = 0
+                self.completed_high_water = 0
+                self.last_stage = 'Contacting lifecycle manager…'
+            self.worker_pid = pid
         self._consume_worker_log()
         if (status and status.get('running')
                 and self.last_stage == 'Contacting lifecycle manager…'):
@@ -1392,6 +1405,8 @@ class _StartupProgress:
         if self.interactive:
             completed, total, current = self._phase_counts()
             if total:
+                completed = max(completed, self.completed_high_water)
+                self.completed_high_water = completed
                 width = 16
                 filled = round(width * completed / total)
                 bar = '█' * filled + '░' * (width - filled)

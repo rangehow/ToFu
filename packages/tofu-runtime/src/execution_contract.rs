@@ -242,7 +242,23 @@ pub const RESPONSES_CODEX_SUMMARY: &str = "auto";
 pub const RESPONSES_CODEX_DROP_PARAMS: &[&str] = &["temperature", "top_p", "max_tokens"];
 pub const RESPONSES_CODEX_INCLUDE: &[&str] = &["reasoning.encrypted_content"];
 
-pub const RESPONSES_REPLAY_ITEM_TYPES: &[&str] = &["agent_message", "code_interpreter_call", "compaction", "computer_call", "file_search_call", "multi_agent_call", "multi_agent_call_output", "program", "program_output", "reasoning", "shell_call", "shell_call_output", "tool_search_call", "tool_search_output", "web_search_call"];
+pub const RESPONSES_REPLAY_ITEM_TYPES: &[&str] = &[
+    "agent_message",
+    "code_interpreter_call",
+    "compaction",
+    "computer_call",
+    "file_search_call",
+    "multi_agent_call",
+    "multi_agent_call_output",
+    "program",
+    "program_output",
+    "reasoning",
+    "shell_call",
+    "shell_call_output",
+    "tool_search_call",
+    "tool_search_output",
+    "web_search_call",
+];
 
 pub const RESPONSES_MESSAGE_PHASES: &[&str] = &["commentary", "final_answer"];
 
@@ -252,9 +268,29 @@ pub const RESPONSES_MAX_PHASE_TEXT_BYTES: usize = 262144;
 
 pub const ADDITIVE_USAGE_PROFILE: &str = "tofu.additive-usage/u64-f64-v1";
 
-pub const CHAT_MESSAGE_FIELDS: &[&str] = &["cache_control", "content", "name", "reasoning_content", "reasoning_details", "role", "thinking_signature", "tool_call_id", "tool_calls"];
+pub const CHAT_MESSAGE_FIELDS: &[&str] = &[
+    "cache_control",
+    "content",
+    "name",
+    "reasoning_content",
+    "reasoning_details",
+    "role",
+    "thinking_signature",
+    "tool_call_id",
+    "tool_calls",
+];
 
-pub const CHAT_MESSAGE_ORDER: &[&str] = &["role", "content", "reasoning_content", "thinking_signature", "reasoning_details", "tool_calls", "tool_call_id", "name", "extra_content"];
+pub const CHAT_MESSAGE_ORDER: &[&str] = &[
+    "role",
+    "content",
+    "reasoning_content",
+    "thinking_signature",
+    "reasoning_details",
+    "tool_calls",
+    "tool_call_id",
+    "name",
+    "extra_content",
+];
 
 pub const CHAT_TOOL_CALL_ORDER: &[&str] = &["id", "type", "function", "extra_content"];
 
@@ -262,9 +298,20 @@ pub const CHAT_FUNCTION_ORDER: &[&str] = &["name", "arguments"];
 
 pub const CHAT_REASONING_ORDER: &[&str] = &["type", "thinking", "signature"];
 
-pub const CHAT_GHOST_FIELDS: &[&str] = &["tool_calls", "function_call", "reasoning_content", "reasoning_details", "thinking_signature", "_responses_items", "_anthropic_content_blocks"];
+pub const CHAT_GHOST_FIELDS: &[&str] = &[
+    "tool_calls",
+    "function_call",
+    "reasoning_content",
+    "reasoning_details",
+    "thinking_signature",
+    "_responses_items",
+    "_anthropic_content_blocks",
+];
 
-pub const CHAT_TEXT_WHITESPACE: &[u32] = &[9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288];
+pub const CHAT_TEXT_WHITESPACE: &[u32] = &[
+    9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197,
+    8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288,
+];
 
 pub const NATIVE_TEXT_BLOCK_KEYS: &[&str] = &["type", "text"];
 
@@ -332,13 +379,21 @@ pub const USAGE_OUTPUT_KEYS: &[&str] = &["completion_tokens", "output_tokens"];
 
 pub const USAGE_CACHE_WRITE_KEYS: &[&str] = &["cache_write_tokens", "cache_creation_input_tokens"];
 
-pub const USAGE_CACHE_READ_KEYS: &[&str] = &["cache_read_tokens", "cache_read_input_tokens", "cached_tokens", "effectiveCachedTokens", "prompt_cache_hit_tokens", "cached_content_token_count"];
+pub const USAGE_CACHE_READ_KEYS: &[&str] = &[
+    "cache_read_tokens",
+    "cache_read_input_tokens",
+    "cached_tokens",
+    "effectiveCachedTokens",
+    "prompt_cache_hit_tokens",
+    "cached_content_token_count",
+];
 
 pub const USAGE_THINKING_KEYS: &[&str] = &["reasoning_tokens", "thinking_tokens"];
 
 pub const USAGE_CACHE_READ_NESTED: &[(&str, &str)] = &[("prompt_tokens_details", "cached_tokens")];
 
-pub const USAGE_THINKING_NESTED: &[(&str, &str)] = &[("completion_tokens_details", "reasoning_tokens")];
+pub const USAGE_THINKING_NESTED: &[(&str, &str)] =
+    &[("completion_tokens_details", "reasoning_tokens")];
 
 pub const TOKEN_IMAGE_OVERHEAD: u64 = 800;
 
@@ -349,10 +404,18 @@ pub const TOKEN_MESSAGE_OVERHEAD: u64 = 4;
 #[rustfmt::skip]
 pub const NATIVE_MODEL_TOOL_PROJECTION_JSON: &str = r#"{"type":"function","catalog_name_field":"name","description_field":"description","parameters_field":"arguments_schema","missing_description":"","order":"catalog"}"#;
 
-pub fn native_model_tools(tools: &serde_json::Map<String,serde_json::Value>) -> Vec<serde_json::Value> {
+pub fn native_model_tools(
+    tools: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
     tools.iter().map(|(name,tool)|serde_json::json!({"type":"function","function":{"name":name,"description":tool["description"].as_str().unwrap_or(""),"parameters":tool["arguments_schema"]}})).collect()
 }
 
 pub const MODEL_CACHE_AFFINITY_KEY_BYTES: usize = 128;
 
-pub const MODEL_DISPATCH_FORBIDDEN_HEADERS: &[&str] = &["host", "content-length", "transfer-encoding", "connection", "proxy-authorization"];
+pub const MODEL_DISPATCH_FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "proxy-authorization",
+];

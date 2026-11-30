@@ -1426,6 +1426,43 @@ fn compile_turn_event_record_batch(
     Ok(requests)
 }
 
+fn compile_receipt_prune(
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<TransactionIr, SemanticExecutionError> {
+    let payload = payload_object(&admitted.request.payload)?;
+    let tenant_id = admitted
+        .request
+        .tenant_id
+        .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+    let user_id = positive_identity(&payload, "user_id")?;
+    let committed_before_ms = payload
+        .get("created_before_ms")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0 && *value <= MAX_WORKER_JOB_CLOCK_MILLISECONDS)
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let max_rows = usize::try_from(optional_nonnegative_integer(&payload, "limit", 1_000)?)
+        .ok()
+        .filter(|value| (1..=20_000).contains(value))
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    Ok(TransactionIr {
+        tenant_id,
+        owner_user_id: user_id,
+        operation: admitted.operation.name.to_owned(),
+        operation_kind: admitted.operation.kind,
+        steps: vec![TransactionIrStep::CommandReceiptPrune {
+            committed_before_ms,
+            max_rows,
+            slot: 0,
+        }],
+        result: TransactionIrResult::SlotOrLiteral {
+            slot: 0,
+            missing: br#"{"deleted":0,"has_more":false}"#.to_vec(),
+        },
+        command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+    })
+}
+
 fn compile_turn(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -11287,6 +11324,8 @@ fn compile_admitted_transaction(
     );
     let ir = if admitted.operation.name == "rate_limit.record_and_check" {
         compile_rate_limit(admitted, now_unix_ms)?
+    } else if admitted.operation.name == "command.receipt.prune" {
+        compile_receipt_prune(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("integration.") {
         compile_integration_workspace(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("swarm.") {
@@ -11441,6 +11480,7 @@ pub(crate) fn compile_parallel_transaction(
                 | TransactionIrStep::TurnAttemptStart { .. }
                 | TransactionIrStep::TurnProjectionUpdate { .. }
                 | TransactionIrStep::TurnSyncPrune { .. }
+                | TransactionIrStep::CommandReceiptPrune { .. }
                 | TransactionIrStep::TurnEventsPrune { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobHeartbeat { .. }

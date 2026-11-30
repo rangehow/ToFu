@@ -83,6 +83,10 @@ OPERATIONS = {
     # Age-bounded DELETE is naturally idempotent; retention must not create a
     # new permanent receipt every maintenance tick.
     "event.prune": ops.OperationSpec("command", False, ops._event_prune),
+    # Command receipts are exact idempotency state; once the attempt/sync
+    # replay horizon is gone, an age-bounded DELETE leaves no reader behind.
+    "command.receipt.prune": ops.OperationSpec(
+        "command", False, ops._command_receipt_prune),
     "rate_limit.record_and_check": ops.OperationSpec(
         "command", True, ops._rate_limit_record_and_check
     ),

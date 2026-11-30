@@ -4458,7 +4458,7 @@
   "settings.dbMigrationCancelling": "Abandon de la migration…",
   "settings.dbMigrationDone": "Migration terminée — effective après redémarrage",
   "settings.dbMigrationRestart": "Redémarrer pour activer TofuDB",
-  "settings.dbMigrationWritesPaused": "Les écritures dans la base de données sont suspendues",
+  "settings.dbMigrationWritesPaused": "Les écritures dans la base sont suspendues (l'application est en lecture seule pendant la migration).",
   "settings.dbPhasePause": "Suspension des écritures dans la base de données…",
   "settings.dbMigrationFailed": "Échec de la migration : {error}",
   "settings.dbNoCandidates": "Aucun disque local adapté détecté — saisissez un chemin personnalisé ci-dessous.",
@@ -4486,8 +4486,8 @@
   "settings.dbStatusUnavailable": "L’état de la base de données est indisponible. Actualisez pour réessayer ; aucun état actif n’est présumé.",
   "settings.dbSwitchConfirm": "Basculer",
   "settings.dbSwitchGenericNote": "Prend effet après redémarrage ; chaque moteur conserve ses propres données.",
-  "settings.dbSwitchMigrate": "Migrer les données existantes vers TofuDB (recommandé)",
-  "settings.dbSwitchMigrateHint": "Les données existantes peuvent être migrées sans interruption de service.",
+  "settings.dbSwitchMigrate": "Migrer les données existantes vers TofuDB (obligatoire)",
+  "settings.dbSwitchMigrateHint": "Les données existantes doivent être migrées vers TofuDB. Les écritures sont suspendues pendant l'import unique ; abandonner restaure SQLite sans supprimer de données.",
   "settings.dbSwitchRetainNote": "SQLite démarre avec une base vide ; vos données TofuDB sont conservées intactes et seront restaurées si vous revenez à TofuDB.",
   "settings.dbSwitchReuseNote": "Données TofuDB existantes détectées ; elles seront utilisées directement.",
   "settings.dbSwitchTo": "Basculer vers {name}",
@@ -7101,5 +7101,10 @@
   "webSearch.recoveryCancelled": "Test de rétablissement annulé avant son lancement",
   "webSearch.notConfigured": "Non configuré",
   "webSearch.warning": "La couverture de la source peut être incomplète",
-  "webSearch.query": "Requête : {query}"
+  "webSearch.query": "Requête : {query}",
+  "settings.dbMigrationResume": "Reprendre la migration",
+  "settings.dbMigrationResumeAvailable": "Une migration interrompue a été trouvée : {rows}/{total} lignes importées. La reprise suspend immédiatement les écritures et continue depuis l'instantané figé lors de l'interruption ; les écritures effectuées depuis ne sont pas incluses.",
+  "settings.dbMigrationResumeAvailableNoRows": "Une migration interrompue a été trouvée. La reprise suspend immédiatement les écritures et continue depuis l'instantané figé lors de l'interruption.",
+  "settings.dbMigrationResumeConfirm": "Reprendre la migration interrompue ? Les écritures sont suspendues immédiatement et ne reprennent qu'après le basculement ou l'abandon. Les écritures effectuées depuis l'interruption ne font pas partie de l'instantané figé.",
+  "settings.dbSwitchMigrateCaution": "Les écritures sont suspendues pendant l'import unique. Abandonner restaure SQLite sans supprimer de données."
 }

@@ -33,9 +33,25 @@ pub const VERDICT_LOOSE_FALLBACK: u32 = 2;
 pub const VERDICT_STRIP_FEEDBACK: u32 = 4;
 pub const VERDICT_REPLAN_ENABLED: u32 = 8;
 pub const VERDICT_FLAGS_MASK: u32 = 15;
-pub const LOOP_CONFIG_FIELDS: &[&str] = &["max_iterations","configured_cap","budget_policy"];
-pub const LOOP_BODY_FIELDS: &[&str] = &["operation","iteration","producer_count","producer_reported","producer_names","verifier_output","verifier_role","previous_resolved","verifier_tool_rounds","justification_chars","history_tail","progress_tail","progress_window","replan_enabled","digit_limit"];
-pub const PARALLEL_MERGE_FIELDS: &[&str] = &["context","outputs"];
+pub const LOOP_CONFIG_FIELDS: &[&str] = &["max_iterations", "configured_cap", "budget_policy"];
+pub const LOOP_BODY_FIELDS: &[&str] = &[
+    "operation",
+    "iteration",
+    "producer_count",
+    "producer_reported",
+    "producer_names",
+    "verifier_output",
+    "verifier_role",
+    "previous_resolved",
+    "verifier_tool_rounds",
+    "justification_chars",
+    "history_tail",
+    "progress_tail",
+    "progress_window",
+    "replan_enabled",
+    "digit_limit",
+];
+pub const PARALLEL_MERGE_FIELDS: &[&str] = &["context", "outputs"];
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {

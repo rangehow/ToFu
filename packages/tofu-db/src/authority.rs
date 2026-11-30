@@ -60,6 +60,7 @@ use crate::generated_tofudb_ir::{
     SCHEDULER_TASK_DOCUMENT_NAMESPACE, SCHEDULER_TASK_GLOBAL_CREATED_INDEX_NAMESPACE,
     SCHEDULER_TASK_GLOBAL_ENABLED_CREATED_INDEX_NAMESPACE, SCHEDULER_TASK_ID_CLAIM_NAMESPACE,
     SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, SWARM_RUN_LIFECYCLE_NAMESPACE,
+    SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
     SWARM_SESSION_KEY_CLAIM_NAMESPACE, TASK_RESULT_DOCUMENT_NAMESPACE,
     TASK_RESULT_HEADER_NAMESPACE, TENANT_USER_CREATED_INDEX_NAMESPACE,
     TENANT_USER_EMAIL_INDEX_NAMESPACE, TENANT_USER_OWNER_SEQUENCE_NAMESPACE,
@@ -1638,6 +1639,7 @@ impl AuthorityDatabase {
             SWARM_SESSION_KEY_CLAIM_NAMESPACE,
             SWARM_RUN_LIFECYCLE_NAMESPACE,
             SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE,
+            SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
             TIMER_DOCUMENT_NAMESPACE,
             TIMER_ID_CLAIM_NAMESPACE,
             TIMER_GLOBAL_ACTIVE_CREATED_INDEX_NAMESPACE,
@@ -1849,6 +1851,10 @@ impl AuthorityDatabase {
         let prefix = EntityKey::new(transaction.tenant_id, owner_user_id, namespace, b"")?;
         self.entities
             .authorize_additional_scope_prefix(&mut transaction.entity, prefix.encoded().to_vec())
+    }
+
+    pub(crate) fn publish_first_catalog_locations(&self) -> io::Result<bool> {
+        self.entities.publish_first_catalog_locations()
     }
 
     pub fn entity_scan(
@@ -2761,6 +2767,9 @@ impl AuthorityDatabase {
                     "command receipt snapshot differs",
                 ));
             }
+            // Idempotent replay also repairs an age locator written before the
+            // retention index became part of the publication contract.
+            self.receipt_put_retention_index(transaction, &command_key, snapshot.committed_at_ms)?;
             return Ok(false);
         }
         self.receipt_insert_snapshot(transaction, command_key, snapshot)?;
@@ -2829,6 +2838,7 @@ impl AuthorityDatabase {
         }
         .encode()?;
         self.entity_put(transaction, entity_key, entry.clone())?;
+        self.receipt_put_retention_index(transaction, &command_key, snapshot.committed_at_ms)?;
         transaction.receipt_record = Some(encode_receipt_family_record(
             transaction.tenant_id,
             transaction.owner_user_id,
@@ -2836,6 +2846,27 @@ impl AuthorityDatabase {
             &entry,
         )?);
         Ok(())
+    }
+
+    /// Publish the receipt's age locator in the same authority transaction.
+    /// Replaying the same receipt is idempotent and repairs a missing locator.
+    fn receipt_put_retention_index(
+        &self,
+        transaction: &mut AuthorityTransaction,
+        command_key: &[u8; 32],
+        committed_at_ms: u64,
+    ) -> io::Result<()> {
+        let key = crate::receipt::receipt_retention_index_key(
+            transaction.tenant_id,
+            transaction.owner_user_id,
+            committed_at_ms,
+            command_key,
+        )?;
+        self.entity_put(
+            transaction,
+            key,
+            crate::receipt::receipt_retention_index_value(committed_at_ms)?.to_vec(),
+        )
     }
 
     /// Write-mode switch for the deferred-application entity write overlay.

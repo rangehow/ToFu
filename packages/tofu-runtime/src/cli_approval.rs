@@ -100,8 +100,9 @@ impl tofu_runtime::agent::Approvals for Approvals {
         if remaining.is_some_and(|remaining| remaining <= 0) {
             return Err(failure());
         }
-        let remaining_ms = remaining.map(|remaining|
-            u64::try_from((remaining as u128).div_ceil(1_000_000)).unwrap_or(u64::MAX));
+        let remaining_ms = remaining.map(|remaining| {
+            u64::try_from((remaining as u128).div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        });
         let mut request = json!({"version":self.version,"type":"approval_request","request_id":id,
             "remaining_ms":remaining_ms,
             "owner_user_id":self.owner,"task_id":self.task,"epoch":self.epoch,"call_id":call_id,

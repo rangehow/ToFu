@@ -4458,7 +4458,7 @@
   "settings.dbMigrationCancelling": "Migration wird abgebrochen…",
   "settings.dbMigrationDone": "Migration abgeschlossen — wird nach Neustart wirksam",
   "settings.dbMigrationRestart": "Neu starten, um TofuDB zu aktivieren",
-  "settings.dbMigrationWritesPaused": "Datenbankschreibvorgänge sind pausiert",
+  "settings.dbMigrationWritesPaused": "Datenbankschreibvorgänge sind angehalten (die App ist während der Migration schreibgeschützt).",
   "settings.dbPhasePause": "Datenbankschreibvorgänge werden pausiert…",
   "settings.dbMigrationFailed": "Migration fehlgeschlagen: {error}",
   "settings.dbNoCandidates": "Kein geeigneter lokaler Datenträger erkannt — geben Sie unten einen benutzerdefinierten Pfad ein.",
@@ -4486,8 +4486,8 @@
   "settings.dbStatusUnavailable": "Datenbankstatus nicht verfügbar. Aktualisieren Sie, um es erneut zu versuchen; es wird kein aktiver Status angenommen.",
   "settings.dbSwitchConfirm": "Wechseln",
   "settings.dbSwitchGenericNote": "Wird nach einem Neustart wirksam; jede Engine behält ihre eigenen Daten.",
-  "settings.dbSwitchMigrate": "Vorhandene Daten zu TofuDB migrieren (empfohlen)",
-  "settings.dbSwitchMigrateHint": "Vorhandene Daten können ohne Ausfallzeit migriert werden.",
+  "settings.dbSwitchMigrate": "Vorhandene Daten nach TofuDB migrieren (erforderlich)",
+  "settings.dbSwitchMigrateHint": "Vorhandene Daten müssen nach TofuDB migriert werden. Während des einmaligen Imports sind Schreibvorgänge angehalten; ein Abbruch stellt SQLite wieder her und löscht keine Daten.",
   "settings.dbSwitchRetainNote": "SQLite startet leer; Ihre TofuDB-Daten bleiben vollständig erhalten und stehen nach dem Zurückwechseln wieder zur Verfügung.",
   "settings.dbSwitchReuseNote": "Vorhandene TofuDB-Daten erkannt; sie werden direkt verwendet.",
   "settings.dbSwitchTo": "Zu {name} wechseln",
@@ -7101,5 +7101,10 @@
   "webSearch.recoveryCancelled": "Wiederherstellungsprüfung wurde vor dem Start abgebrochen",
   "webSearch.notConfigured": "Nicht konfiguriert",
   "webSearch.warning": "Die Abdeckung dieser Quelle ist möglicherweise unvollständig.",
-  "webSearch.query": "Abfrage: {query}"
+  "webSearch.query": "Abfrage: {query}",
+  "settings.dbMigrationResume": "Migration fortsetzen",
+  "settings.dbMigrationResumeAvailable": "Eine unterbrochene Migration wurde gefunden: {rows}/{total} Zeilen importiert. Beim Fortsetzen werden Schreibvorgänge sofort angehalten und ab dem beim Abbruch fixierten Snapshot fortgeführt; seither geschriebene Daten sind nicht enthalten.",
+  "settings.dbMigrationResumeAvailableNoRows": "Eine unterbrochene Migration wurde gefunden. Beim Fortsetzen werden Schreibvorgänge sofort angehalten und ab dem beim Abbruch fixierten Snapshot fortgeführt.",
+  "settings.dbMigrationResumeConfirm": "Die unterbrochene Migration fortsetzen? Schreibvorgänge werden sofort angehalten und erst nach dem Wechsel oder dem Verwerfen wieder freigegeben. Seit der Unterbrechung geschriebene Daten sind nicht Teil des fixierten Snapshots.",
+  "settings.dbSwitchMigrateCaution": "Während des einmaligen Imports sind Schreibvorgänge angehalten. Ein Abbruch stellt SQLite wieder her und löscht keine Daten."
 }

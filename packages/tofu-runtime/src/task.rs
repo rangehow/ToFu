@@ -174,13 +174,22 @@ impl Task {
         self.run_owned(owner, false, |session| (execute(session), None))
     }
     /// Explicit observed execution evidence shares the frozen terminal candidate.
-    pub fn run_captured<F>(&self, owner: u64, execute: F) -> Result<Arc<TerminalCandidate>, TaskError>
+    pub fn run_captured<F>(
+        &self,
+        owner: u64,
+        execute: F,
+    ) -> Result<Arc<TerminalCandidate>, TaskError>
     where
         F: FnOnce(&ExecutionSession) -> (Result<Value, Value>, Option<Value>),
     {
         self.run_owned(owner, true, execute)
     }
-    fn run_owned<F>(&self, owner: u64, retain_aborted_result: bool, execute: F) -> Result<Arc<TerminalCandidate>, TaskError>
+    fn run_owned<F>(
+        &self,
+        owner: u64,
+        retain_aborted_result: bool,
+        execute: F,
+    ) -> Result<Arc<TerminalCandidate>, TaskError>
     where
         F: FnOnce(&ExecutionSession) -> (Result<Value, Value>, Option<Value>),
     {
@@ -217,7 +226,7 @@ impl Task {
                     let (result, observed) = execute(&self.session);
                     execution = observed;
                     result.map(Some)
-                },
+                }
                 Err(_) => Err(json!({"kind":"generic","message":"execution dispatch failed"})),
             }
         }));
@@ -226,8 +235,12 @@ impl Task {
             .map_err(|_| TaskError::StatePoisoned)?
             .executing = false;
         match output {
-            Ok(Ok(value)) => self.finish_captured(owner, value, None, execution, retain_aborted_result),
-            Ok(Err(error)) => self.finish_captured(owner, None, Some(error), execution, retain_aborted_result),
+            Ok(Ok(value)) => {
+                self.finish_captured(owner, value, None, execution, retain_aborted_result)
+            }
+            Ok(Err(error)) => {
+                self.finish_captured(owner, None, Some(error), execution, retain_aborted_result)
+            }
             Err(_) => self.finish(
                 owner,
                 None,
@@ -244,8 +257,12 @@ impl Task {
         self.finish_captured(owner, result, error, None, false)
     }
     fn finish_captured(
-        &self, owner: u64, result: Option<Value>, error: Option<Value>,
-        execution: Option<Value>, retain_aborted_result: bool,
+        &self,
+        owner: u64,
+        result: Option<Value>,
+        error: Option<Value>,
+        execution: Option<Value>,
+        retain_aborted_result: bool,
     ) -> Result<Arc<TerminalCandidate>, TaskError> {
         self.authorize(owner)?;
         let (candidate, aborted, persisted) = {
@@ -259,8 +276,17 @@ impl Task {
             state.terminalizing = true;
             (state.candidate.clone(), state.aborted, state.persisted)
         };
-        let attempt = self.finish_owned(candidate, aborted, persisted, result, error,
-            TerminalCapture {execution, retain_non_success_result:retain_aborted_result});
+        let attempt = self.finish_owned(
+            candidate,
+            aborted,
+            persisted,
+            result,
+            error,
+            TerminalCapture {
+                execution,
+                retain_non_success_result: retain_aborted_result,
+            },
+        );
         self.state
             .lock()
             .map_err(|_| TaskError::StatePoisoned)?
@@ -312,7 +338,10 @@ impl Task {
                     TaskStatus::Done
                 };
                 let mut result = result;
-                if status != TaskStatus::Done && capture.execution.is_none() && capture.retain_non_success_result {
+                if status != TaskStatus::Done
+                    && capture.execution.is_none()
+                    && capture.retain_non_success_result
+                {
                     capture.execution = result.take().filter(|value| value.is_object());
                 }
                 let candidate = Arc::new(TerminalCandidate {
@@ -324,7 +353,11 @@ impl Task {
                         None
                     },
                     error,
-                    execution: if status == TaskStatus::Done {None} else {capture.execution},
+                    execution: if status == TaskStatus::Done {
+                        None
+                    } else {
+                        capture.execution
+                    },
                     receipt,
                 });
                 self.state

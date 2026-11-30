@@ -51,10 +51,16 @@ pub trait Port {
     fn begin(&self, identity: Identity<'_>, round: usize) -> Result<(), Value>;
     /// Optional write-ahead capture after provider settlement and full-batch
     /// validation, before approvals or tools. Legacy ports remain inflight.
-    fn pending(&self, _state: View<'_>) -> Result<(), Value> { Ok(()) }
+    fn pending(&self, _state: View<'_>) -> Result<(), Value> {
+        Ok(())
+    }
     /// Only a trusted reconciler may replace saved calls with observations.
     /// Never dispatch the old tools or reserve/pay the old provider round here.
-    fn reconcile(&self, _identity: Identity<'_>, _state: &Value) -> Result<Vec<ReconciledTool>, Value> {
+    fn reconcile(
+        &self,
+        _identity: Identity<'_>,
+        _state: &Value,
+    ) -> Result<Vec<ReconciledTool>, Value> {
         Err(refused())
     }
     fn complete(&self, state: View<'_>) -> Result<Disposition, Value>;
@@ -96,10 +102,17 @@ impl serde_core::Serialize for View<'_> {
     }
 }
 impl View<'_> {
-    fn serialize_frontier<S: serde_core::Serializer>(&self, serializer: S, pending: bool) -> Result<S::Ok, S::Error> {
+    fn serialize_frontier<S: serde_core::Serializer>(
+        &self,
+        serializer: S,
+        pending: bool,
+    ) -> Result<S::Ok, S::Error> {
         use serde_core::ser::SerializeMap;
-        let mut map =
-            serializer.serialize_map(Some(14 + usize::from(pending) + usize::from(self.model_account.is_some()) + usize::from(self.deadline_unix_ms.is_some())))?;
+        let mut map = serializer.serialize_map(Some(
+            14 + usize::from(pending)
+                + usize::from(self.model_account.is_some())
+                + usize::from(self.deadline_unix_ms.is_some()),
+        ))?;
         map.serialize_entry("format", "tofu.native-agent-checkpoint/v1")?;
         map.serialize_entry("owner_user_id", &self.identity.owner)?;
         map.serialize_entry("task_id", self.identity.task_id)?;
@@ -120,7 +133,9 @@ impl View<'_> {
         if let Some(deadline) = self.deadline_unix_ms {
             map.serialize_entry("deadline_unix_ms", &deadline)?;
         }
-        if pending { map.serialize_entry("tools_pending", &true)?; }
+        if pending {
+            map.serialize_entry("tools_pending", &true)?;
+        }
         map.end()
     }
 }
@@ -137,14 +152,22 @@ pub(crate) struct Restored {
 /// Its current execution permission is never inferred from this stored shape.
 pub(crate) fn pending_calls(messages: &[Value]) -> Option<&[Value]> {
     let last = messages.last()?;
-    if last["role"] != "assistant" { return None; }
+    if last["role"] != "assistant" {
+        return None;
+    }
     let calls = last["tool_calls"].as_array()?;
-    if calls.is_empty() { return None; }
+    if calls.is_empty() {
+        return None;
+    }
     let mut ids = std::collections::BTreeSet::new();
     for call in calls {
         let id = call["id"].as_str().filter(|id| !id.is_empty())?;
-        call["function"]["name"].as_str().filter(|name| !name.is_empty())?;
-        if call["type"] != "function" || !ids.insert(id) { return None; }
+        call["function"]["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())?;
+        if call["type"] != "function" || !ids.insert(id) {
+            return None;
+        }
         crate::tool_policy::lossless_arguments(call["function"]["arguments"].as_str()?).ok()?;
     }
     Some(calls)
@@ -213,8 +236,13 @@ pub(crate) fn valid(schema: &Value, value: &Value) -> bool {
     }
     if value.as_u64().is_none() {
         if let Some(number) = value.as_f64() {
-            if schema["minimum"].as_f64().is_some_and(|minimum| number < minimum)
-                || schema["maximum"].as_f64().is_some_and(|maximum| number > maximum) {
+            if schema["minimum"]
+                .as_f64()
+                .is_some_and(|minimum| number < minimum)
+                || schema["maximum"]
+                    .as_f64()
+                    .is_some_and(|maximum| number > maximum)
+            {
                 return false;
             }
         }
@@ -359,12 +387,18 @@ mod deadline_schema_tests {
         assert!(!valid(&schema, &json!(-1)));
         assert!(!valid(&schema, &json!(true)));
         assert!(!valid(&schema, &json!(1.0)));
-        assert!(!valid(&json!({"type":"integer","maximum":100}), &json!(101)));
+        assert!(!valid(
+            &json!({"type":"integer","maximum":100}),
+            &json!(101)
+        ));
     }
 
     #[test]
     fn host_fee_checkpoint_shape_is_closed_and_preserves_integer_rounds() {
-        let schema: Value = serde_json::from_str(include_str!("../../../contracts/native_agent_checkpoint_v1.schema.json")).unwrap();
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../contracts/native_agent_checkpoint_v1.schema.json"
+        ))
+        .unwrap();
         let mut fees = json!({"format":"tofu.native-fee-checkpoint/v1","owner_user_id":7,
             "tenant_id":"","task_id":"task","logical_model":"alpha","provider_id":"provider-a",
             "wallet_user_id":"","reserved_micro":0,"rounds":[{"round":1,

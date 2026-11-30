@@ -165,12 +165,15 @@ pub fn convert_usage(raw: &Map<String, Value>) -> Result<Value, Error> {
     let input_observed = if iterations.is_empty() {
         raw.get(keys[0]).and_then(Value::as_u64).is_some()
     } else {
-        iterations.iter().any(|row| row.get(keys[0]).and_then(Value::as_u64).is_some())
+        iterations
+            .iter()
+            .any(|row| row.get(keys[0]).and_then(Value::as_u64).is_some())
     };
     if input_observed {
         out["_wire_anthropic_input_tokens"] = prompt.into();
     }
-    if std::iter::once(raw).chain(iterations.iter().copied())
+    if std::iter::once(raw)
+        .chain(iterations.iter().copied())
         .any(|row| row.get(keys[3]).and_then(Value::as_u64).is_some())
     {
         out["_wire_anthropic_cached_tokens"] = totals[3].into();

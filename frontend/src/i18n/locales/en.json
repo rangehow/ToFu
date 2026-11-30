@@ -3652,7 +3652,7 @@
   "settings.dbMigrationDone": "Migration complete — applies after restart",
   "settings.dbMigrationFailed": "Migration failed: {error}",
   "settings.dbMigrationRestart": "Restart to activate TofuDB",
-  "settings.dbMigrationWritesPaused": "Database writes are paused",
+  "settings.dbMigrationWritesPaused": "Database writes are paused (the app is read-only during migration)",
   "settings.dbPhasePause": "Pausing database writes…",
   "settings.dbPhaseVerify": "Verifying the TofuDB authority…",
   "settings.dbNotInstalled": "Not installed",
@@ -3670,8 +3670,8 @@
   "settings.dbStateReady": "Running",
   "settings.dbSwitchConfirm": "Switch",
   "settings.dbSwitchGenericNote": "Takes effect after restart; each engine keeps its own data.",
-  "settings.dbSwitchMigrate": "Migrate existing data to TofuDB (recommended)",
-  "settings.dbSwitchMigrateHint": "Existing data can be migrated without downtime.",
+  "settings.dbSwitchMigrate": "Migrate existing data to TofuDB (required)",
+  "settings.dbSwitchMigrateHint": "Existing data must be migrated to TofuDB. Writes pause during the one-time import; abandoning restores SQLite and never deletes data.",
   "settings.dbSwitchRetainNote": "SQLite starts empty; your TofuDB data is kept intact and restored when you switch back.",
   "settings.dbSwitchReuseNote": "Existing TofuDB data detected; it will be used directly.",
   "settings.dbSwitchTo": "Switch to {name}",
@@ -7101,5 +7101,10 @@
   "settings.oauthQuotaReasonTimeout": "The quota read timed out before the provider answered",
   "settings.oauthQuotaReasonReadFailed": "The quota service could not read the provider meters",
   "settings.oauthQuotaReasonCliUsageOnly": "Antigravity reports quota only in the official CLI’s /usage panel",
-  "stream.phase.waitingQuotaResetAction": "⏳ {model} reached its upstream usage limit — waiting for the quota window to reset at {until} ({elapsed}s so far). To resume sooner, recharge or upgrade your plan; the task keeps waiting either way and continues at the reset."
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} reached its upstream usage limit — waiting for the quota window to reset at {until} ({elapsed}s so far). To resume sooner, recharge or upgrade your plan; the task keeps waiting either way and continues at the reset.",
+  "settings.dbMigrationResume": "Resume migration",
+  "settings.dbMigrationResumeAvailable": "An interrupted migration was found: {rows}/{total} rows imported. Resuming freezes writes immediately and continues from the snapshot pinned at the interruption; writes made since then are not included.",
+  "settings.dbMigrationResumeAvailableNoRows": "An interrupted migration was found. Resuming freezes writes immediately and continues from the snapshot pinned at the interruption.",
+  "settings.dbMigrationResumeConfirm": "Resume the interrupted migration? Writes pause now and continue only after the switch, or when you abandon the migration. Writes made since the interruption are not part of the pinned snapshot.",
+  "settings.dbSwitchMigrateCaution": "Writes pause during the one-time import. Abandoning restores SQLite immediately and never deletes data."
 }

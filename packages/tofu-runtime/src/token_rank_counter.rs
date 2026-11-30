@@ -2,11 +2,11 @@
 //! Owns forward ranks, a derived byte-pair index and pattern; no decoder, special
 //! token encoder, unstable-completion index, token-ID output or global cache.
 //! Request-local regex scratch avoids shared-worker contention and is dropped.
+use crate::token_ingress::{Encoding, Error};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fancy_regex::Regex;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
-use crate::token_ingress::{Encoding, Error};
 
 #[path = "token_ranks/cl100k_base.rs"]
 mod cl100k;
@@ -33,7 +33,9 @@ impl RankCounter {
         let mut pairs = crate::token_pair_ranks::PairRanks::new();
         const MAXIMUM: usize = if cl100k::MAX_TOKEN_BYTES > o200k::MAX_TOKEN_BYTES {
             cl100k::MAX_TOKEN_BYTES
-        } else { o200k::MAX_TOKEN_BYTES };
+        } else {
+            o200k::MAX_TOKEN_BYTES
+        };
         const ENCODED_BYTES: usize = MAXIMUM.div_ceil(3) * 4;
         // One bounded canonical line includes Base64, separator, u32 rank and LF.
         let mut encoded = [0u8; ENCODED_BYTES + 12];
@@ -43,11 +45,15 @@ impl RankCounter {
             let length = source.get(offset..offset + 2).ok_or(Error::Encoder)?;
             let length = u16::from_le_bytes([length[0], length[1]]) as usize;
             offset += 2;
-            if length == 0 || length > MAXIMUM { return Err(Error::Encoder); }
+            if length == 0 || length > MAXIMUM {
+                return Err(Error::Encoder);
+            }
             let bytes = source.get(offset..offset + length).ok_or(Error::Encoder)?;
             offset += length;
             let rank = u32::try_from(ordinal).map_err(|_| Error::Encoder)?;
-            let written = STANDARD.encode_slice(bytes, &mut encoded[..ENCODED_BYTES]).map_err(|_| Error::Encoder)?;
+            let written = STANDARD
+                .encode_slice(bytes, &mut encoded[..ENCODED_BYTES])
+                .map_err(|_| Error::Encoder)?;
             encoded[written] = b' ';
             // Reconstruct exact pinned upstream decimal ranks without per-token
             // allocation; runtime still verifies the original asset SHA.
@@ -58,15 +64,21 @@ impl RankCounter {
                 begin -= 1;
                 digits[begin] = b'0' + (value % 10) as u8;
                 value /= 10;
-                if value == 0 { break; }
+                if value == 0 {
+                    break;
+                }
             }
             let rank_bytes = digits.len() - begin;
             let end = written + 1 + rank_bytes;
             encoded[written + 1..end].copy_from_slice(&digits[begin..]);
             encoded[end] = b'\n';
             original.update(&encoded[..end + 1]);
-            if bytes.len() == 2 { pairs.insert(bytes[0], bytes[1], rank); }
-            if ranks.insert(bytes, rank).is_some() { return Err(Error::Encoder); }
+            if bytes.len() == 2 {
+                pairs.insert(bytes[0], bytes[1], rank);
+            }
+            if ranks.insert(bytes, rank).is_some() {
+                return Err(Error::Encoder);
+            }
         }
         if offset != source.len() || format!("{:x}", original.finalize()) != fingerprint {
             return Err(Error::Encoder);
@@ -74,7 +86,11 @@ impl RankCounter {
         if ranks.len() != expected || (0..=255).any(|byte| !ranks.contains_key(&[byte][..])) {
             return Err(Error::Encoder);
         }
-        Ok(Self { ranks, pairs, pattern: Regex::new(pattern).map_err(|_| Error::Encoder)? })
+        Ok(Self {
+            ranks,
+            pairs,
+            pattern: Regex::new(pattern).map_err(|_| Error::Encoder)?,
+        })
     }
     pub(crate) fn count(&self, text: &str, scratch: &mut Option<Regex>) -> Result<u64, Error> {
         let regex = scratch.get_or_insert_with(|| self.pattern.clone());
@@ -84,10 +100,17 @@ impl RankCounter {
             let tokens = match piece.len() {
                 0 => return Err(Error::Encoder),
                 1 => 1, // Admission verified all single-byte tokens.
-                2 => if self.pairs.get(piece[0], piece[1]) == u32::MAX { 2 } else { 1 },
+                2 => {
+                    if self.pairs.get(piece[0], piece[1]) == u32::MAX {
+                        2
+                    } else {
+                        1
+                    }
+                }
                 _ if self.ranks.contains_key(piece) => 1,
-                _ if piece.len() >= crate::token_merge_heap::MIN_PIECE_BYTES =>
-                    crate::token_merge_heap::count(piece, &self.ranks, &self.pairs),
+                _ if piece.len() >= crate::token_merge_heap::MIN_PIECE_BYTES => {
+                    crate::token_merge_heap::count(piece, &self.ranks, &self.pairs)
+                }
                 _ => crate::token_merge_linear::count(piece, &self.ranks, &self.pairs),
             };
             count = count.checked_add(tokens as u64).ok_or(Error::Overflow)?;

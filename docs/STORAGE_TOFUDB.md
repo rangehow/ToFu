@@ -585,15 +585,17 @@ Durability invariants are unchanged: the WAL carries the delta records, recovery
 The authority keeps three storage tiers (hot/warm/cold):
 
 * **Hot** — the live entity tree and overlay: current conversations, turns,
-  attempts, receipts, outbox, and projection state (unbounded lifetime).
+  attempts, outbox, and projection state (unbounded lifetime); command
+  receipts retain a one-day idempotency window.
 * **Warm** — owner-bound versioned documents and blobs for large payloads:
   tool results carry `MAX_TOOL_RESULT_TTL_MILLISECONDS` expiry pruned by
   maintenance; turn tombstones live seven days (`TOMBSTONE_RETENTION_MS`).
 * **Cold** — raw streaming evidence: settled attempt event chunks
   (`turn.events.prune`) and aged conversation sync events
-  (`turn.sync.prune`). Maintenance rounds schedule both certified operator
-  prunes with a seven-day horizon (matching the tombstone horizon), each in
-  its own bounded transaction; sync-referenced attempts are skipped, and
+  (`turn.sync.prune`), and command receipts (`command.receipt.prune`).
+  Maintenance rounds schedule all three certified operator prunes with a
+  one-day horizon (the conversation-sync replay window), each in its own
+  bounded transaction; sync-referenced attempts are skipped, and
   replay for cursors older than the horizon degrades to the snapshot
   fallback (`docs/contracts/CONVERSATION_SYNC_V3.md`). Retired payload bytes become
   unreachable and are reclaimed by the ordinary garbage-collection boundary;
@@ -620,6 +622,34 @@ budget only delays the overflow while multiplying commit-verification cost;
 single-call full-drain chaining matched the legacy contract but could not
 outrun the caller's deadline on cold cache, losing the whole catch-up to
 each abort.
+
+### Command receipt retention (2026-11-29)
+
+**Problem.** Every mutating command stores one owner-scoped receipt so a lost
+acknowledgement can replay its exact response. The live authority's receipt
+tier had grown to 1.16 GB, and receipts older than the attempt/sync replay
+horizon have no reader: the cursor that could present the command again is
+already gone, so the row is pure idempotency state.
+
+**Decision.** One TTL (default 1 day, derived from
+`CONVERSATION_SYNC_POLICY.replayRetentionMs`) and the maintenance operation
+`command.receipt.prune`. SQL deletes `storage_command_receipts_v2` rows through
+the deferred `committed_at_ms` index and probes for an accurate `has_more`.
+Native publication writes the ordered locator
+`command_receipts_by_committed/<committed_ms><command_key>` in the same
+authority transaction as the receipt entity and family record; prune
+point-deletes locator plus receipt in overlay-sized batches and drops an
+orphaned locator without counting a receipt. Expiry never reads receipt
+payloads, and the locator is a rebuildable index rather than new durable user
+state. The client maintenance owner runs steady 512-row ticks and 20k-row
+backlog ticks.
+
+**Alternatives rejected.** Payload-dependent expiry couples retention to
+content and cannot bound growth; scanning the hashed receipt namespace every
+tick is O(all receipts); deleting receipts at command completion breaks
+lost-ACK replay. Existing SQL authorities prune through the deferred index;
+native authorities receive locators through the same atomic restore path that
+writes each receipt.
 
 ## Public integration boundaries
 

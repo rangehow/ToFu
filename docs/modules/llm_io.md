@@ -1147,9 +1147,11 @@ already admitted, owner-bound invocation with no finite 429 budget. They
 continue the same model round with the existing payload, tool receipts and
 caller cancellation. Only already eligible routes are considered. A healthy
 sibling can serve sooner. A known `Retry-After`/exhausted provider reset takes
-precedence over local backoff for that route. Unclassified 401/403, unsupported
-routes and deterministic payload/policy errors are not quota-wait candidates;
-optional/finite-attempt callers keep their original admission and budgets.
+precedence over local backoff for that route, including a multi-day weekly or
+monthly subscription window; a value beyond one year is treated as missing,
+and only a missing reset falls back to the local cadence. Unclassified 401/403, unsupported routes and deterministic
+payload/policy errors are not quota-wait candidates; optional/finite-attempt
+callers keep their original admission and budgets.
 
 When the provider gives neither a reset nor an authorized replenishment
 signal, `_quota_recovery.py` reuses the existing

@@ -2676,7 +2676,7 @@ For an authority created before bounded attempt frames/retention, first run the 
 
 The verified-copy and low-space modes make one rowid-keyset pass over current
 `storage_events` task streams before reclaim. Explicit event types receive the
-canonical 6-hour streaming or 30-day structural TTL. Blank v21 migration rows
+canonical 6-hour streaming or 1-day structural TTL. Blank v21 migration rows
 recover `event_type` and `event_kind` from a valid top-level JSON object, after
 which the same TTL applies; malformed or type-less rows remain in the longer
 structural class. Retained plain payloads of at least 64 KiB receive the private
@@ -2716,7 +2716,7 @@ The verified-copy and low-space physical modes also retire expired rows from
 the frozen pre-Sidecar `attempt_events` and `task_events` tables. Legacy
 attempt cleanup requires both age eligibility and a newer sequence, so the
 newest diagnostic frame for every attempt always survives. Legacy task frames
-use the same canonical 6-hour streaming and 30-day structural lifetimes as the
+use the same canonical 6-hour streaming and 1-day structural lifetimes as the
 Sidecar event authority. `task_results` remains untouched. Deletes commit in
 pages of at most 900 rows and 128 MiB of encoded payload, and truncate the WAL
 between pages; an individual over-budget row fails closed. The report includes
@@ -3665,4 +3665,71 @@ rows that are never reclaimed should replay is a separate policy decision).
 ### Compaction archive body admission
 
 Compaction archive pre/post message bodies have a dedicated 64 MiB aggregate transaction budget in `contracts/tofudb_ir_v1.json`; metadata, receipts and ordinary IR literals retain their existing bounds. Native writes use owner-bound blob documents and publish content hashes/byte counts through the compact logical outbox. Identical command IDs still validate the complete original request digest. SQL keeps the same semantic repository entry points. Suspended working snapshots reuse the existing compaction archive ring and pruning policy, with no added worker or independent retention store. The regression writes a 9 MiB UTF-8 pre-view, restarts the real authority, reads it losslessly and restores a bounded post-view; this measures storage/recovery, not provider latency. Native fee producer provenance adds 48 JSON bytes per quote in the v4 wallet fixture, retained with existing durable apiRounds; it adds no worker/cache/ledger and preserves cumulative allowance evidence while charging each executor once. Explicit abandoned native journal recover uses the selected checkpoint C ABI once, after kernel-proven writer exit; accepted projection events flush before completed-frontier publication, and inflight/terminal/legacy or passive-replay journals refuse. A SIGKILL ROOT fixture measured 114 JSON bytes of current writer identity (132 bytes including its header member), overwritten at acquisition under header_bytes, with no extra worker, cache or retained history. See system_native_abrupt_recovery_20261011.json. Private SQL checkpoint callbacks add no worker, pool or cache: each task retains one header and at most one snapshot under explicit byte bounds, with full tenant/owner/task identity alongside a bounded digest key. Header-only transitions retain snapshot bytes/version. Native calls hold their code/context through SQL retirement; SQLite join_on_timeout waits for an entered writer job while preserving its timeout failure, under the existing watchdog. PostgreSQL uses its synchronous transaction and advisory lock. Read-only preview refuses before loading code. SQL checkpoint capture requires the selected, already-started outbox when configured; it never opens another backend or publisher. CAS, accepted handoff and whole Goal transactions capture their ordered locks, bounded read digests, exact private write prefixes and typed JSON/binary mutations in the same commit. Replay verifies each observation and row count in transaction order, rolls back every effect plus cursor on divergence, and preserves header-only Keep without snapshot reads. Each touched actor gains one overwritten passive fence; its header envelope is also passive so older controllers refuse it. A distinct encrypted payload codec makes older readers/publishers fail closed. SQLite/PostgreSQL replay shares logical JSON normalization and only the owned byte-length SQL expressions need dialect translation. Problem: raw mutation counts neither prove the source prefix nor prevent a recovered copy from issuing leases. Decision: authenticated ordered IO proof and passive envelopes; alternatives rejected are unchecked UPSERT replay, a second journal, automatic promotion and replay forwarding into another outbox. Source capture adds no worker/pool/cache; proof memory follows one admitted transaction and is released with it. Existing outbox retention/publication owns durable growth. The two-actor Goal fixture retains four overwritten replay fences and eight native records (152,428–153,116 encrypted bytes across both financial modes/backends); the mixed stream has 41–45 records. Header-only records stayed at 4,831 encrypted bytes for 6 KB and 120 KB snapshot bodies. A two-backend lifecycle returned from 7 threads/27 descriptors to baseline 1/7 with no child; RSS remained 86,732,800 versus initial 62,689,280 bytes, so this is cleanup evidence, not memory admission. The optional SQL application service uses generated `TOFU_STORAGE_NATIVE_CHECKPOINT` launch configuration: explicit scope, pinned installed image and document/identity ceilings (document maximum 8 MiB). No extra worker, pool or store is added. One controller per service process loads on first authenticated capability query, and failure is sticky until replacement. Close withdraws admission, wakes negotiation waiters, joins initialization and entered native calls, then permits existing outbox/backend teardown. The shared v1/v2 client retains an instance UUID and performs exactly one control attempt; expired, foreign-owner, receipt-bearing and stale controls refuse. Eight actual SQLite service cycles returned to baseline 1 thread/7 descriptors with no child; 16 private rows remained as durable state. RSS ended at 66,834,432 versus baseline 55,508,992 bytes including allocator retention, so this is cleanup evidence, not memory admission. See `system_native_sql_checkpoint_application_20261016.json`. Availability, offline cutover and performance/default admission remain separate. Evidence: SQL checkpoint outbox. Resource observations and limitations are retained in `system_native_sql_checkpoint_store_20261016.json`. Accepted SQL handoff removes only the reconstructible source snapshot while retaining its terminal header and original invoice, and adds one target header/snapshot atomically. The observed unbilled transfer retained three private rows (7,468 bytes); controller close restored the backend thread/fd counts (4/16), and backend close restored baseline (1/7), with no child process. Retained debug-process RSS increased 19,197,952 bytes including Turn setup and native code; one transfer provides no latency or memory admission. See `system_native_sql_checkpoint_lineage_20261016.json`.
+### Command receipt retention (2026-11-29)
+
+**Problem.** Command receipts answer replays of acknowledged commands; every
+mutating command stores one, and the live authority's tier had grown to
+1.16 GB. Receipts older than the attempt/sync replay horizon have no reader:
+the cursor that could present the command again is already gone, so the row is
+pure idempotency state.
+
+**Decision.** One owner-scoped TTL (default 1 day, derived from
+`CONVERSATION_SYNC_POLICY.replayRetentionMs`) and the maintenance operation
+`command.receipt.prune`. SQL deletes `storage_command_receipts_v2` rows by the
+deferred `committed_at_ms` index and probes for an accurate `has_more`. Native
+publication writes
+`command_receipts_by_committed/<committed_ms><command_key>` in the same
+authority transaction as the receipt entity and family record, and prune
+point-deletes locator plus receipt in overlay-sized batches, dropping an
+orphaned locator without counting a receipt. Expiry never reads receipt
+payloads; the locator is a rebuildable index, not new durable user state. The
+client maintenance owner runs steady 512-row ticks and 20k-row backlog ticks.
+
+**Alternatives rejected.** Payload-dependent expiry couples retention to
+content and cannot bound growth; scanning the hashed receipt namespace on every
+tick is O(all receipts); deleting receipts at command completion breaks
+lost-ACK replay. Existing SQL authorities prune by the deferred index; native
+authorities receive locators through the same atomic restore path that writes
+each receipt.
+
+### Turn projection storage at the native authority (2026-11-29)
+
+**Problem.** The migration source held 2.33 GB of plain JSON Turn projections
+across 4,471 rows; the largest single projection was 15.9 MB. Storing a base
+projection plus per-revision patches looked like a way to shrink that tier.
+
+**Decision.** No base+patch re-encoding is added. Live Turn revisions already
+travel as bounded projection patches (`turn_projection_patch.rs`); the settled
+projection is the read authority every list/sync/context path expects. The
+native `versioned_document` codec stores documents above its 8 KiB inline
+bound as owner-bound blob chunks, and `blob_codec.rs` compresses every chunk
+with zstd level 3. Measured on the largest real projection: 15,933,155 JSON
+bytes -> 3,884,905 zstd bytes (24.4%, 4.1x), so the native target already
+bounds this tier without changing a single read path.
+
+**Alternatives rejected.** Base+patch across Turns does not help the dominant
+worker transcripts (one unique long tool history per Turn) and would change
+every projection reader, compaction path and sync page. Lowering the inline
+bound would move more small documents into blobs without changing the large
+ones. The migration therefore keeps the exact projection document and lets
+the existing blob codec own compression.
+
+### Importer prefetch (2026-11-29)
+
+**Problem.** The first live migration took 11 hours. The measured cause was
+quadratic Turn verification (re-hashing a growing prefix per batch), not
+source read latency.
+
+**Decision.** Fix the verification shape instead of adding a producer/consumer
+prefetch queue: Turns now publish an incremental digest and one final catalog,
+`--batch-rows 128` and `--checkpoint-rows 1_000` keep commits grouped, and the
+source and target share one volume. A prefetch pipeline would add a second
+in-flight batch, memory proportional to it, and resume ambiguity for a
+one-shot import whose remaining cost is target commit fsync. Full importer
+specifications pass (185 collected, 184 passed, 1 skipped).
+
+**Alternatives rejected.** A larger batch improves grouping but risks frame
+and transaction bounds; a background reader duplicates SQLite's own page cache
+and cannot overlap target durability barriers.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

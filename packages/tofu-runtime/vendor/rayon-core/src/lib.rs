@@ -629,7 +629,9 @@ impl<S> ThreadPoolBuilder<S> {
         self.short_idle_spin = true;
         self
     }
-    fn get_short_idle_spin(&self) -> bool { self.short_idle_spin }
+    fn get_short_idle_spin(&self) -> bool {
+        self.short_idle_spin
+    }
 
     fn get_breadth_first(&self) -> bool {
         self.breadth_first
@@ -880,20 +882,28 @@ impl FnContext {
 #[test]
 fn tofu_short_idle_spin_is_pool_local_and_opt_in() {
     assert!(!ThreadPoolBuilder::new().get_short_idle_spin());
-    assert!(ThreadPoolBuilder::new().short_idle_spin().get_short_idle_spin());
+    assert!(ThreadPoolBuilder::new()
+        .short_idle_spin()
+        .get_short_idle_spin());
 }
 
 #[cfg(test)]
 #[test]
 fn tofu_short_idle_spin_repeated_idle_wake_preserves_scoped_jobs() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let pool = ThreadPoolBuilder::new().num_threads(4).short_idle_spin().build().unwrap();
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(4)
+        .short_idle_spin()
+        .build()
+        .unwrap();
     let count = AtomicUsize::new(0);
     for batch in 0..100 {
         pool.in_place_scope(|scope| {
             for _ in 0..16 {
                 let count = &count;
-                scope.spawn(move |_| { count.fetch_add(1, Ordering::SeqCst); });
+                scope.spawn(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                });
             }
         });
         assert_eq!(count.load(Ordering::SeqCst), (batch + 1) * 16);

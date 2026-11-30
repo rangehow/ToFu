@@ -52,6 +52,9 @@ from lib.storage_authority_sql.operations_pkg._raw_archives import (
     _raw_archive_put as _raw_archive_put,
     _raw_archive_read as _raw_archive_read,
 )
+from lib.storage_authority_sql.operations_pkg._receipts import (
+    _command_receipt_prune as _command_receipt_prune,
+)
 from lib.storage_authority_sql.operations_pkg._project import (
     _project_recent_list as _project_recent_list,
     _project_recent_touch as _project_recent_touch,

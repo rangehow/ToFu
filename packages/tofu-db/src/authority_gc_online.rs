@@ -101,7 +101,7 @@ fn mark_entity_graphs(
     stopped: &dyn Fn() -> io::Result<()>,
     insert: &dyn Fn(BlockId) -> io::Result<()>,
 ) -> io::Result<crate::entity::EntityPageGraphsWalk> {
-    let manifests = RefCell::new(Vec::<(BlockId, u64, u64, BlobReference)>::new());
+    let manifests = RefCell::new(Vec::<(BlockId, u64, u64, BlobReference, Vec<u8>)>::new());
     let resolve_manifests = || -> io::Result<()> {
         let mut pending = std::mem::take(&mut *manifests.borrow_mut());
         if pending.is_empty() {
@@ -112,7 +112,7 @@ fn mark_entity_graphs(
         ids.dedup();
         reader.get_batch(&ids, stopped, &mut |id, bytes| {
             let first = pending.partition_point(|(manifest, ..)| *manifest < id);
-            for (_, tenant_id, owner_user_id, reference) in pending[first..]
+            for (_, tenant_id, owner_user_id, reference, key_bytes) in pending[first..]
                 .iter()
                 .take_while(|(manifest, ..)| *manifest == id)
             {
@@ -125,7 +125,19 @@ fn mark_entity_graphs(
                         stopped()?;
                         insert(block_id)
                     },
-                )?;
+                )
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{error} (entity key={} owner={owner_user_id})",
+                            key_bytes
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>()
+                        ),
+                    )
+                })?;
             }
             Ok(())
         })
@@ -163,6 +175,7 @@ fn mark_entity_graphs(
                         key.tenant_id(),
                         key.owner_user_id(),
                         reference,
+                        key.encoded().to_vec(),
                     ));
                     Ok(())
                 },

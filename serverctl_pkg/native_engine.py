@@ -2207,6 +2207,27 @@ def _verify_generation(binary: Path, root: Path, expected: str) -> None:
             'The current server is still running; candidate publication was cancelled.')
 
 
+def engine_certification_disabled(environment: dict) -> bool:
+    """Owner policy: certification no longer gates engine deployment.
+
+    A changed engine source is still rebuilt and identity-verified; it simply
+    does not need a certification record. The default remains the gate.
+    """
+    value = str(environment.get('TOFUDB_ENGINE_CERTIFICATION', '') or '').strip().lower()
+    return value in ('off', '0', 'false', 'disabled', 'none')
+
+
+def owner_engine_override(expected: str) -> UncertifiedEngineOverride:
+    """The audited, source-scoped owner decision used when the gate is off."""
+    digest = hashlib.sha256(f'tofu-owner-engine-rebuild:{expected}'.encode()).hexdigest()[:32]
+    override = UncertifiedEngineOverride(
+        digest, 'owner-policy',
+        'engine certification disabled; rebuild changed engine source')
+    _audit('storage_engine.owner_rebuild', decision_id=digest,
+           source_sha256=expected, reason=override.reason)
+    return override
+
+
 def _prepare_generation(root: Path, environment: dict, project_environment: dict,
                         dest: Path, name: str, expected: str,
                         uncertified_override: UncertifiedEngineOverride | None = None) -> bool:
@@ -2240,6 +2261,10 @@ def _prepare_generation(root: Path, environment: dict, project_environment: dict
     record, record_problem = passing_record(root, expected, contract)
     if record is not None:
         return _deploy_certified(root, environment, project_environment, dest, expected, contract, record)
+    if engine_certification_disabled(environment):
+        return _deploy_uncertified(
+            root, environment, project_environment, dest, name, expected, contract,
+            owner_engine_override(expected))
     if uncertified_override is None:
         decision = _uncertified_head_decision(root, environment, dest, expected, contract, record_problem)
         _require_source_generation(root, expected)

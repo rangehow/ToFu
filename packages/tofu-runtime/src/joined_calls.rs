@@ -38,7 +38,9 @@ impl<T, const CLOSED: u32, const INTERNAL: u32> Joined<T, CLOSED, INTERNAL> {
         Ok(())
     }
 }
-pub(crate) struct Lease<T, const CLOSED: u32, const INTERNAL: u32>(pub(crate) Arc<Joined<T, CLOSED, INTERNAL>>);
+pub(crate) struct Lease<T, const CLOSED: u32, const INTERNAL: u32>(
+    pub(crate) Arc<Joined<T, CLOSED, INTERNAL>>,
+);
 impl<T, const CLOSED: u32, const INTERNAL: u32> Drop for Lease<T, CLOSED, INTERNAL> {
     fn drop(&mut self) {
         if let Ok(mut calls) = self.0.calls.lock() {

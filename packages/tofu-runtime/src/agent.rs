@@ -49,8 +49,12 @@ pub trait Feedback {
         byte_limit: usize,
     ) -> Result<String, Value>;
     /// Explicit model-facing projection. Existing text policies remain unchanged.
-    fn model_content(&self,result:Result<Value,ToolFailure>,byte_limit:usize)->Result<Value,Value>{
-        self.content(result,byte_limit).map(Value::String)
+    fn model_content(
+        &self,
+        result: Result<Value, ToolFailure>,
+        byte_limit: usize,
+    ) -> Result<Value, Value> {
+        self.content(result, byte_limit).map(Value::String)
     }
 }
 /// Trusted composition supplies approval decisions; waiting adapters must wake
@@ -150,24 +154,45 @@ impl Agent<'_> {
         messages: Vec<Value>,
     ) -> Result<Arc<TerminalCandidate>, TaskError> {
         let session = task.execution_session(owner)?;
-        let mut history = History { messages, usage: Vec::new(), admitted: false };
-        task.run(owner, |_| self.drive(owner, task_id, &session, &mut history))
+        let mut history = History {
+            messages,
+            usage: Vec::new(),
+            admitted: false,
+        };
+        task.run(owner, |_| {
+            self.drive(owner, task_id, &session, &mut history)
+        })
     }
     pub fn run_retained(
-        &self, task: &Task, owner: u64, task_id: &str, messages: Vec<Value>,
+        &self,
+        task: &Task,
+        owner: u64,
+        task_id: &str,
+        messages: Vec<Value>,
     ) -> Result<Arc<TerminalCandidate>, TaskError> {
         let session = task.execution_session(owner)?;
-        let mut history = History { messages, usage: Vec::new(), admitted: false };
+        let mut history = History {
+            messages,
+            usage: Vec::new(),
+            admitted: false,
+        };
         task.run_captured(owner, |_| {
-            let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                self.drive(owner, task_id, &session, &mut history)))
-                .unwrap_or_else(|_| Err(json!({"kind":"generic","message":"native task execution panicked"})));
-            let execution = if history.admitted && (output.is_err() || output.as_ref().is_ok_and(Value::is_null)) {
+            let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.drive(owner, task_id, &session, &mut history)
+            }))
+            .unwrap_or_else(|_| {
+                Err(json!({"kind":"generic","message":"native task execution panicked"}))
+            });
+            let execution = if history.admitted
+                && (output.is_err() || output.as_ref().is_ok_and(Value::is_null))
+            {
                 let mut value = json!({});
                 value["messages"] = Value::Array(std::mem::take(&mut history.messages));
                 value["usage"] = Value::Array(std::mem::take(&mut history.usage));
                 Some(value)
-            } else {None};
+            } else {
+                None
+            };
             (output, execution)
         })
     }
@@ -189,30 +214,59 @@ impl Agent<'_> {
             return Err(error("agent_configuration"));
         }
         let progress_limits = self.progress.map(|p| p.limits()).unwrap_or_default();
-        let progress_enabled = progress_limits.no_progress_rounds > 0 || progress_limits.nonretryable_failure_rounds > 0;
+        let progress_enabled = progress_limits.no_progress_rounds > 0
+            || progress_limits.nonretryable_failure_rounds > 0;
         let mut progress = crate::progress::Ledger::default();
-        let History {messages, usage, admitted} = history;
+        let History {
+            messages,
+            usage,
+            admitted,
+        } = history;
         let mut tool_count = 0usize;
         let mut next_round = 0usize;
-        let checkpoint_binding = self.checkpoints.map(|port|port.binding()).unwrap_or("");
-        let identity = || crate::agent_checkpoint::Identity {owner,task_id,epoch:self.epoch,binding:checkpoint_binding,session};
-        let finish_tool_round = |round: usize, tool_count: usize, messages: &[Value], usage: &[Value],
-                                 progress: &mut crate::progress::Ledger, call_signatures: &[[u8; 32]]|
-                                 -> Result<bool, Value> {
+        let checkpoint_binding = self.checkpoints.map(|port| port.binding()).unwrap_or("");
+        let identity = || crate::agent_checkpoint::Identity {
+            owner,
+            task_id,
+            epoch: self.epoch,
+            binding: checkpoint_binding,
+            session,
+        };
+        let finish_tool_round = |round: usize,
+                                 tool_count: usize,
+                                 messages: &[Value],
+                                 usage: &[Value],
+                                 progress: &mut crate::progress::Ledger,
+                                 call_signatures: &[[u8; 32]]|
+         -> Result<bool, Value> {
             if progress_enabled {
-                if stopped(session)? { return Ok(true); }
+                if stopped(session)? {
+                    return Ok(true);
+                }
                 let observation = match self.progress.unwrap().observe(crate::progress::Context {
-                    owner, task_id, round, tool_calls: call_signatures.len(), messages, session,
+                    owner,
+                    task_id,
+                    round,
+                    tool_calls: call_signatures.len(),
+                    messages,
+                    session,
                 }) {
                     Ok(observation) => observation,
                     Err(error) => {
-                        if stopped(session)? { return Ok(true); }
+                        if stopped(session)? {
+                            return Ok(true);
+                        }
                         return Err(error);
                     }
                 };
-                if stopped(session)? { return Ok(true); }
-                if !observation.fits_bytes(b.feedback_bytes) { return Err(error("agent_progress_budget")); }
-                if let Some(halt) = progress.observe(call_signatures, observation, progress_limits) {
+                if stopped(session)? {
+                    return Ok(true);
+                }
+                if !observation.fits_bytes(b.feedback_bytes) {
+                    return Err(error("agent_progress_budget"));
+                }
+                if let Some(halt) = progress.observe(call_signatures, observation, progress_limits)
+                {
                     return Err(json!({
                         "kind": match halt {crate::progress::Halt::NoProgress => "agent_no_progress", crate::progress::Halt::NonretryableFailure => "agent_nonretryable_tool_failure"},
                         "message": "native agent halted by trusted post-tool progress evidence",
@@ -222,17 +276,34 @@ impl Agent<'_> {
                     }));
                 }
             }
-            if let Some(port)=self.checkpoints {
-                if stopped(session)? {return Ok(true);}
-                let disposition=match port.complete(crate::agent_checkpoint::View {
-                    identity:identity(),next_round:round+1,tool_calls:tool_count,
-                    messages,usage,progress,budget:b,limits:progress_limits,model_account:None,deadline_unix_ms:None,
+            if let Some(port) = self.checkpoints {
+                if stopped(session)? {
+                    return Ok(true);
+                }
+                let disposition = match port.complete(crate::agent_checkpoint::View {
+                    identity: identity(),
+                    next_round: round + 1,
+                    tool_calls: tool_count,
+                    messages,
+                    usage,
+                    progress,
+                    budget: b,
+                    limits: progress_limits,
+                    model_account: None,
+                    deadline_unix_ms: None,
                 }) {
-                    Ok(value)=>value,
-                    Err(error)=>{if stopped(session)? {return Ok(true);} return Err(error);}
+                    Ok(value) => value,
+                    Err(error) => {
+                        if stopped(session)? {
+                            return Ok(true);
+                        }
+                        return Err(error);
+                    }
                 };
-                if matches!(disposition,crate::agent_checkpoint::Disposition::Suspend) {
-                    session.request_cancel("checkpoint_suspend").map_err(|_|error("execution_state"))?;
+                if matches!(disposition, crate::agent_checkpoint::Disposition::Suspend) {
+                    session
+                        .request_cancel("checkpoint_suspend")
+                        .map_err(|_| error("execution_state"))?;
                     return Ok(true);
                 }
             }
@@ -240,73 +311,134 @@ impl Agent<'_> {
         };
         let mut pending_recovery = None;
         if let Some(port) = self.checkpoints {
-            if checkpoint_binding.is_empty() {return Err(error("agent_checkpoint_binding"));}
-            if stopped(session)? {return Ok(Value::Null);}
-            let loaded=match port.load(identity()) {
-                Ok(value)=>value,
-                Err(error)=>{if stopped(session)? {return Ok(Value::Null);} return Err(error);}
+            if checkpoint_binding.is_empty() {
+                return Err(error("agent_checkpoint_binding"));
+            }
+            if stopped(session)? {
+                return Ok(Value::Null);
+            }
+            let loaded = match port.load(identity()) {
+                Ok(value) => value,
+                Err(error) => {
+                    if stopped(session)? {
+                        return Ok(Value::Null);
+                    }
+                    return Err(error);
+                }
             };
-            if stopped(session)? {return Ok(Value::Null);}
+            if stopped(session)? {
+                return Ok(Value::Null);
+            }
             if let Some(state) = loaded {
                 // Retain the bounded saved authority only on the recovery path.
                 // Live execution and completed checkpoints allocate no extra copy.
                 let pending = (state["tools_pending"] == true).then(|| state.clone());
-                let state=crate::agent_checkpoint::restore(state,identity(),b,progress_limits)?;
+                let state =
+                    crate::agent_checkpoint::restore(state, identity(), b, progress_limits)?;
                 pending_recovery = if state.tools_pending { pending } else { None };
-                next_round=state.next_round;tool_count=state.tool_calls;*messages=state.messages;*usage=state.usage;progress=state.progress;
+                next_round = state.next_round;
+                tool_count = state.tool_calls;
+                *messages = state.messages;
+                *usage = state.usage;
+                progress = state.progress;
             }
         }
-        let mut usage_bytes = encoded_size(&usage,b.retained_bytes)?;
-        let mut retained = encoded_size(&messages,b.retained_bytes.saturating_sub(usage_bytes))?
-            .checked_add(usage_bytes).filter(|v|*v<=b.retained_bytes).ok_or_else(||error("agent_context_budget"))?;
+        let mut usage_bytes = encoded_size(&usage, b.retained_bytes)?;
+        let mut retained = encoded_size(&messages, b.retained_bytes.saturating_sub(usage_bytes))?
+            .checked_add(usage_bytes)
+            .filter(|v| *v <= b.retained_bytes)
+            .ok_or_else(|| error("agent_context_budget"))?;
         *admitted = true;
         if let Some(saved) = pending_recovery {
-            let port = self.checkpoints.expect("pending restoration requires its checkpoint port");
-            if stopped(session)? { return Ok(Value::Null); }
+            let port = self
+                .checkpoints
+                .expect("pending restoration requires its checkpoint port");
+            if stopped(session)? {
+                return Ok(Value::Null);
+            }
             let observations = match port.reconcile(identity(), &saved) {
                 Ok(value) => value,
-                Err(error) => { if stopped(session)? { return Ok(Value::Null); } return Err(error); }
+                Err(error) => {
+                    if stopped(session)? {
+                        return Ok(Value::Null);
+                    }
+                    return Err(error);
+                }
             };
-            if stopped(session)? { return Ok(Value::Null); }
+            if stopped(session)? {
+                return Ok(Value::Null);
+            }
             let calls = crate::agent_checkpoint::pending_calls(messages)
-                .ok_or_else(|| error("agent_checkpoint_invalid"))?.to_vec();
-            if observations.len() != calls.len() || observations.iter().zip(&calls)
-                .any(|(result, call)| call["id"] != result.call_id) {
+                .ok_or_else(|| error("agent_checkpoint_invalid"))?
+                .to_vec();
+            if observations.len() != calls.len()
+                || observations
+                    .iter()
+                    .zip(&calls)
+                    .any(|(result, call)| call["id"] != result.call_id)
+            {
                 return Err(error("agent_checkpoint_reconciliation"));
             }
             let mut signatures = Vec::new();
             for (call, observation) in calls.iter().zip(observations) {
                 if progress_enabled {
-                    let arguments = crate::tool_policy::lossless_arguments(call["function"]["arguments"].as_str().unwrap())
-                        .map_err(|_| error("agent_tool_arguments"))?;
-                    signatures.push(crate::progress::call_signature(call["function"]["name"].as_str().unwrap(), &arguments)
-                        .map_err(|_| error("agent_tool_arguments"))?);
+                    let arguments = crate::tool_policy::lossless_arguments(
+                        call["function"]["arguments"].as_str().unwrap(),
+                    )
+                    .map_err(|_| error("agent_tool_arguments"))?;
+                    signatures.push(
+                        crate::progress::call_signature(
+                            call["function"]["name"].as_str().unwrap(),
+                            &arguments,
+                        )
+                        .map_err(|_| error("agent_tool_arguments"))?,
+                    );
                 }
                 let content = observation.content;
-                let bytes = match &content { Value::String(text) => text.len(),
-                    _ => encoded_size(&content, b.feedback_bytes).map_err(|_| error("agent_feedback_budget"))? };
-                if bytes > b.feedback_bytes { return Err(error("agent_feedback_budget")); }
-                let mut feedback = json!({"role":"tool","tool_call_id":call["id"],"content":content});
-                if let Some(caller) = call.get("caller") { feedback["caller"] = caller.clone(); }
+                let bytes = match &content {
+                    Value::String(text) => text.len(),
+                    _ => encoded_size(&content, b.feedback_bytes)
+                        .map_err(|_| error("agent_feedback_budget"))?,
+                };
+                if bytes > b.feedback_bytes {
+                    return Err(error("agent_feedback_budget"));
+                }
+                let mut feedback =
+                    json!({"role":"tool","tool_call_id":call["id"],"content":content});
+                if let Some(caller) = call.get("caller") {
+                    feedback["caller"] = caller.clone();
+                }
                 append(messages, feedback, &mut retained, b.retained_bytes)?;
             }
             // The same post-tool ledger and commit fence run before any new
             // model reservation. The paid round and its tools are never replayed.
-            if finish_tool_round(next_round - 1, tool_count, messages, usage, &mut progress, &signatures)? {
+            if finish_tool_round(
+                next_round - 1,
+                tool_count,
+                messages,
+                usage,
+                &mut progress,
+                &signatures,
+            )? {
                 return Ok(Value::Null);
             }
         }
         let mut output_limit_recoveries = 0usize;
         let ledger = if self.round_admission.is_some() {
             Some(crate::round_admission::Ledger::bind(session)?)
-        } else {None};
+        } else {
+            None
+        };
         for round in next_round..b.rounds.unwrap_or(usize::MAX) {
             if stopped(session)? {
                 return Ok(Value::Null);
             }
-            if let Some(port)=self.checkpoints {
-                if let Err(error)=port.begin(identity(),round) {
-                    if stopped(session)? {return Ok(Value::Null);} return Err(error);
+            if let Some(port) = self.checkpoints {
+                if let Err(error) = port.begin(identity(), round) {
+                    if stopped(session)? {
+                        return Ok(Value::Null);
+                    }
+                    return Err(error);
                 }
             }
             let mut permit = match self.round_admission {
@@ -329,13 +461,21 @@ impl Agent<'_> {
             };
             if let Some(prepared) = permit.as_mut().and_then(|p| p.take_messages()) {
                 let size = if prepared.iter().all(Value::is_object) {
-                    encoded_size(&prepared, b.retained_bytes.saturating_sub(usage_bytes))
-                        .and_then(|size| size.checked_add(usage_bytes).ok_or_else(|| error("agent_context_budget")))
-                } else { Err(error("agent_prepared_history")) };
+                    encoded_size(&prepared, b.retained_bytes.saturating_sub(usage_bytes)).and_then(
+                        |size| {
+                            size.checked_add(usage_bytes)
+                                .ok_or_else(|| error("agent_context_budget"))
+                        },
+                    )
+                } else {
+                    Err(error("agent_prepared_history"))
+                };
                 let size = match size {
                     Ok(size) => size,
                     Err(error) => {
-                        if let Some(permit) = permit { permit.not_dispatched()?; }
+                        if let Some(permit) = permit {
+                            permit.not_dispatched()?;
+                        }
                         return Err(error);
                     }
                 };
@@ -348,7 +488,9 @@ impl Agent<'_> {
                 }
                 return Ok(Value::Null);
             }
-            let tool_order = permit.as_ref().and_then(crate::round_admission::Permit::tool_order);
+            let tool_order = permit
+                .as_ref()
+                .and_then(crate::round_admission::Permit::tool_order);
             let response = self.provider.round(messages, session);
             if let Some(permit) = permit {
                 permit.settle(&response)?;
@@ -389,11 +531,7 @@ impl Agent<'_> {
                 for (field, kinds) in [
                     (
                         "_responses_items",
-                        &[
-                            "reasoning",
-                            "message",
-                            "tofu_state_origin",
-                        ][..],
+                        &["reasoning", "message", "tofu_state_origin"][..],
                     ),
                     (
                         "_anthropic_content_blocks",
@@ -462,7 +600,11 @@ impl Agent<'_> {
             // Preflight the complete provider batch before any physical effect.
             let mut ids = BTreeSet::new();
             let mut prepared = Vec::with_capacity(calls.len());
-            let mut call_signatures = if progress_enabled { Vec::with_capacity(calls.len()) } else { Vec::new() };
+            let mut call_signatures = if progress_enabled {
+                Vec::with_capacity(calls.len())
+            } else {
+                Vec::new()
+            };
             for call in calls {
                 let id = call["id"]
                     .as_str()
@@ -481,8 +623,10 @@ impl Agent<'_> {
                 let arguments = crate::tool_policy::lossless_arguments(text)
                     .map_err(|_| error("agent_tool_arguments"))?;
                 if progress_enabled {
-                    call_signatures.push(crate::progress::call_signature(name, &arguments)
-                        .map_err(|_| error("agent_tool_arguments"))?);
+                    call_signatures.push(
+                        crate::progress::call_signature(name, &arguments)
+                            .map_err(|_| error("agent_tool_arguments"))?,
+                    );
                 }
                 let caller = call.get("caller").cloned();
                 let proof = self.catalog.admit(
@@ -501,12 +645,7 @@ impl Agent<'_> {
             if !prepared.is_empty() && Some(round + 1) == b.rounds {
                 return Err(error("agent_round_budget"));
             }
-            append(
-                messages,
-                response.message,
-                &mut retained,
-                b.retained_bytes,
-            )?;
+            append(messages, response.message, &mut retained, b.retained_bytes)?;
             let before_usage = retained;
             append(usage, response.usage, &mut retained, b.retained_bytes)?;
             // Charge only the newly appended usage; never rescan older rounds.
@@ -515,7 +654,7 @@ impl Agent<'_> {
                 let mut result = json!({});
                 result["messages"] = Value::Array(std::mem::take(messages));
                 result["usage"] = Value::Array(std::mem::take(usage));
-                result["llm_rounds"] = (round+1).into();
+                result["llm_rounds"] = (round + 1).into();
                 result["tool_calls"] = tool_count.into();
                 return Ok(result);
             }
@@ -524,14 +663,25 @@ impl Agent<'_> {
             }
             if let Some(port) = self.checkpoints {
                 if let Err(error) = port.pending(crate::agent_checkpoint::View {
-                    identity:identity(), next_round:round+1, tool_calls:tool_count,
-                    messages, usage, progress:&progress, budget:b, limits:progress_limits,
-                    model_account:None, deadline_unix_ms:None,
+                    identity: identity(),
+                    next_round: round + 1,
+                    tool_calls: tool_count,
+                    messages,
+                    usage,
+                    progress: &progress,
+                    budget: b,
+                    limits: progress_limits,
+                    model_account: None,
+                    deadline_unix_ms: None,
                 }) {
-                    if stopped(session)? { return Ok(Value::Null); }
+                    if stopped(session)? {
+                        return Ok(Value::Null);
+                    }
                     return Err(error);
                 }
-                if stopped(session)? { return Ok(Value::Null); }
+                if stopped(session)? {
+                    return Ok(Value::Null);
+                }
             }
             let mut results: Vec<Option<Result<Value, ToolFailure>>> =
                 (0..prepared.len()).map(|_| None).collect();
@@ -562,7 +712,8 @@ impl Agent<'_> {
                             }
                         }
                         invocations.push(crate::tool_scheduler::Invocation {
-                            position, proof: proof.with_model_call_id(&call.id),
+                            position,
+                            proof: proof.with_model_call_id(&call.id),
                         })
                     }
                 }
@@ -578,7 +729,10 @@ impl Agent<'_> {
                 authorization: self.authorization,
                 calls: invocations,
             };
-            let after = tool_order.as_ref().and_then(|order| order.get()).map_or(&[][..], Vec::as_slice);
+            let after = tool_order
+                .as_ref()
+                .and_then(|order| order.get())
+                .map_or(&[][..], Vec::as_slice);
             let dispatched = match self.scheduling {
                 Some(scheduler) => scheduler.dispatch_in_order(batch, after),
                 None => crate::tool_scheduler::ordered(batch),
@@ -626,7 +780,11 @@ impl Agent<'_> {
                     return Ok(Value::Null);
                 }
                 let content = self.feedback.model_content(result, b.feedback_bytes)?;
-                let bytes=match &content {Value::String(text)=>text.len(),_=>encoded_size(&content,b.feedback_bytes).map_err(|_|error("agent_feedback_budget"))?};
+                let bytes = match &content {
+                    Value::String(text) => text.len(),
+                    _ => encoded_size(&content, b.feedback_bytes)
+                        .map_err(|_| error("agent_feedback_budget"))?,
+                };
                 if bytes > b.feedback_bytes {
                     return Err(error("agent_feedback_budget"));
                 }
@@ -636,7 +794,14 @@ impl Agent<'_> {
                 }
                 append(messages, feedback, &mut retained, b.retained_bytes)?;
             }
-            if finish_tool_round(round, tool_count, messages, usage, &mut progress, &call_signatures)? {
+            if finish_tool_round(
+                round,
+                tool_count,
+                messages,
+                usage,
+                &mut progress,
+                &call_signatures,
+            )? {
                 return Ok(Value::Null);
             }
             output_limit_recoveries = 0;

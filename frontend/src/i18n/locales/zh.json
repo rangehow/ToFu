@@ -3652,7 +3652,7 @@
   "settings.dbMigrationDone": "迁移完成，重启后生效",
   "settings.dbMigrationFailed": "迁移失败：{error}",
   "settings.dbMigrationRestart": "重启以启用 TofuDB",
-  "settings.dbMigrationWritesPaused": "数据库写入已暂停",
+  "settings.dbMigrationWritesPaused": "数据库写入已暂停（迁移期间界面只读）",
   "settings.dbPhasePause": "正在暂停数据库写入…",
   "settings.dbPhaseVerify": "正在校验 TofuDB 数据…",
   "settings.dbNotInstalled": "未安装",
@@ -3670,8 +3670,8 @@
   "settings.dbStateReady": "运行中",
   "settings.dbSwitchConfirm": "确认切换",
   "settings.dbSwitchGenericNote": "切换在重启后生效；两个引擎的数据各自保留。",
-  "settings.dbSwitchMigrate": "迁移现有数据到 TofuDB（推荐）",
-  "settings.dbSwitchMigrateHint": "可迁移现有数据，迁移期间服务不中断。",
+  "settings.dbSwitchMigrate": "迁移现有数据到 TofuDB（必需）",
+  "settings.dbSwitchMigrateHint": "现有数据需要迁移到 TofuDB。一次性导入期间会暂停写入；随时放弃即可恢复 SQLite，数据不会被删除。",
   "settings.dbSwitchRetainNote": "SQLite 将从空库开始；TofuDB 数据完整保留，切回即可恢复。",
   "settings.dbSwitchReuseNote": "检测到已有 TofuDB 数据，切换后直接使用。",
   "settings.dbSwitchTo": "切换到 {name}",
@@ -7101,5 +7101,10 @@
   "settings.oauthQuotaReasonTimeout": "provider 未在超时前返回额度读数",
   "settings.oauthQuotaReasonReadFailed": "额度服务无法读取 provider 额度",
   "settings.oauthQuotaReasonCliUsageOnly": "Antigravity 只在官方 CLI 的 /usage 面板中显示额度",
-  "stream.phase.waitingQuotaResetAction": "⏳ {model} 已达到上游用量上限，正在等待额度窗口重置（预计 {until} 恢复，已等待 {elapsed}s）。如需提前恢复，可充值或升级套餐；任务会继续等待，并在重置时自动继续。"
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} 已达到上游用量上限，正在等待额度窗口重置（预计 {until} 恢复，已等待 {elapsed}s）。如需提前恢复，可充值或升级套餐；任务会继续等待，并在重置时自动继续。",
+  "settings.dbMigrationResume": "继续迁移",
+  "settings.dbMigrationResumeAvailable": "检测到中断的迁移：已导入 {rows}/{total} 行。继续会立即暂停写入，并从中断时固定的快照继续；中断期间的新写入不会包含在内。",
+  "settings.dbMigrationResumeAvailableNoRows": "检测到中断的迁移。继续会立即暂停写入，并从中断时固定的快照继续。",
+  "settings.dbMigrationResumeConfirm": "继续这次迁移？写入会立即暂停，直到切换完成或放弃迁移才恢复。中断期间的新写入不在这份固定快照中。",
+  "settings.dbSwitchMigrateCaution": "一次性导入期间会暂停写入。随时放弃即可恢复 SQLite，数据不会被删除。"
 }

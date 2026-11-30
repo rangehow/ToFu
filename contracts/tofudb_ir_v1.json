@@ -11,7 +11,7 @@
     "slotAdmission": "sparse-usize-identifiers-without-slot-count-quota",
     "literalAdmission": "checked-size-without-aggregate-byte-quota",
     "maximumLegacyDocumentBytes": 8388608,
-    "maximumExecutableOperations": 391
+    "maximumExecutableOperations": 392
   },
   "physicalBounds": {
     "maximumEntityKeyBytes": 3072,
@@ -1582,6 +1582,7 @@
       "agentStateNamespace": "swarm_agent_states",
       "agentCountNamespace": "swarm_agent_counts",
       "runLifecycleNamespace": "swarm_run_lifecycle_receipts",
+      "runLifecycleReceiptNamespace": "swarm_run_lifecycle_receipt_documents",
       "runLifecycleKeyIndexNamespace": "swarm_run_lifecycle_by_swarm_key",
       "maximumSessionsPerOwner": 512,
       "maximumAgentsPerSession": 1000,
@@ -3934,6 +3935,12 @@
       "receiptRequired": false
     },
     {
+      "name": "command.receipt.prune",
+      "kind": "command",
+      "table": "command_receipts",
+      "receiptRequired": false
+    },
+    {
       "name": "compaction_archive.create",
       "kind": "command",
       "table": "compaction_archives",
@@ -6141,9 +6148,10 @@
   "commandReceipts": {
     "compressionThresholdBytes": 65536,
     "maximumInlineBytes": 7168,
+    "retentionIndexNamespace": "command_receipts_by_committed",
     "encoding": "legacy-json-or-zlib-v1;compress-above-threshold-when-u32-length-representable;retain-smaller-representation",
     "publication": "receipt-and-domain-effects-atomic;native-overflow-uses-owner-scoped-immutable-blobs",
-    "retention": "existing-command-receipt-retention;no-payload-dependent-expiry",
+    "retention": "ordered-committed-at-age-index;command.receipt.prune;no-payload-dependent-expiry",
     "compatibility": "reads-all-prior-receipts;older-readers-refuse-receipts-above-64KiB;binary-downgrade-requires-compatible-reader",
     "payloadAdmission": "complete-receipt-without-private-stored-or-decoded-byte-quota"
   },

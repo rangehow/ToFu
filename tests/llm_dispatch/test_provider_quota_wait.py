@@ -295,6 +295,22 @@ def test_quota_wait_phase_names_reset_and_action():
             assert '{model}' in text and '{elapsed}' in text and '{until}' in text
 
 
+def test_quota_wait_phase_keeps_a_multi_day_provider_reset():
+    """A weekly provider window is shown with its date, not truncated to a day."""
+    from lib.llm_dispatch._api_errors import DispatchWaitStatus
+    from lib.tasks_pkg.manager._stream import _waiting_phase_fields
+
+    until = time.time() + 5 * 86400
+    status = DispatchWaitStatus(
+        kind='waiting_slot', request_elapsed_s=42,
+        cooldown_cause='quota', cooldown_until=until)
+    _phase, key, _detail, args = _waiting_phase_fields(
+        status, 'waiting_slot', label='gpt-6.1-terra', secs=42, idle_secs=42)
+    assert key == 'stream.phase.waitingQuotaReset'
+    # Across days the HUD names the date; "HH:MM" alone would be ambiguous.
+    assert len(args['until']) == 11 and args['until'][2] == '-'
+
+
 def test_provider_wait_snapshot_names_the_deadline_and_action():
     from lib.tasks_pkg.provider_wait import provider_wait, provider_wait_snapshot
     task = _task()

@@ -94,6 +94,13 @@ _PRUNE_BATCH_ROWS = _env_int(
     'TOFU_EVENT_PRUNE_BATCH_ROWS', 25, 10, 10_000)
 _PRUNE_MAX_BATCHES = _env_int(
     'TOFU_EVENT_PRUNE_BATCHES', 16, 1, 64)
+# Operation-declared bounds for a backlog pass: steady state keeps the small
+# writer-fair batch above, while a tier known to be behind uses the ceiling
+# its owner operation already accepts so the sweep catches up instead of
+# merely tracking new writes.
+_PRUNE_BACKLOG_BATCH_ROWS = 1000                # event.prune limit maximum
+_ATTEMPT_EVENT_PRUNE_BACKLOG_ROWS = 4096        # turn.events.prune default slice
+_CONVERSATION_SYNC_PRUNE_BACKLOG_ROWS = 20_000  # turn.sync.prune maximum
 _LEGACY_EVENT_RECOVERY_ROWS = _env_int(
     'TOFU_EVENT_LEGACY_RECOVERY_ROWS', 100, 1, 100)
 _TASK_EVENT_PRUNE_INTERVAL_S = _env_seconds(
@@ -125,6 +132,16 @@ _CONVERSATION_SYNC_PRUNE_INTERVAL_S = _env_seconds(
     'TOFU_CONVERSATION_SYNC_PRUNE_INTERVAL', 300, 30)
 _CONVERSATION_SYNC_PRUNE_MAX_ROWS = _env_int(
     'TOFU_CONVERSATION_SYNC_PRUNE_MAX_ROWS', 512, 16, 20_000)
+
+# Command receipts are exactly-once idempotency state for the same
+# attempt/sync replay window. Once those replay rows are gone no reader can
+# re-issue the command, so the receipt has no remaining purpose.
+_COMMAND_RECEIPT_TTL_MS = _CONVERSATION_SYNC_REPLAY_TTL_MS
+_COMMAND_RECEIPT_PRUNE_INTERVAL_S = _env_seconds(
+    'TOFU_COMMAND_RECEIPT_PRUNE_INTERVAL', 300, 30)
+_COMMAND_RECEIPT_PRUNE_MAX_ROWS = _env_int(
+    'TOFU_COMMAND_RECEIPT_PRUNE_MAX_ROWS', 512, 16, 20_000)
+_COMMAND_RECEIPT_PRUNE_BACKLOG_ROWS = 20_000
 
 # A delete remains recoverable well beyond the six-second UI undo window.
 # Retention is code-owned so deployments cannot accidentally turn an ordinary
@@ -623,8 +640,15 @@ def _maintenance_failure_backoff(failures):
 _PRUNE_BATCH_INTERLEAVE_S = 0.75
 
 
-def _prune_sidecar_event_backlog(client, cutoff_ms, *, retention_class, stop=None):
-    """Drain one retention tier in separately committed, writer-fair pages."""
+def _prune_sidecar_event_backlog(
+        client, cutoff_ms, *, retention_class, stop=None,
+        batch_rows=_PRUNE_BATCH_ROWS):
+    """Drain one retention tier in separately committed, writer-fair pages.
+
+    ``batch_rows`` defaults to the steady-state writer-fair size; a caller
+    that knows the tier is in backlog passes the operation's declared ceiling
+    so the sweep can catch up instead of merely tracking new writes.
+    """
     stop = _SIDECAR_MAINTENANCE_STOP if stop is None else stop
     deleted_total = 0
     batches = 0
@@ -643,7 +667,7 @@ def _prune_sidecar_event_backlog(client, cutoff_ms, *, retention_class, stop=Non
         response = client.command(
             'event.prune', {
                 'created_before_ms': int(cutoff_ms),
-                'limit': _PRUNE_BATCH_ROWS,
+                'limit': batch_rows,
                 'legacy_recovery_limit': _LEGACY_EVENT_RECOVERY_ROWS,
                 'retention_class': retention_class,
             }, None, priority='maintenance', deadline=60)
@@ -663,7 +687,7 @@ def _prune_sidecar_event_backlog(client, cutoff_ms, *, retention_class, stop=Non
         remaining = (
             bool(response.get('has_more'))
             if 'has_more' in response
-            else deleted >= _PRUNE_BATCH_ROWS
+            else deleted >= batch_rows
         )
         if not remaining:
             break
@@ -671,7 +695,8 @@ def _prune_sidecar_event_backlog(client, cutoff_ms, *, retention_class, stop=Non
             'remaining': remaining}
 
 
-def prune_task_event_retention(client, now_ms, *, stop=None):
+def prune_task_event_retention(
+        client, now_ms, *, stop=None, batch_rows=_PRUNE_BATCH_ROWS):
     """Run one task-event retention sweep and return ``(stream, structural)``.
 
     The streaming tier drains first; the structural tier runs only when the
@@ -681,11 +706,13 @@ def prune_task_event_retention(client, now_ms, *, stop=None):
     batch shape. ``stop`` defaults to the maintenance loop's stop event.
     """
     stream = _prune_sidecar_event_backlog(
-        client, now_ms - EVENT_TTL_MS, retention_class='streaming', stop=stop)
+        client, now_ms - EVENT_TTL_MS, retention_class='streaming',
+        stop=stop, batch_rows=batch_rows)
     if stream.get('deferred') or stream.get('remaining'):
         return stream, {'deleted': 0, 'remaining': False}
     return stream, _prune_sidecar_event_backlog(
-        client, now_ms - STRUCTURAL_TTL_MS, retention_class='structural', stop=stop)
+        client, now_ms - STRUCTURAL_TTL_MS, retention_class='structural',
+        stop=stop, batch_rows=batch_rows)
 
 
 def _prune_tool_result_artifact_backlog(client, now_ms):
@@ -711,6 +738,12 @@ def _prune_tool_result_artifact_backlog(client, now_ms):
             'remaining': remaining}
 
 
+def _maintenance_paused(exc) -> bool:
+    """A migration gate owns the writer; wait, never count a failure."""
+    text = str(exc).lower()
+    return 'migration' in text and 'paus' in text
+
+
 def _maintenance_timeout_opens_circuit(operation, exc):
     """Classify a writer timeout that must stop optional online maintenance."""
     if getattr(exc, 'code', '') != 'database_timeout':
@@ -725,11 +758,13 @@ def _sidecar_maintenance_loop() -> None:
     last_task_event_prune = 0.0
     last_attempt_prune = 0.0
     last_sync_prune = 0.0
+    last_receipt_prune = 0.0
     last_trash_prune = 0.0
     last_tool_artifact_prune = 0.0
     last_reclaim = 0.0
     attempt_backlog = True
     sync_backlog = True
+    receipt_backlog = True
     trash_backlog = True
     tool_artifact_backlog = True
     reclaim_backlog = True
@@ -740,6 +775,7 @@ def _sidecar_maintenance_loop() -> None:
     task_event_failures = 0
     attempt_failures = 0
     sync_failures = 0
+    receipt_failures = 0
     trash_failures = 0
     tool_artifact_failures = 0
     reclaim_failures = 0
@@ -763,7 +799,10 @@ def _sidecar_maintenance_loop() -> None:
             try:
                 from lib.storage import get_storage_client
                 client = get_storage_client(write=True)
-                stream, structural = prune_task_event_retention(client, now_ms)
+                stream, structural = prune_task_event_retention(
+                    client, now_ms,
+                    batch_rows=(_PRUNE_BACKLOG_BATCH_ROWS
+                                if task_event_backlog else _PRUNE_BATCH_ROWS))
                 deferred = stream if stream.get('deferred') else structural
                 if deferred.get('deferred'):
                     task_event_retention_enabled = False
@@ -780,6 +819,9 @@ def _sidecar_maintenance_loop() -> None:
                     reclaim_backlog or stream['deleted'] or structural['deleted'])
                 task_event_failures = 0
             except Exception as exc:
+                if _maintenance_paused(exc):
+                    task_event_failures = 0
+                    continue
                 if _maintenance_timeout_opens_circuit(
                         'task-event retention', exc):
                     maintenance_circuit_open = True
@@ -805,14 +847,20 @@ def _sidecar_maintenance_loop() -> None:
                 result = get_storage_client(write=True).command(
                     'turn.events.prune', {
                         'settled_before_ms': now_ms - _ATTEMPT_EVENT_TTL_MS,
-                        'max_attempts': _ATTEMPT_EVENT_PRUNE_MAX_ATTEMPTS,
-                        'max_rows': _ATTEMPT_EVENT_PRUNE_MAX_ROWS,
+                        'max_attempts': (256 if attempt_backlog
+                                         else _ATTEMPT_EVENT_PRUNE_MAX_ATTEMPTS),
+                        'max_rows': (_ATTEMPT_EVENT_PRUNE_BACKLOG_ROWS
+                                     if attempt_backlog
+                                     else _ATTEMPT_EVENT_PRUNE_MAX_ROWS),
                     }, None, priority='maintenance', deadline=60) or {}
                 attempt_backlog = bool(result.get('remaining'))
                 reclaim_backlog = bool(
                     reclaim_backlog or result.get('deleted_rows'))
                 attempt_failures = 0
             except Exception as exc:
+                if _maintenance_paused(exc):
+                    attempt_failures = 0
+                    continue
                 if _maintenance_timeout_opens_circuit(
                         'attempt-event retention', exc):
                     maintenance_circuit_open = True
@@ -835,13 +883,18 @@ def _sidecar_maintenance_loop() -> None:
                     'turn.sync.prune', {
                         'created_before_ms': (
                             now_ms - _CONVERSATION_SYNC_REPLAY_TTL_MS),
-                        'max_rows': _CONVERSATION_SYNC_PRUNE_MAX_ROWS,
+                        'max_rows': (_CONVERSATION_SYNC_PRUNE_BACKLOG_ROWS
+                                     if sync_backlog
+                                     else _CONVERSATION_SYNC_PRUNE_MAX_ROWS),
                     }, None, priority='maintenance', deadline=60) or {}
                 sync_backlog = bool(result.get('remaining'))
                 reclaim_backlog = bool(
                     reclaim_backlog or result.get('deletedRows'))
                 sync_failures = 0
             except Exception as exc:
+                if _maintenance_paused(exc):
+                    sync_failures = 0
+                    continue
                 if _maintenance_timeout_opens_circuit(
                         'sync-log retention', exc):
                     maintenance_circuit_open = True
@@ -851,6 +904,40 @@ def _sidecar_maintenance_loop() -> None:
                 logger.warning(
                     '[EventLog] sync-log retention failed (%d consecutive): '
                     '%s', sync_failures, exc)
+
+        receipt_interval = max(
+            _backlog_cadence(
+                _COMMAND_RECEIPT_PRUNE_INTERVAL_S, receipt_backlog),
+            _maintenance_failure_backoff(receipt_failures))
+        if now_mono - last_receipt_prune >= receipt_interval:
+            last_receipt_prune = now_mono
+            try:
+                from lib.storage import get_storage_client
+                result = get_storage_client(write=True).command(
+                    'command.receipt.prune', {
+                        'created_before_ms': (
+                            now_ms - _COMMAND_RECEIPT_TTL_MS),
+                        'limit': (_COMMAND_RECEIPT_PRUNE_BACKLOG_ROWS
+                                  if receipt_backlog
+                                  else _COMMAND_RECEIPT_PRUNE_MAX_ROWS),
+                    }, None, priority='maintenance', deadline=60) or {}
+                receipt_backlog = bool(result.get('has_more'))
+                reclaim_backlog = bool(
+                    reclaim_backlog or result.get('deleted'))
+                receipt_failures = 0
+            except Exception as exc:
+                if _maintenance_paused(exc):
+                    receipt_failures = 0
+                    continue
+                if _maintenance_timeout_opens_circuit(
+                        'command-receipt retention', exc):
+                    maintenance_circuit_open = True
+                    continue
+                receipt_failures += 1
+                receipt_backlog = True
+                logger.warning(
+                    '[EventLog] command-receipt retention failed (%d '
+                    'consecutive): %s', receipt_failures, exc)
 
         trash_interval = max(
             _backlog_cadence(
@@ -872,6 +959,9 @@ def _sidecar_maintenance_loop() -> None:
                     reclaim_backlog or result.get('purgedConversations'))
                 trash_failures = 0
             except Exception as exc:
+                if _maintenance_paused(exc):
+                    trash_failures = 0
+                    continue
                 if _maintenance_timeout_opens_circuit(
                         'conversation-trash retention', exc):
                     maintenance_circuit_open = True
@@ -897,6 +987,9 @@ def _sidecar_maintenance_loop() -> None:
                     reclaim_backlog or result.get('deleted'))
                 tool_artifact_failures = 0
             except Exception as exc:
+                if _maintenance_paused(exc):
+                    tool_artifact_failures = 0
+                    continue
                 if _maintenance_timeout_opens_circuit(
                         'tool-result-artifact retention', exc):
                     maintenance_circuit_open = True
@@ -981,6 +1074,9 @@ def _sidecar_maintenance_loop() -> None:
                         reclaimed and freelist >= _RECLAIM_MIN_FREE_PAGES)
                 reclaim_failures = 0
             except Exception as exc:
+                if _maintenance_paused(exc):
+                    reclaim_failures = 0
+                    continue
                 if _maintenance_timeout_opens_circuit(
                         'storage reclaim', exc):
                     maintenance_circuit_open = True

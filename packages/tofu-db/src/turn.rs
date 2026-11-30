@@ -16829,9 +16829,18 @@ fn max_receipt_write_bytes(transaction: &AuthorityTransaction) -> io::Result<usi
         transaction.owner_user_id(),
         "retention",
     )?;
+    let retention = crate::receipt::receipt_retention_index_key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        u64::MAX,
+        &[0; 32],
+    )?;
     Ok(crate::entity::overlay_write_bytes(
         key.encoded().len(),
         Some(crate::receipt::MAX_RECEIPT_ENTRY_BYTES),
+    ) + crate::entity::overlay_write_bytes(
+        retention.encoded().len(),
+        Some(8),
     ))
 }
 

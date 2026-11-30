@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, Cursor};
 
-use crate::artifact::{path_from_source_ref, python_casefold};
+use crate::artifact::{canonical_tool_result_digest, path_from_source_ref, python_casefold};
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::blob::BlobReference;
 use crate::entity::EntityKey;
@@ -718,7 +718,8 @@ fn valid_tool_request(request: &ToolRestoreRequest) -> bool {
             .content_sha256
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        && request.content_sha256 == hex_digest(request.content.as_bytes())
+        && request.content_sha256
+            == canonical_tool_result_digest(&request.content, &request.media_type)
         && !request.content.is_empty()
         && request.content.len() <= MAX_TOOL_RESULT_ARTIFACT_BYTES
         && request.size_bytes == request.content.len() as u64

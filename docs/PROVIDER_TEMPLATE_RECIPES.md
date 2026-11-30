@@ -504,12 +504,24 @@ never creates a second Provider, roster or disconnect identity
 |---|---|---|
 | `kimi_code` | `https://api.kimi.com/coding/v1` | [Kimi Code models](https://www.kimi.com/code/docs/en/kimi-code/models.html) |
 | `bailian_coding_plan` | `https://coding.dashscope.aliyuncs.com/v1` | [Bailian Coding Plan](https://help.aliyun.com/zh/model-studio/coding-plan) |
+| `bailian_token_plan` | `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | [Bailian Token Plan](https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview) |
 | `tencent_coding_plan` | `https://api.lkeap.cloud.tencent.com/coding/v3` | [Tencent Cloud Coding Plan](https://cloud.tencent.com.cn/document/product/1823/130092) |
 | `ark_coding_plan` | `https://ark.cn-beijing.volces.com/api/coding/v3` | [Ark Coding Plan](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview) |
 | `minimax_mplan` | `https://api.minimax.cn/v1` | [MiniMax M Plan](https://platform.minimax.cn/docs/m-plan/faq) |
 | `opencode_go` | `https://opencode.ai/inference/go/openai/v1` | [OpenCode Go](https://opencode.ai/docs/console/go/) |
 | `opendesign` | `https://amr-link.open-design.ai/v1` | [OpenDesign pricing](https://open-design.ai/pricing/) |
 | `command_code` | `https://api.commandcode.ai/provider/v1` | [Command Code models](https://commandcode.ai/docs/reference/cli/models) |
+
+`bailian_token_plan` is a separate Alibaba product from `bailian_coding_plan`
+and from pay-as-you-go Qwen: each has its own key, endpoint and quota. Token
+Plan personal and team subscriptions share the north-China-2 (Beijing) plan
+endpoint; the card seeds the text/vision models both tiers document, while the
+authenticated `/models` probe at Connect time narrows it to the account and
+adds the tier-specific models (`qwen4-max-preview` on personal, `qwen3.6-plus`
+on team). The `auto` router, image, speech and realtime models are not chat
+model identities and stay out of the roster. Plan terms allow only AI coding
+tools and OpenClaw-type agents, not workflow/automation platforms, API test
+tools or custom application backends.
 
 `opencode_go` uses OpenCode's Chat Completions face. The Go page states that
 every API serves every paid Go text model and translates the request to the
@@ -562,7 +574,10 @@ sourced facts are registered ([MODEL_REGISTRATION.md](MODEL_REGISTRATION.md)).
 On 2026-11-06 the maintained catalogue lacked `deepseek-v4.1-flash`,
 `deepseek-v4.1-flash-economy`, `doubao-seed-2.0-mini`, `doubao-seed-2.1-lite`,
 `doubao-seed-2.1-pro`, `doubao-seed-evolving`, `kimi-k2.5`, `kimi-k2.8-preview`,
-`kimi-k3.1-pro-highspeed`, `qwen3.5-plus` and `qwen3.6-plus`. On 2026-11-24 the
+`kimi-k3.1-pro-highspeed`, `qwen3.5-plus` and `qwen3.6-plus`. The Token Plan
+seed's `qwen3.6-flash` and `qwen3.7-max`, and the probe-only
+`qwen4-max-preview` and `qwen3.6-plus`, are likewise not maintained yet. On
+2026-11-24 the
 OpenCode Go roster's `qwen4-max`, `muse-spark-1.2`, `MiniMax-M3.1-Flash`,
 `hy3` and `hy4-preview` were registered from official creator/provider
 documentation, so every model in `opencode_go` now admits as `ready`. Terms per

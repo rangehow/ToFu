@@ -1,0 +1,20 @@
+{
+  "brand": "qwen",
+  "recipe_version": "tofu.provider-offering-recipe/v1",
+  "key": "bailian_token_plan",
+  "category": "subscription",
+  "name": "Alibaba Bailian Token Plan",
+  "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+  "catalog_mode": "curated",
+  "catalog_source": {"url": "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview", "checked_at": "2026-11-24"},
+  "subscription": {"key_console_url": "https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal"},
+  "_plan_note": "Token Plan is separate from Coding Plan and pay-as-you-go: personal Lite/Essential/Standard/Pro carry 20,000/45,000/80,000/200,000 Credits per month and team seats carry 25,000/100,000/250,000 Credits per seat per month, all on the north-China-2 (Beijing) plan endpoint. Create the key from the Token Plan console; Coding Plan and pay-as-you-go keys have different endpoints and must not be mixed in. Terms: only inside AI coding tools and OpenClaw-type agents; workflow/automation platforms, API test tools and custom application backends are unsupported, and out-of-scope use may suspend the subscription or ban the key. auto is a router, not a model identity, and is not listed. The seed is the intersection both tiers document; personal-only qwen4-max-preview and team-only qwen3.6-plus arrive from the account's authenticated /models listing at Connect time. Image, speech and realtime models are not chat offerings and stay out of this roster.",
+  "offering_recipes": [
+    {"model_id": "qwen4-max", "capabilities": ["text", "vision", "thinking"]},
+    {"model_id": "qwen3.8-max", "capabilities": ["text", "vision", "thinking"]},
+    {"model_id": "qwen3.8-flash", "capabilities": ["text", "vision", "thinking"]},
+    {"model_id": "qwen3.7-max", "capabilities": ["text", "thinking"]},
+    {"model_id": "qwen3.7-plus", "capabilities": ["text", "vision", "thinking"]},
+    {"model_id": "qwen3.6-flash", "capabilities": ["text", "vision", "thinking"]}
+  ]
+}

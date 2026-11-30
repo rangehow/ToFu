@@ -52,10 +52,15 @@ fn equal_arguments_at_distinct_positions_reach_terminal_usage() {
     let mut stream = ChatStream::with_tool_limit(budget(), 2).unwrap();
     for index in 0..7 {
         let event = json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":format!("c{index}"),"function":{"name":"lookup","arguments":"{}"}}]}}]});
-        assert_eq!(stream.feed(format!("data: {event}\n\n").as_bytes()), Ok(false));
+        assert_eq!(
+            stream.feed(format!("data: {event}\n\n").as_bytes()),
+            Ok(false)
+        );
     }
     let terminal = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"completion_tokens":37}});
-    stream.feed(format!("data: {terminal}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
+    stream
+        .feed(format!("data: {terminal}\n\ndata: [DONE]\n\n").as_bytes())
+        .unwrap();
     let result = stream.finish(false).unwrap();
     assert_eq!(result.message["tool_calls"].as_array().unwrap().len(), 7);
     assert_eq!(result.usage["completion_tokens"], 37);
@@ -65,11 +70,21 @@ fn equal_arguments_at_distinct_positions_reach_terminal_usage() {
 fn empty_arguments_at_distinct_positions_are_preserved() {
     let mut stream = ChatStream::with_tool_limit(budget(), 2).unwrap();
     let calls: Vec<_> = (0..3)
-        .map(|i| json!({"index":i,"id":format!("c{i}"),"function":{"name":"status","arguments":""}}))
+        .map(
+            |i| json!({"index":i,"id":format!("c{i}"),"function":{"name":"status","arguments":""}}),
+        )
         .collect();
     let event = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
-    stream.feed(format!("data: {event}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
-    assert_eq!(stream.finish(false).unwrap().message["tool_calls"].as_array().unwrap().len(), 3);
+    stream
+        .feed(format!("data: {event}\n\ndata: [DONE]\n\n").as_bytes())
+        .unwrap();
+    assert_eq!(
+        stream.finish(false).unwrap().message["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 }
 #[test]
 fn caller_metadata_is_normalized_and_cannot_change_existing_authority() {

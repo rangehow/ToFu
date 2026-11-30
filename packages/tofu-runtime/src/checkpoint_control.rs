@@ -3,6 +3,7 @@
 //! Buffer admission precedes effects; snapshots are decoded only by the worker.
 #[path = "checkpoint_control/runtime.rs"]
 mod runtime;
+use crate::checkpoint_journal::{Error, OwnedLease, ResumeLineage, Scope};
 pub use runtime::CheckpointControlRuntime;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
@@ -11,10 +12,9 @@ use std::{
     io,
     sync::{Arc, LazyLock, Mutex},
 };
-use crate::checkpoint_journal::{Error, OwnedLease, ResumeLineage, Scope};
 #[path = "checkpoint_control/goal.rs"]
 mod goal;
-use goal::{GoalClaim,GoalHandoff};
+use goal::{GoalClaim, GoalHandoff};
 
 static CONTRACT: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!(
@@ -121,25 +121,53 @@ fn invalid() -> io::Error {
         "invalid native checkpoint control request",
     )
 }
-fn parse<'a>(operation: &str, bytes: &'a [u8], document_maximum_bytes: usize) -> io::Result<Payload<'a>> {
+fn parse<'a>(
+    operation: &str,
+    bytes: &'a [u8],
+    document_maximum_bytes: usize,
+) -> io::Result<Payload<'a>> {
     let p: Payload<'a> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if p.format != "tofu.native-checkpoint-control/v1"
         || matches!(operation, "create" | "recover" | "handoff") != p.parameters.is_some()
-        || !matches!(operation, "create" | "recover" | "handoff" | "invoice" | "frontier" | "goal_claim" | "goal_handoff") != p.capability_id.is_some()
+        || !matches!(
+            operation,
+            "create"
+                | "recover"
+                | "handoff"
+                | "invoice"
+                | "frontier"
+                | "goal_claim"
+                | "goal_handoff"
+        ) != p.capability_id.is_some()
         || (operation == "invoice") != p.invoice.is_some()
         || (operation == "frontier") != p.frontier.is_some()
         || (operation == "goal_claim") != p.goal_claim.is_some()
         || (operation == "goal_handoff") != p.goal_handoff.is_some()
-        || p.goal_claim.as_ref().is_some_and(|query|!query.valid(document_maximum_bytes))
-        || p.goal_handoff.as_ref().is_some_and(|query|!query.valid(document_maximum_bytes))
-        || p.frontier.as_ref().is_some_and(|query| query.owner_user_id == 0 || query.task_id.is_empty()
-            || query.identity_bytes == 0 || query.header_bytes == 0 || query.snapshot_bytes == 0
-            || query.header_bytes > document_maximum_bytes
-            || query.snapshot_bytes > document_maximum_bytes)
-        || p.invoice.as_ref().is_some_and(|query| query.owner_user_id == 0 || query.task_id.is_empty()
-            || query.header_bytes == 0 || query.header_bytes > document_maximum_bytes)
+        || p.goal_claim
+            .as_ref()
+            .is_some_and(|query| !query.valid(document_maximum_bytes))
+        || p.goal_handoff
+            .as_ref()
+            .is_some_and(|query| !query.valid(document_maximum_bytes))
+        || p.frontier.as_ref().is_some_and(|query| {
+            query.owner_user_id == 0
+                || query.task_id.is_empty()
+                || query.identity_bytes == 0
+                || query.header_bytes == 0
+                || query.snapshot_bytes == 0
+                || query.header_bytes > document_maximum_bytes
+                || query.snapshot_bytes > document_maximum_bytes
+        })
+        || p.invoice.as_ref().is_some_and(|query| {
+            query.owner_user_id == 0
+                || query.task_id.is_empty()
+                || query.header_bytes == 0
+                || query.header_bytes > document_maximum_bytes
+        })
         || (operation == "handoff") != p.resume.is_some()
-        || p.resume.as_ref().is_some_and(|value| value.reserved_micro > i64::MAX as u64)
+        || p.resume
+            .as_ref()
+            .is_some_and(|value| value.reserved_micro > i64::MAX as u64)
         || p.capability_id == Some(0)
         || (operation == "begin") != p.round.is_some()
         || matches!(operation, "complete" | "pending") != p.state.is_some()
@@ -149,7 +177,21 @@ fn parse<'a>(operation: &str, bytes: &'a [u8], document_maximum_bytes: usize) ->
             .as_ref()
             .is_some_and(|s| !["done", "error", "aborted"].contains(&s.as_str()))
         || ![
-            "create", "recover", "handoff", "load", "begin", "pending", "complete", "seal", "release", "forget", "finish", "invoice", "frontier", "goal_claim", "goal_handoff",
+            "create",
+            "recover",
+            "handoff",
+            "load",
+            "begin",
+            "pending",
+            "complete",
+            "seal",
+            "release",
+            "forget",
+            "finish",
+            "invoice",
+            "frontier",
+            "goal_claim",
+            "goal_handoff",
         ]
         .contains(&operation)
     {
@@ -170,24 +212,44 @@ fn code(error: Error) -> &'static str {
 impl Registry {
     /// The selected storage authority supplies its existing document limit.
     pub fn new(document_maximum_bytes: usize) -> io::Result<Self> {
-        if document_maximum_bytes == 0 || document_maximum_bytes.checked_add(headroom()).is_none() { return Err(invalid()); }
-        Ok(Self { entries: Mutex::new(Entries::default()), document_maximum_bytes })
+        if document_maximum_bytes == 0 || document_maximum_bytes.checked_add(headroom()).is_none() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            entries: Mutex::new(Entries::default()),
+            document_maximum_bytes,
+        })
     }
     /// Volatile capability count for lifecycle and resource observation.
     pub fn live_capabilities(&self) -> io::Result<usize> {
-        self.entries.lock().map(|entries| entries.live.len())
+        self.entries
+            .lock()
+            .map(|entries| entries.live.len())
             .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))
     }
     pub fn response_bound(&self, operation: &str, bytes: &[u8]) -> io::Result<usize> {
         let p = parse(operation, bytes, self.document_maximum_bytes)?;
-        if let Some(query)=p.goal_claim {return query.evidence_bytes.checked_add(headroom()).ok_or_else(invalid);}
-        if let Some(query)=p.goal_handoff {return query.response_bound();}
+        if let Some(query) = p.goal_claim {
+            return query
+                .evidence_bytes
+                .checked_add(headroom())
+                .ok_or_else(invalid);
+        }
+        if let Some(query) = p.goal_handoff {
+            return query.response_bound();
+        }
         if let Some(query) = p.invoice {
-            return query.header_bytes.checked_add(headroom()).ok_or_else(invalid);
+            return query
+                .header_bytes
+                .checked_add(headroom())
+                .ok_or_else(invalid);
         }
         if let Some(query) = p.frontier {
-            return query.snapshot_bytes.checked_add(query.header_bytes)
-                .and_then(|bytes| bytes.checked_add(headroom())).ok_or_else(invalid);
+            return query
+                .snapshot_bytes
+                .checked_add(query.header_bytes)
+                .and_then(|bytes| bytes.checked_add(headroom()))
+                .ok_or_else(invalid);
         }
         if let Some(b) = p.parameters {
             if b.snapshot_bytes == 0
@@ -228,14 +290,26 @@ impl Registry {
             ));
         }
         let mut id = p.capability_id;
-        let result: Result<Option<Value>, Error> = if let Some(query)=p.goal_claim {
-            runtime.checkpoint_goal_claim(query.owner_user_id,query.header_bytes,query.snapshot_bytes,
-                &query.request,query.evidence_bytes).map(Some)
-        } else if let Some(query)=p.goal_handoff {
-            self.execute_goal_handoff(runtime,query).map(Some)
+        let result: Result<Option<Value>, Error> = if let Some(query) = p.goal_claim {
+            runtime
+                .checkpoint_goal_claim(
+                    query.owner_user_id,
+                    query.header_bytes,
+                    query.snapshot_bytes,
+                    &query.request,
+                    query.evidence_bytes,
+                )
+                .map(Some)
+        } else if let Some(query) = p.goal_handoff {
+            self.execute_goal_handoff(runtime, query).map(Some)
         } else if let Some(query) = p.frontier {
-            runtime.checkpoint_frontier(query.owner_user_id, &query.task_id,
-                query.header_bytes, query.snapshot_bytes, query.identity_bytes)
+            runtime.checkpoint_frontier(
+                query.owner_user_id,
+                &query.task_id,
+                query.header_bytes,
+                query.snapshot_bytes,
+                query.identity_bytes,
+            )
         } else if let Some(query) = p.invoice {
             runtime.checkpoint_invoice(query.owner_user_id, &query.task_id, query.header_bytes)
         } else if let Some(b) = p.parameters {
@@ -256,17 +330,37 @@ impl Registry {
                 R::checkpoint_lease
             };
             let scope = Scope {
-                    owner: b.owner_user_id,
-                    task_id: b.task_id,
-                    epoch: b.epoch,
-                    binding: b.binding,
-                };
+                owner: b.owner_user_id,
+                task_id: b.task_id,
+                epoch: b.epoch,
+                binding: b.binding,
+            };
             let lease = if let Some(resume) = p.resume {
-                runtime.checkpoint_handoff(scope, b.header_bytes, b.snapshot_bytes, b.identity_bytes,
-                    &b.token, &ResumeLineage { conversation_id: resume.conversation_id, turn_id: resume.turn_id,
-                        source_attempt_id: resume.source_attempt_id, target_attempt_id: resume.target_attempt_id,
-                        source_task_id: resume.source_task_id, reserved_micro: resume.reserved_micro })
-            } else { acquire(runtime, scope, b.header_bytes, b.snapshot_bytes, b.identity_bytes, &b.token) };
+                runtime.checkpoint_handoff(
+                    scope,
+                    b.header_bytes,
+                    b.snapshot_bytes,
+                    b.identity_bytes,
+                    &b.token,
+                    &ResumeLineage {
+                        conversation_id: resume.conversation_id,
+                        turn_id: resume.turn_id,
+                        source_attempt_id: resume.source_attempt_id,
+                        target_attempt_id: resume.target_attempt_id,
+                        source_task_id: resume.source_task_id,
+                        reserved_micro: resume.reserved_micro,
+                    },
+                )
+            } else {
+                acquire(
+                    runtime,
+                    scope,
+                    b.header_bytes,
+                    b.snapshot_bytes,
+                    b.identity_bytes,
+                    &b.token,
+                )
+            };
             match lease {
                 Ok(lease) => {
                     self.entries
@@ -293,8 +387,8 @@ impl Registry {
                     .entries
                     .lock()
                     .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))?;
-                let entry=entries.live.get(&id.unwrap()).cloned();
-                if let Some(digest)=entry.as_ref().and_then(|entry|entry.group_digest.as_ref()) {
+                let entry = entries.live.get(&id.unwrap()).cloned();
+                if let Some(digest) = entry.as_ref().and_then(|entry| entry.group_digest.as_ref()) {
                     entries.groups.remove(digest.as_ref());
                 }
                 entry
@@ -307,8 +401,11 @@ impl Registry {
                     "complete" | "pending" => {
                         let state =
                             serde_json::from_str(p.state.unwrap().get()).map_err(|_| invalid())?;
-                        if operation == "pending" { entry.lease.pending(&state).map(|_| None) }
-                        else { entry.lease.complete(&state).map(|_| None) }
+                        if operation == "pending" {
+                            entry.lease.pending(&state).map(|_| None)
+                        } else {
+                            entry.lease.complete(&state).map(|_| None)
+                        }
                     }
                     "seal" => entry.lease.seal().map(|_| None),
                     "release" => entry.lease.release().map(|_| None),
@@ -367,10 +464,16 @@ mod tests {
             let mut request = json!({"format":"tofu.native-checkpoint-control/v1", "parameters":{
                 "owner_user_id":7,"task_id":"task","epoch":"epoch","binding":"binding","token":"token",
                 "header_bytes":maximum,"snapshot_bytes":maximum,"identity_bytes":1024}});
-            assert_eq!(registry.response_bound("create", &serde_json::to_vec(&request).unwrap()).unwrap(),
-                maximum + headroom());
+            assert_eq!(
+                registry
+                    .response_bound("create", &serde_json::to_vec(&request).unwrap())
+                    .unwrap(),
+                maximum + headroom()
+            );
             request["parameters"]["snapshot_bytes"] = json!(maximum + 1);
-            assert!(registry.response_bound("create", &serde_json::to_vec(&request).unwrap()).is_err());
+            assert!(registry
+                .response_bound("create", &serde_json::to_vec(&request).unwrap())
+                .is_err());
             assert_eq!(registry.live_capabilities().unwrap(), 0);
         }
     }

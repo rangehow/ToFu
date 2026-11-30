@@ -143,6 +143,133 @@ class SwitchValidationTest(unittest.TestCase):
                 switch.request_switch('sqlite')
         self.assertEqual(ctx.exception.code, 'migration_running')
 
+    def test_switch_without_migration_is_refused(self):
+        """A bare switch cannot strand boot on an empty native authority."""
+        with patch.object(switch, 'describe',
+                          return_value=self._describe(sqlite_data=True)), \
+                patch.object(switch, '_run_migration'):
+            with self.assertRaises(switch.SwitchError) as ctx:
+                switch.request_switch('tofudb', migrate=False)
+        self.assertEqual(ctx.exception.code, 'migration_required')
+        self.assertEqual(self.env_writes, [])
+
+    def test_switch_with_leftover_checkpoint_is_refused(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / 'tofudb-import-checkpoint.json'
+            checkpoint.write_text('{}')
+            with patch.object(switch, 'data_root', return_value=tmp), \
+                    patch.object(switch, 'describe',
+                                 return_value=self._describe(sqlite_data=True)), \
+                    patch.object(switch, '_run_migration'):
+                with self.assertRaises(switch.SwitchError) as ctx:
+                    switch.request_switch('tofudb', migrate=False)
+        self.assertEqual(ctx.exception.code, 'migration_required')
+        self.assertEqual(self.env_writes, [])
+
+
+class MigrationRecoveryTest(unittest.TestCase):
+    """Interrupted migrations are visible and discardable after a restart."""
+
+    def setUp(self):
+        switch._migration_job = None
+
+    def tearDown(self):
+        switch._migration_job = None
+
+    def _data_root(self, tmp):
+        from pathlib import Path
+        root = Path(tmp)
+        (root / 'tofudb-authority').mkdir()
+        (root / 'migration').mkdir()
+        (root / 'migration' / 'tofudb-migration-source.sqlite3').write_bytes(b'x')
+        (root / 'tofudb-import-checkpoint.json').write_text('{}')
+        return root
+
+    def test_status_reports_resumable_job(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._data_root(tmp)
+            with patch.object(switch, 'data_root', return_value=str(root)), \
+                    patch.object(switch, '_read_import_progress', return_value={
+                        'domain': 'storage_events', 'index': 3, 'domains': 10,
+                        'rows': 12, 'total': 30, 'complete': False}):
+                job = switch.migration_status()['job']
+        self.assertEqual(job['state'], 'resumable')
+        self.assertEqual(job['progress']['domain'], 'storage_events')
+        self.assertEqual(job['progress']['rows'], 12)
+
+    def test_status_ignores_journal_without_bound_snapshot(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._data_root(tmp)
+            (Path(tmp) / 'migration' / 'tofudb-migration-source.sqlite3').unlink()
+            with patch.object(switch, 'data_root', return_value=str(root)):
+                self.assertIsNone(switch.migration_status()['job'])
+
+    def test_discard_resumable_migration_cleans_artifacts(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._data_root(tmp)
+            cleaned = []
+            with patch.object(switch, 'data_root', return_value=str(root)), \
+                    patch.object(switch, '_end_migration_gate'), \
+                    patch.object(switch, '_cleanup_migration_artifacts',
+                                 side_effect=lambda **kw: cleaned.append(kw)):
+                result = switch.cancel_migration()
+        self.assertEqual(result, {'cancelled': True, 'state': 'discarded'})
+        self.assertEqual(cleaned, [{'switched': False}])
+
+    def test_prepare_source_copies_then_settles_the_copy(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._data_root(tmp)
+            backup = Path(tmp) / 'verified-backup.sqlite3'
+            backup.write_bytes(b'backup-bytes')
+            seen = []
+
+            def fake_settle(path, *, execute):
+                seen.append((Path(path), execute))
+                return {'ok': True, 'executed': True, 'settled': 0, 'after': {
+                    'runningAttempts': 0, 'runningConversationAttempts': 0,
+                    'runningTurns': 0, 'projectionCheckpoints': 0}}
+
+            with patch.object(switch, 'data_root', return_value=str(root)), \
+                    patch('lib.storage_authority_sql.migration.source_settlement.settle_source',
+                          side_effect=fake_settle):
+                source = switch._prepare_migration_source(backup)
+            self.assertEqual(
+                source, root / 'migration' / 'tofudb-migration-source.sqlite3')
+            self.assertEqual(source.read_bytes(), b'backup-bytes')
+            self.assertEqual(seen, [(source.resolve(), True)])
+            self.assertEqual(backup.read_bytes(), b'backup-bytes')
+
+    def test_settle_refusal_removes_the_copy(self):
+        import tempfile
+        from pathlib import Path
+        from lib.storage_authority_sql.migration.source_settlement import SettlementRefused
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._data_root(tmp)
+            backup = Path(tmp) / 'verified-backup.sqlite3'
+            backup.write_bytes(b'backup-bytes')
+            with patch.object(switch, 'data_root', return_value=str(root)), \
+                    patch('lib.storage_authority_sql.migration.source_settlement.settle_source',
+                          side_effect=SettlementRefused('refused')):
+                with self.assertRaises(switch.SwitchError) as ctx:
+                    switch._prepare_migration_source(backup)
+                self.assertEqual(ctx.exception.code, 'settle_failed')
+                self.assertFalse(
+                    (Path(tmp) / 'migration' / 'tofudb-migration-source.sqlite3').exists())
+
 
 class MigrationCancellationTest(unittest.TestCase):
 

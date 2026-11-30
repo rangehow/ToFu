@@ -4,8 +4,8 @@
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 391,
-  "operationsSha256": "4449e88482bf9ced4e02c19fdb061b6e7263864489e4193b770980023116f5ca",
+  "operationCount": 392,
+  "operationsSha256": "c26f0119e2b152b6181455c1885f3f051c5fb5725807cefb5f50a575b5cd6c29",
   "operations": [
     {
       "name": "artifact.create",
@@ -266,6 +266,14 @@
     {
       "name": "browser.site_observation.record",
       "domain": "browser",
+      "kind": "command",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "command.receipt.prune",
+      "domain": "core",
       "kind": "command",
       "receiptRequired": false,
       "transactionTimeoutSeconds": null,

@@ -163,43 +163,63 @@ fn authorization_panics_fail_closed_before_any_handler() {
 fn required_nullable_field_accepts_explicit_null_but_not_absence() {
     let catalog=Catalog::compile(7,"epoch",&json!({"limits":{"name":"limits","contractVersion":"tofu.tool-contract/v2","permission":"read",
         "arguments_schema":{"type":"object","required":["rounds"],"properties":{"rounds":{"type":["integer","null"],"minimum":1}}}}})).unwrap();
-    assert!(catalog.validate_protocol(7,"limits",json!({"rounds":null})).is_ok());
-    assert!(catalog.validate(7,"limits",json!({"rounds":null})).is_err());
-    assert!(catalog.validate(7,"limits",json!({"rounds":3})).is_ok());
-    assert!(catalog.validate(7,"limits",json!({})).is_err());
-    assert!(catalog.validate(7,"limits",json!({"rounds":0})).is_err());
+    assert!(catalog
+        .validate_protocol(7, "limits", json!({"rounds":null}))
+        .is_ok());
+    assert!(catalog
+        .validate(7, "limits", json!({"rounds":null}))
+        .is_err());
+    assert!(catalog.validate(7, "limits", json!({"rounds":3})).is_ok());
+    assert!(catalog.validate(7, "limits", json!({})).is_err());
+    assert!(catalog.validate(7, "limits", json!({"rounds":0})).is_err());
 }
 
 #[test]
 fn native_configure_deadline_requires_explicit_valid_policy() {
-    let document:Value=serde_json::from_str(include_str!("../../../contracts/native_agent_stdio_v1.schema.json")).unwrap();
-    let schema=&document["$defs"]["configure"];
-    assert!(schema["required"].as_array().unwrap().contains(&json!("deadline_ms")));
+    let document: Value = serde_json::from_str(include_str!(
+        "../../../contracts/native_agent_stdio_v1.schema.json"
+    ))
+    .unwrap();
+    let schema = &document["$defs"]["configure"];
+    assert!(schema["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("deadline_ms")));
     let catalog=Catalog::compile(7,"epoch",&json!({"limits":{"name":"limits","contractVersion":"tofu.tool-contract/v2","permission":"read",
         "arguments_schema":{"type":"object","required":["deadline_ms"],"properties":{"deadline_ms":schema["properties"]["deadline_ms"]}}}})).unwrap();
-    for value in [Value::Null,json!(50)] {
-        assert!(catalog.validate_protocol(7,"limits",json!({"deadline_ms":value})).is_ok());
+    for value in [Value::Null, json!(50)] {
+        assert!(catalog
+            .validate_protocol(7, "limits", json!({"deadline_ms":value}))
+            .is_ok());
     }
-    for value in [json!(0),json!(-1),json!(false),json!(1.5)] {
-        assert!(catalog.validate_protocol(7,"limits",json!({"deadline_ms":value})).is_err());
+    for value in [json!(0), json!(-1), json!(false), json!(1.5)] {
+        assert!(catalog
+            .validate_protocol(7, "limits", json!({"deadline_ms":value}))
+            .is_err());
     }
-    assert!(catalog.validate_protocol(7,"limits",json!({})).is_err());
+    assert!(catalog.validate_protocol(7, "limits", json!({})).is_err());
 }
 
 #[test]
 fn total_tool_limit_protocol_admits_null_zero_and_positive_only() {
-    let document:Value=serde_json::from_str(include_str!("../../../contracts/native_agent_stdio_v1.schema.json")).unwrap();
+    let document: Value = serde_json::from_str(include_str!(
+        "../../../contracts/native_agent_stdio_v1.schema.json"
+    ))
+    .unwrap();
     let catalog=Catalog::compile(7,"epoch",&json!({"limits":{"name":"limits","contractVersion":"tofu.tool-contract/v2","permission":"read",
         "arguments_schema":{"type":"object","properties":{"total_tool_calls":document["$defs"]["configure"]["properties"]["total_tool_calls"]}}}})).unwrap();
-    for value in [Value::Null,json!(0),json!(3)] {
-        assert!(catalog.validate_protocol(7,"limits",json!({"total_tool_calls":value})).is_ok());
+    for value in [Value::Null, json!(0), json!(3)] {
+        assert!(catalog
+            .validate_protocol(7, "limits", json!({"total_tool_calls":value}))
+            .is_ok());
     }
-    for value in [json!(-1),json!(false),json!(1.5)] {
-        assert!(catalog.validate_protocol(7,"limits",json!({"total_tool_calls":value})).is_err());
+    for value in [json!(-1), json!(false), json!(1.5)] {
+        assert!(catalog
+            .validate_protocol(7, "limits", json!({"total_tool_calls":value}))
+            .is_err());
     }
-    assert!(catalog.validate_protocol(7,"limits",json!({})).is_ok());
+    assert!(catalog.validate_protocol(7, "limits", json!({})).is_ok());
 }
-
 
 #[test]
 fn terminal_protocol_validation_preserves_exact_frozen_wire_for_all_outcomes() {

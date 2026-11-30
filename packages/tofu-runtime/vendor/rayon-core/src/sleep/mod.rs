@@ -62,7 +62,11 @@ impl Sleep {
         Sleep {
             worker_sleep_states: (0..n_threads).map(|_| Default::default()).collect(),
             counters: AtomicCounters::new(),
-            rounds_until_sleepy: if short_idle_spin { 4 } else { ROUNDS_UNTIL_SLEEPY },
+            rounds_until_sleepy: if short_idle_spin {
+                4
+            } else {
+                ROUNDS_UNTIL_SLEEPY
+            },
         }
     }
 

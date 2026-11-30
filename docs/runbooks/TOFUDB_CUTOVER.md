@@ -14,10 +14,16 @@ source untouched; a failure after step 6 is rolled back by step 9. Nothing in
 this runbook deletes `data/tofu.db`, `data/tofudb-authority`, or a backup.
 
 The Settings → Database switch now implements the same boundary interactively:
-`system.begin_migration` drains and pauses SQLite writes, the panel shows
-phase/domain/row progress, and `Abandon migration` releases the pause and
-removes only migration-owned artifacts. The manual procedure below remains the
-certification/rollback authority and the path for a fully stopped deployment.
+`system.begin_migration` drains and pauses SQLite writes; the verified backup is
+copied to `data/migration/tofudb-migration-source.sqlite3` and that copy is
+settled offline before the import, so the backup stays a pristine rollback
+anchor. The panel shows phase/domain/row progress, refuses a bare switch while
+SQLite holds data and no native authority exists, and after a restart offers
+`Resume migration` on the journal's pinned snapshot or `Abandon migration`
+(releases the pause and removes only migration-owned artifacts). Resume freezes
+writes immediately and excludes writes made since the interruption. The manual
+procedure below remains the certification/rollback authority and the path for a
+fully stopped deployment.
 
 ---
 
@@ -146,6 +152,36 @@ service on SQLite.
 
 ---
 
+## 2a. Expired transport retention (before the snapshot)
+
+The importer copies every remaining transport row, including rows that the
+retention contract has already expired: 6-hour streaming task events, 1-day
+settled attempt events, 1-day conversation-sync replay rows, and 1-day command
+receipts. On the
+2026-11-28 live-shape source those expired rows were 5.1 GiB of attempt events
+plus 2.6 GiB of streaming events — roughly a quarter of the 30 GB import and
+most of its slowest domain. Delete them while the server is stopped:
+
+```sh
+python3 scripts/storage_deep_clean.py --offline --no-vacuum --confirm
+```
+
+Success: it prints a retention/compaction report with the deleted transport
+rows and the deferred-index transition; the command is idempotent and deletes
+only expired transport rows, never turns, messages, records, credentials, or
+other user content. `--no-vacuum` leaves the file's free pages in place (the
+importer scans live rows, so physical compaction is unnecessary before an
+import; use `--offline --confirm` only when the SQLite authority itself must
+shrink). A failed command leaves the source untouched: do not snapshot; retry
+or stop the cutover here.
+
+Structural task evidence (`messages_snapshot` request/state,
+`tool_wire_projection`, `round_usage`, `round_start/end`, `flow_iteration`) now
+retains for 1 day, aligned with the conversation-sync replay window, instead
+of the former 30-day window. This was the largest long-term tier (full model context per round,
+~1.6 GiB/day on the same source); the former 30-day window retained it long
+after replay ended.
+
 ## 3. Backup (checksum + location)
 
 ```sh
@@ -193,7 +229,9 @@ $PY -m lib.storage_authority_sql.migration.tofudb_migration_import \
   --binary "$BIN" \
   --target "$PWD/data/tofudb-authority" \
   --owner-id 1 --tenant-id 1 \
-  --authority-uuid "$UUID" | tee data/backups/cutover-$STAMP/import-result.json
+  --authority-uuid "$UUID" \
+  --batch-rows 128 \
+  | tee data/backups/cutover-$STAMP/import-result.json
 ```
 
 Success: `{"ok":true,"planId":"tofu-db.offline-import.v29",...}` and exit 0.

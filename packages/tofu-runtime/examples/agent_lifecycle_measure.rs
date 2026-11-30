@@ -28,7 +28,7 @@ impl Provider for Model {
             state: ProviderStreamState::ProviderFinished,
             message,
             usage: json!({}),
-        cost: None,
+            cost: None,
             finish_reason: Some("stop".into()),
             done_seen: true,
             malformed_frames: 0,

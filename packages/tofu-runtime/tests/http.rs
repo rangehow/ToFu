@@ -41,21 +41,52 @@ const WIRE:&str="data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish
 #[tokio::test]
 async fn responses_reuse_shared_connection_and_retain_provider_rejection() {
     let (listener, url) = listener().await;
-    let failure = serde_json::json!({"code":"rate_limit_exceeded","message":"slow down","http_status":429});
+    let failure =
+        serde_json::json!({"code":"rate_limit_exceeded","message":"slow down","http_status":429});
     let wire_failure = failure.clone();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_request(&mut socket).await;
         reply(&mut socket, "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]}}\n\n").await;
         read_request(&mut socket).await;
-        reply(&mut socket, &format!("data: {}\n\n", serde_json::json!({"type":"response.failed","response":{"error":wire_failure}}))).await;
+        reply(
+            &mut socket,
+            &format!(
+                "data: {}\n\n",
+                serde_json::json!({"type":"response.failed","response":{"error":wire_failure}})
+            ),
+        )
+        .await;
     });
     let transport = Transport::new(&url, None, policy()).unwrap();
-    let budget = tofu_runtime::responses::Budget { items:128, retained_bytes:1048576 };
-    let result = transport.execute_responses_with_text(request(), &Cancellation::new(), None, budget, Default::default()).await.unwrap();
+    let budget = tofu_runtime::responses::Budget {
+        items: 128,
+        retained_bytes: 1048576,
+    };
+    let result = transport
+        .execute_responses_with_text(
+            request(),
+            &Cancellation::new(),
+            None,
+            budget,
+            Default::default(),
+        )
+        .await
+        .unwrap();
     assert_eq!(result.message["content"], "hello");
-    let error = transport.execute_responses_with_text(request(), &Cancellation::new(), None, budget, Default::default()).await.unwrap_err();
-    let Error::ProviderRejected(error) = error else { panic!("missing provider rejection") };
+    let error = transport
+        .execute_responses_with_text(
+            request(),
+            &Cancellation::new(),
+            None,
+            budget,
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    let Error::ProviderRejected(error) = error else {
+        panic!("missing provider rejection")
+    };
     assert_eq!(error["code"], failure["code"]);
     assert_eq!(error["http_status"], 429);
     assert_eq!(error["message"], "rate_limit_exceeded: slow down");
@@ -69,19 +100,24 @@ async fn listener() -> (TcpListener, String) {
 async fn assert_peer_disconnected(stream: &mut TcpStream) {
     let mut byte = [0];
     let closed = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
-        .await.expect("retired request retained its physical connection");
+        .await
+        .expect("retired request retained its physical connection");
     // Discarding an unread response may produce RST instead of FIN. Both
     // prove closure; data, timeout and unrelated I/O errors still fail.
-    assert!(matches!(&closed, Ok(0))
-        || matches!(&closed, Err(error)
+    assert!(
+        matches!(&closed, Ok(0))
+            || matches!(&closed, Err(error)
             if error.kind() == std::io::ErrorKind::ConnectionReset),
-        "cancelled peer remained live: {closed:?}");
+        "cancelled peer remained live: {closed:?}"
+    );
 }
 #[tokio::test]
 async fn peer_disconnect_fixture_accepts_fin_and_reset() {
     for reset in [false, true] {
         let (listener, _) = listener().await;
-        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let (mut accepted, _) = listener.accept().await.unwrap();
         if reset {
             peer.set_linger(Some(Duration::ZERO)).unwrap();
@@ -255,7 +291,9 @@ async fn unbounded_response_headers_do_not_consume_the_stream_idle_window() {
     assert_eq!(transport.active_requests(), 1);
     release.send(()).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), &mut operation)
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(result.message["content"], "hello");
     assert_eq!(transport.active_requests(), 0);
     server.await.unwrap();
@@ -276,7 +314,11 @@ async fn header_timeout_and_unbounded_wait_stop_close_the_peer_and_allow_next_at
             reply(&mut next, WIRE).await;
         });
         let mut limits = policy();
-        limits.request_headers = if stopped { None } else { Some(Duration::from_millis(150)) };
+        limits.request_headers = if stopped {
+            None
+        } else {
+            Some(Duration::from_millis(150))
+        };
         let transport = Transport::new(&url, None, limits).unwrap();
         let cancel = Cancellation::new();
         let operation = transport.execute(request(), &cancel);
@@ -286,25 +328,50 @@ async fn header_timeout_and_unbounded_wait_stop_close_the_peer_and_allow_next_at
             result = &mut operation => panic!("request ended before owned peer read: {result:?}"),
         }
         assert_eq!(transport.active_requests(), 1);
-        if stopped { cancel.cancel(); }
-        assert_eq!(tokio::time::timeout(Duration::from_secs(5), &mut operation).await.unwrap()
-            .unwrap_err(), if stopped { Error::Cancelled } else { Error::RequestTimeout });
+        if stopped {
+            cancel.cancel();
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), &mut operation)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            if stopped {
+                Error::Cancelled
+            } else {
+                Error::RequestTimeout
+            }
+        );
         assert_eq!(transport.active_requests(), 0);
-        let result = tokio::time::timeout(Duration::from_secs(5),
-            transport.execute(request(), &Cancellation::new())).await.unwrap().unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            transport.execute(request(), &Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(result.message["content"], "hello");
         assert_eq!(transport.active_requests(), 0);
-        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
 #[test]
 fn zero_header_budget_refuses_while_explicit_unbounded_policy_is_valid() {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _entered = runtime.enter();
     let mut limits = policy();
     limits.request_headers = Some(Duration::ZERO);
-    assert!(matches!(Transport::new("http://127.0.0.1:1/chat", None, limits), Err(Error::Configuration)));
+    assert!(matches!(
+        Transport::new("http://127.0.0.1:1/chat", None, limits),
+        Err(Error::Configuration)
+    ));
     limits.request_headers = None;
     assert!(Transport::new("http://127.0.0.1:1/chat", None, limits).is_ok());
 }
@@ -413,7 +480,9 @@ async fn one_legacy_connection_hint_admits_independent_live_requests() {
                 reply(&mut socket, WIRE).await;
             });
         }
-        while let Some(result) = handlers.join_next().await { result.unwrap(); }
+        while let Some(result) = handlers.join_next().await {
+            result.unwrap();
+        }
     });
     let mut hints = policy();
     hints.pool_wait = Duration::from_millis(1);
@@ -426,15 +495,27 @@ async fn one_legacy_connection_hint_admits_independent_live_requests() {
     }
     let start = std::time::Instant::now();
     let arrivals = tokio::time::timeout(Duration::from_secs(3), async {
-        for _ in 0..COUNT { arrived_rx.recv().await.unwrap(); }
-    }).await;
+        for _ in 0..COUNT {
+            arrived_rx.recv().await.unwrap();
+        }
+    })
+    .await;
     let live = transport.active_requests();
     release_tx.send_replace(true);
-    assert!(arrivals.is_ok(), "independent requests were gated by a legacy pool hint");
+    assert!(
+        arrivals.is_ok(),
+        "independent requests were gated by a legacy pool hint"
+    );
     assert_eq!(live, COUNT);
-    println!("HTTP_DEMAND_MEASUREMENT count={COUNT} legacy_connections=1 live={live} arrival_us={}",start.elapsed().as_micros());
+    println!(
+        "HTTP_DEMAND_MEASUREMENT count={COUNT} legacy_connections=1 live={live} arrival_us={}",
+        start.elapsed().as_micros()
+    );
     while let Some(result) = clients.join_next().await {
-        assert_eq!(result.unwrap().unwrap().state, ProviderStreamState::ProviderFinished);
+        assert_eq!(
+            result.unwrap().unwrap().state,
+            ProviderStreamState::ProviderFinished
+        );
     }
     assert_eq!(transport.active_requests(), 0);
     server.await.unwrap();
@@ -444,9 +525,12 @@ async fn one_legacy_connection_hint_admits_independent_live_requests() {
 fn idle_reuse_is_independent_of_retired_active_hint() {
     let mut hints = policy();
     hints.idle_connections = 32;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _entered = runtime.enter();
-    assert!(Transport::new("http://127.0.0.1:1",None,hints).is_ok());
+    assert!(Transport::new("http://127.0.0.1:1", None, hints).is_ok());
 }
 
 #[tokio::test]
@@ -487,7 +571,9 @@ async fn exercise_physical_upload_failure(cancel_upload: bool, write_budget: Opt
                     Err(error) => panic!("upload peer: {error}"),
                 }
             }
-        }).await.expect("failed request did not close its physical socket");
+        })
+        .await
+        .expect("failed request did not close its physical socket");
         assert!(received < 32 << 20, "fixture did not block the upload");
         let (mut next, _) = listener.accept().await.unwrap();
         read_request(&mut next).await;
@@ -503,17 +589,26 @@ async fn exercise_physical_upload_failure(cancel_upload: bool, write_budget: Opt
     let trigger = cancel.clone();
     let cancellation = tokio::spawn(async move {
         arrival.await.unwrap();
-        if cancel_upload { trigger.cancel(); }
+        if cancel_upload {
+            trigger.cancel();
+        }
     });
-    let result = tokio::time::timeout(Duration::from_secs(5),
-        transport.execute(upload, &cancel)).await;
+    let result =
+        tokio::time::timeout(Duration::from_secs(5), transport.execute(upload, &cancel)).await;
     cancellation.await.unwrap();
     // Always release and join the peer, including an unexpected client result.
     release.send(()).unwrap();
     assert_eq!(transport.active_requests(), 0);
     let next = transport.execute(request(), &Cancellation::new()).await;
     server.await.unwrap();
-    assert_eq!(result.expect("write budget never fired").unwrap_err(), if cancel_upload { Error::Cancelled } else { Error::WriteTimeout });
+    assert_eq!(
+        result.expect("write budget never fired").unwrap_err(),
+        if cancel_upload {
+            Error::Cancelled
+        } else {
+            Error::WriteTimeout
+        }
+    );
     assert_eq!(next.unwrap().message["content"], "hello");
     assert_eq!(transport.active_requests(), 0);
 }
@@ -534,7 +629,14 @@ async fn write_budget_excludes_header_wait_and_idle_connection_reuse() {
     settings.write = Some(Duration::from_millis(30));
     let transport = Transport::new(&url, None, settings).unwrap();
     for _ in 0..2 {
-        assert_eq!(transport.execute(request(), &Cancellation::new()).await.unwrap().message["content"], "hello");
+        assert_eq!(
+            transport
+                .execute(request(), &Cancellation::new())
+                .await
+                .unwrap()
+                .message["content"],
+            "hello"
+        );
         tokio::time::sleep(Duration::from_millis(90)).await;
     }
     server.await.unwrap();
@@ -543,9 +645,15 @@ async fn write_budget_excludes_header_wait_and_idle_connection_reuse() {
 
 #[test]
 fn zero_write_budget_refuses_before_dispatch() {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _entered = runtime.enter();
     let mut settings = policy();
     settings.write = Some(Duration::ZERO);
-    assert!(matches!(Transport::new("http://127.0.0.1:1", None, settings), Err(Error::Configuration)));
+    assert!(matches!(
+        Transport::new("http://127.0.0.1:1", None, settings),
+        Err(Error::Configuration)
+    ));
 }

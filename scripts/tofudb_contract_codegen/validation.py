@@ -70,6 +70,9 @@ def load_ir(inputs: ContractInputs) -> dict:
     if not (receipts['maximumInlineBytes'] < receipts['compressionThresholdBytes']
             and receipts.get('payloadAdmission') == 'complete-receipt-without-private-stored-or-decoded-byte-quota'):
         raise ValueError('inconsistent command receipt admission')
+    if (not isinstance(receipts.get('retentionIndexNamespace'), str)
+            or not receipts['retentionIndexNamespace']):
+        raise ValueError('command receipt retention index namespace is missing')
     validate_migration(document)
     catalog = inputs.contract("storage_operations_v1.json")
     # Exact-run Swarm lifecycle is executable natively; the catalog and the

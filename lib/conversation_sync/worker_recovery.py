@@ -427,10 +427,25 @@ def recover_exited_attempt(context, attempt, turn, *, task=None):
     if (joined and task.get('_terminalPersistencePending')
             and not preparation_exited and not fenced_debt):
         raise WorkerDomainSettlementUnknown('Conversation terminal persistence is still pending')
+    # A process-bound claim is never replaced while its holder is proved alive
+    # (elapsed time alone cannot revoke it), so a newer fencing token is
+    # durable proof that the entering holder surrendered its claim: the runner
+    # defers only after its handler and heartbeat joined, or a newer storage
+    # epoch fenced it. The process-local carrier then proves nothing more, and
+    # requiring it strands an entered Attempt whenever the released job is
+    # re-claimed by another process while the old holder stays alive.
+    entry_state = owner_state(witness.get('process'))
+    entry_token = witness['claim']['fencing_token']
+    released = (not joined and entry_state == 'alive'
+                and context.claim.fencing_token > entry_token)
     if joined:
         proof = 'joined'
-    elif owner_state(witness.get('process')) == 'dead':
+    elif entry_state == 'dead':
         proof = 'process_dead'
+    elif released:
+        # The invocation joined and its holder explicitly released the claim;
+        # this is a graceful quiesce, not a failed or unknown invocation.
+        proof = 'joined'
     else:
         raise WorkerDomainSettlementUnknown('Entered conversation requires physical-exit recovery evidence')
     known_terminal = (attempt['status'] not in ('pending', 'running')
@@ -452,7 +467,8 @@ def recover_exited_attempt(context, attempt, turn, *, task=None):
         # the lease), is an interruption, not a human Stop or a failed
         # invocation. Domain checkpoint recovery may continue in a new accepted
         # Attempt; this receipt never authorizes replay.
-        ended_unjoined = proof == 'process_dead' or stopped_by_shutdown or lease_lost
+        ended_unjoined = (proof == 'process_dead' or released
+                          or stopped_by_shutdown or lease_lost)
         restarted = ended_unjoined and not context.cancellation_requested
         # A Stop that reached an execution which had already ended (its owner
         # died, or the service was stopping) ends it as that Stop. What the

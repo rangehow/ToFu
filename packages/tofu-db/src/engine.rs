@@ -2668,6 +2668,11 @@ impl Engine {
 
     /// Packs one bounded victim set, publishes its catalog root, stabilizes
     /// both CONTROL fallback slots, and only then reclaims the loose copies.
+    /// Publish the catalog location table once for whole-store readers.
+    pub(crate) fn publish_first_catalog_locations(&self) -> io::Result<bool> {
+        self.blocks.publish_first_catalog_locations(|| Ok(()))
+    }
+
     pub fn compact_payload_blocks(
         &mut self,
         block_ids: &[BlockId],

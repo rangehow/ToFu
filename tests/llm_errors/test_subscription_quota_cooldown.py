@@ -60,6 +60,27 @@ class TestSubscriptionQuotaClassification:
         assert ei.value.is_subscription_quota is True
         assert ei.value.retry_after_s == pytest.approx(600, abs=5)
 
+    def test_codex_weekly_reset_is_not_truncated_to_a_day(self):
+        """The Codex weekly window states ~5 days; report that, not 24h."""
+        from lib.llm.llm_errors import RateLimitError
+        body = ('{"error":{"type":"usage_limit_reached",'
+                '"message":"The usage limit has been reached",'
+                '"plan_type":"pro","resets_at":1796277452,'
+                '"limit_window_minutes":10080,"resets_in_seconds":437604}}')
+        with pytest.raises(RateLimitError) as ei:
+            _classify(429, body)
+        assert ei.value.retry_after_s == pytest.approx(437604, abs=1)
+
+    def test_implausibly_far_reset_is_not_reported(self):
+        """Beyond any credible plan window, show no time instead of a guess."""
+        from lib.llm.llm_errors import RateLimitError
+        body = ('{"error":{"type":"usage_limit_reached",'
+                '"message":"The usage limit has been reached",'
+                '"resets_in_seconds":1000000000}}')
+        with pytest.raises(RateLimitError) as ei:
+            _classify(429, body)
+        assert ei.value.retry_after_s is None
+
     def test_usage_limit_reached_without_reset_falls_back(self):
         """No resets_* fields → still rate-limit class, but NO explicit
         duration (the dispatcher then uses the generic 429 policy)."""
@@ -121,11 +142,12 @@ class TestSubscriptionQuotaClassification:
         assert e.is_shared_contention is False
         assert e.retry_after_s == pytest.approx(3 * 3600 + 9 * 60, abs=2)
 
-    def test_prose_weekly_reset_uses_existing_day_cap(self):
+    def test_prose_weekly_reset_is_honored(self):
+        """A weekly window is the provider's own deadline, not a 24h nudge."""
         from lib.llm.llm_errors import parse_subscription_retry_after
         assert parse_subscription_retry_after(
             'OpenCode Go usage limit reached (weekly, resets in 3d 16h)'
-        ) == pytest.approx(86400.0)
+        ) == pytest.approx(3 * 86400 + 16 * 3600)
 
     def test_try_again_prose_reset(self):
         from lib.llm.llm_errors import parse_subscription_retry_after
@@ -151,6 +173,16 @@ class TestSlotExplicitCooldown:
         assert remaining == pytest.approx(600, abs=5)
         assert slot.cooldown_reason == 'quota'
         assert slot.inflight == 0
+
+    def test_record_error_honors_a_multi_day_subscription_reset(self):
+        slot = self._slot()
+        slot.record_request()
+        before = time.time()
+        slot.record_error(is_rate_limit=True, cooldown_s=437604,
+                          error='usage_limit_reached')
+        assert slot.cooldown_until - before == pytest.approx(437604, abs=5)
+        assert slot.provider_retry_at == slot.cooldown_until
+        assert slot.cooldown_reason == 'quota'
 
     def test_default_429_cooldown_unchanged(self):
         """Guard (mutation check): no explicit duration → the 0.5s steering

@@ -19,7 +19,7 @@ STREAM_POLICY = {'capacityStopStatus': 204,
  'multiplexedEventSource': '/api/v4/conversation-events',
  'ordering': 'conversation-scoped-monotonic',
  'reconnectGraceMs': 37500,
- 'replayRetentionMs': 604800000,
+ 'replayRetentionMs': 86400000,
  'streamClientIdQuery': 'streamClientId',
  'streamClosedEvent': 'stream.closed',
  'streamGenerationQuery': 'streamGeneration'}

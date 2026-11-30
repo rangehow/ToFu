@@ -71,18 +71,24 @@ pub trait Lease: Send {
     /// Complete, trusted per-attempt headers after acknowledged dispatch intent.
     /// None retains configured headers. Returned headers replace them and must
     /// never enter usage/account/checkpoint evidence.
-    fn mark_dispatched_with_headers(&mut self, observation: &Observation) -> Result<Option<reqwest::header::HeaderMap>, Value> {
+    fn mark_dispatched_with_headers(
+        &mut self,
+        observation: &Observation,
+    ) -> Result<Option<reqwest::header::HeaderMap>, Value> {
         self.mark_dispatched(observation)?;
         Ok(None)
     }
     fn settle(&mut self, usage: Option<&Value>, unsent: bool) -> Result<(), Value>;
     /// Optional owned fee projection after budget settlement. It grants no
     /// wallet authority and must be delivered through the existing round port.
-    fn settle_with_cost(&mut self,usage:Option<&Value>,unsent:bool) -> Result<Option<Box<Value>>,Value> {
-        self.settle(usage,unsent)?;
+    fn settle_with_cost(
+        &mut self,
+        usage: Option<&Value>,
+        unsent: bool,
+    ) -> Result<Option<Box<Value>>, Value> {
+        self.settle(usage, unsent)?;
         Ok(None)
     }
-
 }
 
 #[cfg(test)]

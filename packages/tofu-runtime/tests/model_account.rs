@@ -333,171 +333,178 @@ fn budgeted_http_caps_the_real_wire_and_unknown_or_exhausted_usage_blocks_follow
         }
     }
     for external in [false, true] {
-    for (outputkey, outputfield, complete, observer_fault) in [
-        ("max_tokens", OutputField::MaxTokens, true, false),
-        ("max_tokens", OutputField::MaxTokens, false, false),
-        (
-            "max_completion_tokens",
-            OutputField::MaxCompletionTokens,
-            true,
-            false,
-        ),
-        (
-            "max_completion_tokens",
-            OutputField::MaxCompletionTokens,
-            false,
-            false,
-        ),
-        ("max_tokens", OutputField::MaxTokens, true, true),
-    ] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}/chat", listener.local_addr().unwrap());
-        let sibling = listener.try_clone().unwrap();
-        let server = std::thread::spawn(move || {
-            let until = std::time::Instant::now() + Duration::from_secs(3);
-            let mut stream = loop {
-                match sibling.accept() {
-                    Ok((s, _)) => break s,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(std::time::Instant::now() < until);
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(e) => panic!("{e}"),
-                }
-            };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut head = vec![];
-            let mut byte = [0];
-            while !head.ends_with(b"\r\n\r\n") {
-                stream.read_exact(&mut byte).unwrap();
-                head.push(byte[0]);
-                assert!(head.len() < 8192);
-            }
-            let len = String::from_utf8(head)
-                .unwrap()
-                .lines()
-                .find_map(|line| {
-                    line.to_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|n| n.trim().parse::<usize>().unwrap())
-                })
-                .unwrap();
-            let mut body = vec![0; len];
-            stream.read_exact(&mut body).unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body[outputkey], 30);
-            assert_eq!(body["messages"][0]["content"], "sealed fixture");
-            let wire = format!(
-                "data: {}\n\ndata: [DONE]\n\n",
-                json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":if complete{json!({"prompt_tokens":20,"completion_tokens":30})}else{json!({})}})
-            );
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
-            stream.flush().unwrap();
-        });
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let policy = Policy {
-            connections: 1,
-            idle_connections: 1,
-            keepalive: Duration::from_secs(1),
-            connect: Duration::from_secs(1),
-            request_headers: Some(Duration::from_secs(1)),
-            write: None,
-            pool_wait: Duration::from_secs(1),
-            stream_idle: Some(Duration::from_secs(1)),
-            drain_timeout: Duration::from_millis(20),
-            drain_bytes: 65536,
-            drain_chunks: 16,
-        };
-        let transport = {
-            let _guard = rt.enter();
-            Transport::new(&url, None, policy).unwrap()
-        };
-        let cancel = Cancellation::new();
-        let a = if observer_fault {
-            Account::new(
-                7,
-                "root".into(),
-                Some(50),
-                Bounds {
-                    actors: 1,
-                    attempts: 1,
-                    identity_bytes: 32,
-                },
-                Some(Arc::new(Failing)),
-            )
-            .unwrap()
-        } else {
-            account(Some(50))
-        };
-        let provider = HttpProvider::new(
-            &rt,
-            &transport,
-            Configuration {
-                headers: Default::default(),
-                template: json!({"model":"fixture",(outputkey):100})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                budget: Budget {
-                    event_bytes: 65536,
-                    output_bytes: 65536,
-                    tool_calls: 8,
-                },
-                request_bytes: 65536,
-                identical_tool_limit: None,
-            },
-            &cancel,
-        )
-        .unwrap();
-        let provider = if external {
-            provider.with_model_admission(Arc::new(ExternalAccount(a.clone())), 7, "root".into(), Arc::new(Count), outputfield)
-        } else {
-            provider.with_account(a.clone(), 7, "root".into(), Arc::new(Count), outputfield)
-        }.unwrap();
-        let session = Registry::new()
-            .start("root", "task", 7, "request", Some(Duration::from_secs(2)))
-            .unwrap();
-        let messages = [json!({"role":"user","content":"sealed fixture"})];
-        let returned = provider.round(&messages, &session);
-        if observer_fault {
-            match returned {
-                Err(ProviderError::Failed(error)) => {
-                    assert_eq!(error["kind"], "model_account_settlement");
-                    assert_eq!(
-                        error["usage"],
-                        json!({"prompt_tokens":20,"completion_tokens":30})
-                    );
-                }
-                _ => panic!("failed observation became success"),
-            }
-        } else {
-            assert!(returned.is_ok());
-        }
-        match provider.round(&messages, &session) {
-            Err(ProviderError::Failed(error)) => assert_eq!(
-                error["kind"],
-                if complete && !observer_fault {
-                    "execution_token_budget_exhausted"
-                } else {
-                    "execution_token_usage_unknown"
-                }
+        for (outputkey, outputfield, complete, observer_fault) in [
+            ("max_tokens", OutputField::MaxTokens, true, false),
+            ("max_tokens", OutputField::MaxTokens, false, false),
+            (
+                "max_completion_tokens",
+                OutputField::MaxCompletionTokens,
+                true,
+                false,
             ),
-            _ => panic!("second request was admitted"),
+            (
+                "max_completion_tokens",
+                OutputField::MaxCompletionTokens,
+                false,
+                false,
+            ),
+            ("max_tokens", OutputField::MaxTokens, true, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/chat", listener.local_addr().unwrap());
+            let sibling = listener.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                let until = std::time::Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match sibling.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < until);
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut head = vec![];
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                    assert!(head.len() < 8192);
+                }
+                let len = String::from_utf8(head)
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| {
+                        line.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; len];
+                stream.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body[outputkey], 30);
+                assert_eq!(body["messages"][0]["content"], "sealed fixture");
+                let wire = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":if complete{json!({"prompt_tokens":20,"completion_tokens":30})}else{json!({})}})
+                );
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
+                stream.flush().unwrap();
+            });
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let policy = Policy {
+                connections: 1,
+                idle_connections: 1,
+                keepalive: Duration::from_secs(1),
+                connect: Duration::from_secs(1),
+                request_headers: Some(Duration::from_secs(1)),
+                write: None,
+                pool_wait: Duration::from_secs(1),
+                stream_idle: Some(Duration::from_secs(1)),
+                drain_timeout: Duration::from_millis(20),
+                drain_bytes: 65536,
+                drain_chunks: 16,
+            };
+            let transport = {
+                let _guard = rt.enter();
+                Transport::new(&url, None, policy).unwrap()
+            };
+            let cancel = Cancellation::new();
+            let a = if observer_fault {
+                Account::new(
+                    7,
+                    "root".into(),
+                    Some(50),
+                    Bounds {
+                        actors: 1,
+                        attempts: 1,
+                        identity_bytes: 32,
+                    },
+                    Some(Arc::new(Failing)),
+                )
+                .unwrap()
+            } else {
+                account(Some(50))
+            };
+            let provider = HttpProvider::new(
+                &rt,
+                &transport,
+                Configuration {
+                    headers: Default::default(),
+                    template: json!({"model":"fixture",(outputkey):100})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    budget: Budget {
+                        event_bytes: 65536,
+                        output_bytes: 65536,
+                        tool_calls: 8,
+                    },
+                    request_bytes: 65536,
+                    identical_tool_limit: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+            let provider = if external {
+                provider.with_model_admission(
+                    Arc::new(ExternalAccount(a.clone())),
+                    7,
+                    "root".into(),
+                    Arc::new(Count),
+                    outputfield,
+                )
+            } else {
+                provider.with_account(a.clone(), 7, "root".into(), Arc::new(Count), outputfield)
+            }
+            .unwrap();
+            let session = Registry::new()
+                .start("root", "task", 7, "request", Some(Duration::from_secs(2)))
+                .unwrap();
+            let messages = [json!({"role":"user","content":"sealed fixture"})];
+            let returned = provider.round(&messages, &session);
+            if observer_fault {
+                match returned {
+                    Err(ProviderError::Failed(error)) => {
+                        assert_eq!(error["kind"], "model_account_settlement");
+                        assert_eq!(
+                            error["usage"],
+                            json!({"prompt_tokens":20,"completion_tokens":30})
+                        );
+                    }
+                    _ => panic!("failed observation became success"),
+                }
+            } else {
+                assert!(returned.is_ok());
+            }
+            match provider.round(&messages, &session) {
+                Err(ProviderError::Failed(error)) => assert_eq!(
+                    error["kind"],
+                    if complete && !observer_fault {
+                        "execution_token_budget_exhausted"
+                    } else {
+                        "execution_token_usage_unknown"
+                    }
+                ),
+                _ => panic!("second request was admitted"),
+            }
+            server.join().unwrap();
+            assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+            let snap = a.snapshot(7).unwrap();
+            assert_eq!(snap.pending, 0);
+            assert_eq!(snap.pending_observations, 0);
+            assert_eq!(snap.complete, complete && !observer_fault);
         }
-        server.join().unwrap();
-        assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
-        let snap = a.snapshot(7).unwrap();
-        assert_eq!(snap.pending, 0);
-        assert_eq!(snap.pending_observations, 0);
-        assert_eq!(snap.complete, complete && !observer_fault);
     }
-}
 }
 
 #[test]
@@ -552,7 +559,10 @@ fn actual_python_model_account_traces_match_native_reservation_and_settlement() 
 
 // External composition reuses an actual shared account, never a mirror ledger.
 struct ExternalAccount(Arc<Account>);
-struct ExternalLease(tofu_runtime::model_account::Lease, std::sync::atomic::AtomicUsize);
+struct ExternalLease(
+    tofu_runtime::model_account::Lease,
+    std::sync::atomic::AtomicUsize,
+);
 fn account_failure(error: Error) -> serde_json::Value {
     json!({"kind": match error {
         Error::UnknownUsage => "execution_token_usage_unknown",
@@ -564,22 +574,44 @@ impl tofu_runtime::model_admission::Admission for ExternalAccount {
     fn authorize(&self, owner: u64, task: &str) -> Result<(), serde_json::Value> {
         self.0.authorize(owner, task).map_err(account_failure)
     }
-    fn reserve(&self, owner: u64, task: &str, counts: Counts,
-        _: &tofu_runtime::model_admission::Observation) -> Result<Box<dyn tofu_runtime::model_admission::Lease>, serde_json::Value> {
-        self.0.try_reserve(owner, task, counts).map(|lease|
-            Box::new(ExternalLease(lease, std::sync::atomic::AtomicUsize::new(0))) as Box<dyn tofu_runtime::model_admission::Lease>)
+    fn reserve(
+        &self,
+        owner: u64,
+        task: &str,
+        counts: Counts,
+        _: &tofu_runtime::model_admission::Observation,
+    ) -> Result<Box<dyn tofu_runtime::model_admission::Lease>, serde_json::Value> {
+        self.0
+            .try_reserve(owner, task, counts)
+            .map(|lease| {
+                Box::new(ExternalLease(lease, std::sync::atomic::AtomicUsize::new(0)))
+                    as Box<dyn tofu_runtime::model_admission::Lease>
+            })
             .map_err(account_failure)
     }
 }
 impl tofu_runtime::model_admission::Lease for ExternalLease {
     fn output_tokens(&self) -> u64 {
         // The wire must use one frozen admission value, never reread a live port.
-        if self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { self.0.output_tokens() } else { u64::MAX }
+        if self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.0.output_tokens()
+        } else {
+            u64::MAX
+        }
     }
-    fn mark_dispatched(&mut self, observation: &tofu_runtime::model_admission::Observation) -> Result<(), serde_json::Value> {
-        self.0.mark_dispatched(|| observation.is_stopped()).map_err(account_failure)
+    fn mark_dispatched(
+        &mut self,
+        observation: &tofu_runtime::model_admission::Observation,
+    ) -> Result<(), serde_json::Value> {
+        self.0
+            .mark_dispatched(|| observation.is_stopped())
+            .map_err(account_failure)
     }
-    fn settle(&mut self, usage: Option<&serde_json::Value>, unsent: bool) -> Result<(), serde_json::Value> {
+    fn settle(
+        &mut self,
+        usage: Option<&serde_json::Value>,
+        unsent: bool,
+    ) -> Result<(), serde_json::Value> {
         self.0.settle(usage, unsent).map_err(account_failure)
     }
 }

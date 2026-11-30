@@ -1921,7 +1921,7 @@ question preview header, its retries sort chronologically with `run N`
 badges, and swarm children nest under their parent. Tasks whose turn
 cannot be resolved fall into one trailing unresolved bucket that stays
 newest-first and carries no run badges. A finished task whose event log
-expired (structural retention: 30 days, docs/STORAGE.md) says so
+expired (structural retention: 1 day, docs/STORAGE.md) says so
 explicitly — an empty round list is never presented as "no work happened",
 and a storage read failure shows a retry affordance, never the empty
 state.

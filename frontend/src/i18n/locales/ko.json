@@ -4458,7 +4458,7 @@
   "settings.dbMigrationCancelling": "마이그레이션을 포기하는 중…",
   "settings.dbMigrationDone": "마이그레이션이 완료되었습니다 — 다시 시작하면 적용됩니다",
   "settings.dbMigrationRestart": "TofuDB를 활성화하려면 재시작",
-  "settings.dbMigrationWritesPaused": "데이터베이스 쓰기가 일시 중지되었습니다",
+  "settings.dbMigrationWritesPaused": "데이터베이스 쓰기가 중지되었습니다(마이그레이션 중 앱은 읽기 전용).",
   "settings.dbPhasePause": "데이터베이스 쓰기를 일시 중지하는 중…",
   "settings.dbMigrationFailed": "마이그레이션 실패: {error}",
   "settings.dbNoCandidates": "적합한 로컬 디스크를 찾지 못했습니다 — 아래에 사용자 지정 경로를 입력하세요.",
@@ -4486,8 +4486,8 @@
   "settings.dbStatusUnavailable": "데이터베이스 상태를 사용할 수 없습니다. 새로 고침하여 다시 시도하세요. 실제 적용 상태는 추정하지 않습니다.",
   "settings.dbSwitchConfirm": "전환",
   "settings.dbSwitchGenericNote": "다시 시작한 후 적용되며, 각 엔진의 데이터는 따로 유지됩니다.",
-  "settings.dbSwitchMigrate": "기존 데이터를 TofuDB로 마이그레이션(권장)",
-  "settings.dbSwitchMigrateHint": "서비스 중단 없이 기존 데이터를 마이그레이션할 수 있습니다.",
+  "settings.dbSwitchMigrate": "기존 데이터를 TofuDB로 마이그레이션(필수)",
+  "settings.dbSwitchMigrateHint": "기존 데이터를 TofuDB로 마이그레이션해야 합니다. 일회성 가져오기 동안 쓰기가 중지됩니다. 포기하면 SQLite로 돌아가며 데이터는 삭제되지 않습니다.",
   "settings.dbSwitchRetainNote": "SQLite는 빈 데이터베이스로 시작합니다. TofuDB 데이터는 그대로 유지되며 다시 전환하면 복원됩니다.",
   "settings.dbSwitchReuseNote": "기존 TofuDB 데이터가 감지되었습니다. 전환 후 이 데이터를 바로 사용합니다.",
   "settings.dbSwitchTo": "{name}(으)로 전환",
@@ -7101,5 +7101,10 @@
   "webSearch.recoveryCancelled": "복구 확인이 시작되기 전에 취소됨",
   "webSearch.notConfigured": "구성되지 않음",
   "webSearch.warning": "이 출처의 검색 범위가 불완전할 수 있습니다.",
-  "webSearch.query": "쿼리: {query}"
+  "webSearch.query": "쿼리: {query}",
+  "settings.dbMigrationResume": "마이그레이션 계속",
+  "settings.dbMigrationResumeAvailable": "중단된 마이그레이션을 찾았습니다: {rows}/{total}행 가져옴. 계속하면 쓰기가 즉시 중지되고 중단 시점에 고정된 스냅샷에서 이어집니다. 중단 이후의 쓰기는 포함되지 않습니다.",
+  "settings.dbMigrationResumeAvailableNoRows": "중단된 마이그레이션을 찾았습니다. 계속하면 쓰기가 즉시 중지되고 중단 시점에 고정된 스냅샷에서 이어집니다.",
+  "settings.dbMigrationResumeConfirm": "중단된 마이그레이션을 계속할까요? 쓰기는 즉시 중지되며 전환 완료 또는 마이그레이션 포기 전까지 재개되지 않습니다. 중단 이후의 쓰기는 고정 스냅샷에 포함되지 않습니다.",
+  "settings.dbSwitchMigrateCaution": "일회성 가져오기 동안 쓰기가 중지됩니다. 포기하면 SQLite로 돌아가며 데이터는 삭제되지 않습니다."
 }

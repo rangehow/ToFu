@@ -23,7 +23,10 @@ pub(crate) fn size(v: &Value, key: &str) -> Result<usize, Box<dyn std::error::Er
 pub(crate) fn duration(v: &Value, key: &str) -> Result<Duration, Box<dyn std::error::Error>> {
     Ok(Duration::from_millis(number(v, key)?))
 }
-pub(crate) fn nullable_duration(v: &Value, key: &str) -> Result<Option<Duration>, Box<dyn std::error::Error>> {
+pub(crate) fn nullable_duration(
+    v: &Value,
+    key: &str,
+) -> Result<Option<Duration>, Box<dyn std::error::Error>> {
     match v.get(key) {
         Some(Value::Null) => Ok(None),
         _ => Ok(Some(duration(v, key)?)),

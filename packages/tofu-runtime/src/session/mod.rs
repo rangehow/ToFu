@@ -161,18 +161,39 @@ impl Registry {
         request_id: &str,
         deadline: Option<Duration>,
     ) -> Result<Arc<ExecutionSession>, SessionError> {
-        self.start_internal(id, kind, owner_user_id, request_id, deadline.map(|value| (value, None)))
+        self.start_internal(
+            id,
+            kind,
+            owner_user_id,
+            request_id,
+            deadline.map(|value| (value, None)),
+        )
     }
     /// Start an observed budget without granting observation-to-entry time.
     /// Depleted budget creates a cancelled session for normal task settlement.
     pub fn start_observed(
-        &self, id: &str, kind: &str, owner_user_id: u64, request_id: &str,
-        remaining: Duration, observed_at: Instant,
+        &self,
+        id: &str,
+        kind: &str,
+        owner_user_id: u64,
+        request_id: &str,
+        remaining: Duration,
+        observed_at: Instant,
     ) -> Result<Arc<ExecutionSession>, SessionError> {
-        self.start_internal(id, kind, owner_user_id, request_id, Some((remaining, Some(observed_at))))
+        self.start_internal(
+            id,
+            kind,
+            owner_user_id,
+            request_id,
+            Some((remaining, Some(observed_at))),
+        )
     }
     fn start_internal(
-        &self, id: &str, kind: &str, owner_user_id: u64, request_id: &str,
+        &self,
+        id: &str,
+        kind: &str,
+        owner_user_id: u64,
+        request_id: &str,
         deadline: Option<(Duration, Option<Instant>)>,
     ) -> Result<Arc<ExecutionSession>, SessionError> {
         if id.trim().is_empty() || owner_user_id == 0 {
@@ -181,10 +202,14 @@ impl Registry {
         let now = (self.clock)();
         let observed_at = deadline.and_then(|(_, observed)| observed);
         let deadline = match deadline.map(|(remaining, _)| remaining) {
-            Some(value) if value.is_zero() && observed_at.is_none() => return Err(SessionError::InvalidDeadline),
+            Some(value) if value.is_zero() && observed_at.is_none() => {
+                return Err(SessionError::InvalidDeadline)
+            }
             Some(value) => Some(
-                now.checked_add(value.saturating_sub(observed_at.map_or(Duration::ZERO, |at| at.elapsed())))
-                    .ok_or(SessionError::InvalidDeadline)?,
+                now.checked_add(
+                    value.saturating_sub(observed_at.map_or(Duration::ZERO, |at| at.elapsed())),
+                )
+                .ok_or(SessionError::InvalidDeadline)?,
             ),
             None => None,
         };

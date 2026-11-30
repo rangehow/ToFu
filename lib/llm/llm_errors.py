@@ -1514,9 +1514,10 @@ _NATURAL_RESET_UNIT_S = {
     'second': 1.0, 'seconds': 1.0,
 }
 
-# Upper bound on a parsed subscription-quota cooldown (24h) — a corrupt or
-# far-future ``resets_at`` must not park a slot forever.
-_SUBSCRIPTION_COOLDOWN_CAP_S = 86400.0
+# A subscription reset beyond one year is not a credible plan window; treat
+# it as missing evidence rather than parking the caller for an arbitrary
+# duration. Recognized windows (5-hour, weekly, monthly, annual) stay intact.
+_MAX_SUBSCRIPTION_RESET_S = 366 * 86400.0
 
 # A provider body may name the action that would restore service before its
 # own reset (top up, extra usage, upgrade). This is a UI hint only: the wait
@@ -1543,9 +1544,9 @@ def _natural_reset_seconds(err_msg: str) -> float | None:
     total = 0.0
     for number, unit in _NATURAL_RESET_PART_RE.findall(match.group(1)):
         total += float(number) * _NATURAL_RESET_UNIT_S[unit.lower()]
-    if total <= 0:
+    if total <= 0 or total > _MAX_SUBSCRIPTION_RESET_S:
         return None
-    return min(_SUBSCRIPTION_COOLDOWN_CAP_S, max(1.0, total))
+    return max(1.0, total)
 
 
 def is_subscription_quota_error(err_msg: str) -> bool:
@@ -1563,18 +1564,22 @@ def parse_subscription_retry_after(err_msg: str, *, now: float = None):
     to ``resets_at`` (unix timestamp), then to prose such as ``resets in
     3h 9m`` / ``try again in 5 hours``. Returns None when nothing is present
     or ``resets_at`` lies in the past — the caller then applies the generic
-    429 policy. Clamped to [1, 86400] seconds.
+    429 policy. A provider-stated weekly/monthly/annual window is honored in
+    full; a value beyond one year is treated as missing evidence rather than
+    parked forever, and only a missing reset falls back to the local cadence.
     """
     if not err_msg:
         return None
     m = _RESETS_IN_SECONDS_RE.search(err_msg)
     if m:
-        return min(_SUBSCRIPTION_COOLDOWN_CAP_S, max(1.0, float(m.group(1))))
+        seconds = float(m.group(1))
+        if 0 < seconds <= _MAX_SUBSCRIPTION_RESET_S:
+            return max(1.0, seconds)
     m = _RESETS_AT_RE.search(err_msg)
     if m:
         delta = float(m.group(1)) - (time.time() if now is None else now)
-        if delta > 0:
-            return min(_SUBSCRIPTION_COOLDOWN_CAP_S, max(1.0, delta))
+        if 0 < delta <= _MAX_SUBSCRIPTION_RESET_S:
+            return max(1.0, delta)
     return _natural_reset_seconds(err_msg)
 
 

@@ -2,6 +2,7 @@
 
 pub const RECEIPT_COMPRESSION_THRESHOLD_BYTES: usize = 65536;
 pub const MAX_INLINE_RECEIPT_BYTES: usize = 7168;
+pub const COMMAND_RECEIPT_RETENTION_INDEX_NAMESPACE: &str = "command_receipts_by_committed";
 pub const SCHEMA_IR_VERSION: u32 = 1;
 pub const TRANSACTION_IR_VERSION: u32 = 1;
 pub const EVENT_FORMAT_VERSION: u32 = 1;
@@ -246,6 +247,7 @@ pub const SWARM_AGENT_CORE_NAMESPACE: &str = "swarm_agent_cores";
 pub const SWARM_AGENT_STATE_NAMESPACE: &str = "swarm_agent_states";
 pub const SWARM_AGENT_COUNT_NAMESPACE: &str = "swarm_agent_counts";
 pub const SWARM_RUN_LIFECYCLE_NAMESPACE: &str = "swarm_run_lifecycle_receipts";
+pub const SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE: &str = "swarm_run_lifecycle_receipt_documents";
 pub const SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE: &str = "swarm_run_lifecycle_by_swarm_key";
 pub const MAX_SWARM_SESSIONS_PER_OWNER: usize = 512;
 pub const MAX_SWARM_AGENTS_PER_SESSION: usize = 1000;
@@ -770,6 +772,7 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "billing.wallet.settle",
     "browser.site_observation.get",
     "browser.site_observation.record",
+    "command.receipt.prune",
     "compaction_archive.create",
     "compaction_archive.delete_conversation",
     "compaction_archive.get",

@@ -102,6 +102,25 @@ def test_startup_progress_uses_completed_phases_and_prints_durations(tmp_path):
     assert 'Tofu startup ready after' in rendered
 
 
+def test_startup_progress_never_regresses_when_a_phase_retries(tmp_path):
+    worker_log = tmp_path / 'server-console.log'
+    worker_log.write_text('', encoding='utf-8')
+    output = _TTYBuffer()
+    progress = serverctl._StartupProgress(worker_log, stream=output)
+    progress.start()
+    with worker_log.open('a', encoding='utf-8') as stream:
+        for index in range(1, 9):
+            stream.write(f'[boot +  0.1s] [startup phase {index}/9] start | Phase {index}\n')
+            stream.write(f'[boot +  0.2s] [startup phase {index}/9] done | Phase {index} | 0.1s\n')
+        stream.write('[boot +  0.3s] [startup phase 9/9] start | Final\n')
+    progress.tick({'running': True, 'pid': 41})
+    with worker_log.open('a', encoding='utf-8') as stream:
+        stream.write('[boot +  0.4s] [startup phase 7/9] start | Phase 7 retry\n')
+    progress.tick({'running': True, 'pid': 41})
+    last = output.getvalue().strip().splitlines()[-1]
+    assert '8/9' in last and '7/9' not in last
+
+
 def test_cron_migration_is_idempotent_and_preserves_unrelated_lines(monkeypatch):
     old = (
         '15 2 * * * /usr/local/bin/backup\n'

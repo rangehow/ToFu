@@ -16,7 +16,10 @@ mod wallet;
 pub use wallet::{handoff_wallet_invoice, retired_wallet_invoice, wallet_invoice_view};
 #[path = "checkpoint_actor_fees.rs"]
 mod actor_fees;
-pub use actor_fees::{actor_fee_evidence_from_checkpoint, validate_actor_fee_evidence, validate_aggregate_actor_invoice};
+pub use actor_fees::{
+    actor_fee_evidence_from_checkpoint, validate_actor_fee_evidence,
+    validate_aggregate_actor_invoice,
+};
 #[path = "checkpoint_actor_accounts.rs"]
 mod actor_accounts;
 pub use actor_accounts::validate_actor_handoff_accounts;
@@ -60,32 +63,76 @@ pub struct Header {
 /// Read one abandoned paid frontier without creating a lease or capability.
 /// This observation is not takeover authority: a later writer must revalidate
 /// the version and accepted domain lineage before restoring any account.
-pub fn inspect_abandoned_frontier(store: &dyn Store, owner: u64, task_id: &str,
-    snapshot_bytes: usize, identity_bytes: usize) -> Result<Option<Value>, Error> {
-    if owner == 0 || task_id.is_empty() || snapshot_bytes == 0 || identity_bytes == 0
-        || task_id.len() > identity_bytes {
+pub fn inspect_abandoned_frontier(
+    store: &dyn Store,
+    owner: u64,
+    task_id: &str,
+    snapshot_bytes: usize,
+    identity_bytes: usize,
+) -> Result<Option<Value>, Error> {
+    if owner == 0
+        || task_id.is_empty()
+        || snapshot_bytes == 0
+        || identity_bytes == 0
+        || task_id.len() > identity_bytes
+    {
         return Err(Error::Invalid);
     }
-    let Some(first) = store.header(owner, task_id)? else { return Ok(None); };
-    let field = |key: &str| first.value[key].as_str().map(str::to_owned).ok_or(Error::Invalid);
-    let journal = Journal::new(Scope { owner, task_id: task_id.into(),
-        epoch: field("epoch")?, binding: field("binding")? }, store, snapshot_bytes, identity_bytes)?;
+    let Some(first) = store.header(owner, task_id)? else {
+        return Ok(None);
+    };
+    let field = |key: &str| {
+        first.value[key]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Error::Invalid)
+    };
+    let journal = Journal::new(
+        Scope {
+            owner,
+            task_id: task_id.into(),
+            epoch: field("epoch")?,
+            binding: field("binding")?,
+        },
+        store,
+        snapshot_bytes,
+        identity_bytes,
+    )?;
     let header = journal.read()?.ok_or(Error::Conflict)?;
-    if header.version != first.version || header.value != first.value { return Err(Error::Conflict); }
-    if !matches!(header.value["phase"].as_str(), Some("completed" | "tools_pending")) {
+    if header.version != first.version || header.value != first.value {
+        return Err(Error::Conflict);
+    }
+    if !matches!(
+        header.value["phase"].as_str(),
+        Some("completed" | "tools_pending")
+    ) {
         return Err(Error::Ineligible);
     }
-    let writer = header.value.get("writer_process").ok_or(Error::Ineligible)?;
-    if !store.writer_quiescent(owner, task_id, writer)? { return Err(Error::Ineligible); }
-    let snapshot = store.snapshot(owner, task_id, header.version)?.ok_or(Error::Invalid)?;
-    journal.validate_frontier(&snapshot, header.value["next_round"].as_u64().ok_or(Error::Invalid)?,
-        header.value["phase"] == "tools_pending")?;
+    let writer = header
+        .value
+        .get("writer_process")
+        .ok_or(Error::Ineligible)?;
+    if !store.writer_quiescent(owner, task_id, writer)? {
+        return Err(Error::Ineligible);
+    }
+    let snapshot = store
+        .snapshot(owner, task_id, header.version)?
+        .ok_or(Error::Invalid)?;
+    journal.validate_frontier(
+        &snapshot,
+        header.value["next_round"].as_u64().ok_or(Error::Invalid)?,
+        header.value["phase"] == "tools_pending",
+    )?;
     let current = journal.read()?.ok_or(Error::Conflict)?;
-    if current.version != header.version || current.value != header.value { return Err(Error::Conflict); }
-    Ok(Some(json!({"format":"tofu.native-checkpoint-frontier/v1", "owner_user_id":owner,
+    if current.version != header.version || current.value != header.value {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(
+        json!({"format":"tofu.native-checkpoint-frontier/v1", "owner_user_id":owner,
         "task_id":task_id,"epoch":journal.scope.epoch,"binding":journal.scope.binding,
         "version":header.version,"lease_generation":header.value["lease_generation"],
-        "phase":header.value["phase"],"snapshot":snapshot})))
+        "phase":header.value["phase"],"snapshot":snapshot}),
+    ))
 }
 
 /// Immutable accepted-attempt relation; storage rechecks it in the write transaction.
@@ -122,8 +169,14 @@ pub enum SnapshotWrite<'a> {
 pub trait Store: Send + Sync {
     /// Commit the complete claimed actor set and its account observations once.
     /// Acknowledgement authorizes only these prepared leases. Default is deny.
-    fn handoff_retired_actors(&self, _actors: &[ActorHandoff], _authorization: &Value,
-        _evidence_bytes: usize) -> Result<(), Error> { Err(Error::Ineligible) }
+    fn handoff_retired_actors(
+        &self,
+        _actors: &[ActorHandoff],
+        _authorization: &Value,
+        _evidence_bytes: usize,
+    ) -> Result<(), Error> {
+        Err(Error::Ineligible)
+    }
     fn handoff(&self, _request: Handoff<'_>) -> Result<u64, Error> {
         Err(Error::Ineligible)
     }
@@ -172,8 +225,11 @@ pub trait Recovery {
         identity: crate::agent_checkpoint::Identity<'_>,
         state: &Value,
     ) -> Result<(), Value>;
-    fn reconcile(&self, _identity: crate::agent_checkpoint::Identity<'_>, _state: &Value)
-        -> Result<Vec<crate::agent_checkpoint::ReconciledTool>, Value> {
+    fn reconcile(
+        &self,
+        _identity: crate::agent_checkpoint::Identity<'_>,
+        _state: &Value,
+    ) -> Result<Vec<crate::agent_checkpoint::ReconciledTool>, Value> {
         Err(journal_error(Error::Ineligible))
     }
 }
@@ -247,23 +303,39 @@ fn journal_error(error: Error) -> Value {
 fn validate_reconciled_prefix(saved: &Value, completed: &Value) -> Result<(), Error> {
     let before = saved["messages"].as_array().ok_or(Error::Invalid)?;
     let calls = crate::agent_checkpoint::pending_calls(before).ok_or(Error::Invalid)?;
-    validate_pending_tool_consumption(saved.get("shared_model_account"),
-        completed.get("shared_model_account"), calls.len() as u64)?;
+    validate_pending_tool_consumption(
+        saved.get("shared_model_account"),
+        completed.get("shared_model_account"),
+        calls.len() as u64,
+    )?;
     for (key, value) in saved.as_object().ok_or(Error::Invalid)? {
-        if !matches!(key.as_str(), "messages" | "progress" | "tools_pending" | "shared_model_account")
-            && completed.get(key) != Some(value) { return Err(Error::Invalid); }
+        if !matches!(
+            key.as_str(),
+            "messages" | "progress" | "tools_pending" | "shared_model_account"
+        ) && completed.get(key) != Some(value)
+        {
+            return Err(Error::Invalid);
+        }
     }
     for (key, value) in completed.as_object().ok_or(Error::Invalid)? {
-        if !matches!(key.as_str(), "messages" | "progress" | "shared_model_account")
-            && saved.get(key) != Some(value) { return Err(Error::Invalid); }
+        if !matches!(
+            key.as_str(),
+            "messages" | "progress" | "shared_model_account"
+        ) && saved.get(key) != Some(value)
+        {
+            return Err(Error::Invalid);
+        }
     }
     let after = completed["messages"].as_array().ok_or(Error::Invalid)?;
     if after.len() != before.len() + calls.len() || after[..before.len()] != before[..] {
         return Err(Error::Invalid);
     }
     for (call, result) in calls.iter().zip(&after[before.len()..]) {
-        if result["role"] != "tool" || result["tool_call_id"] != call["id"]
-            || result.get("content").is_none() || result.get("caller") != call.get("caller") {
+        if result["role"] != "tool"
+            || result["tool_call_id"] != call["id"]
+            || result.get("content").is_none()
+            || result.get("caller") != call.get("caller")
+        {
             return Err(Error::Invalid);
         }
     }
@@ -272,22 +344,51 @@ fn validate_reconciled_prefix(saved: &Value, completed: &Value) -> Result<(), Er
 
 /// Only spent root tool quota can advance after a paid file batch. Tokens,
 /// prices, model/observer ordinals, origins and limits remain exactly equal.
-fn validate_pending_tool_consumption(before: Option<&Value>, after: Option<&Value>, calls: u64) -> Result<(), Error> {
-    if before == after { return Ok(()); }
-    let mut before = before.and_then(Value::as_object).ok_or(Error::Invalid)?.clone();
-    let mut after = after.and_then(Value::as_object).ok_or(Error::Invalid)?.clone();
+fn validate_pending_tool_consumption(
+    before: Option<&Value>,
+    after: Option<&Value>,
+    calls: u64,
+) -> Result<(), Error> {
+    if before == after {
+        return Ok(());
+    }
+    let mut before = before
+        .and_then(Value::as_object)
+        .ok_or(Error::Invalid)?
+        .clone();
+    let mut after = after
+        .and_then(Value::as_object)
+        .ok_or(Error::Invalid)?
+        .clone();
     let mut delta = None;
     for field in ["tool_calls", "control_tool_calls"] {
-        let old = before.remove(field).and_then(|v| v.as_u64()).ok_or(Error::Invalid)?;
-        let new = after.remove(field).and_then(|v| v.as_u64()).ok_or(Error::Invalid)?;
-        let increment = new.checked_sub(old).filter(|n| *n <= calls).ok_or(Error::Invalid)?;
-        if delta.is_some_and(|n| n != increment) { return Err(Error::Invalid); }
+        let old = before
+            .remove(field)
+            .and_then(|v| v.as_u64())
+            .ok_or(Error::Invalid)?;
+        let new = after
+            .remove(field)
+            .and_then(|v| v.as_u64())
+            .ok_or(Error::Invalid)?;
+        let increment = new
+            .checked_sub(old)
+            .filter(|n| *n <= calls)
+            .ok_or(Error::Invalid)?;
+        if delta.is_some_and(|n| n != increment) {
+            return Err(Error::Invalid);
+        }
         delta = Some(increment);
-        if after.get("limits").and_then(|v| v["max_tool_calls"].as_u64()).is_some_and(|limit| new > limit) {
+        if after
+            .get("limits")
+            .and_then(|v| v["max_tool_calls"].as_u64())
+            .is_some_and(|limit| new > limit)
+        {
             return Err(Error::Invalid);
         }
     }
-    if before != after { return Err(Error::Invalid); }
+    if before != after {
+        return Err(Error::Invalid);
+    }
     Ok(())
 }
 impl crate::agent_checkpoint::Port for Policy<'_, '_> {
@@ -335,18 +436,30 @@ impl crate::agent_checkpoint::Port for Policy<'_, '_> {
     }
     fn pending(&self, state: crate::agent_checkpoint::View<'_>) -> Result<(), Value> {
         self.identity(state.identity)?;
-        self.lease.pending(&state.capture_pending()).map_err(journal_error)
+        self.lease
+            .pending(&state.capture_pending())
+            .map_err(journal_error)
     }
-    fn reconcile(&self, identity: crate::agent_checkpoint::Identity<'_>, state: &Value)
-        -> Result<Vec<crate::agent_checkpoint::ReconciledTool>, Value> {
+    fn reconcile(
+        &self,
+        identity: crate::agent_checkpoint::Identity<'_>,
+        state: &Value,
+    ) -> Result<Vec<crate::agent_checkpoint::ReconciledTool>, Value> {
         self.identity(identity)?;
         let record = self.lease.owned().map_err(journal_error)?;
         if record.value["phase"] != "tools_pending" {
             return Err(journal_error(Error::Ineligible));
         }
-        let saved = self.lease.journal.store.snapshot(identity.owner, identity.task_id, record.version)
-            .map_err(journal_error)?.ok_or_else(|| journal_error(Error::Invalid))?;
-        if saved != *state { return Err(journal_error(Error::Invalid)); }
+        let saved = self
+            .lease
+            .journal
+            .store
+            .snapshot(identity.owner, identity.task_id, record.version)
+            .map_err(journal_error)?
+            .ok_or_else(|| journal_error(Error::Invalid))?;
+        if saved != *state {
+            return Err(journal_error(Error::Invalid));
+        }
         self.recovery.reconcile(identity, state)
     }
 }
@@ -382,22 +495,32 @@ impl<'s> Journal<'s> {
     }
     fn read(&self) -> Result<Option<Header>, Error> {
         let record = self.store.header(self.scope.owner, &self.scope.task_id)?;
-        if let Some(record) = &record { self.validate_header(record)?; }
+        if let Some(record) = &record {
+            self.validate_header(record)?;
+        }
         Ok(record)
     }
     fn validate_header(&self, record: &Header) -> Result<(), Error> {
         let h = &record.value;
         retired_wallet_invoice(h)?;
         if let Some(claim) = h.get("goal_actor_claim") {
-            if h["phase"] != "terminal" || !h["lease"].is_null()
+            if h["phase"] != "terminal"
+                || !h["lease"].is_null()
                 || claim["root_task_id"] == h["task_id"]
-                || claim["source_run_id"] != format!("goal_{}", claim["root_task_id"].as_str().unwrap_or("")) {
+                || claim["source_run_id"]
+                    != format!("goal_{}", claim["root_task_id"].as_str().unwrap_or(""))
+            {
                 return Err(Error::Invalid);
             }
         }
-        if h.get("goal_actor_handoff").is_some() && (h.get("goal_actor_claim").is_none()
-            || h["phase"]!="terminal" || !h["lease"].is_null()
-            || h["goal_actor_handoff"]["target_task_id"]==h["task_id"]) {return Err(Error::Invalid);}
+        if h.get("goal_actor_handoff").is_some()
+            && (h.get("goal_actor_claim").is_none()
+                || h["phase"] != "terminal"
+                || !h["lease"].is_null()
+                || h["goal_actor_handoff"]["target_task_id"] == h["task_id"])
+        {
+            return Err(Error::Invalid);
+        }
         if record.version == 0
             || !crate::agent_checkpoint::valid(&HEADER_SCHEMA, h)
             || h["owner_user_id"].as_u64() != Some(self.scope.owner)
@@ -412,8 +535,10 @@ impl<'s> Journal<'s> {
                 .is_none_or(|v| v > record.version)
             || (!h["lease"].is_null() && h["lease_generation"] == 0)
             || (h["phase"] == "new" && h["next_round"] != 0)
-            || (matches!(h["phase"].as_str(), Some("completed" | "tools_pending")) && h["next_round"] == 0)
-            || (matches!(h["phase"].as_str(), Some("inflight" | "tools_pending")) && h["lease"].is_null())
+            || (matches!(h["phase"].as_str(), Some("completed" | "tools_pending"))
+                && h["next_round"] == 0)
+            || (matches!(h["phase"].as_str(), Some("inflight" | "tools_pending"))
+                && h["lease"].is_null())
         {
             return Err(Error::Invalid);
         }
@@ -422,13 +547,23 @@ impl<'s> Journal<'s> {
     /// Validate supplied retained bytes only. This does not observe writer death,
     /// access storage, grant a lease or authorize recovery/promotion. Passive
     /// replication must separately bind these bytes to its authenticated prefix.
-    pub fn validate_retained_frontier(&self, header: &Header, snapshot: &Value) -> Result<(), Error> {
+    pub fn validate_retained_frontier(
+        &self,
+        header: &Header,
+        snapshot: &Value,
+    ) -> Result<(), Error> {
         self.validate_header(header)?;
-        if !matches!(header.value["phase"].as_str(), Some("completed" | "tools_pending")) {
+        if !matches!(
+            header.value["phase"].as_str(),
+            Some("completed" | "tools_pending")
+        ) {
             return Err(Error::Ineligible);
         }
-        self.validate_frontier(snapshot, header.value["next_round"].as_u64().ok_or(Error::Invalid)?,
-            header.value["phase"] == "tools_pending")
+        self.validate_frontier(
+            snapshot,
+            header.value["next_round"].as_u64().ok_or(Error::Invalid)?,
+            header.value["phase"] == "tools_pending",
+        )
     }
     fn commit(&self, record: &Header, snapshot: SnapshotWrite<'_>) -> Result<u64, Error> {
         let expected = record.version.checked_add(1).ok_or(Error::Invalid)?;
@@ -458,32 +593,69 @@ impl<'s> Journal<'s> {
     /// Transfer a released completed frontier or a paid pending frontier whose
     /// writer is proven dead. Storage rechecks lineage and source retirement atomically. An
     /// ambiguous result remains fenced; this method never retries acquisition.
-    pub fn handoff<'a>(&'a self, token: &str, lineage: &ResumeLineage) -> Result<Lease<'a, 's>, Error> {
-        if token.is_empty() || token.len() > self.identity_bytes
+    pub fn handoff<'a>(
+        &'a self,
+        token: &str,
+        lineage: &ResumeLineage,
+    ) -> Result<Lease<'a, 's>, Error> {
+        if token.is_empty()
+            || token.len() > self.identity_bytes
             || lineage.source_task_id == self.scope.task_id
-            || [&lineage.conversation_id, &lineage.turn_id, &lineage.source_attempt_id,
-                &lineage.target_attempt_id, &lineage.source_task_id].iter().any(|v| v.is_empty())
+            || [
+                &lineage.conversation_id,
+                &lineage.turn_id,
+                &lineage.source_attempt_id,
+                &lineage.target_attempt_id,
+                &lineage.source_task_id,
+            ]
+            .iter()
+            .any(|v| v.is_empty())
             || lineage.source_attempt_id == lineage.target_attempt_id
-        { return Err(Error::Invalid); }
-        if self.read()?.is_some() { return Err(Error::Conflict); }
-        let source = Journal::new(Scope { task_id: lineage.source_task_id.clone(),
-            ..self.scope.clone().into_owned() }, self.store, self.snapshot_bytes, self.identity_bytes)?;
+        {
+            return Err(Error::Invalid);
+        }
+        if self.read()?.is_some() {
+            return Err(Error::Conflict);
+        }
+        let source = Journal::new(
+            Scope {
+                task_id: lineage.source_task_id.clone(),
+                ..self.scope.clone().into_owned()
+            },
+            self.store,
+            self.snapshot_bytes,
+            self.identity_bytes,
+        )?;
         let mut header = source.read()?.ok_or(Error::Ineligible)?;
         let pending = header.value["phase"] == "tools_pending";
         if pending {
-            let writer = header.value.get("writer_process").ok_or(Error::Ineligible)?;
+            let writer = header
+                .value
+                .get("writer_process")
+                .ok_or(Error::Ineligible)?;
             if header.value["lease"].is_null()
-                || !self.store.writer_quiescent(self.scope.owner, &lineage.source_task_id, writer)? {
+                || !self.store.writer_quiescent(
+                    self.scope.owner,
+                    &lineage.source_task_id,
+                    writer,
+                )?
+            {
                 return Err(Error::Ineligible);
             }
         } else if header.value["phase"] != "completed" || !header.value["lease"].is_null() {
             return Err(Error::Ineligible);
         }
         let frontier = header.value["next_round"].as_u64().ok_or(Error::Invalid)?;
-        let mut snapshot = self.store.snapshot(self.scope.owner, &lineage.source_task_id,
-            header.version)?.ok_or(Error::Ineligible)?;
+        let mut snapshot = self
+            .store
+            .snapshot(self.scope.owner, &lineage.source_task_id, header.version)?
+            .ok_or(Error::Ineligible)?;
         source.validate_frontier(&snapshot, frontier, pending)?;
-        let invoice = if pending { handoff_wallet_invoice(&snapshot)? } else { None };
+        let invoice = if pending {
+            handoff_wallet_invoice(&snapshot)?
+        } else {
+            None
+        };
         if pending != (snapshot.get("tools_pending") == Some(&Value::Bool(true))) {
             return Err(Error::Invalid);
         }
@@ -494,25 +666,38 @@ impl<'s> Journal<'s> {
             }
             if account["root_task_id"] != lineage.source_task_id
                 || account["owner_user_id"].as_u64() != Some(self.scope.owner)
-                || account["complete"] != true { return Err(Error::Invalid); }
+                || account["complete"] != true
+            {
+                return Err(Error::Invalid);
+            }
             account["root_task_id"] = json!(self.scope.task_id);
         }
         if let Some(fees) = snapshot.get_mut("host_fee_projection") {
-            if fees["task_id"] != lineage.source_task_id { return Err(Error::Invalid); }
+            if fees["task_id"] != lineage.source_task_id {
+                return Err(Error::Invalid);
+            }
             for round in fees["rounds"].as_array_mut().ok_or(Error::Invalid)? {
-                if round.get("task_id").is_none() { round["task_id"] = json!(lineage.source_task_id); }
+                if round.get("task_id").is_none() {
+                    round["task_id"] = json!(lineage.source_task_id);
+                }
             }
             fees["task_id"] = json!(self.scope.task_id);
             fees["reserved_micro"] = json!(lineage.reserved_micro);
             // The source invoice keeps its own executor and reservation. A new
             // executor must capture its own invoice after settling fresh work.
-            fees.as_object_mut().ok_or(Error::Invalid)?.remove("wallet_settlement");
+            fees.as_object_mut()
+                .ok_or(Error::Invalid)?
+                .remove("wallet_settlement");
             if let Some(original) = &invoice {
                 let mut next = original.clone();
                 next["task_id"] = json!(self.scope.task_id);
                 next["reserved_micro"] = json!(lineage.reserved_micro);
                 next["roundCount"] = json!(0);
-                for amount in next["componentsMicro"].as_object_mut().ok_or(Error::Invalid)?.values_mut() {
+                for amount in next["componentsMicro"]
+                    .as_object_mut()
+                    .ok_or(Error::Invalid)?
+                    .values_mut()
+                {
                     *amount = json!(0);
                 }
                 fees["wallet_settlement"] = next;
@@ -523,19 +708,43 @@ impl<'s> Journal<'s> {
         target["task_id"] = json!(self.scope.task_id);
         target["lease"] = json!(token);
         target["lease_generation"] = json!(1);
-        if let Some(writer) = self.store.writer_process() { target["writer_process"] = writer; }
-        else { target.as_object_mut().ok_or(Error::Invalid)?.remove("writer_process"); }
-        if !crate::agent_checkpoint::valid(&HEADER_SCHEMA, &target) { return Err(Error::Invalid); }
+        if let Some(writer) = self.store.writer_process() {
+            target["writer_process"] = writer;
+        } else {
+            target
+                .as_object_mut()
+                .ok_or(Error::Invalid)?
+                .remove("writer_process");
+        }
+        if !crate::agent_checkpoint::valid(&HEADER_SCHEMA, &target) {
+            return Err(Error::Invalid);
+        }
         header.value["phase"] = json!("terminal");
         header.value["lease"] = Value::Null;
-        if let Some(invoice) = invoice { header.value["wallet_settlement"] = invoice; }
+        if let Some(invoice) = invoice {
+            header.value["wallet_settlement"] = invoice;
+        }
         retired_wallet_invoice(&header.value)?;
-        let version = self.store.handoff(Handoff { lineage, source_version: header.version,
-            source_header: &header.value, target_header: &target, target_snapshot: &snapshot })?;
-        if version != 1 { return Err(Error::Storage); }
-        Ok(Lease { journal: self, state: Arc::new(LeaseState { token: token.into(),
-            poisoned: AtomicBool::new(false), loading: AtomicBool::new(false),
-            ready: AtomicBool::new(false), generation: 1 }) })
+        let version = self.store.handoff(Handoff {
+            lineage,
+            source_version: header.version,
+            source_header: &header.value,
+            target_header: &target,
+            target_snapshot: &snapshot,
+        })?;
+        if version != 1 {
+            return Err(Error::Storage);
+        }
+        Ok(Lease {
+            journal: self,
+            state: Arc::new(LeaseState {
+                token: token.into(),
+                poisoned: AtomicBool::new(false),
+                loading: AtomicBool::new(false),
+                ready: AtomicBool::new(false),
+                generation: 1,
+            }),
+        })
     }
     fn acquire_with_recovery<'a>(
         &'a self,
@@ -555,7 +764,8 @@ impl<'s> Journal<'s> {
             },
         };
         if !matches!(record.value["phase"].as_str(), Some("new" | "completed"))
-            && !(recover && record.value["phase"] == "tools_pending") {
+            && !(recover && record.value["phase"] == "tools_pending")
+        {
             return Err(Error::Ineligible);
         }
         if recover {
@@ -639,11 +849,20 @@ impl<'s> Journal<'s> {
                 .is_some_and(|a| a["last_ordinal"].as_u64() != Some(frontier))
             || state["usage"].as_array().map(|v| v.len() as u64) != Some(frontier)
             || (if pending {
-                state["messages"].as_array()
+                state["messages"]
+                    .as_array()
                     .and_then(|messages| crate::agent_checkpoint::pending_calls(messages))
-                    .is_none_or(|calls| state["tool_calls"].as_u64().is_none_or(|count| calls.len() as u64 > count))
+                    .is_none_or(|calls| {
+                        state["tool_calls"]
+                            .as_u64()
+                            .is_none_or(|count| calls.len() as u64 > count)
+                    })
             } else {
-                state["messages"].as_array().and_then(|v| v.last()).map(|v| &v["role"]) != Some(&json!("tool"))
+                state["messages"]
+                    .as_array()
+                    .and_then(|v| v.last())
+                    .map(|v| &v["role"])
+                    != Some(&json!("tool"))
             })
         {
             return Err(Error::Invalid);
@@ -770,8 +989,15 @@ impl Lease<'_, '_> {
             .ok_or(Error::Invalid)?;
         self.journal.validate_snapshot(state, next)?;
         if pending {
-            let saved = self.journal.store.snapshot(self.journal.scope.owner,
-                &self.journal.scope.task_id, record.version)?.ok_or(Error::Invalid)?;
+            let saved = self
+                .journal
+                .store
+                .snapshot(
+                    self.journal.scope.owner,
+                    &self.journal.scope.task_id,
+                    record.version,
+                )?
+                .ok_or(Error::Invalid)?;
             self.journal.validate_frontier(&saved, next, true)?;
             validate_reconciled_prefix(&saved, state)?;
         }
@@ -782,11 +1008,17 @@ impl Lease<'_, '_> {
     /// Commit the paid response and entire unresolved batch before any tool.
     /// A lost ACK poisons this lease; neither begin nor release can bypass it.
     pub fn pending(&self, state: &Value) -> Result<(), Error> {
-        if !self.state.ready.load(Ordering::Acquire) { return Err(Error::Ineligible); }
+        if !self.state.ready.load(Ordering::Acquire) {
+            return Err(Error::Ineligible);
+        }
         let mut record = self.owned()?;
-        if record.value["phase"] != "inflight" { return Err(Error::Ineligible); }
-        let next = record.value["next_round"].as_u64()
-            .and_then(|round| round.checked_add(1)).ok_or(Error::Invalid)?;
+        if record.value["phase"] != "inflight" {
+            return Err(Error::Ineligible);
+        }
+        let next = record.value["next_round"]
+            .as_u64()
+            .and_then(|round| round.checked_add(1))
+            .ok_or(Error::Invalid)?;
         self.journal.validate_frontier(state, next, true)?;
         record.value["phase"] = json!("tools_pending");
         record.value["next_round"] = json!(next);

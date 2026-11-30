@@ -811,9 +811,12 @@ Guards: `test_only_a_stopping_process_leaves_successors_to_startup_recovery`,
 `test_the_serving_process_runs_dispatch_recovery_for_an_attempt_a_dead_process_left`,
 and the restart cases of `tests/conversation/test_worker_attempt_real_start.py`.
 
-A dead execution owner's Attempt, and a live owner's Attempt whose claim
+A dead execution owner's Attempt, a live owner's Attempt whose claim
 storage fenced (a storage restart changes the claim epoch; an outage outlives
-the lease), is settled by durable worker recovery
+the lease), and a live owner's Attempt whose holder explicitly released the
+claim after its handler and heartbeat joined (a newer claim token over its
+immutable entry witness proves it while that holder is alive) are settled by
+durable worker recovery
 (`conversation_sync/worker_recovery.py`): `interrupted`, cause
 `server_restart`, abort reason `restart_recovery` when a serving process
 records it (`server_shutdown` only while the recovering process stops). A

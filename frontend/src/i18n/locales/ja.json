@@ -4458,7 +4458,7 @@
   "settings.dbMigrationCancelling": "移行を中止しています…",
   "settings.dbMigrationDone": "移行が完了しました — 再起動後に適用されます",
   "settings.dbMigrationRestart": "TofuDB を有効にするために再起動",
-  "settings.dbMigrationWritesPaused": "データベースへの書き込みを一時停止中",
+  "settings.dbMigrationWritesPaused": "データベースへの書き込みは停止中です（移行中はアプリは読み取り専用）",
   "settings.dbPhasePause": "データベースへの書き込みを一時停止しています…",
   "settings.dbMigrationFailed": "移行に失敗しました：{error}",
   "settings.dbNoCandidates": "適切なローカルディスクが検出されませんでした — 下にカスタムパスを入力してください。",
@@ -4486,8 +4486,8 @@
   "settings.dbStatusUnavailable": "データベースの状態を取得できません。更新して再試行してください。実際に有効な状態は推定されません。",
   "settings.dbSwitchConfirm": "切り替え",
   "settings.dbSwitchGenericNote": "再起動後に有効になります。各エンジンのデータはそれぞれ保持されます。",
-  "settings.dbSwitchMigrate": "既存のデータをTofuDBに移行（推奨）",
-  "settings.dbSwitchMigrateHint": "既存のデータは、サービスを停止せずに移行できます。",
+  "settings.dbSwitchMigrate": "既存データを TofuDB へ移行（必須）",
+  "settings.dbSwitchMigrateHint": "既存データを TofuDB へ移行する必要があります。一度きりのインポート中は書き込みが停止します。破棄すれば SQLite に戻り、データは削除されません。",
   "settings.dbSwitchRetainNote": "SQLiteは空の状態から開始します。TofuDBのデータはそのまま保持され、元に切り替えると復元されます。",
   "settings.dbSwitchReuseNote": "既存のTofuDBデータが検出されました。切り替え後はそのデータをそのまま使用します。",
   "settings.dbSwitchTo": "{name}に切り替え",
@@ -7101,5 +7101,10 @@
   "webSearch.recoveryCancelled": "復旧プローブは開始前にキャンセルされました",
   "webSearch.notConfigured": "未設定",
   "webSearch.warning": "この情報源から十分な内容を取得できていない可能性があります。",
-  "webSearch.query": "クエリ：{query}"
+  "webSearch.query": "クエリ：{query}",
+  "settings.dbMigrationResume": "移行を再開",
+  "settings.dbMigrationResumeAvailable": "中断された移行が見つかりました：{rows}/{total} 行をインポート済み。再開すると書き込みが直ちに停止し、中断時に固定されたスナップショットから続行します。中断後の書き込みは含まれません。",
+  "settings.dbMigrationResumeAvailableNoRows": "中断された移行が見つかりました。再開すると書き込みが直ちに停止し、中断時に固定されたスナップショットから続行します。",
+  "settings.dbMigrationResumeConfirm": "中断された移行を再開しますか？書き込みは直ちに停止し、切り替え完了か移行の破棄まで再開しません。中断後の書き込みは固定スナップショットに含まれません。",
+  "settings.dbSwitchMigrateCaution": "一度きりのインポート中は書き込みが停止します。破棄すれば SQLite に戻り、データは削除されません。"
 }

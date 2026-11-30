@@ -65,6 +65,10 @@ _PROGRESS_FILE: Path | None = None
 _PROGRESS_LAST_WRITE = 0.0
 _PROGRESS_DOMAIN_INDEX: dict[str, int] = {}
 _PROGRESS_DOMAIN_COUNT = 0
+# Operator checkpoint cadence override. 0 keeps the source batch cadence so
+# direct domain calls (tests, panel resume) retain their existing progress
+# semantics; the CLI can set a larger cadence for long event lanes.
+_CHECKPOINT_ROWS = 0
 
 
 def _progress(domain: str, rows: int, total: int, *, complete: bool = False) -> None:
@@ -2476,7 +2480,7 @@ def _turn_catalog(session: OfflineMigrationSession) -> Iterator[str]:
 
 def _verify_turn_catalog(
     source: SQLiteMigrationSource, session: OfflineMigrationSession, *,
-    complete: bool, expected_rows: int,
+    complete: bool, expected_rows: int, verify_exact: bool = True,
 ) -> None:
     table = _plan_table('turns')
     owner_user_id = _session_owner(session)
@@ -2491,7 +2495,12 @@ def _verify_turn_catalog(
         document = _turn_document(row)
         if document['user_id'] != owner_user_id:
             raise MigrationImportError('turn catalog owner differs')
-        _verify_turn(session, document)
+        if verify_exact:
+            # Resume/completion paths that did not just restore each row still
+            # authenticate the exact target projection. A completed fresh
+            # import already did so in _replay_turn; the catalog only proves
+            # target⊆source and the count.
+            _verify_turn(session, document)
         rows += 1
     if complete and rows != expected_rows:
         raise MigrationImportError('turn source and target catalogs differ')
@@ -2544,6 +2553,8 @@ def _import_turns(
             if _turn_document(row)['user_id'] != _session_owner(session):
                 raise MigrationImportError(
                     'turn snapshots belong to owners outside the operator scope')
+    rows = 0
+    digest = hashlib.sha256(b'tofu-db.turns.snapshot-chain.v1').hexdigest()
     after = None
     if progress is not None:
         rows, digest = _verify_turns(
@@ -2558,23 +2569,31 @@ def _import_turns(
     _verify_turn_catalog(source, session, complete=False, expected_rows=0)
     last: list[Any] | None = None if after is None else list(after)
     pending = 0
+    checkpoint_every = _CHECKPOINT_ROWS or batch_rows
     iterator = (turn_payload.rows(source, table, after=after, batch_rows=batch_rows)
                 if table['name'] in source.tables else ())
+    # The restored turn was already verified by _replay_turn. Keep the source
+    # digest chain incrementally; re-scanning and re-verifying the whole prefix
+    # at every checkpoint made this domain O(turns²) (4,467 full projection
+    # rereads: the ~11-hour lane). The final catalog proves target⊆source and
+    # the count without repeating the per-turn exact read.
     for row in iterator:
         document = _turn_document(row)
         _replay_turn(session, document)
+        digest = _record_chain(digest, _turn_restore_payload(document))
+        rows += 1
         last = list(_pk(table, row))
         pending += 1
-        if pending < batch_rows:
+        if pending < checkpoint_every:
             continue
-        rows, digest = _verify_turns(source, session, until=last, complete=False)
         _publish(
             checkpoint, 'turns', cursor=last, rows=rows, digest=digest,
             complete=False, after_verified_prefix=after_verified_prefix,
         )
         pending = 0
         after = last
-    rows, digest = _verify_turns(source, session, until=None, complete=True)
+    _verify_turn_catalog(
+        source, session, complete=True, expected_rows=rows, verify_exact=False)
     _publish(
         checkpoint, 'turns', cursor=last or [], rows=rows, digest=digest,
         complete=True, after_verified_prefix=after_verified_prefix,
@@ -2695,6 +2714,11 @@ def _task_result_catalog(session: OfflineMigrationSession, name: str) -> Iterato
         for row in page['rows']:
             encoded = row['task_id'].encode('utf-8')
             if encoded <= previous:
+                # Native scan cursors are inclusive: the first row of a resumed
+                # page repeats the last key. Skip only that exact boundary row;
+                # any other regression is still refused.
+                if encoded == previous:
+                    continue
                 raise MigrationImportError('task result catalog order did not advance')
             previous = encoded
             yield row['task_id']
@@ -2708,7 +2732,7 @@ def _task_result_catalog(session: OfflineMigrationSession, name: str) -> Iterato
             raw = bytes.fromhex(following[len(name) + 1:])
         except ValueError:
             raise MigrationImportError('invalid task result catalog cursor') from None
-        if not raw or len(raw) > MAX_ENTITY_KEY_BYTES or raw <= previous:
+        if not raw or len(raw) > MAX_ENTITY_KEY_BYTES or raw < previous:
             raise MigrationImportError('task result catalog did not advance')
         cursor = following
 
@@ -2985,9 +3009,24 @@ def _continuation_row_skip(row: dict[str, Any]) -> bool:
 
 
 def _continuation_restore_payload(document: dict[str, Any]) -> dict[str, Any]:
+    # The native continuation authority accepts only the canonical compact
+    # encoding the live writer produces (serde_json's sorted object keys).
+    # Legacy SQLite rows preserve the producer's insertion order; re-encode
+    # them so the exact logical projection migrates instead of being refused.
+    value = document['value_json']
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        value = bytes(value).decode('utf-8')
+    try:
+        canonical = json.dumps(
+            json.loads(value), ensure_ascii=False, sort_keys=True,
+            separators=(',', ':'), allow_nan=False,
+        )
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+        raise MigrationImportError(
+            'continuation projection is not canonical JSON') from exc
     return {
         'record_key': document['key'],
-        'value_json': document['value_json'],
+        'value_json': canonical,
         'version': document['version'],
         'updated_at_ms': document['updated_at_ms'],
     }
@@ -2996,9 +3035,21 @@ def _continuation_restore_payload(document: dict[str, Any]) -> dict[str, Any]:
 def _verify_continuation(source_document: dict[str, Any], session: OfflineMigrationSession) -> None:
     observed = _query(session, 'migration.continuation.get', {
         'record_key': source_document['key']})
+    if not isinstance(observed, dict) or set(observed) != {
+            'record_key', 'value_json', 'version', 'updated_at_ms'}:
+        raise MigrationImportError('continuation snapshot shape differs')
+    # The native get returns the reconstructed canonical projection string;
+    # in-memory harnesses may hand back the parsed object. Both bind to the
+    # same logical projection, which is what the live reader consumes.
+    observed_value = observed['value_json']
+    expected_value = (
+        _continuation_restore_payload(source_document)['value_json']
+        if isinstance(observed_value, str)
+        else _json_load(source_document['value_json'])
+    )
     expected = {
         'record_key': source_document['key'],
-        'value_json': _json_load(source_document['value_json']),
+        'value_json': expected_value,
         'version': source_document['version'],
         'updated_at_ms': source_document['updated_at_ms'],
     }
@@ -5506,6 +5557,9 @@ def _import_document_domain(
     restore_batch: Callable[[list[tuple[dict[str, Any], dict[str, Any]]]], None] | None = None,
     restore_batchable: Callable[[dict[str, Any]], bool] | None = None,
     restore_batch_max_rows: int = 128,
+    restore_batch_max_bytes: int | None = None,
+    document_bytes: Callable[[dict[str, Any]], int] | None = None,
+    checkpoint_rows: int | None = None,
 ) -> None:
     """Shared restore/verify/publish loop for exact-snapshot domains.
 
@@ -5591,21 +5645,28 @@ def _import_document_domain(
                                    after=after, batch_rows=batch_rows)
     else:
         iterator = ()
+    # The durable checkpoint cadence and the restore transaction batch are
+    # separate concerns: event lanes may checkpoint every 1,000 rows while a
+    # native restore batch stays within its 256-row/8-MiB operation bound.
+    checkpoint_every = checkpoint_rows or _CHECKPOINT_ROWS or batch_rows
+
     def account(row: dict[str, Any], document: dict[str, Any]) -> None:
         nonlocal digest, rows, last, pending
         digest = _record_chain(digest, document)
         rows += 1
         last = list(_pk(table, row))
         pending += 1
-        if pending == batch_rows:
+        if pending == checkpoint_every:
             _publish(checkpoint, domain, cursor=last, rows=rows, digest=digest,
                      complete=False, after_verified_prefix=after_verified_prefix)
             pending = 0
         _progress(domain, rows, domain_total)
 
     batch: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    batch_bytes = 0
 
     def flush_batch() -> None:
+        nonlocal batch_bytes
         if not batch:
             return
         restore_batch(batch)
@@ -5622,6 +5683,7 @@ def _import_document_domain(
                     verify(batch_document)
                 account(batch_row, batch_document)
         batch.clear()
+        batch_bytes = 0
 
     for row in iterator:
         if precheck is not None:
@@ -5629,7 +5691,14 @@ def _import_document_domain(
         document = build_document(row)
         if restore_batch is not None and (
                 restore_batchable is None or restore_batchable(document)):
+            document_size = (
+                document_bytes(document) if document_bytes is not None else 0)
+            if (batch and restore_batch_max_bytes is not None
+                    and document_bytes is not None
+                    and batch_bytes + document_size > restore_batch_max_bytes):
+                flush_batch()
             batch.append((row, document))
+            batch_bytes += document_size
             if len(batch) >= restore_batch_max_rows:
                 flush_batch()
             continue
@@ -5855,6 +5924,9 @@ def _import_attempt_events(source, session, checkpoint, *, batch_rows, after_ver
         catalog_by_count=True,
         restore_batch=lambda docs: restore_batch([document for _row, document in docs]),
         restore_batchable=lambda manifest: manifest['event_bytes'] <= MAX_SOURCE_CHUNK_BYTES,
+        restore_batch_max_rows=256,
+        restore_batch_max_bytes=8 * 1024 * 1024,
+        document_bytes=lambda manifest: manifest['event_bytes'],
     )
 
 
@@ -6089,6 +6161,9 @@ def _import_storage_events(source, session, checkpoint, *, batch_rows, after_ver
             {'rows': [document for _row, document in docs]}),
         catalog_by_count=True,
         restore_batchable=lambda document: len(document['payload_json_hex']) <= 131072,
+        restore_batch_max_rows=256,
+        restore_batch_max_bytes=8 * 1024 * 1024,
+        document_bytes=lambda document: len(document['payload_json_hex']) // 2,
     )
 
 
@@ -6290,7 +6365,9 @@ def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows,
             {'rows': [document for _row, document in docs]}),
         restore_batchable=lambda document: (
             len(document['event_json_hex']) <= _SYNC_EVENT_BATCH_HEX_BYTES),
-        restore_batch_max_rows=_SYNC_EVENT_BATCH_MAX_ROWS,
+        restore_batch_max_rows=256,
+        restore_batch_max_bytes=8 * 1024 * 1024,
+        document_bytes=lambda document: len(document['event_json_hex']) // 2,
     )
 
 
@@ -6694,13 +6771,22 @@ def _import_chat_artifacts(
         identity_of_row=lambda identity: identity,
         point_key=lambda identity: (_text(identity['id']),),
         chain_seed='tofu-db.chat-artifact-snapshot-chain.v1',
+        # Restore already reads back each written snapshot. Content-bearing
+        # artifacts make a second point-get pass a whole-store scan on the
+        # segmented payload path; the operator counts the catalog separately.
+        skip_catalog_check=True,
     )
 
 
 def _tool_result_document(row: dict[str, Any]) -> dict[str, Any]:
     content = _text(row['content'])
     content_sha256 = _text(row['content_sha256'])
-    if hashlib.sha256(content.encode('utf-8')).hexdigest() != content_sha256:
+    from lib.storage_authority_sql.operations_pkg._artifacts import (
+        _tool_result_content_digest,
+    )
+    media_type = _text(row['media_type'] or 'text/plain')
+    if _tool_result_content_digest(
+            content, content.encode('utf-8'), media_type) != content_sha256:
         raise MigrationImportError('tool result content digest differs')
     size_bytes = _nonneg_int(row['size_bytes'])
     if size_bytes != len(content.encode('utf-8')):
@@ -7161,7 +7247,8 @@ def _project_brain_document(row: dict[str, Any]) -> dict[str, Any]:
             or projection.get('projectKey') != _text(row['project_key'])):
         raise MigrationImportError(
             'project brain projection disagrees with its source row')
-    canonical = json.dumps(projection, sort_keys=True, separators=(',', ':'))
+    canonical = json.dumps(projection, ensure_ascii=False, sort_keys=True,
+                           separators=(',', ':'))
     return {
         'project_key': _text(row['project_key']),
         'head_sequence': head_sequence,
@@ -7415,16 +7502,25 @@ def _import_optimizer(
 
 
 def _log_aggregate_document(row: dict[str, Any]) -> dict[str, Any]:
+    # Derived diagnostic cache. Legacy rows may carry count=0 or a zero /
+    # non-monotonic clock that the live writer never produces; normalize those
+    # fields so the cache can be rebuilt instead of refusing the cutover.
+    first_seen = _nonneg_int(row['first_seen'])
+    last_seen = _nonneg_int(row['last_seen'])
+    if first_seen == 0:
+        first_seen = last_seen or 1
+    if last_seen < first_seen:
+        last_seen = first_seen
     return {
         'fingerprint': _text(row['fingerprint']),
         'level': _text(row['level']),
         'logger': _text(row['logger'] or ''),
         'template': _text(row['template'] or ''),
         'sample': _text(row['sample'] or ''),
-        'count': _int(row['count']),
-        'first_seen': _nonneg_int(row['first_seen']),
-        'last_seen': _nonneg_int(row['last_seen']),
-        'updated_at_ms': max(_nonneg_int(row['last_seen']), 1),
+        'count': max(_int(row['count']), 1),
+        'first_seen': first_seen,
+        'last_seen': last_seen,
+        'updated_at_ms': last_seen,
     }
 
 
@@ -8067,7 +8163,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--owner-id', type=int)
     parser.add_argument('--tenant-id', type=int)
     parser.add_argument('--authority-uuid')
-    parser.add_argument('--batch-rows', type=int, default=16)
+    # The durable checkpoint is rewritten (and fsynced) once per batch. The
+    # former default of 16 turned a multi-million-row event import into one
+    # durable write every 16 rows, dwarfing the actual restore work. Align the
+    # default with the operator session's declared page rows and the restore
+    # batch size; the panel already passes this value explicitly.
+    parser.add_argument(
+        '--batch-rows', type=int,
+        default=OPERATOR_SESSION['maximumCatalogPageRows'])
+    parser.add_argument(
+        '--checkpoint-rows', type=int, default=0,
+        help='Durable checkpoint cadence; 0 keeps the source batch cadence. '
+             'Event lanes may checkpoint every 1,000 rows while restore '
+             'batches stay within the native row/byte bounds.',
+    )
     parser.add_argument(
         '--progress-file', type=Path,
         help='Optional parent-owned atomic JSON progress sink.',
@@ -8078,6 +8187,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     global _PROGRESS_FILE, _PROGRESS_DOMAIN_INDEX, _PROGRESS_DOMAIN_COUNT
+    global _CHECKPOINT_ROWS
+    _CHECKPOINT_ROWS = max(0, int(args.checkpoint_rows or 0))
     _PROGRESS_DOMAIN_INDEX = {
         domain['name']: index for index, domain in enumerate(PLAN['domains'])}
     _PROGRESS_DOMAIN_COUNT = len(PLAN['domains'])
@@ -8149,10 +8260,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         }, separators=(',', ':'), sort_keys=True))
         return 0
     except (MigrationImportError, StorageV2Error, OSError, ValueError) as exc:
+        message = str(exc)
+        notes = getattr(exc, '__notes__', None)
+        if notes:
+            message = f'{message} [{" ".join(str(note) for note in notes)}]'
         print(json.dumps({
             'ok': False,
             'error': type(exc).__name__,
-            'message': str(exc),
+            'message': message,
         }, separators=(',', ':')), file=sys.stderr)
         return 2
     finally:

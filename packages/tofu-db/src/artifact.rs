@@ -75,7 +75,7 @@ const TOOL_RESULT_MANIFEST_MEDIA_TYPE: &str = "application/vnd.tofu.tool-result+
 /// same logical result. serde_json's map preserves sorted keys and the default
 /// serializer is compact, matching Python's
 /// ``json.dumps(..., sort_keys=True, separators=(',', ':'), ensure_ascii=False)``.
-fn canonical_tool_result_digest(content: &str, media_type: &str) -> String {
+pub(crate) fn canonical_tool_result_digest(content: &str, media_type: &str) -> String {
     if media_type == TOOL_RESULT_MANIFEST_MEDIA_TYPE {
         if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(content) {
             if map.remove("resultId").is_some() {

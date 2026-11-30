@@ -24,6 +24,8 @@ PLANS = {
                   'https://www.kimi.com/code/console'),
     'bailian_coding_plan': ('https://coding.dashscope.aliyuncs.com/v1',
                             'https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan'),
+    'bailian_token_plan': ('https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+                           'https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal'),
     'tencent_coding_plan': ('https://api.lkeap.cloud.tencent.com/coding/v3',
                             'https://console.cloud.tencent.com/tokenhub/codingplan'),
     'ark_coding_plan': ('https://ark.cn-beijing.volces.com/api/coding/v3',
@@ -112,6 +114,30 @@ def test_kimi_code_maps_plan_wire_ids_onto_registered_models():
         assert by_wire[wire]['model']['model_id'] == model_id
         assert not models[model_id].get('registration_metadata')
         assert models[model_id].get('list_pricing') is None
+
+
+def test_bailian_token_plan_separates_the_plan_endpoint_from_coding_plan(templates):
+    # Token Plan, Coding Plan and pay-as-you-go are three products with
+    # different keys and endpoints; the Token Plan card must not reuse the
+    # Coding Plan endpoint.
+    token = templates['bailian_token_plan']
+    coding = templates['bailian_coding_plan']
+    assert token['base_url'] != coding['base_url']
+    assert token['subscription']['key_console_url'] != coding['subscription']['key_console_url']
+    bundle = compile_provider_template_bundle('bailian_token_plan')
+    connection = bundle['connections'][0]
+    assert (connection['base_url'], connection['protocol']) == (
+        'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'openai')
+    wires = {row['wire_model_id'] for row in bundle['deployments']}
+    # auto routes between models; it is not a selectable model identity.
+    assert 'auto' not in wires
+    # Seed the intersection of the personal and team rosters; tier-specific
+    # models (qwen4-max-preview, qwen3.6-plus) come from the account probe.
+    assert {'qwen4-max', 'qwen3.8-max', 'qwen3.8-flash', 'qwen3.7-max',
+            'qwen3.7-plus', 'qwen3.6-flash'} <= wires
+    assert not {'qwen4-max-preview', 'qwen3.6-plus'} & wires
+    # Image, speech and realtime models are not chat offerings.
+    assert not any('image' in wire or 'audio' in wire for wire in wires)
 
 
 def test_tencent_plan_keeps_the_documented_lowercase_wire_for_minimax():

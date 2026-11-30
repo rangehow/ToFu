@@ -620,13 +620,13 @@ class Slot:
                     #   long instead of the generic 0.5s steering nudge.
                     #   Reason 'quota' (long hold — NOT worth a sticky-key
                     #   wait), NOT 'rate_limit'.
-                    self.cooldown_until = time.time() + min(float(cooldown_s), 86400.0)
+                    self.cooldown_until = time.time() + float(cooldown_s)
                     self.cooldown_reason = 'quota'
                     self.provider_retry_at = self.cooldown_until
                     logger.warning('  ⏳ Slot %s:%s cooled down %.0fs '
                                    '(subscription quota reset)',
                                    self.key_name, self.model,
-                                   min(float(cooldown_s), 86400.0))
+                                   float(cooldown_s))
                 else:
                     # Very brief cooldown — just enough to steer picker to
                     # another slot; the caller will keep cycling rapidly.

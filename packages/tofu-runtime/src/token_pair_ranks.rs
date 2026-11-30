@@ -7,7 +7,9 @@ pub(crate) struct PairRanks(Box<[u32; BYTE_PAIR_COUNT]>);
 
 impl PairRanks {
     pub(crate) fn new() -> Self {
-        let values = vec![u32::MAX; BYTE_PAIR_COUNT].into_boxed_slice().try_into()
+        let values = vec![u32::MAX; BYTE_PAIR_COUNT]
+            .into_boxed_slice()
+            .try_into()
             .unwrap_or_else(|_| unreachable!("fixed byte-pair index size"));
         Self(values)
     }
@@ -25,7 +27,9 @@ impl PairRanks {
     pub(crate) fn from_ranks(ranks: &rustc_hash::FxHashMap<Vec<u8>, u32>) -> Self {
         let mut pairs = Self::new();
         for (bytes, rank) in ranks {
-            if bytes.len() == 2 { pairs.insert(bytes[0], bytes[1], *rank); }
+            if bytes.len() == 2 {
+                pairs.insert(bytes[0], bytes[1], *rank);
+            }
         }
         pairs
     }
@@ -45,7 +49,10 @@ mod tests {
         }
         for left in 0u8..=255 {
             for right in 0u8..=255 {
-                assert_eq!(pairs.get(left, right), u32::from(left) * 256 + u32::from(right));
+                assert_eq!(
+                    pairs.get(left, right),
+                    u32::from(left) * 256 + u32::from(right)
+                );
             }
         }
     }

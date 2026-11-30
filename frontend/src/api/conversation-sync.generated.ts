@@ -22,7 +22,7 @@ export const CONVERSATION_SYNC_STREAM_POLICY = {
   "ordering": "conversation-scoped-monotonic",
   "heartbeatIntervalMs": 15000,
   "reconnectGraceMs": 37500,
-  "replayRetentionMs": 604800000,
+  "replayRetentionMs": 86400000,
   "eventSource": "/api/v4/conversations/{conversationId}/events",
   "multiplexedEventSource": "/api/v4/conversation-events",
   "streamClosedEvent": "stream.closed",

@@ -52,8 +52,11 @@ installer, engine gate, storage supervisor, settings panel and CLI all call it):
   authority stays readable and writable, startup logs the migration remedy, and
   Settings → Database starts the certified sqlite→tofudb import
   (`lib/storage_authority_sql/migration/tofudb_migration_import.py`, including
-  the v29 plan). Startup never creates a native authority over that data and
-  never double-writes.
+  the v29 plan) from an offline-settled copy of the verified backup; a bare
+  switch while SQLite holds data and no native authority exists is refused, and
+  an interrupted migration is offered as resume-or-discard after a restart.
+  Startup never creates a native authority over that data and never
+  double-writes.
 - The default selection enters the same engine certification gate as an
   explicit native selection (`NATIVE_STORAGE_LIFECYCLE.md`, "Engine
   certification gate"): an uncertified engine is certified before start or
@@ -1499,7 +1502,7 @@ reimplement the fence, restart and validation rules.
   `incremental_vacuum(1)` can be an uninterruptible kernel/filesystem call on
   BeeGFS/NFS/FUSE. Known host-local block, memory, and container-overlay
   authorities may enter the bounded online path.
-- Eligible reclamation checks its wall budget between `incremental_vacuum(1)` units. A freelist of at least 1,048,576 pages that also occupies 25% of the file is classified as bulk compaction: online page moves stop for that process and the response points to the explicit offline deep-clean workflow. Transactional retention operations are registered once with kind `maintenance` and dispatched through the same backend-neutral operation catalog as commands; they run at maintenance writer priority and never accumulate command receipts. Task-event streaming and structural tiers use six-hour and 30-day horizons respectively. By default, each tier deletes at most 16 separately committed pages of 25 rows; a remaining backlog is revisited in 30 seconds, while a drained backlog is probed only every five minutes. The mutually exclusive, age-only partial indexes make both an empty probe and `ORDER BY created_at_ms LIMIT` range-bounded without scanning the other tier. Streaming backlog drains before the longer-lived structural tier, so one maintenance cycle cannot stack both workloads. An established SQLite authority missing the v2 age-leading partial index does **not** use the v1 `(stream_kind, event_type, created_at_ms)` compatibility index while serving. A deleted-row limit cannot bound how long that legacy search holds SQLite's sole writer on a multi-GiB event table. The semantic prune therefore returns `legacy_index_offline_required` before any scan, the maintenance owner disables that tier for the process, and the explicit offline deep-clean/index workflow below owns legacy classification and transition. An authority with neither index similarly returns `missing_index`. All online retention and reclamation work shares a process-lifetime circuit: if any bounded maintenance unit trips the writer watchdog, optional housekeeping stops instead of repeatedly starving user/event writes; restart performs one fresh probe.
+- Eligible reclamation checks its wall budget between `incremental_vacuum(1)` units. A freelist of at least 1,048,576 pages that also occupies 25% of the file is classified as bulk compaction: online page moves stop for that process and the response points to the explicit offline deep-clean workflow. Transactional retention operations are registered once with kind `maintenance` and dispatched through the same backend-neutral operation catalog as commands; they run at maintenance writer priority and never accumulate command receipts. Task-event streaming and structural tiers use six-hour and one-day horizons respectively. A steady tier deletes at most 16 separately committed pages of 25 rows; a tier with a remaining backlog uses its operation ceiling (1,000 streaming rows, 4,096 settled attempt rows, 20,000 sync rows) and is revisited in 30 seconds, while a drained backlog is probed only every five minutes. The mutually exclusive, age-only partial indexes make both an empty probe and `ORDER BY created_at_ms LIMIT` range-bounded without scanning the other tier. Streaming backlog drains before the longer-lived structural tier, so one maintenance cycle cannot stack both workloads. An established SQLite authority missing the v2 age-leading partial index does **not** use the v1 `(stream_kind, event_type, created_at_ms)` compatibility index while serving. A deleted-row limit cannot bound how long that legacy search holds SQLite's sole writer on a multi-GiB event table. The semantic prune therefore returns `legacy_index_offline_required` before any scan, the maintenance owner disables that tier for the process, and the explicit offline deep-clean/index workflow below owns legacy classification and transition. An authority with neither index similarly returns `missing_index`. All online retention and reclamation work shares a process-lifetime circuit: if any bounded maintenance unit trips the writer watchdog, optional housekeeping stops instead of repeatedly starving user/event writes; restart performs one fresh probe.
 - Best-effort log aggregates persist counts separately from their TTL sweep.
   Failed flushes back off exponentially to five minutes; TTL deletion runs in
   the maintenance lane and removes at most 500 indexed rows per transaction,
@@ -2022,6 +2025,27 @@ carriers; a retention period cannot prove exit; retiring the carrier on a
 refusal leaves its failure port without exit evidence, so every re-claim would
 refuse again.
 
+**Problem:** a process-bound claim is released after its handler and heartbeat
+join, and the released job is offered to any process, while the domain's exit
+evidence (a preparation carrier, or a joined carrier) lives only in the
+releasing process. While that process stayed alive and busy, every other
+claimant refused "Entered conversation requires physical-exit recovery
+evidence" and the Turn never settled (2026-11-28 01:25, two entered Attempts;
+the idle entry shard had not retired). **Decision:** the claim token an Attempt
+entered under is immutable in its witness, and a process-bound claim is never
+replaced while its holder is proved alive, so a newer token from a later claim
+while that process lives is durable proof that the holder explicitly
+surrendered its claim after the invocation and heartbeat joined (a newer
+storage epoch is the other fence). Recovery then settles from the durable Turn
+and the exit receipt: cutoff calls are classified exactly as for process death,
+and the interruption resumes from its checkpoint. **Alternatives rejected:**
+requiring the process-local carrier for every claim (a released job is not
+offered back to its evidence owner deterministically); holding the claim until
+the process exits (a long-lived service strands the job, the reason the
+one-lease release exists); inferring death from a newer token (the holder is
+provably alive). Verify
+`test_worker_exit_recovery.py::test_a_released_entry_claim_settles_from_durable_evidence_in_another_process`.
+
 **Problem:** exit-receipt updates copied the saved checkpoint's
 `cache_prefix_hwm` and `last_turn_cache_read` command candidates without their
 cache-settings capability, rejecting settlement and repeatedly reclaiming old
@@ -2347,9 +2371,12 @@ background producers never observe a storage outage.
 ## Retention and size bounds
 
 - Streaming task frames: 6 hours.
-- Structural request-inspector events: 30 days.
+- Structural request-inspector events: 1 day (the conversation-sync replay window).
 - Settled attempt replay events: 1 day in personal mode, 7 days in distributed
   mode; the permanent turn projection is unaffected.
+- Command receipts: 1 day (the conversation-sync replay window), pruned by
+  `command.receipt.prune`; expiry never reads receipt payloads, and the native
+  authority publishes an ordered age locator atomically with each receipt.
 - Per-generation-attempt timing traces are durable user state, not replay
   transport. Schema 46 owns the bounded document in
   `storage_generation_attempts.timing_trace_json`; settlement freezes server
@@ -2369,7 +2396,7 @@ background producers never observe a storage outage.
   proportional to the requested conversation page rather than a global
   `task_results` scan; index growth is exactly one derived entry per
   externally addressable generation attempt. Native Turn authority also keeps one compact deletion directory per Turn: at most 64 Attempts and 64 KiB, with a 16 KiB versioned tombstone containing every retained Attempt identity. Creation and lifecycle changes update it in the same OCC transaction. Turn and branch deletion use the directory to retire all historical Attempt/event and timing/dispatch state without reading blob-capable Attempt payloads; claims remain fenced for seven days. Trash capsules retain and restore only the inert directory/count identity evidence, not Attempt documents or events, so later deletion/purge releases every claim without reviving work.
-- Conversation sync replay rows: 7 days; expired cursors require a snapshot.
+- Conversation sync replay rows: 1 day; expired cursors require a snapshot.
 
 Cold chat replay uses owner-scoped `task_results.replay_get` for status/clocks
 (with terminal content/thinking opt-in), `event.bounds` for count/min/max, and

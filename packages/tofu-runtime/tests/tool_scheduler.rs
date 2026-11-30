@@ -740,7 +740,10 @@ impl Handler for Released {
         let (lock, wake) = &*self.gate;
         let mut open = lock.lock().unwrap();
         while !open.contains(&position) {
-            assert!(std::time::Instant::now() < until, "test did not release position {position}");
+            assert!(
+                std::time::Instant::now() < until,
+                "test did not release position {position}"
+            );
             open = wake.wait_timeout(open, Duration::from_millis(5)).unwrap().0;
         }
         Ok(value.clone())
@@ -759,15 +762,30 @@ fn released() -> (
     let (entered, rx) = std::sync::mpsc::channel();
     let gate = Arc::new((Mutex::new(BTreeSet::new()), std::sync::Condvar::new()));
     let calls = Arc::new(AtomicUsize::new(0));
-    let handler = Arc::new(Released { entered, gate: gate.clone(), calls: calls.clone() });
-    (Registry::new(7, "epoch", vec![("write".into(), handler)]).unwrap(), rx, gate, calls)
+    let handler = Arc::new(Released {
+        entered,
+        gate: gate.clone(),
+        calls: calls.clone(),
+    });
+    (
+        Registry::new(7, "epoch", vec![("write".into(), handler)]).unwrap(),
+        rx,
+        gate,
+        calls,
+    )
 }
 #[test]
 fn concurrent_writes_start_together_and_keep_only_declared_order() {
     let sessions = Sessions::new();
     let parent = sessions.start("concurrent", "task", 7, "", None).unwrap();
     // The idle hint stays 1: it must not cap how many writes start at once.
-    let scheduler = Arc::new(Scheduler::concurrent(Budget { workers: 1, ..budget() }).unwrap());
+    let scheduler = Arc::new(
+        Scheduler::concurrent(Budget {
+            workers: 1,
+            ..budget()
+        })
+        .unwrap(),
+    );
     let (registry, entered, gate, calls) = released();
     let worker_scheduler = scheduler.clone();
     let worker_parent = parent.clone();
@@ -807,8 +825,13 @@ fn concurrent_writes_start_together_and_keep_only_declared_order() {
     assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
     release(&gate, 2);
     let results = thread.join().unwrap();
-    assert_eq!(results.iter().map(|r| r.position).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
-    assert!(results.iter().all(|r| r.outcome.as_ref().unwrap().error.is_none()));
+    assert_eq!(
+        results.iter().map(|r| r.position).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+    assert!(results
+        .iter()
+        .all(|r| r.outcome.as_ref().unwrap().error.is_none()));
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(scheduler.snapshot().unwrap().resident_workers, 0);
     scheduler.close().unwrap();
@@ -901,13 +924,18 @@ fn parent_stop_settles_a_waiting_successor_without_entering_it() {
     parent.request_cancel("user_stop").unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(2);
     while sessions.active_count().unwrap() != 2 {
-        assert!(std::time::Instant::now() < until, "waiting successor did not settle on Stop");
+        assert!(
+            std::time::Instant::now() < until,
+            "waiting successor did not settle on Stop"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     release(&gate, 0);
     let results = thread.join().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(results.iter().all(|r| r.outcome.as_ref().unwrap().cancellation_requested));
+    assert!(results
+        .iter()
+        .all(|r| r.outcome.as_ref().unwrap().cancellation_requested));
     assert!(results[1]
         .outcome
         .as_ref()
@@ -954,7 +982,10 @@ fn parent_deadline_settles_a_waiting_successor_without_entering_it() {
     // ignores it until released and nobody requests Stop.
     let until = std::time::Instant::now() + Duration::from_secs(3);
     while sessions.active_count().unwrap() != 2 {
-        assert!(std::time::Instant::now() < until, "waiting successor outlived the deadline");
+        assert!(
+            std::time::Instant::now() < until,
+            "waiting successor outlived the deadline"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     release(&gate, 0);

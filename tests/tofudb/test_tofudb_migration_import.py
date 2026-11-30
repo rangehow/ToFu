@@ -4138,6 +4138,34 @@ def _sample_task_results():
     ]
 
 
+def test_task_result_catalog_accepts_the_native_inclusive_cursor():
+    """The native scan starts at the cursor key, so a resumed page repeats it."""
+    class InclusiveCatalog:
+        def __init__(self, identities):
+            self.identities = sorted(identities)
+            self.requests = 0
+
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            assert operation == 'migration.task.result.scan'
+            self.requests += 1
+            table = payload['table']
+            cursor = payload['cursor']
+            after = bytes.fromhex(cursor.split(':', 1)[1]) if cursor else b''
+            page = [identity for identity in self.identities
+                    if identity.encode() >= after][:128]
+            following = (table + ':' + page[-1].encode().hex()
+                         if len(page) == 128 else None)
+            return _Response({
+                'rows': [{'task_id': identity} for identity in page],
+                'cursor': following,
+            })
+
+    identities = [f'task-{index:04}' for index in range(300)]
+    session = InclusiveCatalog(identities)
+    assert list(importer._task_result_catalog(session, 'headers')) == identities
+    assert session.requests == 3
+
+
 def test_import_replays_task_results_with_derived_indexes(tmp_path):
     source = tmp_path / 'source.db'
     _seed_source(source, records=_sample_task_results())
@@ -4260,6 +4288,36 @@ def _sample_continuation_records():
          'value_json': json.dumps({'turns': [['turn-1', 1]], 'summary': 's'}),
          'version': 4, 'updated_at_ms': 1_700_000_000_200},
     ]
+
+
+def test_continuation_restore_canonicalizes_legacy_key_order():
+    payload = importer._continuation_restore_payload({
+        'key': '1:abc:def',
+        'value_json': '{"policy":"p","effortPolicy":"","turns":[["t",1]]}',
+        'version': 4,
+        'updated_at_ms': 1_700_000_000_200,
+    })
+    assert payload['value_json'] == (
+        '{"effortPolicy":"","policy":"p","turns":[["t",1]]}')
+
+
+def test_verify_continuation_accepts_native_canonical_string():
+    class NativeGet:
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            assert operation == 'migration.continuation.get'
+            return _Response({
+                'record_key': payload['record_key'],
+                'value_json': '{"effortPolicy":"","policy":"p"}',
+                'version': 4,
+                'updated_at_ms': 1_700_000_000_200,
+            })
+
+    importer._verify_continuation({
+        'key': '1:abc:def',
+        'value_json': '{"policy":"p","effortPolicy":""}',
+        'version': 4,
+        'updated_at_ms': 1_700_000_000_200,
+    }, NativeGet())
 
 
 def test_continuation_records_import_through_dedicated_domain(tmp_path):

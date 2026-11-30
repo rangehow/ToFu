@@ -1,9 +1,9 @@
 //! Shared Linux process-death evidence for abandoned journal recovery.
 //! Captured boot/PID-namespace/start identity belongs to the storage owner.
 //! Missing/inaccessible evidence refuses; elapsed time never grants takeover.
+use crate::checkpoint_journal::Error;
 use serde_json::{json, Value};
 use std::io;
-use crate::checkpoint_journal::Error;
 
 #[cfg(target_os = "linux")]
 fn kernel_scope() -> io::Result<(String, u64)> {
@@ -175,10 +175,7 @@ mod tests {
     use super::*;
     #[test]
     fn stat_handles_parentheses_and_never_accepts_missing_start() {
-        let raw = format!(
-            "23 (worker (name)) Z {} 3 0 456 0",
-            vec!["0"; 16].join(" ")
-        );
+        let raw = format!("23 (worker (name)) Z {} 3 0 456 0", vec!["0"; 16].join(" "));
         assert_eq!(process_stat(&raw).unwrap(), ("Z", 3, 456));
         assert!(process_stat("23 (worker) S 0").is_err());
     }
@@ -236,7 +233,11 @@ mod tests {
     fn spawn_writer(ready: &std::path::Path, exit_leader: bool) -> (Child, Value) {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "checkpoint_writer::tests::writer_crash_child", "--nocapture"])
+            .args([
+                "--exact",
+                "checkpoint_writer::tests::writer_crash_child",
+                "--nocapture",
+            ])
             .env("TOFU_CHECKPOINT_WRITER_TEST_READY", ready)
             .stdout(std::process::Stdio::null());
         if exit_leader {
@@ -295,7 +296,10 @@ mod tests {
             let raw = std::fs::read_to_string(&stat_path).unwrap();
             let (state, threads, _) = process_stat(&raw).unwrap();
             if state == "Z" {
-                assert!(threads > 1, "the writer's surviving thread must keep its group alive");
+                assert!(
+                    threads > 1,
+                    "the writer's surviving thread must keep its group alive"
+                );
                 break;
             }
             assert!(std::time::Instant::now() < until);

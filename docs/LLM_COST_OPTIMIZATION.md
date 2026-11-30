@@ -1170,4 +1170,25 @@ Problem: counter-only projections lost uncertainty, and unbounded ordinary calls
 
 The account lives with the task and retains totals and active leases, not completed request history. A local synthetic measurement found about 4.5 KB per active account, 40 microseconds per reserve/dispatch/settle, and 32 retained bytes of growth across 10,000 further settlements; this is not provider or end-to-end latency evidence. See the measurement and verification receipt.
 
+## Coordinator & Worker Cost Optimization Program (2026-11-30)
+
+**Problem (measured 2026-11-27 00:00 → 2026-11-29 16:00 via `scripts/cost_latency_spine.py` and `data/tofu.db`).**
+Total input volume reached 13.35B tokens across 53,654 rounds ($711.27 API-equivalent; peak day 2026-11-27: 11.18B tokens / $635.26): Workers accounted for 82.3% of tokens ($549.23) and Coordinators 8.7% ($120.79), despite 96.5%–99.0% prompt cache hit rates. Six structural drivers accounted for most spend:
+1. OpenAI GPT-5.5/5.6/6.x rounds exceeding the 272K 2×/1.5× pricing cliff represented 50.0% of all GPT spend ($324.80 / $650.23).
+2. The 180K Coordinator working-set trigger (`bafd53b6`) missed Coordinator continuation Turns (scope stored on `_projectDispatchRole`, not `_coordinatorDispatchScope`) and was vetoed by the 1-round payback ROI gate on low-`cacheReadMul` routes.
+3. 74.7% of Coordinator rounds and 79.6% of Worker rounds ran at `thinkingDepth=max` because Workers inherited the Coordinator's composer `thinkingDepth`, and only 1/8 Project Routers configured `workerModel`.
+4. Review loops had an 87.1% impasse rate (54/62 settled) and round ≥ 2 re-audit reviewers lacked the prior round's checkpoint SHA for incremental diff inspection (5.15B tokens / $206.48 across reviewer + rework Workers).
+5. 87.3% of Worker tool rounds issued only a single tool call (80.5% in ≥5-step serial chains), compounding cached prompt replay.
+6. L1 `micro_compact` kept protecting stale sent/replayed tool results even after `current_route_cache_cold(task)` proved the route was no longer honouring cache reads.
+
+**Decisions landed (zero tuning hyperparameters; all changes structural or bound to external provider/owner contracts):**
+1. **Compaction triggers (`docs/CONTEXT_BUDGET_POLICY.md`):** Unified `pinned_coordinator_scope` / `is_dispatch_only_coordinator` across compaction, guidance, and Watchdog routing; wired external provider pricing-tier cliffs (`first_pricing_increase_boundary` > `MICRO_HOT_TAIL_TOKENS`, e.g., 272K on GPT-6.x) into `_compaction_trigger_threshold`; bypassed the speculative 1-round ROI veto for authoritative working-set / pricing-tier triggers.
+2. **Review loops (`docs/PROJECT_COORDINATION.md`):** Added supplemental incremental diff guidance (`git diff <prev-checkpoint> <checkpoint> --stat` / `-- <affected-paths>`, or explicit identical-checkpoint notice) on round ≥ 2, sharper verdict/rework batching instructions, inline-Markdown-tolerant `_VERDICT` parsing, and unambiguous impasse diagnostics separating explicit `impasse`, non-completed status, and missing verdict lines.
+3. **Worker thinking-depth decoupling & owner-authorized model tiers (`docs/ROUTER.md` R5):** Added server-authored `workerThinkingDepth`, `fastWorkerModel`, and `reviewerModel` settings (via `POST /api/v4/router/worker-model` and `router_project(action=configure_router)`), decoupled Worker `thinkingDepth` at dispatch admission (`apply_session_policy`), added `delegate_project_work(tier="standard"|"fast")` with automatic escalation to `standard` on `rework_of`, and wired review-loop reviewers to `reviewerModel`.
+4. **Cold-route L1 cleanup & tool-batching ergonomics:** Lifted the L1 sent/replayed prefix fence once `current_route_cache_cold(task)` proves consecutive readback failures (zero new thresholds; reuses `COLD_ROUTE_READBACK_FAILURES`), and sharpened tool-batching / concise-output guidance in `section_gpt56_lean`, `section_using_tools`, and `COORDINATOR_ROLE_GUIDANCE`.
+
+**Alternatives rejected:** Adding configurable token caps or artificial round/worker limits (violates AGENTS.md Principles 3 and 5); letting models choose arbitrary model slugs on delegation (violates R5 owner-only admission); weakening `REVIEW_FACT` certification or shortening the owner-chosen 6-hour cloud idle L1 policy (`CLOUD_IDLE_L1_SECONDS`).
+
+**Before/after verification:** After restarting the serving processes so merged code is live and applying owner-selected router settings, compare windows with `PYTHONPATH=$PWD .venv/bin/python3 scripts/cost_latency_spine.py --since <after-start> --until <after-end> --base-since '2026-11-27 00:00:00' --base-until '2026-11-29 16:00:00' --db data/tofu.db --logs`.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

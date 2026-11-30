@@ -19,6 +19,13 @@ who may reach which of its rows through the scheduler tools.
 * A row's attribution (creator, purpose) and its creator's current state are
   read from that grant for the owner's views; the creator's end never stops it.
 
+The pure row/grant helpers (row_scope, encode_grant, read_grant,
+attribution, creator_fields, owner_paused) prefer the ``tofu_scheduler``
+native extension; the ``_python_*`` functions below are their oracle and the
+fallback when the extension is absent. Live task, repository and actor
+lookups (resolve_actor, project_grant, require_control, creator_state) stay
+here.
+
 Entry points: row_scope, resolve_actor, project_grant, encode_grant,
 read_grant, project_wake_task_id, agent_task_id, require_control,
 attribution, creator_fields, creator_state, owner_paused, SchedulerRefused,
@@ -40,6 +47,11 @@ from lib.scheduler.tool_defs import (
     CREATOR_GRANT_KEY, OWNER_PAUSE_KEY, PROJECT_WAKE_TYPE, ROLE_CREATE_TASK_TYPES,
     SCHEDULABLE_TASK_TYPES,
 )
+
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
 
 logger = get_logger(__name__)
 
@@ -97,16 +109,25 @@ class SchedulerActor:
             owner_user_id=self.owner, tenant_id=self.tenant, scopes={'agents:scheduler'})
 
 
-def row_scope(row: dict) -> str:
-    """``system``, ``service``, ``owner`` or ``project``; an unknown type is ``system``."""
+def _python_row_scope(row: dict) -> str:
+    """Python oracle for ``row_scope``."""
     task_type = row.get('task_type')
     if task_type == PROJECT_WAKE_TYPE:
         return 'project'
     if task_type in SERVICE_TASK_TYPES:
         return 'service'
     if task_type in SCHEDULABLE_TASK_TYPES:
-        return 'project' if read_grant(row) is not None else 'owner'
+        return 'project' if _python_read_grant(row) is not None else 'owner'
     return 'system'
+
+
+def row_scope(row: dict) -> str:
+    """``system``, ``service``, ``owner`` or ``project``; an unknown type is ``system``."""
+    if _native is not None:
+        return _native.row_scope(
+            row, PROJECT_WAKE_TYPE, SERVICE_TASK_TYPES, SCHEDULABLE_TASK_TYPES,
+            ROLE_CREATE_TASK_TYPES, CREATOR_GRANT_KEY, _GRANT_VERSION, _CREATOR_ROLES)
+    return _python_row_scope(row)
 
 
 def resolve_actor(task: dict) -> SchedulerActor:
@@ -193,8 +214,16 @@ def project_grant(actor: SchedulerActor, reason: str, *, workspace: str | None =
     return grant
 
 
-def encode_grant(grant: dict) -> str:
+def _python_encode_grant(grant: dict) -> str:
+    """Python oracle for ``encode_grant``."""
     return json.dumps(grant, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+
+
+def encode_grant(grant: dict) -> str:
+    """Canonical grant JSON: sorted keys, compact separators, raw Unicode."""
+    if _native is not None:
+        return _native.encode_grant(grant)
+    return _python_encode_grant(grant)
 
 
 def _tools_config(row: dict) -> dict:
@@ -208,8 +237,8 @@ def _tools_config(row: dict) -> dict:
     return config if isinstance(config, dict) else {}
 
 
-def read_grant(row: dict) -> dict | None:
-    """A project row's grant, or None when the row is not a well-formed project row."""
+def _python_read_grant(row: dict) -> dict | None:
+    """Python oracle for ``read_grant``."""
     task_type = row.get('task_type')
     if task_type == PROJECT_WAKE_TYPE:
         try:
@@ -229,6 +258,14 @@ def read_grant(row: dict) -> dict | None:
             or (creator['role'] == 'worker' and not creator.get('assignmentId'))):
         return None
     return grant
+
+
+def read_grant(row: dict) -> dict | None:
+    """A project row's grant, or None when the row is not a well-formed project row."""
+    if _native is not None:
+        return _native.read_grant(row, PROJECT_WAKE_TYPE, ROLE_CREATE_TASK_TYPES,
+                                  CREATOR_GRANT_KEY, _GRANT_VERSION, _CREATOR_ROLES)
+    return _python_read_grant(row)
 
 
 def _creation_digest(owner: int, creator_conversation_id: str, idempotency_key: str) -> str:
@@ -292,14 +329,21 @@ def require_control(actor: SchedulerActor, row: dict) -> dict:
     return grant
 
 
-def owner_paused(row: dict) -> bool:
-    """Whether the owner paused this agent-created task; then only the owner resumes it."""
+def _python_owner_paused(row: dict) -> bool:
+    """Python oracle for ``owner_paused``."""
     return _tools_config(row).get(OWNER_PAUSE_KEY) is True
 
 
-def attribution(row: dict) -> dict | None:
-    """Who created an agent-created row and why, for the owner's views; None otherwise."""
-    grant = read_grant(row)
+def owner_paused(row: dict) -> bool:
+    """Whether the owner paused this agent-created task; then only the owner resumes it."""
+    if _native is not None:
+        return _native.owner_paused(row, OWNER_PAUSE_KEY)
+    return _python_owner_paused(row)
+
+
+def _python_attribution(row: dict) -> dict | None:
+    """Python oracle for ``attribution``."""
+    grant = _python_read_grant(row)
     if grant is None:
         return None
     creator = grant['creator']
@@ -309,14 +353,30 @@ def attribution(row: dict) -> dict | None:
     return {'created_by': created_by, 'purpose': grant['reason']}
 
 
-def creator_fields(row: dict | None) -> dict:
-    """The audit fields naming an agent-created row's creator and purpose."""
-    described = attribution(row) if row is not None else None
+def attribution(row: dict) -> dict | None:
+    """Who created an agent-created row and why, for the owner's views; None otherwise."""
+    if _native is not None:
+        return _native.attribution(row, PROJECT_WAKE_TYPE, ROLE_CREATE_TASK_TYPES,
+                                   CREATOR_GRANT_KEY, _GRANT_VERSION, _CREATOR_ROLES)
+    return _python_attribution(row)
+
+
+def _python_creator_fields(row: dict | None) -> dict:
+    """Python oracle for ``creator_fields``."""
+    described = _python_attribution(row) if row is not None else None
     if described is None:
         return {}
     created_by = described['created_by']
     return {'created_by_role': created_by['role'], 'created_by_conversation': created_by['conversationId'],
             'created_by_assignment': created_by['assignmentId'] or '', 'purpose': described['purpose']}
+
+
+def creator_fields(row: dict | None) -> dict:
+    """The audit fields naming an agent-created row's creator and purpose."""
+    if _native is not None:
+        return _native.creator_fields(row, PROJECT_WAKE_TYPE, ROLE_CREATE_TASK_TYPES,
+                                      CREATOR_GRANT_KEY, _GRANT_VERSION, _CREATOR_ROLES)
+    return _python_creator_fields(row)
 
 
 def creator_state(owner: int, row: dict) -> dict:

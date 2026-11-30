@@ -1,5 +1,8 @@
 //! Scheduler cron helpers, byte-identical to `lib/scheduler/cron.py`.
 
+pub mod authority;
+#[cfg(feature = "python")]
+pub mod authority_py;
 pub mod calendar;
 pub mod cron;
 pub mod manager;
@@ -15,6 +18,7 @@ mod python_api {
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
+    use crate::authority_py;
     use crate::cron;
     use crate::manager;
 
@@ -1722,6 +1726,12 @@ mod python_api {
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
+        module.add_function(wrap_pyfunction!(authority_py::row_scope, module)?)?;
+        module.add_function(wrap_pyfunction!(authority_py::encode_grant, module)?)?;
+        module.add_function(wrap_pyfunction!(authority_py::read_grant, module)?)?;
+        module.add_function(wrap_pyfunction!(authority_py::attribution, module)?)?;
+        module.add_function(wrap_pyfunction!(authority_py::creator_fields, module)?)?;
+        module.add_function(wrap_pyfunction!(authority_py::owner_paused, module)?)?;
         module.add_function(wrap_pyfunction!(describe_cron, module)?)?;
         module.add_function(wrap_pyfunction!(next_after, module)?)?;
         module.add_function(wrap_pyfunction!(latest_between, module)?)?;

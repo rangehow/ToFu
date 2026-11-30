@@ -98,7 +98,7 @@ fn open_session(child: &mut Child, receiver: &Receiver<String>, workspace: &Path
         }),
     );
     let opened = recv_until(receiver, |value| value["id"] == 2);
-    opened["result"].clone()
+    opened["result"]["session"].clone()
 }
 
 fn run_turn(child: &mut Child, session: Value) {

@@ -78,7 +78,7 @@ fn stdio_service_cancels_a_running_turn() {
     }));
     let opened: Value =
         serde_json::from_str(&receiver.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
-    let session = opened["result"].clone();
+    let session = opened["result"]["session"].clone();
     assert_eq!(session["external_session_id"].as_str(), Some("thread-slow"));
 
     send(json!({

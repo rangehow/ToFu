@@ -93,13 +93,16 @@ verification instead of being trusted.
 Protocol facts come from `codex app-server generate-json-schema` and a live
 0.171.0 probe. The adapter starts the installed `codex app-server --listen
 stdio://`, calls `initialize`/`initialized`, `model/list`, `thread/start`,
-`thread/resume`, `thread/fork`, `turn/start`, `turn/interrupt`,
-`thread/compact/start` and `thread/unsubscribe`, and maps the v2 notification
-stream to portable events. A binding `mcp_servers` object is passed to
-`thread/start`/`thread/resume` as `config.mcp_servers`. It never reads, copies or refreshes OAuth token
-files; login and renewal stay with the CLI. Approval requests are denied by
-default (the adapter has no ToFu approval bridge yet), and raw command text is
-not copied into portable events.
+`thread/resume`, `thread/read`, `thread/list`, `thread/fork`, `turn/start`,
+`turn/steer`, `turn/interrupt`, `thread/compact/start` and
+`thread/unsubscribe`, and maps the v2 notification stream to portable events.
+A binding `mcp_servers` object is passed to `thread/start`/`thread/resume` as
+`config.mcp_servers`. It never reads, copies or refreshes OAuth token files;
+login and renewal stay with the CLI. `resume` first proves the native thread
+exists with `thread/read`; a missing thread returns a handoff-triggering
+failure instead of a blind `thread/resume`. Approval requests default to deny
+and can be forwarded per binding; raw command text is not copied into portable
+events.
 
 ### Generic ACP (`src/acp.rs`)
 
@@ -116,21 +119,32 @@ The adapter uses `session/new`, `session/prompt`, `session/cancel`,
 `session/resume`, conditional `session/fork`, `session/list`, `session/delete`
 and `session/close`, streams `session/update` notifications into portable
 events, and forwards permission requests. A binding `mcp_servers` array is
-passed to `session/new`/`session/resume`. OpenCode advertises
-steering and HTTP MCP in its handshake, but this adapter does not yet own
-concurrent steering or a ToFu MCP bridge, so it does not claim either
-capability. It does not implement native compaction or background execution.
+passed to `session/new`/`session/resume`. OpenCode advertises steering and
+HTTP MCP in its handshake, but this adapter does not yet own concurrent
+steering or a ToFu MCP bridge, so `supports_steering` stays false and
+`supports_mcp` is true only for caller-provided MCP servers. Handoff text is
+delivered by the stdio service as part of the first user prompt; ACP has no
+generic system-prompt field, so `supports_system_prompt` remains vendor
+handshake-dependent and false for OpenCode. It does not implement native
+compaction or background execution.
 
 ### Local stdio service (`src/main.rs`)
 
 `tofu-agent-runtime` reads one JSON request per line and writes one response.
 Methods: `probe`, `open`/`open_session`, `run_turn`, `resume`, `fork`,
-`list_sessions`, `delete_session`, `compact`, `cancel`, `request_cancel`,
-`resolve_approval`, `close_session`, `close`, `shutdown`.
+`list_sessions`, `read_session`, `delete_session`, `compact`, `cancel`,
+`request_cancel`, `resolve_approval`, `steer`, `close_session`, `close`,
+`shutdown`.
+`open` accepts a composed `context` and `handoff`; it builds the projection,
+returns it with the content-addressed handoff record and session binding, and
+queues the handoff text for the first turn. The first `run_turn` prepends that
+text exactly once; a `resume` of the same native session sends only the new
+user input. A second `open` is a new native session and legitimately gets a new
+handoff.
 `run_turn` executes on a worker thread and streams `{"event": ...}` frames
-while it runs, so a caller can resolve an approval or cancel the active turn
-before it returns. The final `{"id": ..., "result": ...}` frame carries the
-turn result. `approval_mode = "forward"` on the binding enables approval
+while it runs, so a caller can resolve an approval, cancel, or steer the active
+turn before it returns. The final `{"id": ..., "result": ...}` frame carries the
+turn result and the committed session binding. `approval_mode = "forward"` on the binding enables approval
 forwarding; the default remains immediate deny. It owns sessions for its own
 process lifetime. It performs no conversation, routing, storage or
 authorization decision; the caller supplies an explicit binding/session. This
@@ -143,8 +157,9 @@ runtime.
   runtime's own policy and OS isolation. They are not retroactively certified
   by Tofu's tool gateway.
 * Portable events carry `origin = runtime_native`; a future ToFu MCP bridge must
-  mark its calls `origin = tofu_tool`. Until the bridge exists, the adapters
-  advertise `supports_mcp = false` and do not claim ToFu tool effects.
+  mark its calls `origin = tofu_tool`. Caller-provided `mcp_servers` are passed
+  through, but native runtime tools are still not certified by ToFu's tool
+  gateway and no ToFu tool effects are claimed.
 * ToFu Memory, My Context and project state survive because they are read before
   projection; the runtime's private reasoning/tool history cannot be invented
   into Memory evidence.
@@ -193,28 +208,34 @@ runtime.
 ## Current gaps (explicit)
 
 Implemented and tested: contracts and capability gates, context projection and
-handoff records, session bindings, Codex app-server, Antigravity ACP and
-OpenCode ACP stdio adapters, local stdio service with concurrent Stop, denied
-approvals, typed failure/status mapping. Real installed-CLI probes verify the
-Codex and OpenCode handshakes and model catalogs without a login or model turn.
+one-shot handoff delivery with session-binding receipts, Codex app-server,
+Antigravity ACP and OpenCode ACP stdio adapters, local stdio service with
+concurrent Stop/steer/approval resolution, typed failure/status mapping, and a
+capability audit that binds every true flag to adapter behavior. Real
+installed-CLI probes verify Codex, Antigravity and OpenCode handshakes and model
+catalogs without a login or model turn.
 
 Not yet wired in this change:
 
 * Python task/Turn invocation still uses the existing ToFu model loop. The
   owner deferred Python adaptation; the Rust crates are the target path.
-* Durable runtime-session binding persistence belongs to the conversation
-  owner; only the record codec and a process-local store exist.
-* ToFu MCP tool bridge, concurrent steering, frontend runtime selector,
-  native-compaction UI and cross-runtime migration UI are not implemented.
-  Caller-configured MCP server pass-through is implemented; it is not a ToFu
-  tool bridge and does not certify native runtime tools.
+* Durable runtime-session binding persistence must be implemented by the Rust
+  conversation/storage owner; this crate intentionally has no storage authority
+  and only exposes the record codec plus the stdio service's process-local
+  binding map.
+* ToFu MCP tool bridge depends on the Rust tool-authorization owner. Until that
+  owner exists, this crate only passes caller-configured MCP servers through and
+  does not claim ToFu tool authorization.
+* Concurrent steering is implemented for Codex; ACP steering remains false.
+  Frontend runtime selector, native-compaction UI and cross-runtime migration UI
+  are not implemented.
 * Approval forwarding covers Codex command/file approval and ACP permission
   options. Permission-profile upgrades and dynamic tool-call results still need
   dedicated bridges.
 * No live signed-in Codex/Antigravity/OpenCode model turn was executed in tests.
-  Real probes cover initialize, model catalog and (OpenCode) session
-  create/list/delete only; account entitlement and vendor policy remain
-  adapter acceptance criteria.
+  Real probes cover initialize, model catalog, Antigravity handshake and
+  (OpenCode) session create/list/delete only; account entitlement and vendor
+  policy remain adapter acceptance criteria.
 * Claude Code is not adapted yet; no installed CLI or verified protocol was
   available in this change.
 
@@ -222,6 +243,9 @@ Not yet wired in this change:
 
 ```sh
 cargo test -p tofu-agent-runtime
+cargo test -p tofu-agent-runtime --test capability_audit
+cargo test -p tofu-agent-runtime --test stdio_handoff
+cargo test -p tofu-agent-runtime --test stdio_steer
 cargo test -p tofu-agent-runtime --test real_cli_probe -- --ignored
 cargo clippy -p tofu-agent-runtime --all-targets -- -D warnings
 cargo fmt --check -p tofu-agent-runtime
@@ -233,3 +257,26 @@ Python subscription semantics:
 .venv/bin/python3 -m pytest -q tests/oauth/test_subscription_account_lifecycle.py
 python3 scripts/gen_oauth_accounts.py --check
 ```
+
+
+## Capability audit
+
+`tests/capability_audit.rs` asserts the exact true-flag set for Codex,
+Antigravity ACP and OpenCode ACP and refuses any true flag without an evidence
+entry. The evidence tests are:
+
+| Flag | Codex | ACP |
+|---|---|---|
+| system prompt | `tests/codex_adapter.rs` | `tests/acp_adapter.rs` (Antigravity only) |
+| context injection | `tests/stdio_handoff.rs` | `tests/stdio_handoff.rs` |
+| native resume | `tests/codex_adapter.rs` (`thread/read` first) | `tests/acp_adapter.rs`, `tests/opencode_adapter.rs` |
+| native fork | `tests/codex_adapter.rs` | `tests/opencode_adapter.rs` |
+| native compaction | `tests/codex_adapter.rs` | false |
+| steering | `tests/stdio_steer.rs` | false |
+| MCP | `tests/codex_adapter.rs` | `tests/acp_adapter.rs` |
+| approvals | `tests/stdio_approvals.rs` | `tests/stdio_approvals.rs` |
+| usage | `tests/codex_adapter.rs` | false |
+
+Python files under `tests/fixtures/` are test-only scripted protocol peers. They
+are the deliberate exception allowed by the repository rule for fixtures; they
+are not backend runtime code.

@@ -112,3 +112,38 @@ fn real_codex_app_server_handshake_and_model_catalog() {
     assert!(!probe.models.is_empty());
     runtime.close();
 }
+
+#[test]
+#[ignore = "requires installed agy CLI; handshake only, no login or turn"]
+fn real_antigravity_acp_handshake() {
+    let Some(executable) = find("agy") else {
+        eprintln!("agy not installed; skipped");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("workspace");
+    for directory in [&home, &workspace] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let binding = RuntimeBinding {
+        runtime_instance_id: "antigravity-real".to_string(),
+        driver: "acp".to_string(),
+        environment_id: "local".to_string(),
+        executable: executable.to_string_lossy().to_string(),
+        cwd: workspace.to_string_lossy().to_string(),
+        model_provider: String::new(),
+        options: BTreeMap::from([("home".to_string(), json!(home.to_string_lossy()))]),
+    };
+    let mut runtime = AcpRuntime::new(binding).unwrap();
+    let probe = runtime.probe();
+    assert!(
+        probe.state == "ready" || probe.state == "login_required",
+        "probe issue: {}",
+        probe.issue
+    );
+    let capabilities = probe.capabilities.expect("handshake capabilities");
+    assert!(capabilities.supports_system_prompt);
+    assert!(capabilities.supports_native_resume);
+    runtime.close();
+}

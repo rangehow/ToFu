@@ -64,10 +64,7 @@ impl StorageError {
 
     /// `is_transient_storage_error`: a classified availability failure.
     pub fn is_transient(&self) -> bool {
-        matches!(
-            self.code.as_str(),
-            "database_timeout" | "database_busy" | "database_unavailable"
-        )
+        crate::policy::is_transient_storage_code(&self.code)
     }
 
     /// The JSON shape of `StorageError.to_payload()`.

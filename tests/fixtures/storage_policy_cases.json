@@ -1,0 +1,898 @@
+{
+  "required_branches": [
+    "retryable",
+    "nonretryable",
+    "not_dispatched",
+    "exhausted",
+    "remaining_budget",
+    "cancellation",
+    "transport_ambiguity",
+    "transient_schedule",
+    "transient_exhaustion",
+    "transient_abort",
+    "v2_timeout_nonretryable",
+    "v2_busy_growth",
+    "v2_availability_growth",
+    "v2_command_timeout",
+    "v2_connection_closed",
+    "v2_exhaustion",
+    "v2_cancellation",
+    "v2_maintenance",
+    "v2_busy_predispatch",
+    "v2_metrics",
+    "deadline_cold",
+    "deadline_observed",
+    "deadline_floor",
+    "deadline_ceiling",
+    "deadline_window",
+    "deadline_pooled",
+    "deadline_cardinality",
+    "deadline_refusals"
+  ],
+  "classic_retry": [
+    {
+      "name": "read_retries_transient_then_succeeds",
+      "branch": "retryable",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_timeout",
+          "retryable": true,
+          "retry_after_ms": 25,
+          "request_not_dispatched": false
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "read_exhausts_its_attempt_bound",
+      "branch": "exhausted",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 2,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_timeout",
+          "retryable": true,
+          "retry_after_ms": 25,
+          "request_not_dispatched": false
+        },
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_timeout",
+          "retryable": true,
+          "retry_after_ms": 25,
+          "request_not_dispatched": false
+        }
+      ]
+    },
+    {
+      "name": "nonretryable_stops_without_a_replay",
+      "branch": "nonretryable",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_conflict",
+          "retryable": false,
+          "retry_after_ms": null,
+          "request_not_dispatched": false
+        }
+      ]
+    },
+    {
+      "name": "timeout_without_the_retryable_flag_is_not_replayed",
+      "branch": "nonretryable",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_timeout",
+          "retryable": false,
+          "retry_after_ms": null,
+          "request_not_dispatched": false
+        }
+      ]
+    },
+    {
+      "name": "ambiguous_command_is_never_replayed",
+      "branch": "not_dispatched",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_timeout",
+          "retryable": true,
+          "retry_after_ms": 25,
+          "request_not_dispatched": false
+        }
+      ]
+    },
+    {
+      "name": "transport_ambiguous_command_is_not_replayed",
+      "branch": "transport_ambiguity",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "transport",
+          "code": "database_unavailable",
+          "retryable": true,
+          "retry_after_ms": 1,
+          "request_not_dispatched": false
+        }
+      ]
+    },
+    {
+      "name": "pre_dispatch_command_replays_under_its_identity",
+      "branch": "not_dispatched",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_unavailable",
+          "retryable": true,
+          "retry_after_ms": null,
+          "request_not_dispatched": true
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "pre_dispatch_command_exhausts_the_bound",
+      "branch": "exhausted",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 2,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_unavailable",
+          "retryable": true,
+          "retry_after_ms": 1,
+          "request_not_dispatched": true
+        },
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_unavailable",
+          "retryable": true,
+          "retry_after_ms": 1,
+          "request_not_dispatched": true
+        }
+      ]
+    },
+    {
+      "name": "maintenance_never_replays",
+      "branch": "nonretryable",
+      "kind": "maintenance",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_unavailable",
+          "retryable": true,
+          "retry_after_ms": 1,
+          "request_not_dispatched": false
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "remaining_budget_stops_without_another_wait",
+      "branch": "remaining_budget",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_timeout",
+          "retryable": true,
+          "retry_after_ms": 18000,
+          "request_not_dispatched": false
+        },
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_timeout",
+          "retryable": true,
+          "retry_after_ms": 25,
+          "request_not_dispatched": false
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "cancellation_stops_before_classification",
+      "branch": "cancellation",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 3,
+      "cancelled": true,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_timeout",
+          "retryable": true,
+          "retry_after_ms": 25,
+          "request_not_dispatched": false
+        }
+      ]
+    },
+    {
+      "name": "missing_retry_hint_defaults_to_50ms",
+      "branch": "retryable",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 2,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_unavailable",
+          "retryable": true,
+          "retry_after_ms": null,
+          "request_not_dispatched": false
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "nonpositive_retry_hint_defaults_to_50ms",
+      "branch": "retryable",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "deadline": null,
+      "attempts": 2,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "origin": "authority",
+          "code": "database_unavailable",
+          "retryable": true,
+          "retry_after_ms": -1,
+          "request_not_dispatched": false
+        },
+        {"outcome": "ok"}
+      ]
+    }
+  ],
+  "transient_retry": [
+    {
+      "name": "success_without_retry",
+      "branch": "transient_schedule",
+      "delays": [1.0, 2.0, 4.0],
+      "aborted_during_wait": false,
+      "script": ["ok"]
+    },
+    {
+      "name": "transient_then_success_uses_the_default_schedule",
+      "branch": "transient_schedule",
+      "delays": [1.0, 2.0, 4.0],
+      "aborted_during_wait": false,
+      "script": ["transient", "transient", "ok"]
+    },
+    {
+      "name": "non_transient_reraises_immediately",
+      "branch": "nonretryable",
+      "delays": [1.0, 2.0, 4.0],
+      "aborted_during_wait": false,
+      "script": ["non_transient"]
+    },
+    {
+      "name": "budget_exhaustion_reraises_the_last_error",
+      "branch": "transient_exhaustion",
+      "delays": [1.0, 2.0, 4.0],
+      "aborted_during_wait": false,
+      "script": ["transient", "transient", "transient", "transient"]
+    },
+    {
+      "name": "abort_during_backoff_stops_at_once",
+      "branch": "transient_abort",
+      "delays": [1.0, 2.0, 4.0],
+      "aborted_during_wait": true,
+      "script": ["transient"]
+    },
+    {
+      "name": "custom_schedule_is_attempt_bounded",
+      "branch": "transient_exhaustion",
+      "delays": [0.0, 0.0],
+      "aborted_during_wait": false,
+      "script": ["transient", "transient", "transient"]
+    }
+  ],
+  "v2_retry": [
+    {
+      "name": "query_retries_a_nonretryable_deadline",
+      "branch": "v2_timeout_nonretryable",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "code": "database_timeout",
+          "retryable": false,
+          "retry_after_ms": 25
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "busy_command_uses_its_sixteen_attempt_growth",
+      "branch": "v2_busy_growth",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {"outcome": "error", "code": "database_busy", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "error", "code": "database_busy", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "error", "code": "database_busy", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "error", "code": "database_busy", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "error", "code": "database_busy", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "availability_growth_keeps_the_first_hint",
+      "branch": "v2_availability_growth",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "attempts": 4,
+      "cancelled": false,
+      "script": [
+        {"outcome": "error", "code": "database_unavailable", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "error", "code": "database_unavailable", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "error", "code": "database_unavailable", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "command_timeout_is_replay_safe",
+      "branch": "v2_command_timeout",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "attempts": 2,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "code": "database_timeout",
+          "retryable": false,
+          "retry_after_ms": 25
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "connection_closed_command_replays_on_its_receipt",
+      "branch": "v2_connection_closed",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "attempts": 2,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "code": "database_unavailable",
+          "retryable": true,
+          "retry_after_ms": 50,
+          "connection_closed": true
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "ambiguous_conflict_is_not_retried",
+      "branch": "nonretryable",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {"outcome": "error", "code": "database_conflict", "retryable": false, "retry_after_ms": null}
+      ]
+    },
+    {
+      "name": "exhaustion_stops_before_the_last_wait",
+      "branch": "v2_exhaustion",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "attempts": 2,
+      "cancelled": false,
+      "script": [
+        {"outcome": "error", "code": "database_timeout", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "error", "code": "database_timeout", "retryable": true, "retry_after_ms": 25}
+      ]
+    },
+    {
+      "name": "cancellation_stops_without_retry",
+      "branch": "v2_cancellation",
+      "kind": "query",
+      "client_timeout": 5.0,
+      "attempts": 3,
+      "cancelled": true,
+      "script": [
+        {"outcome": "error", "code": "database_timeout", "retryable": true, "retry_after_ms": 25}
+      ]
+    },
+    {
+      "name": "maintenance_is_never_replayed",
+      "branch": "v2_maintenance",
+      "kind": "maintenance",
+      "client_timeout": 5.0,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {"outcome": "error", "code": "database_unavailable", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "pre_dispatch_busy_uses_the_availability_schedule",
+      "branch": "v2_busy_predispatch",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "attempts": 2,
+      "cancelled": false,
+      "script": [
+        {
+          "outcome": "error",
+          "code": "database_busy",
+          "retryable": true,
+          "retry_after_ms": 25,
+          "request_not_dispatched": true
+        },
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "metrics_ride_out_a_transient_authority",
+      "branch": "v2_metrics",
+      "kind": "metrics",
+      "client_timeout": 5.0,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {"outcome": "error", "code": "database_unavailable", "retryable": true, "retry_after_ms": 25},
+        {"outcome": "ok"}
+      ]
+    },
+    {
+      "name": "busy_command_without_the_retryable_flag_is_not_replayed",
+      "branch": "nonretryable",
+      "kind": "command",
+      "client_timeout": 5.0,
+      "attempts": 3,
+      "cancelled": false,
+      "script": [
+        {"outcome": "error", "code": "database_busy", "retryable": false, "retry_after_ms": 25}
+      ]
+    }
+  ],
+  "deadline": [
+    {
+      "name": "cold_operation_answers_the_floor",
+      "branch": "deadline_cold",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "observed_service_time_raises_the_budget",
+      "branch": "deadline_observed",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.5,
+          "repeat": 16
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "fast_authority_keeps_the_floor",
+      "branch": "deadline_floor",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.01,
+          "repeat": 16
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "ceiling_bounds_the_budget",
+      "branch": "deadline_ceiling",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 5.0,
+          "repeat": 16
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": 4.0
+        }
+      ]
+    },
+    {
+      "name": "window_ages_out_to_the_fast_authority",
+      "branch": "deadline_window",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 2.0,
+          "repeat": 16
+        },
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.02,
+          "repeat": 64
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "cold_operation_inherits_pooled_service_time",
+      "branch": "deadline_pooled",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.5,
+          "repeat": 16
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "event.append_batch",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "query_budget_does_not_answer_a_command",
+      "branch": "deadline_pooled",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "query",
+          "operation": "task_results.replay_get",
+          "seconds": 0.5,
+          "repeat": 16
+        }
+      ],
+      "queries": [
+        {
+          "kind": "query",
+          "operation": "task_results.replay_get",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        },
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "own_window_wins_over_pooled_window",
+      "branch": "deadline_pooled",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "event.append_batch",
+          "seconds": 0.5,
+          "repeat": 16
+        },
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.01,
+          "repeat": 16
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        },
+        {
+          "kind": "command",
+          "operation": "event.append_batch",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "operation_cardinality_is_bounded",
+      "branch": "deadline_cardinality",
+      "window": 64,
+      "operation_limit": 4,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "op-0",
+          "seconds": 10.0,
+          "repeat": 16
+        },
+        {"kind": "command", "operation": "op-1", "seconds": 0.01, "repeat": 20},
+        {"kind": "command", "operation": "op-2", "seconds": 0.01, "repeat": 20},
+        {"kind": "command", "operation": "op-3", "seconds": 0.01, "repeat": 20},
+        {"kind": "command", "operation": "op-4", "seconds": 0.01, "repeat": 20},
+        {"kind": "command", "operation": "op-5", "seconds": 0.01, "repeat": 20}
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "op-0",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "refusals_are_not_service_time",
+      "branch": "deadline_refusals",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.0,
+          "repeat": 1
+        },
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": -1.0,
+          "repeat": 1
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "operation_minimum_samples_is_eight",
+      "branch": "deadline_cold",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.5,
+          "repeat": 7
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "custom_floor_raises_a_fast_estimate",
+      "branch": "deadline_floor",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.01,
+          "repeat": 16
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": 0.5,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "ceiling_below_floor_keeps_the_floor",
+      "branch": "deadline_ceiling",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 5.0,
+          "repeat": 16
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": 3.0,
+          "ceiling_seconds": 2.0
+        }
+      ]
+    },
+    {
+      "name": "nearest_rank_covers_the_tail",
+      "branch": "deadline_observed",
+      "window": 64,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.1,
+          "repeat": 63
+        },
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 2.0,
+          "repeat": 1
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    },
+    {
+      "name": "custom_window_is_bounded",
+      "branch": "deadline_window",
+      "window": 8,
+      "operation_limit": 64,
+      "observations": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 1.0,
+          "repeat": 8
+        },
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "seconds": 0.01,
+          "repeat": 8
+        }
+      ],
+      "queries": [
+        {
+          "kind": "command",
+          "operation": "task_results.checkpoint",
+          "floor_seconds": null,
+          "ceiling_seconds": null
+        }
+      ]
+    }
+  ]
+}

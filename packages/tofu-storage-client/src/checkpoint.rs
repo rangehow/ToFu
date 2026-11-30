@@ -99,16 +99,15 @@ impl CheckpointPort {
     ) -> StorageResult<Binding> {
         let closed = self.lock_unbounded().closed;
         self.open(transport, owner, closed)?;
-        let remaining = self
-            .timeout
-            .as_secs_f64()
-            .min(deadline_unix_ms as f64 / 1000.0 - now_seconds());
-        if remaining <= 0.0 {
+        let Some(remaining) = crate::policy::compose_stage_budget(
+            self.timeout.as_secs_f64(),
+            deadline_unix_ms as f64 / 1000.0 - now_seconds(),
+        ) else {
             return Err(StorageError::new(
                 "database_timeout",
                 "checkpoint binding deadline elapsed",
             ));
-        }
+        };
         // One binding negotiation at a time, for at most the caller's budget.
         let Some(_negotiation) = self.negotiation.acquire(Duration::from_secs_f64(remaining))
         else {

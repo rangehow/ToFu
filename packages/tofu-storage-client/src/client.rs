@@ -21,7 +21,8 @@ use serde_json::{Map, Value};
 
 use crate::checkpoint::{now_seconds, CheckpointPort, CheckpointTransport};
 use crate::contract::contract;
-use crate::error::{from_wire, StorageError, StorageResult, AVAILABILITY_BACKOFF_BASE_MS};
+use crate::error::{from_wire, StorageError, StorageResult};
+use crate::policy::{self, StorageServiceObservations};
 use crate::pool::{Acquire, PoolSnapshot, SessionPool};
 use crate::semantics::{
     application_notice, application_result, committed_result, request_payload, validate_operation,
@@ -29,13 +30,6 @@ use crate::semantics::{
 use crate::session::{Session, TransportError, TransportResult, WireResponse};
 use crate::timed_lock::TimedLock;
 
-const RETRYABLE_CODES: [&str; 3] = ["database_timeout", "database_busy", "database_unavailable"];
-/// Busy is WAL flow control, not failure: a fine-grained schedule.
-const BUSY_COMMAND_ATTEMPTS: u32 = 16;
-const BUSY_COMMAND_BASE_DELAY_S: f64 = 0.002;
-const BUSY_COMMAND_MAX_DELAY_S: f64 = 0.250;
-/// Availability-class failures escalate past the server's blip hint.
-const AVAILABILITY_BACKOFF_CAP_S: f64 = 8.0;
 /// A successful call this slow is authority pressure no retry surfaced.
 pub const SLOW_RPC_WARN: Duration = Duration::from_secs(2);
 /// Idle sockets retained when the daemon declares no connection budget.
@@ -298,11 +292,6 @@ fn decode_response(response: WireResponse, operation: &str) -> Decoded<Value> {
     }
 }
 
-fn transient_answer(error: &StorageError) -> bool {
-    (error.retryable || error.code == "database_timeout")
-        && RETRYABLE_CODES.contains(&error.code.as_str())
-}
-
 pub struct StorageV2Client {
     host: String,
     port: u16,
@@ -318,6 +307,7 @@ pub struct StorageV2Client {
     recovery: RwLock<Option<Arc<dyn RuntimeRecovery>>>,
     redactor: RwLock<Option<Arc<dyn WriteRedactor>>>,
     observer: RwLock<Arc<dyn StorageObserver>>,
+    service_observations: StorageServiceObservations,
     checkpoint: CheckpointPort,
 }
 
@@ -353,6 +343,7 @@ impl StorageV2Client {
             recovery: RwLock::new(None),
             redactor: RwLock::new(None),
             observer: RwLock::new(Arc::new(SilentObserver)),
+            service_observations: StorageServiceObservations::new(),
             checkpoint: CheckpointPort::new(timeout),
         })
     }
@@ -416,6 +407,34 @@ impl StorageV2Client {
     /// Pool counters plus the idle-retention ceiling the budget allows.
     pub fn resource_snapshot(&self) -> (PoolSnapshot, usize) {
         (self.pool.snapshot(), pool_size_from_budget(&self.budget()))
+    }
+
+    /// How long one writer may ask the authority to take
+    /// (`lib.storage.deadline_policy.storage_write_deadline`).
+    pub fn storage_write_deadline(
+        &self,
+        operation: &str,
+        kind: &str,
+        floor_seconds: Option<f64>,
+        ceiling_seconds: Option<f64>,
+    ) -> f64 {
+        policy::storage_write_deadline(
+            &self.service_observations,
+            operation,
+            kind,
+            floor_seconds,
+            ceiling_seconds,
+        )
+    }
+
+    /// The observed service time of one operation (`storage_service_estimate`).
+    pub fn storage_service_estimate(&self, kind: &str, operation: &str) -> Option<f64> {
+        self.service_observations.estimate(kind, operation)
+    }
+
+    /// Drop every recorded service sample (`reset_storage_service_observations`).
+    pub fn reset_storage_service_observations(&self) {
+        self.service_observations.reset();
     }
 
     pub fn resize_resource_capacity(&self, capacity: usize) -> Result<(), String> {
@@ -613,12 +632,12 @@ impl StorageV2Client {
             let error =
                 match client.attempt(operation, payload, timeout, wire_command_id, cancellation) {
                     Ok(result) => {
-                        observer.rpc(
+                        let elapsed = started.elapsed();
+                        observer.rpc(kind.name(), operation, elapsed, "success", attempt + 1);
+                        self.service_observations.observe(
                             kind.name(),
                             operation,
-                            started.elapsed(),
-                            "success",
-                            attempt + 1,
+                            elapsed.as_secs_f64(),
                         );
                         return Ok(result);
                     }
@@ -638,15 +657,14 @@ impl StorageV2Client {
             // wire flag also gates command replay, but both server variants
             // are replay-safe: admission rejects pre-dispatch, and an
             // execution deadline aborts the transaction pre-commit.
-            let timeout_transient = error.code == "database_timeout";
-            let retry_classified = transient_answer(&error);
+            let retry_classified = policy::transient_answer(&error.code, error.retryable);
             let busy_command = kind == Kind::Command && error.code == "database_busy";
             let command_replay_safe = kind == Kind::Command
-                && (error.request_not_dispatched
-                    || busy_command
-                    || timeout_transient
-                    || error.connection_closed
-                    || error.code == "database_unavailable");
+                && policy::command_replay_safe(
+                    &error.code,
+                    error.request_not_dispatched,
+                    error.connection_closed,
+                );
             if !retry_classified || !(read_replay_safe || command_replay_safe) {
                 observer.rpc(
                     kind.name(),
@@ -660,11 +678,7 @@ impl StorageV2Client {
             let waits = *waits_while_alive.get_or_insert_with(|| self.waits_while_alive(kind));
             let mut attempt_cap = None;
             if !waits {
-                let cap = if busy_command {
-                    BUSY_COMMAND_ATTEMPTS
-                } else {
-                    attempts
-                };
+                let cap = policy::attempt_cap(busy_command, attempts);
                 attempt_cap = Some(cap);
                 if attempt + 1 >= cap {
                     observer.rpc(
@@ -677,21 +691,13 @@ impl StorageV2Client {
                     return Err(error);
                 }
             }
-            let delay = if busy_command && !error.request_not_dispatched {
-                (BUSY_COMMAND_BASE_DELAY_S * 2f64.powi(attempt.min(16) as i32))
-                    .min(BUSY_COMMAND_MAX_DELAY_S)
-            } else if attempt >= 1 {
-                (AVAILABILITY_BACKOFF_BASE_MS as f64 / 1000.0
-                    * 2f64.powi((attempt - 1).min(16) as i32))
-                .min(AVAILABILITY_BACKOFF_CAP_S)
-            } else {
-                match error.retry_after_ms {
-                    Some(hint) if hint > 0 => hint as f64 / 1000.0,
-                    _ => 0.05,
-                }
-            };
-            let pause =
-                Duration::from_secs_f64(delay + jitter_fraction() * (delay * 0.25).min(1.0));
+            let delay = policy::replay_delay_seconds(
+                attempt,
+                busy_command,
+                error.request_not_dispatched,
+                error.retry_after_ms,
+            );
+            let pause = Duration::from_secs_f64(policy::jittered_pause(delay, jitter_fraction()));
             let waited = started.elapsed();
             observer.retry(&RetryNotice {
                 kind: kind.name(),
@@ -827,10 +833,16 @@ impl StorageV2Client {
                 };
                 match outcome {
                     Ok(value) => {
-                        observer.rpc("query", operation, started.elapsed(), "success", 1);
+                        let elapsed = started.elapsed();
+                        observer.rpc("query", operation, elapsed, "success", 1);
+                        self.service_observations.observe(
+                            "query",
+                            operation,
+                            elapsed.as_secs_f64(),
+                        );
                         outcomes[index] = Some(Ok(value));
                     }
-                    Err(error) if transient_answer(&error) => {}
+                    Err(error) if policy::transient_answer(&error.code, error.retryable) => {}
                     Err(error) => {
                         observer.rpc("query", operation, started.elapsed(), "error", 1);
                         outcomes[index] = Some(Err(error));

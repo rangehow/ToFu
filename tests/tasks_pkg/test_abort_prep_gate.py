@@ -378,6 +378,45 @@ class TestStartTaskAbortRace:
         task = self._run(monkeypatch, abort_after_ts=time.time())
         assert not task.get('aborted')
 
+    def test_transient_context_read_waits_instead_of_failing_the_start(
+            self, monkeypatch):
+        """A storage outage during context build must not consume the Turn.
+
+        The contract says transient storage failures wait without a task
+        deadline.  Settling ``task_start_failed`` here makes the wake owner
+        create a fresh Turn and brief for the same work; a scheduled reply
+        loses its one notification.  The effect-free projection read is
+        retried in place instead.
+        """
+        import lib.conversation_sync.task_start as cts
+        from lib.agent_core.storage_errors import StorageError
+
+        config = {
+            'model': 'm', '_turnOwnerUserId': 1,
+            '_turnId': 'turn-wait-1', '_attemptId': 'attempt-wait-1',
+        }
+        task = {'id': 'task-wait-1', 'config': config}
+        spawned = self._stub_pipeline(monkeypatch, task)
+        calls = []
+
+        def flaky_context(*_args, **_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise StorageError(
+                    'database_timeout', 'Storage transaction timed out')
+            return [{'role': 'user', 'content': 'hi'}]
+
+        monkeypatch.setattr(
+            'lib.turn_lifecycle.build_api_messages', flaky_context)
+        registered = []
+        tid, err = cts.start_conversation_attempt_executor(
+            self.CONV, config, on_task_registered=registered.append)
+        assert err is None, 'a transient context read must not fail the start'
+        assert tid == 'task-wait-1'
+        assert len(calls) == 2, 'the exact context read must be retried'
+        assert registered == ['task-wait-1']
+        assert spawned == [task]
+
     def test_none_ts_skips_the_check_entirely(self, monkeypatch):
         from lib.conversation_sync.pending_abort import mark_pending_abort
         mark_pending_abort(self.CONV, 1)

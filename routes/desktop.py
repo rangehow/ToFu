@@ -167,6 +167,9 @@ async def desktop_poll():
     response = {'commands': pending}
     if version == protocol_version():
         response.update(protocol_version=protocol_version(), server_time=time.time())
+        from lib.desktop.bridge import agent_needs_manifest_resync
+        if agent_needs_manifest_resync(agent_id, _bridge_user):
+            response['manifest_resync_required'] = True
     return jsonify(response)
 
 

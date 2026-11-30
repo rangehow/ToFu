@@ -173,10 +173,19 @@ class SubscriptionAccounts:
                     not token.get('expire')
                     or float(token.get('expire') or 0) > time.time())
                 projected = []
+                # A subscription may expose both Tofu-owned OAuth and a
+                # vendor-CLI-owned access. The CLI row's expires_at is its
+                # possession proof, not a bearer expiry.
+                oauth_rows = [row for row in provider_accounts
+                              if row.get('method') != 'local_cli']
+                cli_rows = [row for row in provider_accounts
+                            if row.get('method') == 'local_cli']
                 connected = bool(token) or bool(provider_accounts)
-                ready = (sum(1 for row in provider_accounts
+                ready = (sum(1 for row in oauth_rows
                              if row['expires_at'] > time.time())
-                         if provider_accounts else (1 if token_ready else 0))
+                         + sum(1 for row in cli_rows if row['expires_at'] > 0))
+                if not provider_accounts and token_ready:
+                    ready = 1
                 default = next(
                     (row['account_id'] for row in provider_accounts
                      if row['is_default']), None)
@@ -189,6 +198,7 @@ class SubscriptionAccounts:
                 'brand': spec.brand,
                 'method': spec.method,
                 'multi_account': spec.multi_account,
+                'access_methods': [row.as_dict() for row in spec.accesses],
                 'connected': connected,
                 'account_count': (len(provider_accounts) if spec.is_local_cli
                                   else len(projected) if spec.is_plan_key else (
@@ -254,7 +264,7 @@ class SubscriptionAccounts:
     def bind_local_cli(self, boundary, provider, *, verified_subject, verified_at):
         """Record one verified vendor-CLI profile without copying its secret."""
         spec = subscription_spec(provider)
-        if (spec is None or not spec.is_local_cli
+        if (spec is None or spec.access('local_cli') is None
                 or not isinstance(verified_subject, str) or not verified_subject
                 or type(verified_at) not in (int, float) or verified_at <= 0):
             raise _missing()
@@ -287,7 +297,7 @@ class SubscriptionAccounts:
     def clear_local_cli(self, boundary, provider):
         """Forget the verified local profile after CLI sign-out."""
         spec = subscription_spec(provider)
-        if spec is None or not spec.is_local_cli:
+        if spec is None or spec.access('local_cli') is None:
             raise _missing()
         current, rows = self._read(boundary, provider)
         namespace = account_provider_for_subscription(provider)

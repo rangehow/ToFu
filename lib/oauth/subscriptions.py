@@ -6,11 +6,18 @@ subscription
     An upstream plan the owner buys: ChatGPT, Claude, Kimi Code, OpenCode Go,
     Bailian Token Plan, …  It is identified by the provider id used in model
     routing (``codex``, ``claude``, ``kimi``, ``opencode_go``, …).
-method
-    How one account authenticates: ``oauth`` (browser/device sign-in),
-    ``plan_key`` (a plan-scoped API key), or ``local_cli`` (the vendor's own
-    installed CLI owns the credential and Tofu records the verified account
-    binding only).
+access method
+    How one account authenticates *and* which execution engine may use it:
+    ``oauth`` (browser/device sign-in owned by Tofu), ``plan_key`` (a
+    plan-scoped API key), or ``local_cli`` (the vendor's own installed CLI
+    owns the credential and Tofu records the verified account binding only).
+    One subscription may publish several access methods; the plan identity
+    stays one subscription.
+runtime
+    The engine that performs the agent loop: ``tofu`` (Tofu's own model-round
+    loop) or a vendor runtime such as ``codex_app_server`` / ``acp``.
+    ``packages/tofu-agent-runtime`` (Rust) owns runtime contracts and
+    capabilities; this catalogue never executes a runtime.
 account
     One authorized credential of a subscription. A subscription has at least
     one account; plan-key subscriptions and Codex OAuth accept many. A
@@ -31,6 +38,42 @@ OAUTH_METHOD = 'oauth'
 PLAN_KEY_METHOD = 'plan_key'
 LOCAL_CLI_METHOD = 'local_cli'
 
+# Who owns the credential material. Tofu never copies a vendor-CLI secret.
+CREDENTIAL_TOFU = 'tofu'
+CREDENTIAL_VENDOR_CLI = 'vendor_cli'
+CREDENTIAL_PLAN = 'plan_credential'
+
+AVAILABILITY_AVAILABLE = 'available'
+AVAILABILITY_PLANNED = 'planned'
+
+TOFU_RUNTIME = 'tofu'
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionAccessSpec:
+    """One legitimate way to use a subscription, with its execution engine.
+
+    ``method`` is the account-authorization method; ``supported_runtimes``
+    names agent runtimes that may execute turns for that account. A method
+    whose runtime is not installed remains visible as ``planned`` rather than
+    silently becoming callable.
+    """
+
+    method: str
+    supported_runtimes: tuple[str, ...]
+    multi_account: bool
+    credential_owner: str
+    availability: str = AVAILABILITY_AVAILABLE
+
+    def as_dict(self) -> dict:
+        return {
+            'method': self.method,
+            'supported_runtimes': list(self.supported_runtimes),
+            'multi_account': self.multi_account,
+            'credential_owner': self.credential_owner,
+            'availability': self.availability,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class SubscriptionSpec:
@@ -42,6 +85,7 @@ class SubscriptionSpec:
     key_console_url: str = ''
     terms_url: str = ''
     account_provider: str = ''
+    access_methods: tuple[SubscriptionAccessSpec, ...] = ()
 
     @property
     def is_oauth(self) -> bool:
@@ -55,11 +99,42 @@ class SubscriptionSpec:
     def is_local_cli(self) -> bool:
         return self.method == LOCAL_CLI_METHOD
 
+    @property
+    def accesses(self) -> tuple[SubscriptionAccessSpec, ...]:
+        """Every access method, synthesizing the legacy single method if needed."""
+        if self.access_methods:
+            return self.access_methods
+        owner = (CREDENTIAL_VENDOR_CLI if self.is_local_cli else
+                 CREDENTIAL_PLAN if self.is_plan_key else CREDENTIAL_TOFU)
+        return (SubscriptionAccessSpec(
+            self.method, (TOFU_RUNTIME,), self.multi_account, owner),)
+
+    def access(self, method: str) -> SubscriptionAccessSpec | None:
+        wanted = str(method or '').strip()
+        return next((row for row in self.accesses if row.method == wanted), None)
+
+    @property
+    def supported_runtimes(self) -> tuple[str, ...]:
+        seen = []
+        for access in self.accesses:
+            if access.availability != AVAILABILITY_AVAILABLE:
+                continue
+            for runtime in access.supported_runtimes:
+                if runtime not in seen:
+                    seen.append(runtime)
+        return tuple(seen)
+
 
 def _oauth_specs() -> list[SubscriptionSpec]:
     return [
         SubscriptionSpec('codex', 'ChatGPT (Codex)', 'openai', OAUTH_METHOD, True,
-                         account_provider='codex'),
+                         account_provider='codex', access_methods=(
+                             SubscriptionAccessSpec(OAUTH_METHOD, (TOFU_RUNTIME,), True,
+                                                    CREDENTIAL_TOFU),
+                             SubscriptionAccessSpec(LOCAL_CLI_METHOD,
+                                                    ('codex_app_server',), False,
+                                                    CREDENTIAL_VENDOR_CLI),
+                         )),
         SubscriptionSpec('claude', 'Claude (Pro/Max)', 'claude', OAUTH_METHOD, False,
                          account_provider='claude'),
         SubscriptionSpec('kimi', 'Kimi Code', 'kimi', OAUTH_METHOD, False,
@@ -68,7 +143,11 @@ def _oauth_specs() -> list[SubscriptionSpec]:
         # third-party quota API. The official CLI owns the Google credential;
         # Tofu records only the verified local account binding.
         SubscriptionSpec('antigravity', 'Antigravity (Google)', 'antigravity',
-                         LOCAL_CLI_METHOD, False, account_provider='antigravity'),
+                         LOCAL_CLI_METHOD, False, account_provider='antigravity',
+                         access_methods=(
+                             SubscriptionAccessSpec(LOCAL_CLI_METHOD, ('acp',), False,
+                                                    CREDENTIAL_VENDOR_CLI),
+                         )),
     ]
 
 
@@ -91,6 +170,10 @@ def _plan_specs() -> list[SubscriptionSpec]:
             multi_account=True,
             key_console_url=str(subscription.get('key_console_url') or ''),
             terms_url=str((template.get('catalog_source') or {}).get('url') or ''),
+            access_methods=(
+                SubscriptionAccessSpec(PLAN_KEY_METHOD, (TOFU_RUNTIME,), True,
+                                       CREDENTIAL_PLAN),
+            ),
         ))
     return specs
 
@@ -144,10 +227,17 @@ def account_provider_for_subscription(provider: str) -> str:
 
 
 __all__ = [
+    'AVAILABILITY_AVAILABLE',
+    'AVAILABILITY_PLANNED',
+    'CREDENTIAL_PLAN',
+    'CREDENTIAL_TOFU',
+    'CREDENTIAL_VENDOR_CLI',
     'LOCAL_CLI_METHOD',
     'OAUTH_METHOD',
     'PLAN_KEY_METHOD',
+    'SubscriptionAccessSpec',
     'SubscriptionSpec',
+    'TOFU_RUNTIME',
     'account_provider_for_subscription',
     'is_subscription_provider',
     'oauth_subscription',

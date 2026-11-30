@@ -67,12 +67,21 @@ export type inventory = {
   usage?: usage;
 };
 
+export type accessMethod = {
+  method: "oauth" | "plan_key" | "local_cli";
+  supported_runtimes: Array<string>;
+  multi_account: boolean;
+  credential_owner: "tofu" | "vendor_cli" | "plan_credential";
+  availability: "available" | "planned";
+};
+
 export type subscription = {
   provider: provider;
   name: string;
   brand: string;
   method: "oauth" | "plan_key" | "local_cli";
   multi_account: boolean;
+  access_methods?: Array<accessMethod>;
   connected: boolean;
   account_count: number;
   ready_account_count: number;

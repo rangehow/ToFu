@@ -34,8 +34,14 @@ def test_two_accounts_default_rename_reauth_remove_and_concurrent_intent():
     assert service.resolve(selected_a) == {'access_token': 'value-a'}
     assert service.inventory(owner, provider) == {
         'provider': provider, 'revision': 5, 'default_account_id': b,
-        'accounts': sorted([{'account_id': a, 'alias': 'My Alias', 'status': 'authorized'},
-                            {'account_id': b, 'alias': '', 'status': 'authorized'}], key=lambda x: x['account_id']),
+        'accounts': [
+            {'account_id': b, 'alias': '', 'status': 'authorized',
+             'method': 'oauth', 'credential_id': '', 'is_default': True,
+             'key_hint': '', 'expires_at': 32_503_679_999},
+            {'account_id': a, 'alias': 'My Alias', 'status': 'authorized',
+             'method': 'oauth', 'credential_id': '', 'is_default': False,
+             'key_hint': '', 'expires_at': 32_503_679_999},
+        ],
     }
     assert not service.inventory(OwnerBoundary.create(1, 'other'), provider)['accounts']
     assert not service.inventory(OwnerBoundary.create(2, 'fixture'), provider)['accounts']
@@ -120,6 +126,16 @@ def test_local_cli_account_is_a_verified_profile_without_a_secret():
     assert antigravity['connected'] is True
     assert antigravity['ready_account_count'] == 1
     assert antigravity['model_count'] == 0
+    assert antigravity['access_methods'] == [{
+        'method': 'local_cli', 'supported_runtimes': ['acp'],
+        'multi_account': False, 'credential_owner': 'vendor_cli',
+        'availability': 'available'}]
+    codex = next(row for row in directory if row['provider'] == 'codex')
+    assert codex['method'] == 'oauth'
+    assert [row['method'] for row in codex['access_methods']] == ['oauth', 'local_cli']
+    assert codex['access_methods'][0]['credential_owner'] == 'tofu'
+    assert codex['access_methods'][1]['credential_owner'] == 'vendor_cli'
+    assert codex['access_methods'][1]['supported_runtimes'] == ['codex_app_server']
 
     # One host profile: a later verification updates the same row.
     assert service.bind_local_cli(
@@ -146,3 +162,26 @@ def test_local_cli_account_is_a_verified_profile_without_a_secret():
         normalize_accounts([{**base, 'secret_reference': 'oauth_' + 'b' * 32}])
     with pytest.raises(ModelRoutingError, match='Invalid subscription account'):
         normalize_accounts([{**base, 'credential_id': 'credential-1'}])
+
+
+def test_codex_local_cli_access_shares_one_subscription_identity():
+    repo = InMemoryModelRoutingRepository()
+    service = SubscriptionAccounts(repo)
+    owner = OwnerBoundary.create(1, 'fixture')
+
+    account = service.bind_local_cli(
+        owner, 'codex', verified_subject='codex-cli:host:1000',
+        verified_at=1_800_000_000)
+    inventory = service.inventory(owner, 'codex')
+    assert inventory['default_account_id'] == account
+    assert inventory['accounts'][0]['method'] == 'local_cli'
+    directory = next(row for row in service.directory(owner)['subscriptions']
+                     if row['provider'] == 'codex')
+    # A CLI-owned profile does not create a second subscription or a fake
+    # OAuth credential. The plan identity stays one row with two access paths.
+    assert directory['method'] == 'oauth'
+    assert directory['connected'] is True
+    assert directory['ready_account_count'] == 1
+    assert [row['method'] for row in directory['access_methods']] == ['oauth', 'local_cli']
+    assert service.clear_local_cli(owner, 'codex') == 2
+    assert not service.inventory(owner, 'codex')['accounts']

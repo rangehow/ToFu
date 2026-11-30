@@ -1,0 +1,825 @@
+//! Codex app-server adapter: the vendor CLI owns login, context and its loop.
+//!
+//! Protocol facts follow `codex app-server generate-json-schema` (v2). The
+//! adapter never reads, copies or refreshes OAuth token files; `initialize`,
+//! `thread/*` and `turn/*` are served by the installed Codex process.
+
+use crate::contracts::{
+    ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
+    RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
+    TurnStatus,
+};
+use crate::process::{Incoming, JsonLineProcess};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const DRIVER: &str = "codex_app_server";
+const PROTOCOL: &str = "codex-app-server-v2";
+const APP_SERVER_ARGS: &[&str] = &["app-server", "--listen", "stdio://"];
+const CHILD_ENV: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CODEX_HOME",
+];
+const SECRET_ENV: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
+
+pub fn capabilities() -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        context_authority: ContextAuthority::External,
+        supports_model_round: false,
+        supports_system_prompt: true,
+        supports_context_injection: true,
+        supports_native_resume: true,
+        supports_native_fork: true,
+        supports_native_compaction: true,
+        supports_steering: true,
+        supports_mcp: false,
+        supports_approvals: true,
+        supports_usage: true,
+        supports_background_execution: false,
+        protocol_version: PROTOCOL.to_string(),
+        evidence: vec![
+            "codex app-server v2 JSON schema".to_string(),
+            "codex-cli 0.171.0 probe".to_string(),
+        ],
+    }
+}
+
+pub struct CodexRuntime {
+    binding: RuntimeBinding,
+    process: Option<JsonLineProcess>,
+    initialized: bool,
+    sessions: BTreeMap<String, RuntimeSession>,
+    sequence: u64,
+    pending_events: Arc<Mutex<Vec<RuntimeEvent>>>,
+}
+
+impl CodexRuntime {
+    pub fn new(binding: RuntimeBinding) -> Result<Self, RuntimeError> {
+        if binding.driver != DRIVER {
+            return Err(RuntimeError::invalid("expected codex_app_server driver"));
+        }
+        binding.validate()?;
+        Ok(Self {
+            binding,
+            process: None,
+            initialized: false,
+            sessions: BTreeMap::new(),
+            sequence: 0,
+            pending_events: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    pub fn binding(&self) -> &RuntimeBinding {
+        &self.binding
+    }
+
+    pub fn request_cancel(&self) {
+        if let Some(process) = &self.process {
+            process.request_cancel();
+        }
+    }
+
+    pub fn cancel_handle(&self) -> Option<crate::process::CancelHandle> {
+        self.process.as_ref().map(JsonLineProcess::cancel_handle)
+    }
+
+    pub fn probe(&mut self) -> RuntimeProbe {
+        let environment = self.child_environment();
+        let executable = match resolve_executable(&self.binding, &environment) {
+            Some(path) => path,
+            None => {
+                return RuntimeProbe {
+                    state: "missing_cli".to_string(),
+                    driver: DRIVER.to_string(),
+                    capabilities: None,
+                    models: Vec::new(),
+                    account: BTreeMap::new(),
+                    issue: "codex_command_missing".to_string(),
+                }
+            }
+        };
+        if let Err(error) = self.ensure_ready(&executable, &environment) {
+            return RuntimeProbe {
+                state: if matches!(error, RuntimeError::AuthRequired { .. }) {
+                    "login_required".to_string()
+                } else {
+                    "unavailable".to_string()
+                },
+                driver: DRIVER.to_string(),
+                capabilities: Some(capabilities()),
+                models: Vec::new(),
+                account: BTreeMap::new(),
+                issue: error.kind().to_string(),
+            };
+        }
+        match self.list_models() {
+            Ok(models) => RuntimeProbe {
+                state: "ready".to_string(),
+                driver: DRIVER.to_string(),
+                capabilities: Some(capabilities()),
+                models,
+                account: BTreeMap::new(),
+                issue: String::new(),
+            },
+            Err(error) => RuntimeProbe {
+                state: "unavailable".to_string(),
+                driver: DRIVER.to_string(),
+                capabilities: Some(capabilities()),
+                models: Vec::new(),
+                account: BTreeMap::new(),
+                issue: error.kind().to_string(),
+            },
+        }
+    }
+
+    fn child_environment(&self) -> BTreeMap<String, String> {
+        let mut environment = BTreeMap::new();
+        for (name, value) in std::env::vars() {
+            if SECRET_ENV.contains(&name.as_str()) {
+                continue;
+            }
+            if CHILD_ENV
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&name))
+            {
+                environment.insert(name, value);
+            }
+        }
+        if let Some(home) = self.binding.option_string("home") {
+            environment.insert("HOME".to_string(), home);
+        }
+        if let Some(codex_home) = self.binding.option_string("codex_home") {
+            environment.insert("CODEX_HOME".to_string(), codex_home);
+        }
+        if let Some(Value::Object(extra)) = self.binding.options.get("env") {
+            for (name, value) in extra {
+                if let Some(value) = value.as_str() {
+                    environment.insert(name.clone(), value.to_string());
+                }
+            }
+        }
+        environment
+    }
+
+    fn ensure_ready(
+        &mut self,
+        executable: &Path,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(process) = &self.process {
+            if process.running() {
+                if !self.initialized {
+                    self.initialize()?;
+                }
+                return Ok(());
+            }
+        }
+        let cwd = if self.binding.cwd.trim().is_empty() {
+            std::env::current_dir()
+                .map_err(|_| RuntimeError::invalid("runtime cwd is unavailable"))?
+        } else {
+            PathBuf::from(&self.binding.cwd)
+        };
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err(RuntimeError::invalid(
+                "runtime cwd must be an existing absolute path",
+            ));
+        }
+        let pending_events = Arc::clone(&self.pending_events);
+        let handler = Arc::new(move |method: &str, params: &Value| {
+            if let Ok(mut events) = pending_events.lock() {
+                events.push(RuntimeEvent {
+                    kind: EventKind::ApprovalRequested,
+                    origin: crate::contracts::ExecutionOrigin::RuntimeNative,
+                    turn_id: params
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    sequence: 0,
+                    payload: json!({
+                        "method": method,
+                        "item_id": params.get("itemId").and_then(Value::as_str).unwrap_or_default(),
+                        "thread_id": params.get("threadId").and_then(Value::as_str).unwrap_or_default(),
+                    }),
+                });
+            }
+            match method {
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                    Ok(json!({"decision": "decline"}))
+                }
+                "item/permissions/requestApproval" => Ok(json!({"permissions": {}})),
+                "item/tool/requestUserInput" => Ok(json!({"answers": {}})),
+                "mcpServer/elicitation/request" => Ok(json!({"action": "decline"})),
+                "item/tool/call" => Ok(json!({"success": false, "contentItems": []})),
+                "execCommandApproval" | "applyPatchApproval" => Ok(json!({"decision": "denied"})),
+                _ => Err(RuntimeError::protocol("unsupported Codex server request")),
+            }
+        });
+        let arguments: Vec<String> = APP_SERVER_ARGS
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect();
+        let process = JsonLineProcess::spawn(
+            executable.to_str().unwrap_or_default(),
+            &arguments,
+            cwd.to_str().unwrap_or_default(),
+            Some(environment),
+            None,
+            Some(handler),
+        )?;
+        self.process = Some(process);
+        self.initialized = false;
+        if let Err(error) = self.initialize() {
+            if let Some(mut process) = self.process.take() {
+                process.close();
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn initialize(&mut self) -> Result<(), RuntimeError> {
+        let process = self
+            .process
+            .as_ref()
+            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?;
+        process
+            .request(
+                "initialize",
+                json!({"clientInfo": {"name": "tofu", "title": "Tofu", "version": crate_version()}}),
+            )
+            .map_err(|error| match error {
+                RuntimeError::Protocol { .. } | RuntimeError::Rpc { .. } => {
+                    RuntimeError::unavailable("codex_initialize_failed")
+                }
+                other => other,
+            })?;
+        process.notify("initialized", None)?;
+        self.initialized = true;
+        Ok(())
+    }
+
+    pub fn list_models(&mut self) -> Result<Vec<RuntimeModel>, RuntimeError> {
+        self.require_process()?;
+        let result = self
+            .process
+            .as_ref()
+            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
+            .request("model/list", json!({}))?;
+        let rows = result
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| RuntimeError::protocol("Codex returned an invalid model catalog"))?;
+        let mut models = Vec::new();
+        for row in rows {
+            let Some(model_id) = row
+                .get("model")
+                .or_else(|| row.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            models.push(RuntimeModel {
+                id: model_id.to_string(),
+                name: row
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or(model_id)
+                    .to_string(),
+                is_default: row
+                    .get("isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                hidden: row.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+            });
+        }
+        if models.is_empty() {
+            return Err(RuntimeError::protocol(
+                "Codex returned an empty model catalog",
+            ));
+        }
+        Ok(models)
+    }
+
+    pub fn open_session(
+        &mut self,
+        conversation_id: &str,
+        workspace: &str,
+        metadata: &BTreeMap<String, Value>,
+    ) -> Result<RuntimeSession, RuntimeError> {
+        let environment = self.child_environment();
+        let executable = resolve_executable(&self.binding, &environment)
+            .ok_or_else(|| RuntimeError::unavailable("codex_command_missing"))?;
+        self.ensure_ready(&executable, &environment)?;
+        let cwd = if !workspace.trim().is_empty() {
+            workspace.to_string()
+        } else {
+            self.binding.cwd.clone()
+        };
+        if cwd.trim().is_empty() {
+            return Err(RuntimeError::invalid(
+                "a workspace or binding cwd is required",
+            ));
+        }
+        let mut params = json!({
+            "cwd": cwd,
+            "ephemeral": metadata.get("ephemeral").and_then(Value::as_bool).unwrap_or(false),
+            "approvalPolicy": "never",
+        });
+        if let Some(model) = metadata.get("model").and_then(Value::as_str) {
+            if !model.is_empty() {
+                params["model"] = Value::String(model.to_string());
+            }
+        }
+        if let Some(system_prompt) = metadata.get("system_prompt").and_then(Value::as_str) {
+            if !system_prompt.trim().is_empty() {
+                params["developerInstructions"] = Value::String(system_prompt.to_string());
+            }
+        }
+        let result = self.request("thread/start", params)?;
+        let thread_id = thread_id(&result)?;
+        let session = RuntimeSession {
+            runtime_instance_id: self.binding.runtime_instance_id.clone(),
+            external_session_id: thread_id.clone(),
+            conversation_id: conversation_id.to_string(),
+            environment_id: self.binding.environment_id.clone(),
+            workspace_id: cwd.clone(),
+            generation: 1,
+            metadata: BTreeMap::from([
+                (
+                    "model".to_string(),
+                    result
+                        .get("model")
+                        .cloned()
+                        .unwrap_or(Value::String(String::new())),
+                ),
+                (
+                    "model_provider".to_string(),
+                    result
+                        .get("modelProvider")
+                        .cloned()
+                        .unwrap_or(Value::String(String::new())),
+                ),
+                ("cwd".to_string(), Value::String(cwd)),
+            ]),
+        };
+        self.sessions.insert(thread_id, session.clone());
+        Ok(session)
+    }
+
+    pub fn run_turn(
+        &mut self,
+        session: &RuntimeSession,
+        request: &TurnRequest,
+        events: &mut dyn FnMut(&RuntimeEvent),
+    ) -> Result<RuntimeTurnResult, RuntimeError> {
+        session.validate()?;
+        request.validate()?;
+        if session.runtime_instance_id != self.binding.runtime_instance_id {
+            return Err(RuntimeError::protocol(
+                "session belongs to another runtime instance",
+            ));
+        }
+        self.require_process()?;
+        self.process
+            .as_ref()
+            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
+            .clear_cancel();
+        self.sequence = 0;
+        let mut params = json!({
+            "threadId": session.external_session_id,
+            "input": [{"type": "text", "text": request.text}],
+            "approvalPolicy": request.approval_policy,
+        });
+        if !request.model.is_empty() {
+            params["model"] = Value::String(request.model.clone());
+        }
+        let started = match self.request("turn/start", params) {
+            Ok(value) => value,
+            Err(RuntimeError::Cancelled) => {
+                return Ok(cancelled_result(session));
+            }
+            Err(error) => return Err(error),
+        };
+        let turn_id = started
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| RuntimeError::protocol("Codex did not return a turn id"))?
+            .to_string();
+        let mut text = String::new();
+        let mut usage: Option<RuntimeUsage> = None;
+        let mut error_code = String::new();
+        loop {
+            self.drain_pending_events(events);
+            let message = match self
+                .process
+                .as_ref()
+                .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
+                .next_message()
+            {
+                Ok(Incoming::Notification(value)) => value,
+                Ok(Incoming::Cancelled) => {
+                    let _ = self.request(
+                        "turn/interrupt",
+                        json!({"threadId": session.external_session_id, "turnId": turn_id}),
+                    );
+                    self.drain_pending_events(events);
+                    return Ok(cancelled_result(session));
+                }
+                Ok(Incoming::Response { .. }) => continue,
+                Ok(Incoming::Closed) => return Err(RuntimeError::unavailable("agent_cli_closed")),
+                Err(error) => return Err(error),
+            };
+            let Some(method) = message.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            if let Some(thread) = params.get("threadId").and_then(Value::as_str) {
+                if thread != session.external_session_id {
+                    continue;
+                }
+            }
+            if let Some(turn) = params.get("turnId").and_then(Value::as_str) {
+                if turn != turn_id {
+                    continue;
+                }
+            }
+            self.sequence += 1;
+            let sequence = self.sequence;
+            match method {
+                "turn/started" => {
+                    events(&RuntimeEvent::new(
+                        EventKind::TurnStarted,
+                        &turn_id,
+                        sequence,
+                    ));
+                }
+                "item/agentMessage/delta" => {
+                    let delta = params
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !delta.is_empty() {
+                        text.push_str(delta);
+                        events(
+                            &RuntimeEvent::new(EventKind::AgentMessageDelta, &turn_id, sequence)
+                                .with_payload(json!({"text": delta})),
+                        );
+                    }
+                }
+                "item/completed" => {
+                    if let Some(item) = params.get("item") {
+                        if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
+                            if let Some(value) = item.get("text").and_then(Value::as_str) {
+                                text = value.to_string();
+                            }
+                        }
+                        events(&item_event(item, &turn_id, sequence));
+                    }
+                }
+                "item/started" => {
+                    if let Some(item) = params.get("item") {
+                        events(&item_event(item, &turn_id, sequence));
+                    }
+                }
+                "thread/tokenUsage/updated" => {
+                    usage = parse_usage(&params).or(usage);
+                    if let Some(usage) = &usage {
+                        events(
+                            &RuntimeEvent::new(EventKind::Usage, &turn_id, sequence)
+                                .with_payload(json!(usage)),
+                        );
+                    }
+                }
+                "thread/compacted" => {
+                    events(&RuntimeEvent::new(
+                        EventKind::Compaction,
+                        &turn_id,
+                        sequence,
+                    ));
+                }
+                "error" => {
+                    error_code = safe_error_code(&params);
+                    events(
+                        &RuntimeEvent::new(EventKind::Error, &turn_id, sequence).with_payload(json!({
+                            "code": error_code,
+                            "will_retry": params.get("willRetry").and_then(Value::as_bool).unwrap_or(false),
+                        })),
+                    );
+                }
+                "warning" => {
+                    events(
+                        &RuntimeEvent::new(EventKind::Warning, &turn_id, sequence)
+                            .with_payload(json!({"message": "Codex reported a warning"})),
+                    );
+                }
+                "turn/completed" => {
+                    let turn = params.get("turn").cloned().unwrap_or(Value::Null);
+                    let status = turn
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("failed");
+                    return match status {
+                        "completed" => {
+                            events(&RuntimeEvent::new(
+                                EventKind::TurnCompleted,
+                                &turn_id,
+                                sequence,
+                            ));
+                            let mut metadata = BTreeMap::new();
+                            if !error_code.is_empty() {
+                                metadata.insert(
+                                    "error_code".to_string(),
+                                    Value::String(error_code.clone()),
+                                );
+                            }
+                            Ok(RuntimeTurnResult {
+                                session: session.clone(),
+                                turn_id,
+                                status: TurnStatus::Completed,
+                                text,
+                                usage,
+                                error: String::new(),
+                                metadata,
+                            })
+                        }
+                        "interrupted" => Ok(RuntimeTurnResult {
+                            session: session.clone(),
+                            turn_id,
+                            status: TurnStatus::Interrupted,
+                            text,
+                            usage,
+                            error: String::new(),
+                            metadata: BTreeMap::new(),
+                        }),
+                        _ => {
+                            let detail = turn
+                                .get("error")
+                                .and_then(|error| error.get("message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            events(
+                                &RuntimeEvent::new(EventKind::Error, &turn_id, sequence)
+                                    .with_payload(json!({"code": error_code, "will_retry": false})),
+                            );
+                            let mut metadata = BTreeMap::new();
+                            if !error_code.is_empty() {
+                                metadata.insert(
+                                    "error_code".to_string(),
+                                    Value::String(error_code.clone()),
+                                );
+                            }
+                            Ok(RuntimeTurnResult {
+                                session: session.clone(),
+                                turn_id,
+                                status: TurnStatus::Failed,
+                                text,
+                                usage,
+                                error: format!("Codex turn failed: {detail}"),
+                                metadata,
+                            })
+                        }
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drain_pending_events(&self, events: &mut dyn FnMut(&RuntimeEvent)) {
+        let pending = self
+            .pending_events
+            .lock()
+            .map(|mut rows| std::mem::take(&mut *rows))
+            .unwrap_or_default();
+        for event in pending {
+            events(&event);
+        }
+    }
+
+    fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        self.process
+            .as_ref()
+            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
+            .request(method, params)
+    }
+
+    fn require_process(&self) -> Result<(), RuntimeError> {
+        if self.process.is_none() {
+            return Err(RuntimeError::unavailable("agent_cli_closed"));
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&mut self, session: &RuntimeSession, turn_id: &str) -> Result<(), RuntimeError> {
+        capabilities().require("supports_steering")?;
+        self.request(
+            "turn/interrupt",
+            json!({"threadId": session.external_session_id, "turnId": turn_id}),
+        )
+        .map(|_| ())
+    }
+
+    pub fn resume(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
+        capabilities().require("supports_native_resume")?;
+        let result = self.request(
+            "thread/resume",
+            json!({"threadId": session.external_session_id, "excludeTurns": true}),
+        )?;
+        let thread_id = thread_id(&result)?;
+        let resumed = RuntimeSession {
+            runtime_instance_id: session.runtime_instance_id.clone(),
+            external_session_id: thread_id.clone(),
+            conversation_id: session.conversation_id.clone(),
+            environment_id: session.environment_id.clone(),
+            workspace_id: session.workspace_id.clone(),
+            generation: session.generation,
+            metadata: session.metadata.clone(),
+        };
+        self.sessions.insert(thread_id, resumed.clone());
+        Ok(resumed)
+    }
+
+    pub fn fork(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
+        capabilities().require("supports_native_fork")?;
+        let result = self.request(
+            "thread/fork",
+            json!({"threadId": session.external_session_id, "excludeTurns": true}),
+        )?;
+        let thread_id = thread_id(&result)?;
+        let forked = RuntimeSession {
+            runtime_instance_id: session.runtime_instance_id.clone(),
+            external_session_id: thread_id.clone(),
+            conversation_id: session.conversation_id.clone(),
+            environment_id: session.environment_id.clone(),
+            workspace_id: session.workspace_id.clone(),
+            generation: session.generation + 1,
+            metadata: session.metadata.clone(),
+        };
+        self.sessions.insert(thread_id, forked.clone());
+        Ok(forked)
+    }
+
+    pub fn compact(&mut self, session: &RuntimeSession) -> Result<bool, RuntimeError> {
+        capabilities().require("supports_native_compaction")?;
+        self.request(
+            "thread/compact/start",
+            json!({"threadId": session.external_session_id}),
+        )
+        .map(|_| true)
+    }
+
+    pub fn close_session(&mut self, session: &RuntimeSession) -> Result<(), RuntimeError> {
+        self.sessions.remove(&session.external_session_id);
+        if self.process.is_none() {
+            return Ok(());
+        }
+        let _ = self.request(
+            "thread/unsubscribe",
+            json!({"threadId": session.external_session_id}),
+        );
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        self.sessions.clear();
+        self.initialized = false;
+        if let Some(mut process) = self.process.take() {
+            process.close();
+        }
+    }
+}
+
+impl Drop for CodexRuntime {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn crate_version() -> &'static str {
+    "0.1.0"
+}
+
+fn resolve_executable(
+    binding: &RuntimeBinding,
+    environment: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    if !binding.executable.trim().is_empty() {
+        let path = PathBuf::from(&binding.executable);
+        return if path.is_file() { Some(path) } else { None };
+    }
+    let path = environment.get("PATH")?;
+    for directory in path.split(':') {
+        if directory.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(directory).join("codex");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn thread_id(value: &Value) -> Result<String, RuntimeError> {
+    value
+        .get("thread")
+        .and_then(|thread| thread.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| RuntimeError::protocol("Codex did not return a thread id"))
+}
+
+fn item_event(item: &Value, turn_id: &str, sequence: u64) -> RuntimeEvent {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    match kind {
+        "agentMessage" => RuntimeEvent::new(EventKind::AgentMessage, turn_id, sequence)
+            .with_payload(json!({
+                "item_id": item.get("id").and_then(Value::as_str).unwrap_or_default(),
+                "text": item.get("text").and_then(Value::as_str).unwrap_or_default(),
+            })),
+        "reasoning" => RuntimeEvent::new(EventKind::Reasoning, turn_id, sequence),
+        "commandExecution" => RuntimeEvent::new(EventKind::Command, turn_id, sequence)
+            .with_payload(json!({
+                "item_id": item.get("id").and_then(Value::as_str).unwrap_or_default(),
+                "status": item.get("status").and_then(Value::as_str).unwrap_or_default(),
+                "exit_code": item.get("exitCode"),
+                "duration_ms": item.get("durationMs"),
+            })),
+        "fileChange" => {
+            RuntimeEvent::new(EventKind::FileChange, turn_id, sequence).with_payload(json!({
+                "item_id": item.get("id").and_then(Value::as_str).unwrap_or_default(),
+                "status": item.get("status").and_then(Value::as_str).unwrap_or_default(),
+            }))
+        }
+        "mcpToolCall" | "dynamicToolCall" => {
+            RuntimeEvent::new(EventKind::ToolCall, turn_id, sequence).with_payload(json!({
+                "item_id": item.get("id").and_then(Value::as_str).unwrap_or_default(),
+                "status": item.get("status").and_then(Value::as_str).unwrap_or_default(),
+            }))
+        }
+        "plan" => RuntimeEvent::new(EventKind::Plan, turn_id, sequence),
+        _ => RuntimeEvent::new(EventKind::Warning, turn_id, sequence),
+    }
+}
+
+fn parse_usage(params: &Value) -> Option<RuntimeUsage> {
+    let last = params.get("tokenUsage")?.get("last")?;
+    let number = |name: &str| last.get(name).and_then(Value::as_u64);
+    let usage = RuntimeUsage {
+        input_tokens: number("inputTokens"),
+        output_tokens: number("outputTokens"),
+        total_tokens: number("totalTokens"),
+        cached_input_tokens: number("cachedInputTokens"),
+        reasoning_output_tokens: number("reasoningOutputTokens"),
+        cost_usd: None,
+        source: "codex:thread/tokenUsage/updated:last".to_string(),
+    };
+    if usage.is_known() {
+        Some(usage)
+    } else {
+        None
+    }
+}
+
+fn safe_error_code(params: &Value) -> String {
+    params
+        .get("error")
+        .and_then(|error| error.get("codexErrorInfo"))
+        .and_then(Value::as_object)
+        .and_then(|info| info.keys().next())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn cancelled_result(session: &RuntimeSession) -> RuntimeTurnResult {
+    RuntimeTurnResult {
+        session: session.clone(),
+        turn_id: String::new(),
+        status: TurnStatus::Cancelled,
+        text: String::new(),
+        usage: None,
+        error: String::new(),
+        metadata: BTreeMap::new(),
+    }
+}

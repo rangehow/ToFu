@@ -230,6 +230,7 @@ see [SDK project retirement](DEVELOPER_RUNTIME.md) for the lifetime boundary.
 | `packages/tofu-xtask/` | standalone build tool, not shipped | contract generators: Rust, TypeScript and Python outputs of `api_v1.yaml`, `events_v1.json`, `storage_operations_v1.json` (Rust rewrite Phase 7) | member `Cargo.toml`; [`packages/tofu-xtask/AGENTS.md`](../packages/tofu-xtask/AGENTS.md) |
 | `packages/tofu-workspace/` | standalone prototype | native immutable workspace revisions, WIP and checkout; no application/Git dependency | [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) |
 | `packages/tofu-runtime/` | `tofu-native` archive | transient native GNU/Linux agent/stdin composition | root `VERSION`; member crate `Cargo.toml` |
+| `packages/tofu-agent-runtime/` | `tofu-agent-runtime` | external vendor agent runtime contracts, context handoff and Codex app-server / ACP adapters; no conversation or storage authority | member `Cargo.toml`; [`AGENTS.md`](../packages/tofu-agent-runtime/AGENTS.md) |
 | `packages/tofu-overleaf-mcp/` | `tofu-overleaf-mcp` | optional isolated Overleaf artifact producer | package `pyproject.toml` |
 | `packages/tofu-environments/` | `tofu-environments` | optional generic image/workspace SDK and native plugin | package `pyproject.toml` |
 | `plugins/tofu-trading/` | `tofu-trading` | optional application plugin discovered through entry points | member `pyproject.toml` |

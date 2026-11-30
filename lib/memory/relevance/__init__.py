@@ -26,15 +26,27 @@ from lib.memory.relevance._tokenize import (  # noqa: E402,F401
     _TOKENIZE_RE,
     _build_memory_doc,
     _cjk_tokens,
+    _python_build_memory_doc,
+    _python_cjk_tokens,
+    _python_tokenize,
     _tokenize,
 )
 
 # ── Generic BM25 scorer over snippets (._score) ──
-from lib.memory.relevance._score import score_items  # noqa: E402,F401
+from lib.memory.relevance._score import (  # noqa: E402,F401
+    TokenCorpusIndex,
+    _python_score_items,
+    _python_score_token_documents,
+    _score_token_documents,
+    score_items,
+)
 
 # ── Memory-facing entrypoints (._search) ──
 from lib.memory.relevance._search import (  # noqa: E402,F401
     SEARCH_DEFAULT_TOP_K,
+    _python_filter_relevant_memories,
+    _python_score_corpus,
+    _score_corpus,
     filter_relevant_memories,
     search_memories,
 )

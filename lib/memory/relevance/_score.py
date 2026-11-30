@@ -14,12 +14,22 @@ from collections import Counter
 from collections.abc import Iterable
 
 from lib.log import get_logger
-from lib.memory.relevance._tokenize import BM25_B, BM25_K1, _tokenize
+from lib.memory.relevance._tokenize import (
+    BM25_B,
+    BM25_K1,
+    _python_tokenize,
+    _tokenize,
+)
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_memory as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
 
-def _score_token_documents(
+
+def _python_score_token_documents(
     query: str,
     token_documents: Iterable[list[str]],
 ) -> list[tuple[int, float]]:
@@ -31,7 +41,7 @@ def _score_token_documents(
     document, receives one result so callers can preserve legacy fallback and
     stable-tie behavior.
     """
-    query_tokens = _tokenize(query)
+    query_tokens = _python_tokenize(query)
     if not query_tokens:
         return []
 
@@ -51,11 +61,22 @@ def _score_token_documents(
             document_frequency[term] += 1
         document_stats.append((document_length, term_frequency))
 
-    return _score_query_term_frequencies(
+    return _python_score_query_term_frequencies(
         query_terms, document_stats, document_frequency, total_document_length)
 
 
-def _score_query_term_frequencies(
+def _score_token_documents(
+    query: str,
+    token_documents: Iterable[list[str]],
+) -> list[tuple[int, float]]:
+    """Native streaming BM25 pass, with the Python oracle as fallback."""
+    if _native is not None and isinstance(query, str):
+        return _native.score_token_documents(
+            _tokenize(query), token_documents, BM25_K1, BM25_B)
+    return _python_score_token_documents(query, token_documents)
+
+
+def _python_score_query_term_frequencies(
     query_terms: set[str],
     document_stats: list[tuple[int, dict[str, int]]],
     document_frequency: dict[str, int],
@@ -99,9 +120,18 @@ class TokenCorpusIndex:
     strings share one object, so retention follows the corpus vocabulary.
     """
 
-    __slots__ = ('_document_lengths', '_term_counts', '_total_document_length')
+    __slots__ = (
+        '_document_lengths',
+        '_term_counts',
+        '_total_document_length',
+        '_native_index',
+    )
 
     def __init__(self, token_documents: Iterable[list[str]]) -> None:
+        if _native is not None:
+            self._native_index = _native._TokenCorpusIndex(token_documents)
+            return
+        self._native_index = None
         vocabulary: dict[str, str] = {}
         document_lengths: list[int] = []
         term_counts: list[dict[str, int]] = []
@@ -117,7 +147,13 @@ class TokenCorpusIndex:
 
     def score(self, query: str) -> list[tuple[int, float]]:
         """Return source-ordered BM25 scores for every indexed document."""
-        query_tokens = _tokenize(query)
+        if self._native_index is not None and isinstance(query, str):
+            return self._native_index.score(
+                _tokenize(query), BM25_K1, BM25_B)
+        return self._python_score(query)
+
+    def _python_score(self, query: str) -> list[tuple[int, float]]:
+        query_tokens = _python_tokenize(query)
         if not query_tokens:
             return []
 
@@ -132,7 +168,7 @@ class TokenCorpusIndex:
                 document_frequency[term] += 1
             document_stats.append((document_length, term_frequency))
 
-        return _score_query_term_frequencies(
+        return _python_score_query_term_frequencies(
             query_terms,
             document_stats,
             document_frequency,
@@ -140,7 +176,7 @@ class TokenCorpusIndex:
         )
 
 
-def score_items(query: str, items: list[str]) -> list[tuple[int, float]]:
+def _python_score_items(query: str, items: list[str]) -> list[tuple[int, float]]:
     """Score each snippet in *items* against *query* with BM25.
 
     A thin reuse of the same tokenizer + BM25 formula that backs
@@ -161,10 +197,22 @@ def score_items(query: str, items: list[str]) -> list[tuple[int, float]]:
         return []
     scored = [
         (index, score)
-        for index, score in _score_token_documents(
-            query, (_tokenize(item) for item in items))
+        for index, score in _python_score_token_documents(
+            query, (_python_tokenize(item) for item in items))
         if score > 0
     ]
 
     scored.sort(key=lambda x: (-x[1], x[0]))
     return scored
+
+
+def score_items(query: str, items: list[str]) -> list[tuple[int, float]]:
+    """Native snippet scorer, with the Python oracle as fallback."""
+    if (_native is not None and isinstance(query, str) and isinstance(items, list)
+            and all(isinstance(item, str) for item in items)):
+        try:
+            return _native.score_items(
+                _tokenize(query), items, BM25_K1, BM25_B)
+        except UnicodeEncodeError:
+            return _python_score_items(query, items)
+    return _python_score_items(query, items)

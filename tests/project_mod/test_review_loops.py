@@ -98,6 +98,8 @@ def test_two_rounds_rework_then_pass_with_fresh_reviewers_and_no_author_context(
     assert pending == ['reviewer-3', 'reviewer-4']
     second = ports.delegated[2]['brief']
     assert 'c0ffee2' in second and 're-audit round 2' in second and 'column 3 is shifted' in second
+    assert 'git diff c0ffee1 c0ffee2 --stat' in second
+    assert 'git diff c0ffee1 c0ffee2 -- <affected-paths>' in second
     assert len({item['key'] for item in ports.delegated}) == 4
     ports.settle('reviewer-3', 'ok\nREVIEW_FACT: observed_source@1\nREVIEW_VERDICT: pass')
     ports.settle('reviewer-4', 'REVIEW_FACT: observed_source@1\n**REVIEW_VERDICT: PASS**')
@@ -617,3 +619,42 @@ def test_explicit_subject_handoff_is_separate_from_current_result_and_creation_r
     assert replacement_subject not in ports.delegated[0]['brief']
     assert ports.full_reads == [] and ports.accepted == [] and ports.follow_ups == []
     assert original['outcome'] is None and replacement['outcome'] is None
+
+
+@pytest.mark.parametrize('line, expected', [
+    ('**REVIEW_VERDICT**: pass', 'pass'),
+    ('**REVIEW_VERDICT:** fail', 'fail'),
+    ('REVIEW_VERDICT: `impasse`', 'impasse'),
+    ('I disagree with REVIEW_VERDICT: pass in prose', None),
+])
+def test_verdict_parser_handles_inline_markdown_without_matching_midline(line, expected):
+    assert review_loops.reviewer_verdict(line) == expected
+
+
+def test_reaudit_notes_identical_checkpoints_when_no_tree_delta_occurred():
+    loop, ports = _loop(roles=('correctness',)), Ports()
+    ports.settle('author', 'draft', checkpoint='c0ffee1')
+    review_loops.advance(loop, ports)
+    ports.settle('reviewer-1', 'Fix file A.\nREVIEW_VERDICT: fail')
+    review_loops.advance(loop, ports)
+    ports.settle('author', 'Replied without committing.', attempt='a2', checkpoint='c0ffee1')
+    review_loops.advance(loop, ports)
+    second = ports.delegated[1]['brief']
+    assert 'identical to round 1\'s delivery checkpoint (c0ffee1)' in second
+    assert 'no repository tree delta occurred' in second
+    assert 'git diff c0ffee1 c0ffee1' not in second
+
+
+def test_impasse_reasons_distinguish_explicit_impasse_noncompleted_and_missing_verdict():
+    for status, content, expected_fragment in [
+        ('completed', 'Missing source.\nREVIEW_VERDICT: impasse', 'reported REVIEW_VERDICT: impasse'),
+        ('truncated', '', 'ended truncated without a REVIEW_VERDICT line'),
+        ('completed', 'Looks good overall.', 'completed without a REVIEW_VERDICT line'),
+    ]:
+        loop, ports = _loop(roles=('references',)), Ports()
+        ports.settle('author', 'done')
+        review_loops.advance(loop, ports)
+        ports.settle('reviewer-1', content, status=status)
+        review_loops.advance(loop, ports)
+        assert loop['outcome']['status'] == 'impasse'
+        assert expected_fragment in loop['outcome']['reason']

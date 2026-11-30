@@ -45,7 +45,7 @@ model call. `RuntimeCapabilities` records only verified behavior:
 | `supports_system_prompt` | A dedicated system/developer instruction field is honoured |
 | `supports_context_injection` | A bounded ToFu projection is accepted when a session opens |
 | `supports_native_resume/fork/compaction` | The native protocol exposes that operation |
-| `supports_steering`, `supports_mcp`, `supports_approvals`, `supports_usage`, `supports_background_execution` | Verified protocol abilities |
+| `supports_steering`, `supports_mcp`, `supports_approvals`, `supports_usage`, `supports_background_execution` | Verified protocol abilities; `supports_mcp` is true only when the binding supplies `mcp_servers` |
 
 A runtime that can execute an agent turn is not automatically a model-round
 endpoint. `routing::require_runtime_for_purpose` refuses `ModelRound`,
@@ -95,7 +95,8 @@ Protocol facts come from `codex app-server generate-json-schema` and a live
 stdio://`, calls `initialize`/`initialized`, `model/list`, `thread/start`,
 `thread/resume`, `thread/fork`, `turn/start`, `turn/interrupt`,
 `thread/compact/start` and `thread/unsubscribe`, and maps the v2 notification
-stream to portable events. It never reads, copies or refreshes OAuth token
+stream to portable events. A binding `mcp_servers` object is passed to
+`thread/start`/`thread/resume` as `config.mcp_servers`. It never reads, copies or refreshes OAuth token
 files; login and renewal stay with the CLI. Approval requests are denied by
 default (the adapter has no ToFu approval bridge yet), and raw command text is
 not copied into portable events.
@@ -114,7 +115,8 @@ Two vendors are verified against live handshakes:
 The adapter uses `session/new`, `session/prompt`, `session/cancel`,
 `session/resume`, conditional `session/fork`, `session/list`, `session/delete`
 and `session/close`, streams `session/update` notifications into portable
-events, and selects `reject_once` for permission requests. OpenCode advertises
+events, and forwards permission requests. A binding `mcp_servers` array is
+passed to `session/new`/`session/resume`. OpenCode advertises
 steering and HTTP MCP in its handshake, but this adapter does not yet own
 concurrent steering or a ToFu MCP bridge, so it does not claim either
 capability. It does not implement native compaction or background execution.
@@ -204,6 +206,8 @@ Not yet wired in this change:
   owner; only the record codec and a process-local store exist.
 * ToFu MCP tool bridge, concurrent steering, frontend runtime selector,
   native-compaction UI and cross-runtime migration UI are not implemented.
+  Caller-configured MCP server pass-through is implemented; it is not a ToFu
+  tool bridge and does not certify native runtime tools.
 * Approval forwarding covers Codex command/file approval and ACP permission
   options. Permission-profile upgrades and dynamic tool-call results still need
   dedicated bridges.

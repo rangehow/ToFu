@@ -47,7 +47,12 @@ const CHILD_ENV: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
-pub fn capabilities(resume: bool, system_prompt: bool, fork: bool) -> RuntimeCapabilities {
+pub fn capabilities(
+    resume: bool,
+    system_prompt: bool,
+    fork: bool,
+    mcp: bool,
+) -> RuntimeCapabilities {
     RuntimeCapabilities {
         context_authority: ContextAuthority::External,
         supports_model_round: false,
@@ -59,7 +64,7 @@ pub fn capabilities(resume: bool, system_prompt: bool, fork: bool) -> RuntimeCap
         // ACP vendors may accept a second prompt as steering, but this adapter
         // does not yet own concurrent turn control; do not claim the ability.
         supports_steering: false,
-        supports_mcp: false,
+        supports_mcp: mcp,
         supports_approvals: true,
         supports_usage: false,
         supports_background_execution: false,
@@ -114,6 +119,7 @@ impl AcpRuntime {
             self.handshake.resume,
             self.handshake.system_prompt,
             self.handshake.fork,
+            self.binding.option_value("mcp_servers").is_some(),
         )
     }
 
@@ -427,7 +433,12 @@ impl AcpRuntime {
                 "a workspace or binding cwd is required",
             ));
         }
-        let mut params = json!({"cwd": cwd, "mcpServers": []});
+        let mut params = json!({"cwd": cwd});
+        match self.binding.option_value("mcp_servers") {
+            Some(Value::Array(rows)) => params["mcpServers"] = Value::Array(rows.clone()),
+            Some(_) => return Err(RuntimeError::invalid("mcp_servers must be an array")),
+            None => params["mcpServers"] = json!([]),
+        }
         if let Some(system_prompt) = metadata.get("system_prompt").and_then(Value::as_str) {
             if self.handshake.system_prompt && !system_prompt.trim().is_empty() {
                 params["_meta"] = json!({
@@ -593,10 +604,16 @@ impl AcpRuntime {
             .get("cwd")
             .and_then(Value::as_str)
             .unwrap_or(&session.workspace_id);
-        let result = self.request(
-            "session/resume",
-            json!({"sessionId": session.external_session_id, "cwd": cwd, "mcpServers": []}),
-        )?;
+        let mut params = json!({
+            "sessionId": session.external_session_id,
+            "cwd": cwd,
+        });
+        match self.binding.option_value("mcp_servers") {
+            Some(Value::Array(rows)) => params["mcpServers"] = Value::Array(rows.clone()),
+            Some(_) => return Err(RuntimeError::invalid("mcp_servers must be an array")),
+            None => params["mcpServers"] = json!([]),
+        }
+        let result = self.request("session/resume", params)?;
         let session_id = result
             .get("sessionId")
             .and_then(Value::as_str)

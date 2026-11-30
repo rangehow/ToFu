@@ -20,17 +20,49 @@ role working set); historical receipts keep their original values. Manual compac
 reactive recovery, source preservation and complete-summary requirements remain.
 No task-age, token-spend or total-round limit is introduced.
 
-**Coordinator working-set policy (2026-11-27, owner decision).** A
+**Coordinator working-set policy (2026-11-27, owner decision; continuation fix 2026-11-30).** A
 dispatch-only Coordinator's transcript is evidence, not authority: its
 actionable state is the task board, open owner questions, pending Worker
 settlements and the current request. Unlike an ordinary task, its conversation
 lives for months and every round re-sends the working set. Automatic L2
-therefore uses a 180K working-set ceiling for a conversation carrying the
-pinned dispatch scope (or the provision marker before the first tool admission
-pins it), while the route-window safety ceiling remains unchanged and
-authoritative. Ordinary conversations keep the single window trigger. This is a
-role policy, not the retired configurable economic target: it has no request
-field, environment variable or setting, and it never raises a physical limit.
+therefore uses a 180K working-set ceiling for any dispatch-only Coordinator
+Turn — covering ordinary Coordinator Turns (`_coordinatorDispatchScope`), bound
+Coordinator continuation grants (`_projectDispatchRole.coordinatorScope`, via
+`is_dispatch_only_coordinator`), and the provision marker before first tool
+admission — while the route-window safety ceiling remains unchanged and
+authoritative. Problem (2026-11-30): `_coordinator_working_set` and
+`_dispatch_only_coordinator` checked only `_coordinatorDispatchScope` and
+`config._coordinatorProvision`, missing Coordinator continuation Turns (whose
+validated scope lives on `_projectDispatchRole`), and `force_compact_if_needed`
+still passed `_proactive_economic=True`, causing the 1-round payback gate to
+veto Coordinator compactions on low-cache-read routes (`cacheReadMul` 0.02–0.05).
+Decision: share `pinned_coordinator_scope` / `is_dispatch_only_coordinator`
+across compaction, project guidance, and Watchdog routing, and run authoritative
+role/pricing-tier automatic triggers without the 1-round speculative ROI veto.
+Ordinary conversations without a provider pricing cliff keep the single window
+trigger. This is a role policy, not the retired configurable economic target:
+it has no request field, environment variable or setting, and it never raises a
+physical limit.
+
+**Provider pricing-tier cliff boundary (2026-11-30, owner decision).**
+Problem: OpenAI GPT-5.5/5.6/6.x routes (`gpt-6.1-terra`, `gpt-6.2-sol`) double
+all input and cached-input rates and raise output rates 1.5x once a request
+exceeds 272,000 prompt tokens (`long_context_threshold`), yet a 500K route
+compacted only at 327,600 (1M routes at 777,600). Production metering
+(2026-11-27..29) showed rounds above 272K accounted for 50.0% of all GPT spend
+($324.80 of $650.23). Decision: `_pricing_tier_compaction_ceiling` consults the
+active route's resolved rate card via `first_pricing_increase_boundary(model,
+provider_id)` and lowers the automatic L2 trigger to that external tier's
+inclusive `maxPromptTokens` whenever it sits below the route-window safety
+ceiling and strictly above `MICRO_HOT_TAIL_TOKENS` (48K, preventing compaction
+thrash on legacy 16K/32K tiers smaller than the live tool tail). Flat-rate
+models and flat gateway overrides return `None` and stay on route-window safety;
+legacy `compaction.workingSetTokens` and `TOFU_WORKING_CONTEXT_TOKENS` remain
+retired and ignored. Alternatives rejected: adding a configurable token cap
+(tuning knob, AGENTS.md principle 5); compacting legacy 16K/32K tiers (smaller
+than the uncompressed hot tool tail); letting the 1-round speculative ROI gate
+veto tier-cliff compaction (a 272K->82K rewrite pays back in ~4-5 rounds on
+Workers averaging 67 rounds, so a 1-round horizon always declines it).
 A Coordinator's mandatory admission, manual, reactive and dispatch-guard paths
 are unchanged; the earlier and the safety trigger are both recorded on the
 receipt. The L2 summary prompt carries a dispatch-only addendum: it preserves

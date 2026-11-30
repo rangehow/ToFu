@@ -538,9 +538,21 @@ physical root identity and current file digest at certification; its stored
 quote does not keep a removed reviewer checkout available. A durable fact that
 was observed when recorded can therefore cease to certify a later report.
 The loop keeps an uncertified pass classified as `missing`, but its impasse
-reason distinguishes a missing certificate from unverified current source
-evidence, rather than claiming the report had no verdict line. The certificate
-and verdict parsers, evidence gates and audit-acceptance behavior are unchanged. An observation proves a quote exists at its
+reason distinguishes a missing certificate (`REVIEW_VERDICT pass lacks a
+REVIEW_FACT binding`), unverified current source evidence, explicit
+`REVIEW_VERDICT: impasse`, a non-completed reviewer (`ended <status> without a
+REVIEW_VERDICT line`), and a completed reviewer that omitted the verdict line
+(`completed without a REVIEW_VERDICT line`). On re-audit rounds (round >= 2)
+when both the prior round and current round recorded delivery checkpoints, the
+reviewer brief supplements the pinned-tree instruction with `git diff
+<prev-checkpoint> <checkpoint> --stat` and `git diff <prev-checkpoint>
+<checkpoint> -- <affected-paths>` (or notes identical checkpoints when no tree
+delta occurred) so re-audit reviewers inspect rework deltas before untouched
+files without substituting a diff for `git show <checkpoint>:<path>` or claiming
+a verified author baseline (2026-11-30 cost/token optimization). The certificate
+parser, evidence gates and audit-acceptance behavior are unchanged; `_VERDICT`
+accepts ordinary inline Markdown emphasis/backticks around `REVIEW_VERDICT:` at
+line start while keeping `pass` strictly gated on verified `REVIEW_FACT`. An observation proves a quote exists at its
 source version, **not** that an external citation exists, supports a claim or
 that an experiment is correct. Reviewers must independently check those and
 report decision-critical unknowns as an impasse. Author self-ratings never enter

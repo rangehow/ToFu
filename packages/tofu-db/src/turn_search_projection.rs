@@ -1480,6 +1480,7 @@ impl OpenTurnSearchProjection {
         self.database.set_wal_durability(durability)
     }
 
+    #[cfg(test)]
     pub(crate) fn owner_indexing(&self, tenant: u64, owner: u64) -> io::Result<bool> {
         if !self.owner_admitted(tenant, owner) {
             return Ok(true);
@@ -1529,6 +1530,7 @@ impl OpenTurnSearchProjection {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn source_incomplete(&self, tenant: u64, owner: u64) -> io::Result<bool> {
         if !self.owner_admitted(tenant, owner) {
             return Ok(false);

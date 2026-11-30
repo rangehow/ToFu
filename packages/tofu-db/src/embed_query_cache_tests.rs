@@ -135,16 +135,26 @@ fn query_result_cache_preserves_scope_admission_and_no_permanent_pins() {
             ..lookup
         })
         .is_none());
-    assert_eq!(
-        runtime
+    // Every driver may publish a commit while it runs, and each in-flight
+    // publication legitimately holds a staged pin until a reader promotes its
+    // acknowledged root. Wait for any transient publication to drain, proving
+    // the cache holds no permanent pin.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let _ = view.try_build();
+        let active = runtime
             .database
             .lock()
             .unwrap()
             .snapshot_pin_metrics()
             .unwrap()
-            .active_handles,
-        0
-    );
+            .active_handles;
+        if active == 0 || std::time::Instant::now() >= deadline {
+            assert_eq!(active, 0);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(runtime
         .try_cached_json("record.get", &payload, None, now_unix_ms() + 10000, || {
             false

@@ -667,6 +667,7 @@ impl TurnSearchProjection {
 
     /// Coverage is READY only after the worker consumed every invalidation
     /// committed for this owner before the query.
+    #[cfg(test)]
     pub(crate) fn owner_indexing(&self, tenant: u64, owner: u64) -> io::Result<bool> {
         Ok(self.opened()?.owner_indexing(tenant, owner)?
             || self
@@ -684,6 +685,7 @@ impl TurnSearchProjection {
         self.sync_published_admission();
         result
     }
+    #[cfg(test)]
     pub(crate) fn source_incomplete(&self, tenant: u64, owner: u64) -> io::Result<bool> {
         self.opened()?.source_incomplete(tenant, owner)
     }

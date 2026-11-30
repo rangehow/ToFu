@@ -433,12 +433,25 @@ pub(crate) fn covered_entries(
 /// gate from `docs/TOFUDB_RECENCY_DIRECTORY.md` is checked: request shape,
 /// state, live-count agreement, page depth, and per-row timestamp equality
 /// after hydration.
+#[cfg(test)]
 pub(crate) fn try_directory_list(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &ListRequest,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<Option<Vec<u8>>> {
+    Ok(
+        try_directory_list_encoded(database, transaction, request, deadline_elapsed)?
+            .map(crate::response_json::EncodedResponse::into_bytes),
+    )
+}
+
+pub(crate) fn try_directory_list_encoded(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &ListRequest,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<Option<crate::response_json::EncodedResponse>> {
     if !matches!(request.order, ListOrder::UpdatedDescending) || !unfiltered(request) {
         return Ok(None);
     }
@@ -456,7 +469,10 @@ pub(crate) fn try_directory_list(
     } else {
         crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES
     };
-    let mut response = vec![b'['];
+    let mut builder = crate::response_json::EncodedArrayBuilder::new(
+        maximum_bytes,
+        request.limit.saturating_mul(256).min(64 * 1024),
+    );
     for (updated_at_ms, conversation_id) in entries.iter().take(request.limit) {
         let conversation_id = std::str::from_utf8(conversation_id)
             .map_err(|_| invalid_data("conversation recency directory id is not UTF-8"))?;
@@ -485,25 +501,16 @@ pub(crate) fn try_directory_list(
             document["messages"] = Value::Array(messages);
             document["metadata"]["msg_count"] = Value::from(count as u64);
         }
-        let bytes = serde_json::to_vec(&document)
+        let fits = builder
+            .push_value(&document)
             .map_err(|_| invalid_data("conversation list cannot be encoded"))?;
-        let separator = usize::from(response.len() > 1);
-        if response
-            .len()
-            .checked_add(separator + bytes.len() + 1)
-            .is_none_or(|length| length > maximum_bytes)
-        {
+        if !fits {
             return Err(crate::resource_exhaustion::domain_bound(
                 "conversation list response exceeds its byte budget",
             ));
         }
-        if separator == 1 {
-            response.push(b',');
-        }
-        response.extend_from_slice(&bytes);
     }
-    response.push(b']');
-    Ok(Some(response))
+    Ok(Some(builder.finish()))
 }
 
 #[cfg(test)]

@@ -388,3 +388,101 @@ fn query_result_cache_snapshot_tracks_acknowledged_turns_and_exact_window_identi
         0
     );
 }
+
+#[test]
+fn inline_and_cached_queries_cover_conversations_lists_and_invalidate_on_writes() {
+    let (_directory, runtime) = open();
+    let create_payload = json!({
+        "conv_id": "conv-inline-1",
+        "title": "Inline Cached",
+        "created_at": 1000,
+        "updated_at": 1000,
+        "settings": {},
+        "user_id": 11
+    });
+    let created = runtime
+        .execute_json(&EmbeddedRequest {
+            operation: "conversation.create".into(),
+            payload: &create_payload,
+            command_id: Some("create-conv-inline-1".into()),
+            deadline_unix_ms: now_unix_ms() + 10_000,
+        })
+        .unwrap();
+    assert_eq!(created["status"], 0, "{created}");
+
+    let count_payload = json!({"user_id": 11});
+    let get_payload = json!({"conv_id": "conv-inline-1", "derive_messages": true, "user_id": 11});
+    let list_payload = json!({"limit": 20, "order": "updated_desc", "user_id": 11});
+    for (op, payload) in [
+        ("conversation.count", &count_payload),
+        ("conversation.get", &get_payload),
+        ("conversation.list", &list_payload),
+    ] {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        let (answer, hit) = served_after_reads(
+            || execute(&runtime, op, payload.clone()),
+            || {
+                runtime
+                    .try_cached_json(op, &bytes, None, now_unix_ms() + 10_000, || true)
+                    .map(|res| serde_json::from_slice::<Value>(&res.unwrap()).unwrap())
+            },
+        );
+        assert_eq!(answer["status"], 0, "{op}: {answer}");
+        assert_eq!(hit, answer, "{op} cached answer must match executed answer");
+    }
+
+    // Inline cache-only query serves warm pages without touching the worker.
+    let inline = runtime
+        .try_inline_query_json(
+            "conversation.list".into(),
+            serde_json::to_vec(&list_payload).unwrap(),
+            now_unix_ms() + 10_000,
+            || true,
+        )
+        .expect("warm conversation.list should serve inline")
+        .unwrap();
+    let inline_json: Value = serde_json::from_slice(&inline).unwrap();
+    assert_eq!(inline_json["status"], 0);
+    assert_eq!(inline_json["payload"].as_array().unwrap().len(), 1);
+
+    // Acknowledged mutation immediately invalidates cached conversation queries.
+    let create_second = json!({
+        "conv_id": "conv-inline-2",
+        "title": "Second",
+        "created_at": 2000,
+        "updated_at": 2000,
+        "settings": {},
+        "user_id": 11
+    });
+    assert_eq!(
+        runtime
+            .execute_json(&EmbeddedRequest {
+                operation: "conversation.create".into(),
+                payload: &create_second,
+                command_id: Some("create-conv-inline-2".into()),
+                deadline_unix_ms: now_unix_ms() + 10_000,
+            })
+            .unwrap()["status"],
+        0
+    );
+    assert!(runtime
+        .try_cached_json(
+            "conversation.count",
+            &serde_json::to_vec(&count_payload).unwrap(),
+            None,
+            now_unix_ms() + 10_000,
+            || true
+        )
+        .is_none());
+    assert!(runtime
+        .try_cached_json(
+            "conversation.list",
+            &serde_json::to_vec(&list_payload).unwrap(),
+            None,
+            now_unix_ms() + 10_000,
+            || true
+        )
+        .is_none());
+    let updated_count = execute(&runtime, "conversation.count", count_payload);
+    assert_eq!(updated_count["payload"]["count"], 2);
+}

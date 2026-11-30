@@ -5941,18 +5941,65 @@ impl IrResponse {
                 ([TransactionIrStep::TurnSyncSnapshot { slot, .. }],
                  TransactionIrResult::SlotOrLiteral { slot: result, missing })
                     if slot == result && missing == b"null");
-        self.snapshot_stable = ((deterministic_record || complete_snapshot)
-            && ir.operation_kind
-                == crate::generated_storage_operations::StorageOperationKind::Query
-            && ir.command_effects.is_none())
-        .then_some(if complete_snapshot {
-            crate::query_result_cache::Admission::RepeatedSnapshot
+        // Single-step deterministic read-only queries whose output depends only
+        // on the immutable entity snapshot and request payload.
+        let deterministic_keyed = matches!(
+            (ir.operation.as_str(), &ir.steps[..], &ir.result),
+            (
+                "conversation.count",
+                [TransactionIrStep::ConversationCount { slot }],
+                TransactionIrResult::SlotOrLiteral {
+                    slot: result,
+                    missing,
+                }
+            ) if slot == result && missing.is_empty()
+        );
+        let deterministic_snapshot = matches!(
+            (ir.operation.as_str(), &ir.steps[..], &ir.result),
+            (
+                "conversation.get",
+                [TransactionIrStep::ConversationGet { slot, .. }],
+                TransactionIrResult::SlotOrLiteral {
+                    slot: result,
+                    missing,
+                }
+            ) if slot == result && missing == b"null"
+        ) || matches!(
+            (ir.operation.as_str(), &ir.steps[..], &ir.result),
+            (
+                "conversation.list",
+                [TransactionIrStep::ConversationList { slot, .. }],
+                TransactionIrResult::SlotOrLiteral {
+                    slot: result,
+                    missing,
+                }
+            ) if slot == result && missing.is_empty()
+        ) || matches!(
+            (ir.operation.as_str(), &ir.steps[..], &ir.result),
+            (
+                "record.list",
+                [TransactionIrStep::VersionedDocumentList { slot, .. }],
+                TransactionIrResult::SlotOrLiteral {
+                    slot: result,
+                    missing,
+                }
+            ) if slot == result && missing == b"[]"
+        );
+        let is_query = ir.operation_kind
+            == crate::generated_storage_operations::StorageOperationKind::Query
+            && ir.command_effects.is_none();
+        self.snapshot_stable = if !is_query {
+            None
+        } else if deterministic_record || deterministic_keyed {
+            Some(crate::query_result_cache::Admission::RepeatedKey)
+        } else if complete_snapshot || deterministic_snapshot {
+            Some(crate::query_result_cache::Admission::RepeatedSnapshot)
         } else {
-            crate::query_result_cache::Admission::RepeatedKey
-        });
-        // The selected absence literal is a complete canonical scalar. This
-        // proves only these exact bytes, never a general unverified response.
-        if self.snapshot_stable.is_some() && self.bytes == b"null" {
+            None
+        };
+        // The selected absence/empty literal is a complete canonical scalar.
+        // This proves only these exact bytes, never a general unverified response.
+        if self.snapshot_stable.is_some() && (self.bytes == b"null" || self.bytes == b"[]") {
             self.json_proven = true;
         }
     }
@@ -7097,10 +7144,12 @@ fn prepare_transaction_ir_mode(
                 )?));
             }
             TransactionIrStep::ConversationCount { slot } => {
-                slots[*slot] = Some(Some(crate::conversation_header::count(
-                    database,
-                    &mut transaction,
-                )?));
+                slots.set_response(
+                    *slot,
+                    Some(IrResponse::from_encoded(
+                        crate::conversation_header::count_encoded(database, &mut transaction)?,
+                    )),
+                );
             }
             TransactionIrStep::ConversationActivityDates {
                 updated_at_gte,
@@ -7155,16 +7204,20 @@ fn prepare_transaction_ir_mode(
                 anchor_turn_id,
                 slot,
             } => {
-                slots[*slot] = Some(crate::conversation_header::get_anchored(
-                    database,
-                    &mut transaction,
-                    conversation_id,
-                    *include_messages,
-                    *message_window,
-                    *before_sequence,
-                    anchor_turn_id.as_deref(),
-                    &mut deadline_elapsed,
-                )?);
+                slots.set_response(
+                    *slot,
+                    crate::conversation_header::get_anchored_encoded(
+                        database,
+                        &mut transaction,
+                        conversation_id,
+                        *include_messages,
+                        *message_window,
+                        *before_sequence,
+                        anchor_turn_id.as_deref(),
+                        &mut deadline_elapsed,
+                    )?
+                    .map(IrResponse::from_encoded),
+                );
             }
             TransactionIrStep::ConversationCatalogPage {
                 folder_id,
@@ -7200,27 +7253,32 @@ fn prepare_transaction_ir_mode(
                 limit,
                 slot,
             } => {
-                slots[*slot] = Some(Some(crate::conversation_header::list(
-                    database,
-                    &mut transaction,
-                    &crate::conversation_header::ListRequest {
-                        project_path: project_path.clone(),
-                        title_contains: title_contains.clone(),
-                        ids: ids.clone(),
-                        updated_at_gte: *updated_at_gte,
-                        updated_at_gt: *updated_at_gt,
-                        created_at_lt: *created_at_lt,
-                        order: if *updated_descending {
-                            crate::conversation_header::ListOrder::UpdatedDescending
-                        } else {
-                            crate::conversation_header::ListOrder::IdAscending
-                        },
-                        settings_keys: settings_keys.clone(),
-                        include_messages: *include_messages,
-                        limit: *limit,
-                    },
-                    &mut deadline_elapsed,
-                )?));
+                slots.set_response(
+                    *slot,
+                    Some(IrResponse::from_encoded(
+                        crate::conversation_header::list_encoded(
+                            database,
+                            &mut transaction,
+                            &crate::conversation_header::ListRequest {
+                                project_path: project_path.clone(),
+                                title_contains: title_contains.clone(),
+                                ids: ids.clone(),
+                                updated_at_gte: *updated_at_gte,
+                                updated_at_gt: *updated_at_gt,
+                                created_at_lt: *created_at_lt,
+                                order: if *updated_descending {
+                                    crate::conversation_header::ListOrder::UpdatedDescending
+                                } else {
+                                    crate::conversation_header::ListOrder::IdAscending
+                                },
+                                settings_keys: settings_keys.clone(),
+                                include_messages: *include_messages,
+                                limit: *limit,
+                            },
+                            &mut deadline_elapsed,
+                        )?,
+                    )),
+                );
             }
             TransactionIrStep::ModelRoutingGet { tenant_label, slot } => {
                 slots[*slot] = Some(crate::model_routing::get(

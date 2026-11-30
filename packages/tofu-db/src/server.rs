@@ -511,6 +511,29 @@ impl StorageV2Session {
         .into_response()
     }
 
+    pub(crate) fn admit_borrowed_query<'a>(
+        &self,
+        owner_id: u64,
+        tenant_id: Option<u64>,
+        schema_id: u32,
+        operation: &'a str,
+        payload_len: usize,
+        deadline_unix_ms: u64,
+        now_unix_ms: u64,
+    ) -> Option<(crate::semantic::AdmittedOperation<'a>, u64)> {
+        crate::semantic::admit_borrowed_query(
+            owner_id,
+            tenant_id,
+            schema_id,
+            operation,
+            payload_len,
+            deadline_unix_ms,
+            self.negotiated,
+            self.authenticated_scope,
+            now_unix_ms,
+        )
+    }
+
     pub(crate) fn admit<'request>(
         &self,
         request: &'request Request,
@@ -552,7 +575,7 @@ impl StorageV2Session {
         })
     }
 
-    fn dispatch_admitted(
+    pub(crate) fn dispatch_admitted(
         &self,
         database: &mut AuthorityDatabase,
         admitted: crate::semantic::AdmittedRequest<'_>,

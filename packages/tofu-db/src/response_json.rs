@@ -45,6 +45,82 @@ impl EncodedResponse {
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
+}
+
+/// Streams canonical `serde_json::Value` items directly into a single JSON
+/// array `Vec<u8>`, enforcing `maximum_bytes` without per-item temporary
+/// buffers and preserving producer-bound canonical depth evidence.
+pub(crate) struct EncodedArrayBuilder {
+    bytes: Vec<u8>,
+    maximum_bytes: usize,
+    count: usize,
+    maximum_container_depth: Option<usize>,
+}
+
+impl EncodedArrayBuilder {
+    pub(crate) fn new(maximum_bytes: usize, initial_capacity: usize) -> Self {
+        let mut bytes = Vec::with_capacity(initial_capacity.min(maximum_bytes).max(2));
+        bytes.push(b'[');
+        Self {
+            bytes,
+            maximum_bytes,
+            count: 0,
+            maximum_container_depth: Some(1),
+        }
+    }
+
+    pub(crate) fn push_value(
+        &mut self,
+        value: &serde_json::Value,
+    ) -> Result<bool, serde_json::Error> {
+        let saved_len = self.bytes.len();
+        if self.count > 0 {
+            self.bytes.push(b',');
+        }
+        // Leave 1 byte for the closing `]`.
+        let budget = self.maximum_bytes.saturating_sub(1);
+        let result = serde_json::to_writer(
+            BoundedBuffer {
+                bytes: &mut self.bytes,
+                maximum: budget,
+            },
+            value,
+        );
+        match result {
+            Ok(()) => {
+                self.count += 1;
+                self.maximum_container_depth = self
+                    .maximum_container_depth
+                    .and_then(|current| Some(current.max(canonical_value_depth(value, 1)?)));
+                Ok(true)
+            }
+            Err(error) if error.is_io() => {
+                self.bytes.truncate(saved_len);
+                Ok(false)
+            }
+            Err(error) => {
+                self.bytes.truncate(saved_len);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn finish(mut self) -> EncodedResponse {
+        self.bytes.push(b']');
+        EncodedResponse {
+            bytes: self.bytes,
+            maximum_container_depth: self
+                .maximum_container_depth
+                .filter(|depth| *depth <= MAX_VALIDATED_CONTAINER_DEPTH),
+        }
+    }
+}
+
+impl EncodedResponse {
 
     /// Freeze `object` plus one final member `key` whose array items were each
     /// encoded once by `EncodedValue`. The bytes equal the Value encoder's

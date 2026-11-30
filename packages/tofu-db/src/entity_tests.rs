@@ -3228,6 +3228,7 @@
         let replica_backend = ReplicaBlockIo {
             blocks: database.writer_engine().unwrap().block_store_shared(),
             restart_required: database.writer_engine().unwrap().restart_flag(),
+            cache_only: false,
         };
         let backend = &replica_backend;
         let (done_tx, done_rx) = std::sync::mpsc::channel();

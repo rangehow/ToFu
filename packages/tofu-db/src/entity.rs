@@ -207,6 +207,11 @@ pub trait EntityBlockIo {
     fn read_verified(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>>;
     fn write_fresh(&self, payload: &[u8]) -> io::Result<BlockId>;
     fn write_fresh_owned(&self, payload: Vec<u8>) -> io::Result<BlockId>;
+    /// When `true`, callers may only serve from in-memory decoded caches via
+    /// non-blocking `try_read` and must return `WouldBlock` on any cache miss.
+    fn is_cache_only(&self) -> bool {
+        false
+    }
 }
 
 impl EntityBlockIo for Engine {
@@ -229,6 +234,7 @@ impl EntityBlockIo for Engine {
 pub(crate) struct ReplicaBlockIo {
     blocks: Arc<crate::block::BlockStore>,
     restart_required: Arc<std::sync::atomic::AtomicBool>,
+    cache_only: bool,
 }
 
 impl ReplicaBlockIo {
@@ -247,8 +253,17 @@ impl ReplicaBlockIo {
 }
 
 impl EntityBlockIo for ReplicaBlockIo {
+    fn is_cache_only(&self) -> bool {
+        self.cache_only
+    }
     fn read_verified(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
         self.check_live()?;
+        if self.cache_only {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "inline cache-only miss",
+            ));
+        }
         self.blocks.get_shared(id)
     }
     fn write_fresh(&self, _payload: &[u8]) -> io::Result<BlockId> {
@@ -358,6 +373,7 @@ impl OverlayMergePreparation {
                 source: ReplicaBlockIo {
                     blocks: Arc::clone(&self.source.blocks),
                     restart_required: Arc::clone(&self.source.restart_required),
+                    cache_only: false,
                 },
                 state: Mutex::new(PrivateOverlayPageState {
                     pages: BTreeMap::new(),
@@ -1416,6 +1432,18 @@ impl SnapshotPin {
             retained_transaction_bytes: 0,
             registered: false,
             _registration: Some(Arc::clone(self)),
+        }
+    }
+
+    /// Zero-lock borrowed pin for an inline cache-only read whose lifetime is
+    /// strictly bounded by a `PublishedEntityReads::state` read guard.
+    fn borrowed_inline(snapshot: EntitySnapshot, state: Arc<SnapshotPinRegistry>) -> SnapshotPin {
+        SnapshotPin {
+            snapshot,
+            state,
+            retained_transaction_bytes: 0,
+            registered: false,
+            _registration: None,
         }
     }
     pub(crate) fn reserve_transaction_bytes(&mut self, bytes: usize) -> io::Result<()> {
@@ -2969,6 +2997,14 @@ impl<'a> Tree<'a> {
             return Ok(node);
         }
         drop(cached.take());
+        if self.backend.is_cache_only() {
+            let hit = self
+                .page_cache
+                .and_then(|cache| cache.try_read().ok().and_then(|guard| guard.get(id)));
+            return hit.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "inline cache-only miss")
+            });
+        }
         if let Some(cache) = self.page_cache {
             let waiting = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_ENTITY_PAGE_CACHE_READ_WAIT,
@@ -4854,6 +4890,7 @@ impl EntityDatabase {
                 blocks: ReplicaBlockIo {
                     blocks: engine.block_store_shared(),
                     restart_required: engine.restart_flag(),
+                    cache_only: false,
                 },
                 captured,
                 authority_uuid: engine.state().authority_uuid,
@@ -4959,9 +4996,14 @@ impl EntityDatabase {
             staged_reference_blocks: Vec::new(),
             writes: BTreeMap::new(),
             // Replica transactions lease the one root pin registered at
-            // build; writer transactions register their own handle.
+            // build; inline cache-only reads are bounded by the publication
+            // read guard and need no registry lock; writer transactions
+            // register their own handle.
             snapshot_pin: match self.replica_pin.as_ref() {
                 Some(pin) if pin.snapshot == snapshot => pin.lease(),
+                _ if matches!(&self.persona, EntityPersona::Replica(replica) if replica.blocks.cache_only) => {
+                    SnapshotPin::borrowed_inline(snapshot, Arc::clone(&self.snapshot_pins))
+                }
                 _ => pin_snapshot(&self.snapshot_pins, snapshot)?,
             },
         })
@@ -6541,7 +6583,7 @@ impl EntityDatabase {
     /// Called by scan/scan_reverse when a window crosses enough dead leaves;
     /// never on the error path and never blocking.
     fn record_compaction_hint(&self, start: &[u8], end: &[u8], dead_leaves: u32) {
-        let Ok(mut hints) = self.compaction_hints.lock() else {
+        let Ok(mut hints) = self.compaction_hints.try_lock() else {
             return;
         };
         hints.record(start, end, dead_leaves);
@@ -6849,6 +6891,7 @@ impl EntityDatabase {
             source: ReplicaBlockIo {
                 blocks: engine.block_store_shared(),
                 restart_required: engine.restart_flag(),
+                cache_only: false,
             },
             page_cache: Arc::clone(&self.page_cache),
             pin: Arc::new(pin),

@@ -78,6 +78,9 @@ impl CachedQueryResult {
     pub(crate) fn into_response(self) -> crate::transaction_ir::IrResponse {
         (*self.response).clone()
     }
+    pub(crate) fn payload_bytes(&self) -> &[u8] {
+        &self.response
+    }
 }
 // Published replicas and answers never advance the authority's foreground
 // progress: they take no authority mutex, so they cannot prove that a holder
@@ -130,6 +133,18 @@ impl PublishedQueryView {
         let options = self.options.try_read().ok()?;
         let result = self.entities.try_build()?;
         Some(result.map(|entities| options.build(entities)))
+    }
+    /// Runs `f` against a strictly non-blocking, zero-pin, cache-only replica
+    /// of the current acknowledged snapshot. Returns `None` on any contention,
+    /// health uncertainty, or if `f` declines (e.g. cold page miss).
+    pub(crate) fn try_with_cache_only<T>(
+        &self,
+        f: impl FnOnce(crate::entity::EntitySnapshot, AuthorityDatabase) -> Option<T>,
+    ) -> Option<T> {
+        let options = self.options.try_read().ok()?;
+        self.entities
+            .with_healthy_cache_only(|snapshot, entities| f(snapshot, options.build(entities)))
+            .flatten()
     }
     /// The newest publication, acknowledged or not, for commit rehearsals
     /// that answer no reader (`PublishedEntityReads::try_build_latest`).

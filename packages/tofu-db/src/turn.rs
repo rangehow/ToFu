@@ -10890,12 +10890,7 @@ pub(crate) fn legacy_messages(
             execution_epoch,
         )?;
         response_bytes = response_bytes
-            .checked_add(
-                serde_json::to_vec(&turn)
-                    .map_err(|_| invalid_data("turn response cannot be encoded"))?
-                    .len()
-                    + usize::from(!messages.is_empty()),
-            )
+            .checked_add(json_encoded_len(&turn)? + usize::from(!messages.is_empty()))
             .filter(|bytes| *bytes <= crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES)
             .ok_or_else(|| {
                 crate::resource_exhaustion::domain_bound(
@@ -10905,6 +10900,25 @@ pub(crate) fn legacy_messages(
         messages.push(legacy_message(turn)?);
     }
     Ok((messages, total, start, end))
+}
+
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> io::Result<usize> {
+    let mut counter = JsonByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|_| invalid_data("turn response cannot be encoded"))?;
+    Ok(counter.0)
 }
 
 fn legacy_messages_full(
@@ -10968,9 +10982,7 @@ fn legacy_messages_full(
                         "turn list read deadline elapsed",
                     ));
                 }
-                let response_bytes = serde_json::to_vec(&turns)
-                    .map_err(|_| invalid_data("turn response cannot be encoded"))?
-                    .len();
+                let response_bytes = json_encoded_len(&turns)?;
                 if response_bytes > crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES {
                     return Err(crate::resource_exhaustion::domain_bound(
                         "turn list exceeds its bounded streamed payload",

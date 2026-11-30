@@ -432,9 +432,11 @@ impl OpenTurnSearchProjection {
                 headers_exhausted = rows.len() < batch;
                 for (stored_key, raw) in rows {
                     let header = decode_header(&raw)?;
-                    if stored_key
-                        != header_key(&transaction, header.updated_at_ms, &header.conversation_id)?
-                    {
+                    if !header_key_matches(
+                        stored_key.key_bytes(),
+                        header.updated_at_ms,
+                        &header.conversation_id,
+                    ) {
                         return Err(invalid_data("search header order key is malformed"));
                     }
                     headers.push_back(header);
@@ -518,7 +520,7 @@ impl OpenTurnSearchProjection {
                     ..Default::default()
                 });
             state.after = Some((header.updated_at_ms, header.conversation_id.clone()));
-            let mut best: Option<(TurnMeta, String, bool)> = None;
+            let mut best: Option<(TurnMeta, String, String, bool)> = None;
             if !pending.best.is_empty() {
                 best =
                     Some(self.cursor_chunk(request, &header, &pending.best, &query, words[0])?);
@@ -561,18 +563,15 @@ impl OpenTurnSearchProjection {
                 chunks_read += rows.len();
                 for (stored_key, raw) in &rows {
                     deadline(&mut deadline_elapsed)?;
-                    let meta = decode_meta(raw)?;
-                    if meta.conversation_id != header.conversation_id || meta.scope != header.scope
-                    {
-                        return Err(invalid_data("search scope digest collision"));
-                    }
-                    pending.after = stored_key.key_bytes().to_vec();
-                    if !word_blooms
-                        .iter()
-                        .any(|bits| bloom_might_contain(&meta.bloom, bits))
-                    {
+                    if !meta_bloom_precheck(
+                        raw,
+                        &header.conversation_id,
+                        &header.scope,
+                        &word_blooms,
+                    )? {
                         continue;
                     }
+                    let meta = decode_meta(raw)?;
                     let text = self.load_text(&mut transaction, &meta)?;
                     let lowered = text.to_lowercase();
                     let phrase = lowered.contains(&query);
@@ -581,13 +580,16 @@ impl OpenTurnSearchProjection {
                         pending.mask |= u32::from(lowered.contains(word)) << i;
                     }
                     if (phrase || lowered.contains(words[0]))
-                        && best.as_ref().is_none_or(|(old, _, old_phrase)| {
+                        && best.as_ref().is_none_or(|(old, _, _, old_phrase)| {
                             rank(&meta, phrase) < rank(old, *old_phrase)
                         })
                     {
                         pending.best = stored_key.key_bytes().to_vec();
-                        best = Some((meta, text, phrase));
+                        best = Some((meta, text, lowered, phrase));
                     }
+                }
+                if let Some((last_key, _)) = rows.last() {
+                    pending.after = last_key.key_bytes().to_vec();
                 }
                 complete = rows.len() < budget;
             }
@@ -606,12 +608,12 @@ impl OpenTurnSearchProjection {
                 } else if id_hit {
                     (header.conversation_id.clone(), None, "id".to_owned(), None)
                 } else {
-                    let (meta, text, phrase) = best.unwrap();
+                    let (meta, text, lowered, phrase) = best.unwrap();
                     let term = if phrase { query.as_str() } else { words[0] };
                     let turn = (!meta.turn_id.starts_with(ARCHIVED_SOURCE_PREFIX))
                         .then_some((meta.turn_id, meta.ordinal));
                     (
-                        make_snippet(&text, term, request.snippet_radius),
+                        make_snippet_with_lower(&text, &lowered, term, request.snippet_radius),
                         Some(meta.role),
                         meta.match_field,
                         turn,
@@ -658,7 +660,7 @@ impl OpenTurnSearchProjection {
         raw_key: &[u8],
         query: &str,
         first: &str,
-    ) -> io::Result<(TurnMeta, String, bool)> {
+    ) -> io::Result<(TurnMeta, String, String, bool)> {
         if !raw_key.starts_with(&scope_prefix(&header.conversation_id, &header.scope)) {
             return Err(invalid_input("search cursor escaped its scope"));
         }
@@ -679,15 +681,24 @@ impl OpenTurnSearchProjection {
         {
             return Err(invalid_input("search cursor chunk does not match"));
         }
-        Ok((meta, text, lower.contains(query)))
+        let phrase = lower.contains(query);
+        Ok((meta, text, lower, phrase))
     }
 }
 
+#[cfg(test)]
 fn make_snippet(text: &str, term: &str, radius: usize) -> String {
     if radius == 0 {
         return String::new();
     }
     let lower = text.to_lowercase();
+    make_snippet_with_lower(text, &lower, term, radius)
+}
+
+fn make_snippet_with_lower(text: &str, lower: &str, term: &str, radius: usize) -> String {
+    if radius == 0 {
+        return String::new();
+    }
     let Some(byte_position) = lower.find(term) else {
         return String::new();
     };

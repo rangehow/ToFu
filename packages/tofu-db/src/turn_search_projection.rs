@@ -371,6 +371,17 @@ fn scope_range(
     )
 }
 
+fn header_key_matches(raw_key: &[u8], updated_at_ms: u64, conversation_id: &str) -> bool {
+    let id = conversation_id.as_bytes();
+    raw_key.len() == 8 + id.len() + 1
+        && raw_key[..8] == (u64::MAX - updated_at_ms).to_be_bytes()
+        && raw_key[8..8 + id.len()]
+            .iter()
+            .zip(id)
+            .all(|(actual, expected)| *actual == !*expected)
+        && raw_key[8 + id.len()] == u8::MAX
+}
+
 fn header_key(
     transaction: &AuthorityTransaction,
     updated_at_ms: u64,
@@ -462,7 +473,7 @@ fn push_string(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn read_string(input: &mut &[u8]) -> io::Result<String> {
+fn read_str<'a>(input: &mut &'a [u8]) -> io::Result<&'a str> {
     if input.len() < 2 {
         return Err(invalid_data("search projection string is truncated"));
     }
@@ -472,10 +483,13 @@ fn read_string(input: &mut &[u8]) -> io::Result<String> {
         return Err(invalid_data("search projection string is truncated"));
     }
     let value = std::str::from_utf8(&input[..length])
-        .map_err(|_| invalid_data("search projection string is not UTF-8"))?
-        .to_owned();
+        .map_err(|_| invalid_data("search projection string is not UTF-8"))?;
     *input = &input[length..];
     Ok(value)
+}
+
+fn read_string(input: &mut &[u8]) -> io::Result<String> {
+    read_str(input).map(str::to_owned)
 }
 
 fn take_u64(input: &mut &[u8]) -> io::Result<u64> {
@@ -846,6 +860,47 @@ fn encode_meta(meta: &TurnMeta) -> io::Result<Vec<u8>> {
     push_string(&mut output, &meta.role)?;
     push_string(&mut output, &meta.match_field)?;
     Ok(output)
+}
+
+/// Zero-allocation TurnMeta validation + bloom pre-check. Performs identical
+/// framing, UTF-8, scope, and trailing-byte validation as `decode_meta` while
+/// skipping all five `String` allocations when no query bloom matches.
+fn meta_bloom_precheck(
+    mut input: &[u8],
+    expected_conversation_id: &str,
+    expected_scope: &str,
+    word_blooms: &[Vec<usize>],
+) -> io::Result<bool> {
+    if input.first().copied() != Some(FORMAT_VERSION) {
+        return Err(invalid_data("search turn metadata version is unsupported"));
+    }
+    input = &input[1..];
+    let _ordinal = take_u64(&mut input)?;
+    let chunk_count = take_u16(&mut input)?;
+    if usize::from(chunk_count) > MAX_SEARCH_TEXT_BYTES.div_ceil(TEXT_CHUNK_BYTES) {
+        return Err(invalid_data("search chunk count exceeds its bound"));
+    }
+    if input.len() < BLOOM_BYTES {
+        return Err(invalid_data("search turn bloom is truncated"));
+    }
+    let bloom: &[u8; BLOOM_BYTES] = input[..BLOOM_BYTES].try_into().unwrap();
+    input = &input[BLOOM_BYTES..];
+    let conversation_id = read_str(&mut input)?;
+    let scope = read_str(&mut input)?;
+    let _turn_id = read_str(&mut input)?;
+    if input.len() < 4 {
+        return Err(invalid_data("search chunk index is truncated"));
+    }
+    input = &input[4..];
+    let _role = read_str(&mut input)?;
+    let _match_field = read_str(&mut input)?;
+    finish_decode(input)?;
+    if conversation_id != expected_conversation_id || scope != expected_scope {
+        return Err(invalid_data("search scope digest collision"));
+    }
+    Ok(word_blooms
+        .iter()
+        .any(|bits| bloom_might_contain(bloom, bits)))
 }
 
 fn decode_meta(mut input: &[u8]) -> io::Result<TurnMeta> {
@@ -2778,6 +2833,26 @@ impl OpenTurnSearchProjection {
         transaction: &mut AuthorityTransaction,
         meta: &TurnMeta,
     ) -> io::Result<String> {
+        if meta.chunk_count == 1 {
+            let chunk_key = turn_text_key(
+                transaction,
+                &meta.conversation_id,
+                &meta.scope,
+                meta.ordinal,
+                &meta.turn_id,
+                meta.chunk_index,
+                0,
+            )?;
+            let bytes = self
+                .database
+                .entity_get(transaction, &chunk_key)?
+                .ok_or_else(|| invalid_data("search projection text chunk is missing"))?;
+            if bytes.len() > MAX_SEARCH_TEXT_BYTES {
+                return Err(invalid_data("search projection text exceeds its bound"));
+            }
+            return String::from_utf8(bytes)
+                .map_err(|_| invalid_data("search projection text is not UTF-8"));
+        }
         let mut text = Vec::new();
         for chunk in 0..meta.chunk_count {
             let chunk_key = turn_text_key(

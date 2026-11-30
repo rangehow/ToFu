@@ -153,6 +153,7 @@ def test_read_only_verdict_admits_only_cache_suppressed_pytest():
     assert not run_command_requires_approval('ls -la')
     assert not run_command_requires_approval(
         'git merge-base --is-ancestor abc HEAD; echo rc=$?')
+    assert not run_command_requires_approval('git status')
     assert run_command_requires_approval('pytest -q; rm -rf x')
     assert run_command_requires_approval('make test')
     assert run_command_requires_approval('python destructive.py')

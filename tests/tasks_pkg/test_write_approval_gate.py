@@ -124,6 +124,18 @@ class TestRunCommandGate:
                                    cfg={'autoApply': False}, attended=True,
                                    write_tools=_WRITE_TOOLS), cmd
 
+    def test_pytest_verification_run_does_not_gate(self):
+        for cmd in (
+            'python3 -m pytest -q -p no:cacheprovider tests/',
+            'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q '
+            '-p no:cacheprovider tests/',
+            'pytest -q tests/',
+            'cd tests && pytest --junitxml=out.xml',
+        ):
+            assert not _would_gate('run_command', {'command': cmd},
+                                   cfg={'autoApply': False}, attended=True,
+                                   write_tools=_WRITE_TOOLS), cmd
+
 
 # ── 3. Auto-by-default ──────────────────────────────────────────────
 

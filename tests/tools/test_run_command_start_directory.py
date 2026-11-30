@@ -120,6 +120,44 @@ def test_read_only_guard_follows_a_cd_into_a_read_only_root(tmp_path):
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX shell shim')
+def test_read_only_root_admits_only_the_cache_suppressed_pytest_form(tmp_path):
+    from lib.project_mod.config import clear_conv_state, set_conv_roots
+    from lib.project_mod.tools import execute_tool
+
+    primary, reference = tmp_path / 'primary', tmp_path / 'reference'
+    primary.mkdir()
+    reference.mkdir()
+    fake = reference / 'pytest'
+    fake.write_text('#!/bin/sh\nexit 0\n')
+    fake.chmod(0o755)
+    conv_id = 'conv-start-directory-ro-pytest'
+    set_conv_roots(conv_id, str(primary), extras=[str(reference)],
+                   readonly_paths=[str(reference)])
+
+    def run(command):
+        return execute_tool('run_command', {'command': command}, str(primary),
+                            conv_id=conv_id)
+
+    try:
+        allowed = run(f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 '
+                      f'./pytest -p no:cacheprovider')
+        missing_bytecode = run(f'cd {reference} && ./pytest -p no:cacheprovider')
+        missing_cache = run(
+            f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 ./pytest -q')
+        reports = run(
+            f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 ./pytest '
+            f'-p no:cacheprovider --junitxml=out.xml')
+    finally:
+        clear_conv_state(conv_id)
+    assert 'READ-ONLY' not in allowed
+    assert 'exit code: 0' in allowed
+    for refused in (missing_bytecode, missing_cache, reports):
+        assert 'READ-ONLY workspace root' in refused
+        assert 'PYTHONDONTWRITEBYTECODE=1' in refused
+        assert f"writable start directory '{primary}'" in refused
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX shell shim')
 def test_read_only_refusal_without_a_cd_keeps_the_plain_text(tmp_path):
     from lib.project_mod.config import clear_conv_state, set_conv_roots
     from lib.project_mod.tools import execute_tool

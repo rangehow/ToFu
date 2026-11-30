@@ -82,9 +82,48 @@ def test_relocated_functions_behave():
     assert _is_catastrophic_delete('rm -rf build/') is None
     # destructive classifier
     assert _is_destructive_command('rm -rf /tmp/x') is True
-    assert not _is_destructive_command('git status')  # readonly → falls through (None)
+    assert not _is_destructive_command('git status')  # readonly → False
     # quoted-literal masking neutralises in-string dangerous words
     assert not _is_dangerous_command('grep -E "graceful shutdown" app.log')
     assert _mask_quoted_literals("echo 'shutdown'").strip().startswith('echo')
     # pipeline split respects quotes
     assert _split_pipeline('grep -i "a|b" f | wc -l') == ['grep -i "a|b" f', 'wc -l']
+
+
+def test_read_only_verdict_admits_only_cache_suppressed_pytest():
+    from lib.project_mod.command_analysis import (
+        _is_destructive_command,
+        readonly_command_verdict,
+    )
+
+    safe = ('PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q '
+            '-p no:cacheprovider tests/x.py 2>&1 | tail -8')
+    assert readonly_command_verdict(safe) == 'read-only'
+    assert readonly_command_verdict(
+        'PYTHONDONTWRITEBYTECODE=1 .venv/bin/pytest -q '
+        '-p no:cacheprovider tests/x.py') == 'read-only'
+    assert readonly_command_verdict(
+        'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:xdist '
+        '-p no:cacheprovider tests/x.py') == 'read-only'
+    # The snapshot/approval heuristic still treats every pytest run as
+    # destructive: the admission form executes project code.
+    assert _is_destructive_command(safe) is True
+
+    for unsafe in (
+        'python3 -m pytest -p no:cacheprovider tests/x.py',
+        'pytest -q tests',
+        'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider '
+        '--junitxml=out.xml',
+        'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p my_plugin '
+        '-p no:cacheprovider',
+        'cd docs && pytest -q',
+    ):
+        assert readonly_command_verdict(unsafe) == 'pytest', unsafe
+
+    assert readonly_command_verdict(
+        'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider '
+        '> out.txt') == 'writes'
+    assert readonly_command_verdict('pytest -q; rm -rf x') == 'writes'
+    assert readonly_command_verdict('make test') == 'writes'
+    assert readonly_command_verdict('ls -la') == 'read-only'
+    assert readonly_command_verdict('git status') == 'read-only'

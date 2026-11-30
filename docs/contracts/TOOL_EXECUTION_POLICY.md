@@ -2147,6 +2147,15 @@ root, the refusal names the writable start directory so the command can be
 rerun without the `cd`; a command already starting inside the root keeps the
 plain refusal.
 
+Read-only-root admission accepts one verification shape: a pytest run whose
+segment carries `PYTHONDONTWRITEBYTECODE=1` and `-p no:cacheprovider`, with no
+report, coverage or snapshot-output option and no output redirection. That
+form keeps pytest's own bytecode and cache writes out of the root; it still
+executes the project's test code, so this remains a textual admission policy,
+not a filesystem boundary. `readonly_command_verdict` in
+`command_analysis.py` owns the admission; the snapshot/approval heuristic
+(`_is_destructive_command`) still treats every pytest run as destructive.
+
 Problem: `working_dir` was a second spelling of `cd` with the same path
 tokens. Its only distinct behavior, a per-task sticky directory, was invisible
 to the model (the admission freeze always filled the argument, so the

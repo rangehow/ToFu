@@ -7,12 +7,17 @@
 //! contracts; the Python owners that still implement a contract (route
 //! assembly, the event registry, the sidecar operation registry) are checked
 //! against it by the matching `scripts/gen_*` checker, which renders nothing.
+//! `tofu-xtask storage-v2 [--check] [--root DIR]` renders only the
+//! `contracts/storage_v2.json` outputs, so a caller holding just that contract
+//! (the delivery conflict resolver, `scripts/gen_storage_v2_contract.py`) can
+//! delegate rendering without the other contracts' bytes.
 //!
 //! | Contract | Outputs |
 //! |---|---|
 //! | `contracts/api_v1.yaml` | `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` |
 //! | `contracts/events_v1.json` | `packages/tofu-contracts/src/generated_events_v1.rs`, `frontend/src/api/event-contract.generated.ts` |
 //! | `contracts/storage_operations_v1.json` | `packages/tofu-db/src/generated_storage_operations.rs`, `scripts/generated_storage_operations.py`, `tofu_db/generated_contract.py` |
+//! | `contracts/storage_v2.json` | `packages/tofu-db/src/generated_storage_v2.rs`, `lib/storage/generated_v2_semantics.py`, `tofu_db/generated_v2.py`, `scripts/generated_storage_v2.py` |
 
 mod api_v1;
 mod events;
@@ -20,6 +25,7 @@ mod json;
 mod names;
 mod output;
 mod storage_operations;
+mod storage_v2;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,10 +33,36 @@ use std::process::ExitCode;
 
 use output::Output;
 
-const USAGE: &str = "usage: tofu-xtask contracts [--check] [--root DIR]";
+const USAGE: &str = "usage: tofu-xtask contracts|storage-v2 [--check] [--root DIR]";
 
 fn read(root: &Path, relative: &str) -> Result<String, String> {
     fs::read_to_string(root.join(relative)).map_err(|error| format!("{relative}: {error}"))
+}
+
+fn storage_v2_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let storage = storage_v2::load(&read(root, storage_v2::CONTRACT)?)?;
+    Ok(vec![
+        Output {
+            path: storage_v2::RUST_OUTPUT,
+            text: output::rustfmt(
+                root,
+                storage_v2::RUST_OUTPUT,
+                storage_v2::render_rust(&storage)?,
+            )?,
+        },
+        Output {
+            path: storage_v2::PYTHON_OUTPUT,
+            text: storage_v2::render_python_semantics(&storage)?,
+        },
+        Output {
+            path: storage_v2::WIRE_PYTHON_OUTPUT,
+            text: storage_v2::render_wire_python(&storage)?,
+        },
+        Output {
+            path: storage_v2::COMPAT_PYTHON_OUTPUT,
+            text: storage_v2::render_compat_python(),
+        },
+    ])
 }
 
 fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
@@ -38,7 +70,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     let events = events::load(&read(root, events::CONTRACT)?)?;
     let storage = storage_operations::load(&read(root, storage_operations::CONTRACT)?)?;
     let storage_python = storage_operations::render_python(&storage)?;
-    Ok(vec![
+    let mut outputs = vec![
         Output {
             path: api_v1::RUST_OUTPUT,
             text: output::rustfmt(root, api_v1::RUST_OUTPUT, api_v1::render_rust(&api)?)?,
@@ -67,25 +99,28 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             path: storage_operations::PACKAGE_PYTHON_OUTPUT,
             text: storage_python,
         },
-    ])
+    ];
+    outputs.extend(storage_v2_outputs(root)?);
+    Ok(outputs)
 }
 
-/// The nearest directory at or above the working directory holding the contracts.
-fn repository_root() -> Result<PathBuf, String> {
+/// The nearest directory at or above the working directory holding `marker`.
+fn repository_root(marker: &str) -> Result<PathBuf, String> {
     let start = std::env::current_dir().map_err(|error| format!("working directory: {error}"))?;
     start
         .ancestors()
-        .find(|directory| directory.join(api_v1::CONTRACT).is_file())
+        .find(|directory| directory.join(marker).is_file())
         .map(Path::to_path_buf)
-        .ok_or_else(|| format!("no {} at or above {}", api_v1::CONTRACT, start.display()))
+        .ok_or_else(|| format!("no {marker} at or above {}", start.display()))
 }
 
 fn run(arguments: &[String]) -> Result<ExitCode, String> {
     let mut check = false;
     let mut root = None;
     let mut rest = arguments.iter();
-    match rest.next().map(String::as_str) {
-        Some("contracts") => {}
+    let command = rest.next().map(String::as_str);
+    match command {
+        Some("contracts" | "storage-v2") => {}
         _ => return Err(USAGE.into()),
     }
     while let Some(argument) = rest.next() {
@@ -97,9 +132,15 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
     }
     let root = match root {
         Some(root) => root,
-        None => repository_root()?,
+        None => repository_root(match command {
+            Some("storage-v2") => storage_v2::CONTRACT,
+            _ => api_v1::CONTRACT,
+        })?,
     };
-    let outputs = contract_outputs(&root)?;
+    let outputs = match command {
+        Some("storage-v2") => storage_v2_outputs(&root)?,
+        _ => contract_outputs(&root)?,
+    };
     let changed = output::publish(&root, &outputs, check)?;
     if check {
         if changed.is_empty() {

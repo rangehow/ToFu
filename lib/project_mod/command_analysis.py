@@ -3247,15 +3247,26 @@ def readonly_command_verdict(command):
     return _command_effect_verdict(command, allow_read_only_test_run=True)
 
 
+def run_command_requires_approval(command):
+    """Human approval for ``run_command``: only a non-pytest writer needs it.
+
+    Read-only commands and every pytest verification run are demoted, in any
+    cache form. The snapshot/index heuristic stays separate: it still treats
+    every pytest run as destructive.
+    """
+    return readonly_command_verdict(command) == 'writes'
+
+
 def _is_destructive_command(command):
     """Analyze whether a shell command could modify the filesystem.
 
     Returns True if the command is potentially destructive and file
     change tracking (snapshot/diff) should be performed.
 
-    This is a best-effort snapshot heuristic, not a safety/admission proof.
-    Common inspection/filter binaries skip tracking even though some options
-    or embedded programs can write. Unknown binaries, interpreters and build
+    This is a best-effort snapshot/index heuristic, not a safety/admission
+    proof; human approval uses ``run_command_requires_approval``. Common
+    inspection/filter binaries skip tracking even though some options or
+    embedded programs can write. Unknown binaries, interpreters and build
     tools are assumed destructive; so is every pytest run, even the
     cache-suppressed form read-only-root admission accepts. Writer exclusion
     uses the separate fail-closed lease parser, never this heuristic.

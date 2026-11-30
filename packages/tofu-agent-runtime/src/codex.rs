@@ -4,16 +4,17 @@
 //! adapter never reads, copies or refreshes OAuth token files; `initialize`,
 //! `thread/*` and `turn/*` are served by the installed Codex process.
 
+use crate::approval::{ApprovalMode, ApprovalSpec, ServerReply};
 use crate::contracts::{
     ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
-use crate::process::{Incoming, JsonLineProcess};
+use crate::process::{CancelHandle, Incoming, JsonLineProcess};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const DRIVER: &str = "codex_app_server";
 const PROTOCOL: &str = "codex-app-server-v2";
@@ -39,7 +40,7 @@ const CHILD_ENV: &[&str] = &[
 ];
 const SECRET_ENV: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
 
-pub fn capabilities() -> RuntimeCapabilities {
+pub fn capabilities(mcp: bool) -> RuntimeCapabilities {
     RuntimeCapabilities {
         context_authority: ContextAuthority::External,
         supports_model_round: false,
@@ -49,7 +50,7 @@ pub fn capabilities() -> RuntimeCapabilities {
         supports_native_fork: true,
         supports_native_compaction: true,
         supports_steering: true,
-        supports_mcp: false,
+        supports_mcp: mcp,
         supports_approvals: true,
         supports_usage: true,
         supports_background_execution: false,
@@ -67,7 +68,6 @@ pub struct CodexRuntime {
     initialized: bool,
     sessions: BTreeMap<String, RuntimeSession>,
     sequence: u64,
-    pending_events: Arc<Mutex<Vec<RuntimeEvent>>>,
 }
 
 impl CodexRuntime {
@@ -82,12 +82,15 @@ impl CodexRuntime {
             initialized: false,
             sessions: BTreeMap::new(),
             sequence: 0,
-            pending_events: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
     pub fn binding(&self) -> &RuntimeBinding {
         &self.binding
+    }
+
+    pub fn capabilities(&self) -> RuntimeCapabilities {
+        capabilities(self.binding.option_value("mcp_servers").is_some())
     }
 
     pub fn request_cancel(&self) {
@@ -96,7 +99,7 @@ impl CodexRuntime {
         }
     }
 
-    pub fn cancel_handle(&self) -> Option<crate::process::CancelHandle> {
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
         self.process.as_ref().map(JsonLineProcess::cancel_handle)
     }
 
@@ -123,7 +126,7 @@ impl CodexRuntime {
                     "unavailable".to_string()
                 },
                 driver: DRIVER.to_string(),
-                capabilities: Some(capabilities()),
+                capabilities: Some(self.capabilities()),
                 models: Vec::new(),
                 account: BTreeMap::new(),
                 issue: error.kind().to_string(),
@@ -133,7 +136,7 @@ impl CodexRuntime {
             Ok(models) => RuntimeProbe {
                 state: "ready".to_string(),
                 driver: DRIVER.to_string(),
-                capabilities: Some(capabilities()),
+                capabilities: Some(self.capabilities()),
                 models,
                 account: BTreeMap::new(),
                 issue: String::new(),
@@ -141,7 +144,7 @@ impl CodexRuntime {
             Err(error) => RuntimeProbe {
                 state: "unavailable".to_string(),
                 driver: DRIVER.to_string(),
-                capabilities: Some(capabilities()),
+                capabilities: Some(self.capabilities()),
                 models: Vec::new(),
                 account: BTreeMap::new(),
                 issue: error.kind().to_string(),
@@ -202,34 +205,65 @@ impl CodexRuntime {
                 "runtime cwd must be an existing absolute path",
             ));
         }
-        let pending_events = Arc::clone(&self.pending_events);
         let handler = Arc::new(move |method: &str, params: &Value| {
-            if let Ok(mut events) = pending_events.lock() {
-                events.push(RuntimeEvent {
-                    kind: EventKind::ApprovalRequested,
-                    origin: crate::contracts::ExecutionOrigin::RuntimeNative,
-                    turn_id: params
+            let summary = BTreeMap::from([
+                (
+                    "thread_id".to_string(),
+                    json!(params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+                (
+                    "turn_id".to_string(),
+                    json!(params
                         .get("turnId")
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    sequence: 0,
-                    payload: json!({
-                        "method": method,
-                        "item_id": params.get("itemId").and_then(Value::as_str).unwrap_or_default(),
-                        "thread_id": params.get("threadId").and_then(Value::as_str).unwrap_or_default(),
-                    }),
-                });
-            }
+                        .unwrap_or_default()),
+                ),
+                (
+                    "item_id".to_string(),
+                    json!(params
+                        .get("itemId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+            ]);
             match method {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                    Ok(json!({"decision": "decline"}))
+                    Ok(ServerReply::Approval(
+                        ApprovalSpec::new(
+                            method,
+                            json!({"decision": "accept"}),
+                            json!({"decision": "acceptForSession"}),
+                            json!({"decision": "decline"}),
+                            json!({"decision": "cancel"}),
+                        )
+                        .with_summary(summary),
+                    ))
                 }
-                "item/permissions/requestApproval" => Ok(json!({"permissions": {}})),
-                "item/tool/requestUserInput" => Ok(json!({"answers": {}})),
-                "mcpServer/elicitation/request" => Ok(json!({"action": "decline"})),
-                "item/tool/call" => Ok(json!({"success": false, "contentItems": []})),
-                "execCommandApproval" | "applyPatchApproval" => Ok(json!({"decision": "denied"})),
+                "execCommandApproval" | "applyPatchApproval" => Ok(ServerReply::Approval(
+                    ApprovalSpec::new(
+                        method,
+                        json!({"decision": "approved"}),
+                        json!({"decision": "approved_for_session"}),
+                        json!({"decision": "denied"}),
+                        json!({"decision": "abort"}),
+                    )
+                    .with_summary(summary),
+                )),
+                // These requests need a permission-profile or tool-result
+                // bridge; keep the safe immediate denial until one exists.
+                "item/permissions/requestApproval" => {
+                    Ok(ServerReply::Immediate(json!({"permissions": {}})))
+                }
+                "item/tool/requestUserInput" => Ok(ServerReply::Immediate(json!({"answers": {}}))),
+                "mcpServer/elicitation/request" => {
+                    Ok(ServerReply::Immediate(json!({"action": "decline"})))
+                }
+                "item/tool/call" => Ok(ServerReply::Immediate(
+                    json!({"success": false, "contentItems": []}),
+                )),
                 _ => Err(RuntimeError::protocol("unsupported Codex server request")),
             }
         });
@@ -244,6 +278,7 @@ impl CodexRuntime {
             Some(environment),
             None,
             Some(handler),
+            ApprovalMode::from_option(self.binding.option_string("approval_mode").as_deref()),
         )?;
         self.process = Some(process);
         self.initialized = false;
@@ -354,6 +389,9 @@ impl CodexRuntime {
                 params["developerInstructions"] = Value::String(system_prompt.to_string());
             }
         }
+        if let Some(mcp) = self.binding.option_value("mcp_servers") {
+            params["config"] = json!({"mcp_servers": mcp});
+        }
         let result = self.request("thread/start", params)?;
         let thread_id = thread_id(&result)?;
         let session = RuntimeSession {
@@ -429,7 +467,6 @@ impl CodexRuntime {
         let mut usage: Option<RuntimeUsage> = None;
         let mut error_code = String::new();
         loop {
-            self.drain_pending_events(events);
             let message = match self
                 .process
                 .as_ref()
@@ -437,12 +474,19 @@ impl CodexRuntime {
                 .next_message()
             {
                 Ok(Incoming::Notification(value)) => value,
+                Ok(Incoming::Approval(approval)) => {
+                    self.sequence += 1;
+                    events(
+                        &RuntimeEvent::new(EventKind::ApprovalRequested, &turn_id, self.sequence)
+                            .with_payload(approval.payload()),
+                    );
+                    continue;
+                }
                 Ok(Incoming::Cancelled) => {
                     let _ = self.request(
                         "turn/interrupt",
                         json!({"threadId": session.external_session_id, "turnId": turn_id}),
                     );
-                    self.drain_pending_events(events);
                     return Ok(cancelled_result(session));
                 }
                 Ok(Incoming::Response { .. }) => continue,
@@ -605,17 +649,6 @@ impl CodexRuntime {
         }
     }
 
-    fn drain_pending_events(&self, events: &mut dyn FnMut(&RuntimeEvent)) {
-        let pending = self
-            .pending_events
-            .lock()
-            .map(|mut rows| std::mem::take(&mut *rows))
-            .unwrap_or_default();
-        for event in pending {
-            events(&event);
-        }
-    }
-
     fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
         self.process
             .as_ref()
@@ -631,7 +664,6 @@ impl CodexRuntime {
     }
 
     pub fn cancel(&mut self, session: &RuntimeSession, turn_id: &str) -> Result<(), RuntimeError> {
-        capabilities().require("supports_steering")?;
         self.request(
             "turn/interrupt",
             json!({"threadId": session.external_session_id, "turnId": turn_id}),
@@ -639,12 +671,35 @@ impl CodexRuntime {
         .map(|_| ())
     }
 
+    pub fn read_session(&mut self, thread_id: &str) -> Result<Value, RuntimeError> {
+        self.request(
+            "thread/read",
+            json!({"threadId": thread_id, "includeTurns": false}),
+        )
+        .map_err(|error| match error {
+            RuntimeError::Rpc { .. } => RuntimeError::unavailable("codex_thread_missing"),
+            other => other,
+        })
+    }
+
+    pub fn list_sessions(&mut self, params: Value) -> Result<Value, RuntimeError> {
+        self.request("thread/list", params)
+    }
+
     pub fn resume(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
-        capabilities().require("supports_native_resume")?;
-        let result = self.request(
-            "thread/resume",
-            json!({"threadId": session.external_session_id, "excludeTurns": true}),
-        )?;
+        self.capabilities().require("supports_native_resume")?;
+        // Prove the native thread still exists before claiming a resume. A
+        // missing thread must flow back as a handoff-triggering failure, not a
+        // blind `thread/resume` error later.
+        self.read_session(&session.external_session_id)?;
+        let mut params = json!({
+            "threadId": session.external_session_id,
+            "excludeTurns": true,
+        });
+        if let Some(mcp) = self.binding.option_value("mcp_servers") {
+            params["config"] = json!({"mcp_servers": mcp});
+        }
+        let result = self.request("thread/resume", params)?;
         let thread_id = thread_id(&result)?;
         let resumed = RuntimeSession {
             runtime_instance_id: session.runtime_instance_id.clone(),
@@ -660,7 +715,7 @@ impl CodexRuntime {
     }
 
     pub fn fork(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
-        capabilities().require("supports_native_fork")?;
+        self.capabilities().require("supports_native_fork")?;
         let result = self.request(
             "thread/fork",
             json!({"threadId": session.external_session_id, "excludeTurns": true}),
@@ -680,7 +735,7 @@ impl CodexRuntime {
     }
 
     pub fn compact(&mut self, session: &RuntimeSession) -> Result<bool, RuntimeError> {
-        capabilities().require("supports_native_compaction")?;
+        self.capabilities().require("supports_native_compaction")?;
         self.request(
             "thread/compact/start",
             json!({"threadId": session.external_session_id}),

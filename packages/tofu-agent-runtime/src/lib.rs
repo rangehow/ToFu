@@ -11,6 +11,7 @@
 //! authority and never reads vendor credential material.
 
 pub mod acp;
+pub mod approval;
 pub mod codex;
 pub mod context;
 pub mod contracts;

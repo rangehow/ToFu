@@ -1,26 +1,34 @@
-//! Local stdio boundary for the Python application.
+//! Local stdio boundary for the Rust application.
 //!
 //! One JSON request per line, one JSON response per line. It owns no
 //! conversation, routing or storage authority; callers supply an explicit
 //! runtime binding and session. Vendor credentials remain with the CLI.
 //!
-//! `run_turn` executes on a worker thread so a concurrent `request_cancel`
-//! can wake the active request and send the vendor's interrupt/cancel before
-//! the turn returns.
+//! `run_turn` executes on a worker thread and streams `{"event": ...}` frames.
+//! A concurrent `request_cancel`, `resolve_approval` or `steer` can reach the
+//! live vendor turn without taking the worker's runtime lock.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_agent_runtime::acp::AcpRuntime;
+use tofu_agent_runtime::approval::ApprovalDecision;
 use tofu_agent_runtime::codex::CodexRuntime;
+use tofu_agent_runtime::context::{
+    build_handoff_record, project_context, ContextHandoffRecord, HandoffSummary, PreparedContext,
+};
 use tofu_agent_runtime::contracts::{
-    RuntimeBinding, RuntimeError, RuntimeEvent, RuntimeSession, TurnRequest,
+    RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent, RuntimeProbe, RuntimeSession,
+    TurnRequest,
 };
 use tofu_agent_runtime::process::CancelHandle;
+use tofu_agent_runtime::session::RuntimeSessionBinding;
 
 type SharedRuntime = Arc<Mutex<Runtime>>;
+type SessionKey = (String, String);
 
 enum Runtime {
     Codex(CodexRuntime),
@@ -28,10 +36,10 @@ enum Runtime {
 }
 
 impl Runtime {
-    fn probe(&mut self) -> Value {
+    fn probe(&mut self) -> RuntimeProbe {
         match self {
-            Self::Codex(runtime) => serde_json::to_value(runtime.probe()).unwrap_or(Value::Null),
-            Self::Acp(runtime) => serde_json::to_value(runtime.probe()).unwrap_or(Value::Null),
+            Self::Codex(runtime) => runtime.probe(),
+            Self::Acp(runtime) => runtime.probe(),
         }
     }
 
@@ -51,14 +59,13 @@ impl Runtime {
         &mut self,
         session: &RuntimeSession,
         request: &TurnRequest,
-    ) -> Result<(Value, Vec<RuntimeEvent>), RuntimeError> {
-        let mut events = Vec::new();
-        let mut sink = |event: &RuntimeEvent| events.push(event.clone());
+        events: &mut dyn FnMut(&RuntimeEvent),
+    ) -> Result<Value, RuntimeError> {
         let result = match self {
-            Self::Codex(runtime) => runtime.run_turn(session, request, &mut sink)?,
-            Self::Acp(runtime) => runtime.run_turn(session, request, &mut sink)?,
+            Self::Codex(runtime) => runtime.run_turn(session, request, events)?,
+            Self::Acp(runtime) => runtime.run_turn(session, request, events)?,
         };
-        Ok((serde_json::to_value(result).unwrap_or(Value::Null), events))
+        Ok(serde_json::to_value(result).unwrap_or(Value::Null))
     }
 
     fn cancel(&mut self, session: &RuntimeSession, turn_id: &str) -> Result<(), RuntimeError> {
@@ -82,10 +89,17 @@ impl Runtime {
         }
     }
 
-    fn list_sessions(&mut self) -> Result<Value, RuntimeError> {
+    fn list_sessions(&mut self, params: &Value) -> Result<Value, RuntimeError> {
         match self {
-            Self::Codex(_) => Err(RuntimeError::unsupported("session/list")),
+            Self::Codex(runtime) => runtime.list_sessions(params.clone()),
             Self::Acp(runtime) => runtime.list_sessions(),
+        }
+    }
+
+    fn read_session(&mut self, session: &RuntimeSession) -> Result<Value, RuntimeError> {
+        match self {
+            Self::Codex(runtime) => runtime.read_session(&session.external_session_id),
+            Self::Acp(_) => Err(RuntimeError::unsupported("session/read")),
         }
     }
 
@@ -125,9 +139,24 @@ impl Runtime {
     }
 }
 
+struct RuntimeEntry {
+    runtime: SharedRuntime,
+    capabilities: Option<RuntimeCapabilities>,
+    control: Option<CancelHandle>,
+    driver: String,
+}
+
+#[derive(Clone)]
+struct PendingDelivery {
+    text: String,
+    digest: String,
+    handoff: Option<ContextHandoffRecord>,
+}
+
 struct Service {
-    runtimes: BTreeMap<String, SharedRuntime>,
-    cancels: BTreeMap<String, CancelHandle>,
+    runtimes: BTreeMap<String, RuntimeEntry>,
+    deliveries: Arc<Mutex<BTreeMap<SessionKey, PendingDelivery>>>,
+    bindings: Arc<Mutex<BTreeMap<SessionKey, RuntimeSessionBinding>>>,
     workers: Vec<JoinHandle<()>>,
     output: Arc<Mutex<std::io::Stdout>>,
 }
@@ -136,7 +165,8 @@ impl Service {
     fn new() -> Self {
         Self {
             runtimes: BTreeMap::new(),
-            cancels: BTreeMap::new(),
+            deliveries: Arc::new(Mutex::new(BTreeMap::new())),
+            bindings: Arc::new(Mutex::new(BTreeMap::new())),
             workers: Vec::new(),
             output: Arc::new(Mutex::new(std::io::stdout())),
         }
@@ -149,79 +179,153 @@ impl Service {
     fn handle(&mut self, method: &str, params: &Value) -> Result<Value, RuntimeError> {
         match method {
             "probe" => {
-                let (id, mut runtime) = open_runtime(params)?;
-                let result = runtime.probe();
-                let handle = runtime.cancel_handle();
-                self.runtimes
-                    .insert(id.clone(), Arc::new(Mutex::new(runtime)));
-                if let Some(handle) = handle {
-                    self.cancels.insert(id, handle);
-                }
+                let (id, driver, mut runtime) = open_runtime(params)?;
+                let probe = runtime.probe();
+                let capabilities = probe.capabilities.clone();
+                let control = runtime.cancel_handle();
+                let result = serde_json::to_value(&probe).unwrap_or(Value::Null);
+                self.runtimes.insert(
+                    id,
+                    RuntimeEntry {
+                        runtime: Arc::new(Mutex::new(runtime)),
+                        capabilities,
+                        control,
+                        driver,
+                    },
+                );
                 Ok(result)
             }
-            "open" | "open_session" => open(&mut self.runtimes, &mut self.cancels, params),
+            "open" | "open_session" => self.open(params),
             "resume" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
+                let entry = runtime_entry(params, &self.runtimes)?;
                 let session = session_param(params)?;
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
-                Ok(serde_json::to_value(runtime.resume(&session)?).unwrap_or(Value::Null))
+                let mut runtime = lock_runtime(&entry.runtime);
+                let resumed = runtime.resume(&session)?;
+                drop(runtime);
+                let mut response =
+                    json!({"session": serde_json::to_value(&resumed).unwrap_or(Value::Null)});
+                if let Some(binding) = self
+                    .bindings
+                    .lock()
+                    .ok()
+                    .and_then(|bindings| bindings.get(&key(params, &resumed)).cloned())
+                {
+                    response["binding"] = serde_json::to_value(binding).unwrap_or(Value::Null);
+                }
+                Ok(response)
             }
             "fork" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
+                let entry = runtime_entry(params, &self.runtimes)?;
                 let session = session_param(params)?;
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
+                let mut runtime = lock_runtime(&entry.runtime);
                 Ok(serde_json::to_value(runtime.fork(&session)?).unwrap_or(Value::Null))
             }
             "list_sessions" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
-                runtime.list_sessions()
+                let entry = runtime_entry(params, &self.runtimes)?;
+                let list_params = params.get("params").cloned().unwrap_or(json!({}));
+                let mut runtime = lock_runtime(&entry.runtime);
+                runtime.list_sessions(&list_params)
+            }
+            "read_session" => {
+                let entry = runtime_entry(params, &self.runtimes)?;
+                let session = session_param(params)?;
+                let mut runtime = lock_runtime(&entry.runtime);
+                runtime.read_session(&session)
             }
             "delete_session" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
+                let entry = runtime_entry(params, &self.runtimes)?;
                 let session = session_param(params)?;
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
+                let mut runtime = lock_runtime(&entry.runtime);
                 runtime.delete_session(&session)?;
                 Ok(json!({"deleted": true}))
             }
             "compact" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
+                let entry = runtime_entry(params, &self.runtimes)?;
                 let session = session_param(params)?;
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
+                let mut runtime = lock_runtime(&entry.runtime);
                 Ok(json!({"compacted": runtime.compact(&session)?}))
             }
             "cancel" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
+                let entry = runtime_entry(params, &self.runtimes)?;
                 let session = session_param(params)?;
                 let turn_id = params
                     .get("turn_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
+                let mut runtime = lock_runtime(&entry.runtime);
                 runtime.cancel(&session, turn_id)?;
                 Ok(json!({"cancelled": true}))
             }
             "request_cancel" => {
-                let id = runtime_id(params)?;
-                let handle = self
-                    .cancels
-                    .get(id)
+                let entry = runtime_entry(params, &self.runtimes)?;
+                let control = entry
+                    .control
+                    .as_ref()
                     .ok_or_else(|| RuntimeError::unavailable("runtime_not_open"))?;
-                handle.request_cancel();
+                control.request_cancel();
                 Ok(json!({"cancel_requested": true}))
             }
-            "close_session" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
+            "resolve_approval" => {
+                let entry = runtime_entry(params, &self.runtimes)?;
+                let control = entry
+                    .control
+                    .as_ref()
+                    .ok_or_else(|| RuntimeError::unavailable("runtime_not_open"))?;
+                let approval_id = params
+                    .get("approval_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| RuntimeError::invalid("approval_id is required"))?;
+                let decision = approval_decision(params.get("decision"))?;
+                if control.resolve_approval(approval_id, decision) {
+                    Ok(json!({"resolved": true}))
+                } else {
+                    Err(RuntimeError::unavailable("approval_not_pending"))
+                }
+            }
+            "steer" => {
+                let entry = runtime_entry(params, &self.runtimes)?;
+                if entry.driver != "codex_app_server" {
+                    return Err(RuntimeError::unsupported("supports_steering"));
+                }
+                let control = entry
+                    .control
+                    .as_ref()
+                    .ok_or_else(|| RuntimeError::unavailable("runtime_not_open"))?;
                 let session = session_param(params)?;
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
+                let turn_id = params
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| RuntimeError::invalid("turn_id is required"))?;
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| RuntimeError::invalid("steer text is required"))?;
+                let result = control.request(
+                    "turn/steer",
+                    json!({
+                        "threadId": session.external_session_id,
+                        "expectedTurnId": turn_id,
+                        "input": [{"type": "text", "text": text}],
+                    }),
+                )?;
+                Ok(json!({
+                    "steered": true,
+                    "turn_id": result.get("turnId").and_then(Value::as_str).unwrap_or(turn_id),
+                }))
+            }
+            "close_session" => {
+                let entry = runtime_entry(params, &self.runtimes)?;
+                let session = session_param(params)?;
+                let mut runtime = lock_runtime(&entry.runtime);
                 runtime.close_session(&session)?;
                 Ok(json!({"closed": true}))
             }
             "close" => {
                 let id = runtime_id(params)?;
-                self.cancels.remove(id);
-                if let Some(runtime) = self.runtimes.remove(id) {
-                    if let Ok(mut runtime) = runtime.lock() {
+                if let Some(entry) = self.runtimes.remove(id) {
+                    if let Ok(mut runtime) = entry.runtime.lock() {
                         runtime.close();
                     }
                 }
@@ -232,14 +336,151 @@ impl Service {
         }
     }
 
+    fn open(&mut self, params: &Value) -> Result<Value, RuntimeError> {
+        let id = runtime_id(params)?.to_string();
+        let entry = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| RuntimeError::unavailable("runtime_not_open"))?;
+        if entry.capabilities.is_none() {
+            let mut runtime = lock_runtime(&entry.runtime);
+            let probe = runtime.probe();
+            entry.capabilities = probe.capabilities.clone();
+            entry.control = runtime.cancel_handle();
+        }
+        let capabilities = entry
+            .capabilities
+            .clone()
+            .ok_or_else(|| RuntimeError::unavailable("runtime_not_ready"))?;
+        let conversation_id = params
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeError::invalid("conversation_id is required"))?;
+        let owner_id = params
+            .get("owner_id")
+            .and_then(Value::as_str)
+            .unwrap_or("local");
+        let workspace = params
+            .get("workspace")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut metadata = match params.get("metadata") {
+            Some(Value::Object(rows)) => rows
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            _ => BTreeMap::new(),
+        };
+        let prepared = params
+            .get("context")
+            .cloned()
+            .map(serde_json::from_value::<PreparedContext>)
+            .transpose()
+            .map_err(|_| RuntimeError::invalid("invalid context"))?;
+        let handoff = params
+            .get("handoff")
+            .cloned()
+            .map(serde_json::from_value::<HandoffSummary>)
+            .transpose()
+            .map_err(|_| RuntimeError::invalid("invalid handoff"))?;
+        let system_prompt = params
+            .get("system_prompt")
+            .and_then(Value::as_str)
+            .or_else(|| metadata.get("system_prompt").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        let projection = if prepared.is_some() || handoff.is_some() {
+            Some(project_context(
+                &prepared.unwrap_or_default(),
+                &capabilities,
+                handoff.as_ref(),
+                &system_prompt,
+                None,
+            ))
+        } else {
+            None
+        };
+        if let Some(projection) = &projection {
+            if !projection.system_prompt.is_empty() {
+                metadata.insert(
+                    "system_prompt".to_string(),
+                    Value::String(projection.system_prompt.clone()),
+                );
+            }
+        }
+        let session = {
+            let mut runtime = lock_runtime(&entry.runtime);
+            let session = runtime.open_session(conversation_id, workspace, &metadata)?;
+            entry.control = runtime.cancel_handle();
+            session
+        };
+        let session_key = (id.clone(), session.external_session_id.clone());
+        let mut response = json!({
+            "session": serde_json::to_value(&session).unwrap_or(Value::Null),
+            "runtime_instance_id": id,
+        });
+        if let Some(projection) = projection {
+            let handoff_record = if projection.initial_text.is_empty() {
+                None
+            } else {
+                Some(build_handoff_record(
+                    conversation_id,
+                    &session,
+                    &projection,
+                    now(),
+                ))
+            };
+            if !projection.initial_text.is_empty() {
+                self.deliveries
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(
+                        session_key.clone(),
+                        PendingDelivery {
+                            text: projection.initial_text.clone(),
+                            digest: projection.digest.clone(),
+                            handoff: handoff_record.clone(),
+                        },
+                    );
+            }
+            let base = RuntimeSessionBinding::from_session(
+                conversation_id,
+                owner_id,
+                &session,
+                workspace,
+            )?;
+            let binding = base.committed("", &projection.digest, handoff_record.as_ref(), now());
+            self.bindings
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert((id, conversation_id.to_string()), binding.clone());
+            response["projection"] = serde_json::to_value(&projection).unwrap_or(Value::Null);
+            response["handoff"] = serde_json::to_value(&handoff_record).unwrap_or(Value::Null);
+            response["binding"] = serde_json::to_value(binding).unwrap_or(Value::Null);
+        }
+        Ok(response)
+    }
+
     fn spawn_turn(&mut self, id: Value, params: &Value) {
-        let runtime = match runtime_mut(params, &self.runtimes) {
-            Ok(runtime) => Arc::clone(runtime),
+        let runtime_id = match runtime_id(params) {
+            Ok(id) => id.to_string(),
             Err(error) => {
                 self.write(error_response(id, error));
                 return;
             }
         };
+        let entry = match self.runtimes.get(&runtime_id) {
+            Some(entry) => entry,
+            None => {
+                self.write(error_response(
+                    id,
+                    RuntimeError::unavailable("runtime_not_open"),
+                ));
+                return;
+            }
+        };
+        let runtime = Arc::clone(&entry.runtime);
         let session = match session_param(params) {
             Ok(session) => session,
             Err(error) => {
@@ -247,7 +488,7 @@ impl Service {
                 return;
             }
         };
-        let request: TurnRequest = match params
+        let mut request: TurnRequest = match params
             .get("request")
             .cloned()
             .ok_or_else(|| RuntimeError::invalid("request is required"))
@@ -261,16 +502,99 @@ impl Service {
                 return;
             }
         };
+        let owner_id = params
+            .get("owner_id")
+            .and_then(Value::as_str)
+            .unwrap_or("local")
+            .to_string();
+        let conversation_id = if session.conversation_id.is_empty() {
+            params
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            session.conversation_id.clone()
+        };
+        let session_key = (runtime_id.clone(), session.external_session_id.clone());
+        let delivery = self
+            .deliveries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&session_key)
+            .cloned();
+        if let Some(delivery) = &delivery {
+            request.text = format!("{}\n\n{}", delivery.text, request.text);
+        }
         let output = Arc::clone(&self.output);
+        let event_output = Arc::clone(&self.output);
+        let deliveries = Arc::clone(&self.deliveries);
+        let bindings = Arc::clone(&self.bindings);
         let worker = thread::spawn(move || {
             let result = {
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
-                runtime.run_turn(&session, &request)
+                let mut runtime = lock_runtime(&runtime);
+                runtime.run_turn(&session, &request, &mut |event| {
+                    write_response(&event_output, json!({"event": event}));
+                })
             };
             let response = match result {
-                Ok((result, events)) => json!({
-                    "id": id, "result": {"result": result, "events": events}
-                }),
+                Ok(result) => {
+                    let status = result
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let turn_id = result
+                        .get("turn_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let mut response = json!({"id": id, "result": result});
+                    if status != "cancelled" {
+                        if let Ok(mut deliveries) = deliveries.lock() {
+                            deliveries.remove(&session_key);
+                        }
+                        let base = bindings
+                            .lock()
+                            .ok()
+                            .and_then(|bindings| {
+                                bindings
+                                    .get(&(runtime_id.clone(), conversation_id.clone()))
+                                    .cloned()
+                            })
+                            .or_else(|| {
+                                RuntimeSessionBinding::from_session(
+                                    &conversation_id,
+                                    &owner_id,
+                                    &session,
+                                    &session.workspace_id,
+                                )
+                                .ok()
+                            });
+                        if let Some(base) = base {
+                            let delivered_digest = delivery
+                                .as_ref()
+                                .map(|delivery| delivery.digest.clone())
+                                .unwrap_or_else(|| base.delivered_context_digest.clone());
+                            let handoff = delivery
+                                .as_ref()
+                                .and_then(|delivery| delivery.handoff.clone());
+                            let committed = base.committed(
+                                if status == "completed" { turn_id } else { "" },
+                                &delivered_digest,
+                                handoff.as_ref(),
+                                now(),
+                            );
+                            if let Ok(mut bindings) = bindings.lock() {
+                                bindings.insert(
+                                    (runtime_id.clone(), conversation_id.clone()),
+                                    committed.clone(),
+                                );
+                            }
+                            response["binding"] =
+                                serde_json::to_value(committed).unwrap_or(Value::Null);
+                        }
+                    }
+                    response
+                }
                 Err(error) => error_response(id, error),
             };
             write_response(&output, response);
@@ -279,25 +603,72 @@ impl Service {
     }
 
     fn shutdown(&mut self) {
-        for handle in self.cancels.values() {
-            handle.request_cancel();
+        for entry in self.runtimes.values() {
+            if let Some(control) = &entry.control {
+                control.request_cancel();
+            }
         }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
-        for (_, runtime) in std::mem::take(&mut self.runtimes) {
-            if let Ok(mut runtime) = runtime.lock() {
+        for (_, entry) in std::mem::take(&mut self.runtimes) {
+            if let Ok(mut runtime) = entry.runtime.lock() {
                 runtime.close();
             }
         }
-        self.cancels.clear();
     }
+}
+
+fn lock_runtime(runtime: &SharedRuntime) -> std::sync::MutexGuard<'_, Runtime> {
+    runtime.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn key(params: &Value, session: &RuntimeSession) -> SessionKey {
+    (
+        params
+            .get("runtime_instance_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        session.conversation_id.clone(),
+    )
 }
 
 fn write_response(output: &Arc<Mutex<std::io::Stdout>>, response: Value) {
     if let Ok(mut output) = output.lock() {
         let _ = writeln!(output, "{response}");
         let _ = output.flush();
+    }
+}
+
+fn approval_decision(value: Option<&Value>) -> Result<ApprovalDecision, RuntimeError> {
+    match value {
+        Some(Value::String(name)) => match name.as_str() {
+            "allow" => Ok(ApprovalDecision::Allow),
+            "allow_for_session" => Ok(ApprovalDecision::AllowForSession),
+            "deny" => Ok(ApprovalDecision::Deny),
+            "cancel" => Ok(ApprovalDecision::Cancel),
+            other => Err(RuntimeError::invalid(&format!(
+                "unknown approval decision: {other}"
+            ))),
+        },
+        Some(Value::Object(object)) => {
+            let option_id = object
+                .get("select")
+                .or_else(|| object.get("option_id"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| RuntimeError::invalid("approval select needs an option id"))?;
+            Ok(ApprovalDecision::Select(option_id.to_string()))
+        }
+        _ => Err(RuntimeError::invalid("approval decision is required")),
     }
 }
 
@@ -345,7 +716,7 @@ fn main() {
     service.shutdown();
 }
 
-fn open_runtime(params: &Value) -> Result<(String, Runtime), RuntimeError> {
+fn open_runtime(params: &Value) -> Result<(String, String, Runtime), RuntimeError> {
     let binding: RuntimeBinding = serde_json::from_value(
         params
             .get("binding")
@@ -354,48 +725,18 @@ fn open_runtime(params: &Value) -> Result<(String, Runtime), RuntimeError> {
     )
     .map_err(|_| RuntimeError::invalid("invalid binding"))?;
     binding.validate()?;
-    let runtime = match binding.driver.as_str() {
-        "codex_app_server" => Runtime::Codex(CodexRuntime::new(binding.clone())?),
-        "acp" | "opencode_acp" => Runtime::Acp(AcpRuntime::new(binding.clone())?),
+    let runtime_instance_id = binding.runtime_instance_id.clone();
+    let driver = binding.driver.clone();
+    let runtime = match driver.as_str() {
+        "codex_app_server" => Runtime::Codex(CodexRuntime::new(binding)?),
+        "acp" | "opencode_acp" => Runtime::Acp(AcpRuntime::new(binding)?),
         other => {
             return Err(RuntimeError::invalid(&format!(
                 "unknown runtime driver: {other}"
             )))
         }
     };
-    Ok((binding.runtime_instance_id, runtime))
-}
-
-fn open(
-    runtimes: &mut BTreeMap<String, SharedRuntime>,
-    cancels: &mut BTreeMap<String, CancelHandle>,
-    params: &Value,
-) -> Result<Value, RuntimeError> {
-    let id = runtime_id(params)?;
-    let runtime = runtimes
-        .get(id)
-        .ok_or_else(|| RuntimeError::unavailable("runtime_not_open"))?;
-    let conversation_id = params
-        .get("conversation_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let workspace = params
-        .get("workspace")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let metadata = match params.get("metadata") {
-        Some(Value::Object(rows)) => rows
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
-        _ => BTreeMap::new(),
-    };
-    let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
-    let session = runtime.open_session(conversation_id, workspace, &metadata)?;
-    if let Some(handle) = runtime.cancel_handle() {
-        cancels.insert(id.to_string(), handle);
-    }
-    Ok(serde_json::to_value(session).unwrap_or(Value::Null))
+    Ok((runtime_instance_id, driver, runtime))
 }
 
 fn runtime_id(params: &Value) -> Result<&str, RuntimeError> {
@@ -406,10 +747,10 @@ fn runtime_id(params: &Value) -> Result<&str, RuntimeError> {
         .ok_or_else(|| RuntimeError::invalid("runtime_instance_id is required"))
 }
 
-fn runtime_mut<'a>(
+fn runtime_entry<'a>(
     params: &Value,
-    runtimes: &'a BTreeMap<String, SharedRuntime>,
-) -> Result<&'a SharedRuntime, RuntimeError> {
+    runtimes: &'a BTreeMap<String, RuntimeEntry>,
+) -> Result<&'a RuntimeEntry, RuntimeError> {
     let id = runtime_id(params)?;
     runtimes
         .get(id)

@@ -161,6 +161,9 @@ fn session_binding_codec_and_owner_scope() {
     assert_eq!(store.get("8", "conv-1", "runtime-a"), None);
     let committed = binding.committed("turn-1", "digest", None, 1.0);
     assert_eq!(committed.last_committed_turn_id, "turn-1");
+    let failed = committed.committed("", "digest-2", None, 2.0);
+    assert_eq!(failed.last_committed_turn_id, "turn-1");
+    assert_eq!(failed.delivered_context_digest, "digest-2");
     let encoded = serde_json::to_value(&committed).unwrap();
     let decoded: RuntimeSessionBinding = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded, committed);

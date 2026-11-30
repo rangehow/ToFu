@@ -81,7 +81,9 @@ impl RuntimeSessionBinding {
         updated_at: f64,
     ) -> Self {
         let mut next = self.clone();
-        next.last_committed_turn_id = turn_id.to_string();
+        if !turn_id.is_empty() {
+            next.last_committed_turn_id = turn_id.to_string();
+        }
         next.delivered_context_digest = delivered_context_digest.to_string();
         if let Some(record) = handoff_record {
             next.handoff_record_id = record.handoff_id.clone();

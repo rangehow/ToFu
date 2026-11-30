@@ -1,0 +1,302 @@
+//! Resolved front-door authentication state and scope vocabulary.
+//!
+//! Ported from `lib/api_keys/_context.py` and `lib/identity.require_user_id`.
+//! This module owns identity/scope state only; credential lookup and authority
+//! validation still belong to the storage-backed owner until Phase 1 moves
+//! them. The account subject and repository owner are deliberately separate
+//! and are never coerced into one another.
+
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+pub const PERSONAL_USER_ID: i64 = 1;
+pub const ADMIN_SCOPE: &str = "admin";
+
+/// Closed scope vocabulary. A route asking for an unknown scope is a
+/// programming error at registration time.
+pub const ALL_SCOPES: &[&str] = &[
+    "chat",
+    "tasks",
+    "conversations",
+    "files",
+    "providers",
+    "agents:paper",
+    "agents:translate",
+    "agents:swarm",
+    "agents:scheduler",
+    "agents:memory",
+    "agents:browser",
+    "agents:bridge",
+    "agents:search",
+    "agents:trading",
+    "agents:image",
+    "agents:mcp",
+    "agents:run",
+    "webhooks",
+    "capabilities",
+    "automations:read",
+    "automations:manage",
+    "automations:execute",
+    "skills:read",
+    "skills:install",
+    "conversation.execute",
+    "usage",
+    ADMIN_SCOPE,
+];
+
+/// Return a positive owner id or fail closed.
+///
+/// Accepts a positive integer or its base-10 text representation. Rejects
+/// booleans, floats, zero, negative values, and non-numeric values.
+pub fn require_user_id(value: &Value, context: &str) -> Result<i64, String> {
+    let user_id = match value {
+        Value::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                value
+            } else if let Some(value) = number.as_u64() {
+                if value > i64::MAX as u64 {
+                    return Err(format!("{context} requires a numeric user_id"));
+                }
+                value as i64
+            } else {
+                return Err(format!("{context} requires a numeric user_id"));
+            }
+        }
+        Value::String(text) => {
+            parse_owner_text(text).ok_or_else(|| format!("{context} requires a numeric user_id"))?
+        }
+        _ => return Err(format!("{context} requires a numeric user_id")),
+    };
+    if user_id <= 0 {
+        return Err(format!("{context} requires a positive user_id"));
+    }
+    Ok(user_id)
+}
+
+/// Drop unknown, non-string and empty scopes. `admin` is always accepted.
+pub fn normalise_scopes(values: &[Value]) -> BTreeSet<String> {
+    let mut cleaned = BTreeSet::new();
+    for value in values {
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        let scope = text.trim();
+        if scope.is_empty() {
+            continue;
+        }
+        if scope == ADMIN_SCOPE || ALL_SCOPES.contains(&scope) {
+            cleaned.insert(scope.to_string());
+        }
+    }
+    cleaned
+}
+
+/// Resolved auth state for one request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthContext {
+    pub key_id: String,
+    pub name: String,
+    pub scopes: BTreeSet<String>,
+    pub rate_limit_rpm: u64,
+    pub rate_limit_tpd: u64,
+    pub via_open_mode: bool,
+    pub owner_user_id: Option<i64>,
+    pub account_user_id: String,
+    pub tenant_id: Option<String>,
+}
+
+impl AuthContext {
+    /// Validate and normalize the fields that cross the request boundary.
+    pub fn validate(mut self) -> Result<Self, String> {
+        if let Some(owner) = self.owner_user_id {
+            let owner = require_value_user_id(owner, "authentication owner")?;
+            self.owner_user_id = Some(owner);
+        }
+        self.account_user_id = self.account_user_id.trim().to_string();
+        if self.account_user_id.chars().count() > 256 {
+            return Err("account_user_id must be at most 256 characters".to_string());
+        }
+        if !self.account_user_id.is_empty() && self.owner_user_id.is_none() {
+            return Err("account identity requires owner_user_id".to_string());
+        }
+        let tenant = self.tenant_id.unwrap_or_default().trim().to_string();
+        if tenant.chars().count() > 256 {
+            return Err("tenant_id must be at most 256 characters".to_string());
+        }
+        self.tenant_id = if tenant.is_empty() {
+            None
+        } else {
+            Some(tenant)
+        };
+        Ok(self)
+    }
+
+    /// `admin` implicitly grants every scope; open mode grants everything.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.via_open_mode || self.scopes.contains(ADMIN_SCOPE) || self.scopes.contains(scope)
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        !self.key_id.is_empty() || self.via_open_mode
+    }
+}
+
+fn parse_owner_text(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.contains('_') {
+        let chars: Vec<char> = text.chars().collect();
+        for (index, character) in chars.iter().enumerate() {
+            if *character == '_'
+                && (index == 0
+                    || index + 1 == chars.len()
+                    || !chars[index - 1].is_ascii_digit()
+                    || !chars[index + 1].is_ascii_digit())
+            {
+                return None;
+            }
+        }
+        text.replace('_', "").parse().ok()
+    } else {
+        text.parse().ok()
+    }
+}
+
+fn require_value_user_id(value: i64, context: &str) -> Result<i64, String> {
+    if value <= 0 {
+        return Err(format!("{context} requires a positive user_id"));
+    }
+    Ok(value)
+}
+
+/// Synthetic full-privilege context for `mode=open` requests. The literal
+/// `local` principal keeps audit and idempotency state stable without a
+/// persisted credential row.
+pub fn local_admin_context() -> AuthContext {
+    AuthContext {
+        key_id: "local".to_string(),
+        name: "local".to_string(),
+        scopes: BTreeSet::from([ADMIN_SCOPE.to_string()]),
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode: true,
+        owner_user_id: Some(PERSONAL_USER_ID),
+        account_user_id: String::new(),
+        tenant_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn owner_ids_accept_integer_and_decimal_text_only() {
+        assert_eq!(require_user_id(&json!(1), "test").unwrap(), 1);
+        assert_eq!(require_user_id(&json!("2"), "test").unwrap(), 2);
+        assert_eq!(require_user_id(&json!(" 3 "), "test").unwrap(), 3);
+        assert_eq!(require_user_id(&json!("+4"), "test").unwrap(), 4);
+        assert_eq!(require_user_id(&json!("1_0"), "test").unwrap(), 10);
+        for rejected in [
+            json!(0),
+            json!(-1),
+            json!(1.0),
+            json!(true),
+            json!(""),
+            json!("1.0"),
+            json!("1__0"),
+            json!("abc"),
+            json!(null),
+        ] {
+            assert!(
+                require_user_id(&rejected, "test").is_err(),
+                "accepted {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn scopes_drop_unknown_and_non_string_values() {
+        let scopes = normalise_scopes(&[
+            json!(" chat "),
+            json!("agents:bridge"),
+            json!("unknown"),
+            json!(""),
+            json!(1),
+            json!("admin"),
+        ]);
+        assert_eq!(
+            scopes,
+            BTreeSet::from([
+                "chat".to_string(),
+                "agents:bridge".to_string(),
+                "admin".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn admin_and_open_mode_grant_every_scope() {
+        let admin = AuthContext {
+            key_id: "key".to_string(),
+            name: "key".to_string(),
+            scopes: BTreeSet::from([ADMIN_SCOPE.to_string()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        assert!(admin.has_scope("agents:trading"));
+        assert!(admin.is_authenticated());
+        let limited = AuthContext {
+            scopes: BTreeSet::from(["chat".to_string()]),
+            ..admin.clone()
+        };
+        assert!(limited.has_scope("chat"));
+        assert!(!limited.has_scope("agents:trading"));
+        let open = local_admin_context();
+        assert!(open.has_scope("anything"));
+        assert_eq!(open.key_id, "local");
+        assert_eq!(open.owner_user_id, Some(PERSONAL_USER_ID));
+    }
+
+    #[test]
+    fn account_and_tenant_validation_follows_the_identity_contract() {
+        let base = AuthContext {
+            key_id: "key".to_string(),
+            name: "key".to_string(),
+            scopes: BTreeSet::new(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: " user ".to_string(),
+            tenant_id: Some(" tenant ".to_string()),
+        };
+        let valid = base.clone().validate().unwrap();
+        assert_eq!(valid.account_user_id, "user");
+        assert_eq!(valid.tenant_id.as_deref(), Some("tenant"));
+        assert!(AuthContext {
+            account_user_id: "user".to_string(),
+            owner_user_id: None,
+            ..base.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(AuthContext {
+            account_user_id: "x".repeat(257),
+            ..base.clone()
+        }
+        .validate()
+        .is_err());
+        let blank_tenant = AuthContext {
+            tenant_id: Some("   ".to_string()),
+            ..base
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(blank_tenant.tenant_id, None);
+    }
+}

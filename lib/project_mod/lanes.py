@@ -724,7 +724,8 @@ def _cleanup_lock(repo: Repository):
 
 def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool = False,
                          force: bool = False, active_conversation: str = '',
-                         skip_branches: set[str] | frozenset[str] = frozenset()) -> dict:
+                         skip_branches: set[str] | frozenset[str] = frozenset(),
+                         save_dirty: bool = True) -> dict:
     """Retire merged lanes; preserve, surface and report every unmerged byte.
 
     A merged branch's clean checkout becomes a spare and its branch is deleted.
@@ -784,14 +785,13 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
                                        'detail': status.stderr.strip()[:300]})
                 continue
             dirty = bool(status.stdout.strip())
-            wip_unmerged = bool(wip) and not _wip_contained(repo, trunk, wip)
             if dry_run:
                 if dirty:
                     result['saved'].append({'branch': branch, 'checkout': str(item.path),
                                             'wip': (wip or '')[:12], 'kept': True,
                                             'reason': 'unmerged-working-tree',
                                             'outcome': 'would-save'})
-                elif wip_unmerged:
+                elif bool(wip) and not _wip_contained(repo, trunk, wip):
                     result['saved'].append({'branch': branch, 'checkout': str(item.path),
                                             'wip': wip[:12], 'outcome': 'would-save'})
                 else:
@@ -800,6 +800,14 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
                 continue
             saved_wip = ''
             if dirty:
+                if not force and not save_dirty:
+                    # Hot landing sweep skips re-capturing unrelated dirty lanes
+                    # whose checkouts remain kept anyway; `lane.py cleanup` and
+                    # `lane.py new` capture their WIP refs explicitly.
+                    result['kept'].append({
+                        'branch': branch, 'checkout': str(item.path),
+                        'reason': 'unmerged-working-tree'})
+                    continue
                 try:
                     saved_wip = save_wip(item.path) or ''
                 except (LaneError, OSError) as error:
@@ -807,8 +815,6 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
                                            'reason': 'save-failed',
                                            'detail': str(error)[:300]})
                     continue
-                if saved_wip:
-                    wip_unmerged = not _wip_contained(repo, trunk, saved_wip)
                 if not force:
                     # Uncommitted bytes are unmerged work, not stale residue: save
                     # them and leave the checkout for its writer. `--force` is the
@@ -818,9 +824,12 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
                         'wip': saved_wip[:12], 'kept': True,
                         'reason': 'unmerged-working-tree', 'outcome': 'saved'})
                     continue
+                wip_unmerged = bool(saved_wip) and not _wip_contained(repo, trunk, saved_wip)
                 tip = _branch_tip(repo, branch)
                 _git(item.path, 'reset', '--hard', tip)
                 _git(item.path, 'clean', '-fd')
+            else:
+                wip_unmerged = bool(wip) and not _wip_contained(repo, trunk, wip)
             tip = _branch_tip(repo, branch)
             ancestor = _git(repo.top, 'merge-base', '--is-ancestor', tip, trunk,
                             check=False).returncode == 0

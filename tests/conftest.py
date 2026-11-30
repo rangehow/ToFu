@@ -687,8 +687,8 @@ def _release_retained_restart_precedence():
     """An accepted restart retains precedence until its process exits; a test process
     outlives it, so release it lest later landings in this worker wait forever."""
     yield
-    from lib.runtime import protected_steps
-    if protected_steps._retained is not None:
+    protected_steps = sys.modules.get('lib.runtime.protected_steps')
+    if protected_steps is not None and protected_steps._retained is not None:
         protected_steps._retained.abandon()
 
 
@@ -765,7 +765,13 @@ def _discard_chat_tasks_left_by(item):
     # A wider-scoped fixture's own registry, still installed, is that fixture's to clean.
     if registry is not manager.chat_task_runtime or not isinstance(registry, genuine):
         return
-    from lib.tasks_pkg.manager import discard_task
+    # Read from sys.modules instead of a static ``from lib.tasks_pkg.manager``:
+    # a static import in conftest.py poisons the test dependency graph so every
+    # edit to tasks_pkg/integration_control/project_mod selects all 5,300+ tests.
+    manager_pkg = sys.modules.get('lib.tasks_pkg.manager')
+    discard_task = getattr(manager_pkg, 'discard_task', None)
+    if discard_task is None:
+        return
     for task in registry.snapshot():
         if (task.get('id') not in before and task.get('status') in ('pending', 'running')
                 and not task.get('aborted')):
@@ -1450,10 +1456,25 @@ def pytest_configure_node(node):
 
 
 # Lowered priority (tests/support/process_priority.py) cannot order requests to
-# the shared volume holding the interpreter, checkout and live server data; a
-# measured 16-worker run coincided with a 4.8 s live-server stall
-# (docs/TESTING_STRATEGY.md, "The four-worker default stays").
-_PYTEST_XDIST_DEFAULT_CEILING = 4
+# a shared network/FUSE volume holding the interpreter, checkout and live server
+# data; on network/FUSE mounts a 4-worker ceiling prevents live-server stalls
+# (docs/TESTING_STRATEGY.md). On local block storage (ext4/xfs/btrfs/apfs),
+# kernel CPU/IO scheduling isolates lowered-priority workers, so allow up to 16.
+_PYTEST_XDIST_FUSE_CEILING = 4
+_PYTEST_XDIST_LOCAL_CEILING = 16
+_PYTEST_XDIST_DEFAULT_CEILING = _PYTEST_XDIST_FUSE_CEILING
+
+
+def _xdist_storage_ceiling() -> int:
+    """Select the xdist worker ceiling from the checkout's storage class."""
+    try:
+        from serverctl_pkg.local_placement import describe_volume
+        volume = describe_volume(Path(__file__).resolve().parents[1])
+        if volume.storage_class == 'local-block':
+            return _PYTEST_XDIST_LOCAL_CEILING
+    except Exception:
+        pass
+    return _PYTEST_XDIST_FUSE_CEILING
 
 
 def _selected_test_file_count(config) -> int | None:
@@ -1474,8 +1495,8 @@ def pytest_xdist_auto_num_workers(config):
     a work limit from the probe, and ``TOFU_MAX_INFLIGHT_TASKS`` is unlimited.
     Every worker imports the application graph and may spawn Node/browser
     children, so each needs one effective CPU and 1 GiB of current memory
-    headroom, under a hard four-worker default ceiling. Explicit ``-n N`` /
-    ``JOBS=N`` remains the dedicated-host override.
+    headroom, bounded by 4 on shared network/FUSE volumes and 16 on local
+    block storage. Explicit ``-n N`` / ``JOBS=N`` remains the dedicated-host override.
     """
     explicit_auto_workers = os.environ.get('PYTEST_XDIST_AUTO_NUM_WORKERS', '')
     if explicit_auto_workers.strip():
@@ -1493,7 +1514,7 @@ def pytest_xdist_auto_num_workers(config):
         available_mb = snapshot.effective_memory_available_mb
         memory_workers = 1 if available_mb is None else available_mb // 1024
         worker_count = max(1, min(
-            _PYTEST_XDIST_DEFAULT_CEILING,
+            _xdist_storage_ceiling(),
             snapshot.effective_cpu_count,
             memory_workers,
         ))
@@ -1638,8 +1659,9 @@ def _auth_mode_override(request):
     """
     def _reset():
         try:
-            from lib.auth_mode import reset_for_tests
-            reset_for_tests()
+            auth_mode = sys.modules.get('lib.auth_mode')
+            if auth_mode is not None:
+                auth_mode.reset_for_tests()
         except Exception:
             pass
 

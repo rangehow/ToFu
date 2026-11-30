@@ -52,21 +52,23 @@ def test_pyproject_owns_worksteal_without_enabling_bare_pytest():
     assert addopts.index('no:anyio') < addopts.index('anyio.pytest_plugin')
 
 
-@pytest.mark.parametrize(('cpus', 'available_mb'), [
-    (12, 32 * 1024),
-    # The measured development host: lowered priority did not keep its live
-    # server responsive at 16 workers (docs/TESTING_STRATEGY.md, "The
-    # four-worker default stays").
-    (63, 167 * 1024),
+@pytest.mark.parametrize(('cpus', 'available_mb', 'storage_ceiling', 'expected'), [
+    (12, 32 * 1024, 4, 4),
+    # Shared network/FUSE mount keeps the 4-worker live-server protection.
+    (63, 167 * 1024, 4, 4),
+    # Local block storage scales up to 16 workers bounded by CPU/memory headroom.
+    (12, 32 * 1024, 16, 12),
+    (63, 167 * 1024, 16, 16),
 ])
-def test_auto_workers_follow_the_probe_with_personal_ceiling(
-        monkeypatch, cpus, available_mb):
+def test_auto_workers_follow_the_probe_with_storage_ceiling(
+        monkeypatch, cpus, available_mb, storage_ceiling, expected):
     monkeypatch.delenv('PYTEST_XDIST_AUTO_NUM_WORKERS', raising=False)
     # The runtime task ceiling is unlimited, so it can never size test workers.
     monkeypatch.setenv('TOFU_MAX_INFLIGHT_TASKS', '1')
+    monkeypatch.setattr(shared_pytest, '_xdist_storage_ceiling', lambda: storage_ceiling)
     _probe(monkeypatch, cpus=cpus, available_mb=available_mb)
 
-    assert shared_pytest.pytest_xdist_auto_num_workers(_config('tests')) == 4
+    assert shared_pytest.pytest_xdist_auto_num_workers(_config('tests')) == expected
 
 
 @pytest.mark.parametrize(('cpus', 'available_mb', 'expected'), [

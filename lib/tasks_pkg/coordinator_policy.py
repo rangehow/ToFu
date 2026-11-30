@@ -108,6 +108,38 @@ def conversation_project_path(task: dict, owner: int) -> str | None:
     return path or None
 
 
+def pinned_coordinator_scope(task: dict | None) -> dict | None:
+    """Return the Coordinator scope already pinned on ``task``, without storage I/O.
+
+    Covers both ordinary Coordinator Turns (``_coordinatorDispatchScope``) and
+    bound Coordinator continuation grants (``_projectDispatchRole``'s
+    ``coordinatorScope``). Returns None for Workers, child invocations and
+    ordinary conversations, and never raises on a missing carrier.
+    """
+    if not isinstance(task, dict):
+        return None
+    scope = task.get('_coordinatorDispatchScope')
+    if isinstance(scope, dict) and scope:
+        return scope
+    from lib.project_dispatch.admission import ROLE_KEY
+    role = task.get(ROLE_KEY)
+    if isinstance(role, dict):
+        granted = role.get('coordinatorScope')
+        if isinstance(granted, dict) and granted:
+            return granted
+    return None
+
+
+def is_dispatch_only_coordinator(task: dict | None) -> bool:
+    """Whether ``task`` runs the dispatch-only Coordinator role (storage-free)."""
+    if not isinstance(task, dict):
+        return False
+    if pinned_coordinator_scope(task) is not None:
+        return True
+    config = task.get('config')
+    return isinstance(config, dict) and bool(config.get('_coordinatorProvision'))
+
+
 def coordinator_scope(task: dict, project_path: str | None = None) -> dict | None:
     """Resolve the authoritative binding, pinning restrictions for this turn.
 

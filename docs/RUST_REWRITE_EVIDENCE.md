@@ -2,7 +2,10 @@
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and
-parity-gated by the existing tests. Phase 0 is delivered and the generator
+parity-gated by the existing tests. Phase 0's `api_v1` projections are current
+as of 2026-11-30 (`gen_api_v1_contract.py` and `tofu-xtask contracts --check`
+are green), but `make contracts-check` still stops at the pre-existing
+config-knob inventory, so Phase 0 is not fully green at this HEAD. The generator
 part of Phase 7 has started (see "Progress" below). Phase 2 (manager and
 lifecycle) is implemented behind a cutover that keeps the Python manager by
 default; see [Phase 2 progress](#phase-2-progress-manager-and-lifecycle).
@@ -844,11 +847,16 @@ behind `TOFU_BEHIND_TRUSTED_PROXY`, failing closed rather than trusting the
 loopback socket. Credential validation, scopes and conversation SSE ownership
 remain Python. It is **not selected**: those owners and the parity gaps
 recorded in the manifest remain before a front-door cutover. On 2026-11-30 the
-host gained a Rust auth-state/scope owner in `host/src/auth.rs`
-(`require_user_id`, the closed scope vocabulary, normalisation, admin/open-mode
-grants and identity-field validation) with mirrored tests; credential lookup
-and storage-backed authority remain Python, so the Phase 1 auth gate is not
-complete.
+host gained Rust auth-state/scope owners in `host/src/auth.rs` and
+`host/src/authz.rs` (`require_user_id`, the closed scope vocabulary,
+normalisation, admin/open-mode grants, generated-`OPERATIONS` `public` /
+`required_scopes` decisions) plus a storage-backed `storage_auth.rs`
+(`credential.validate` through `tofu-storage-client`, best-effort
+`credential.touch`, `spawn_blocking`, and an optional host gate that returns
+401/403/404/503 before proxying). The host tests cover the decision path and
+the pre-proxy gate; the live-authority test is opt-in and was not executed here,
+and Python still revalidates the credential until a signed principal claim is
+consumed, so the Phase 1 auth gate is not complete.
 
 **Phase 7, generator part: started 2026-11-18.** `packages/tofu-xtask`
 (standalone crate, binary `tofu-xtask`; `serde_json`, `serde_yaml`) renders
@@ -901,8 +909,9 @@ snapshot; a CI-only staleness check (the old `tests/meta` freshness test) did
 not prevent the drift, because landings run no tests.
 
 **Phase 1e (`WS /api/push` in Rust): standalone socket library; runtime
-qualification remains separate.** The current tracked `packages/tofu-front-rs/`
-contains only `push/`, not the parent front-door host/manifest. The historical
+qualification remains separate.** The tracked `packages/tofu-front-rs/` contains
+`push/` and a `host/` foundation (`[[bin]] tofu-front-host`), but the host is
+not selected or proven as the production front door. The historical
 checkpoint `283b1a0b39fb` and the gate descriptions below do not establish
 current canonical routing or executable provenance. No approved front-door
 executable path, digest and exact-source attestation is recorded here;
@@ -926,10 +935,10 @@ exercised. It does not replace the Rust socket or URL differential gates.
 
 **Current tracked ownership.** `routes/push.py::push_ws` constructs the Python
 `PushClient` and control-RPC session for `/api/push`; the bridge endpoint delegates
-admission to the same Python policy. The standalone library
-`packages/tofu-front-rs/push` (`tofu-front-push`) provides a socket implementation,
-not a tracked executable host. This inventory does not establish deployed traffic
-ownership. A cached `/tmp/tofu-front-rs-target/debug/tofu-front` executable was
+admission to the same Python policy. The tracked
+`packages/tofu-front-rs/push` (`tofu-front-push`) provides the socket library,
+and `packages/tofu-front-rs/host` provides a tracked executable foundation
+(`tofu-front-host`); neither establishes deployed traffic ownership. A cached `/tmp/tofu-front-rs-target/debug/tofu-front` executable was
 reported by independent review, but its approval, digest-to-source correspondence
 and applicable paired execution remain unknown; its existence is not qualification.
 

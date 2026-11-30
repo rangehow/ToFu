@@ -62,6 +62,9 @@ _FALLBACK_PARENT = ('.tofu', 'worktrees')
 _BRIDGED_DEPENDENCIES = ('node_modules', '.venv')
 
 
+CHECKPOINT_TRAILER = 'Tofu-Lane-Checkpoint:'
+
+
 class LaneError(RuntimeError):
     """A lane operation was refused or failed; the message says what to do."""
 
@@ -73,6 +76,17 @@ class BoundWorktreeError(LaneError):
         super().__init__(f'this session is bound to an isolated worktree at {checkout}; '
                          'work there and save with integration_checkpoint')
         self.checkout = checkout
+
+
+class StaleCheckoutError(LaneError):
+    """The working tree reproduces a state its lane has already left."""
+
+    def __init__(self, commit: str, branch: str):
+        self.commit = commit
+        super().__init__(
+            f'the working tree reproduces the tree of {commit[:12]}, a state '
+            f'lane {branch} has already left; restore the checkout to HEAD or '
+            f'commit the intended revert explicitly')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,6 +117,57 @@ def _git(cwd, *args: str, env: dict | None = None, check: bool = True,
     if check and result.returncode:
         raise LaneError(f'git {args[0]} failed: {result.stderr.strip()[:600]}')
     return result
+
+
+def _checkpoint_message(branch: str, message: str) -> str:
+    subject = message or f'Lane checkpoint: {branch}'
+    return f'{subject}\n\n{CHECKPOINT_TRAILER} {branch}'
+
+
+def is_checkpoint_commit(cwd, revision: str) -> bool:
+    """Whether REVISION is a lane checkpoint this module created.
+
+    The trailer identifies new checkpoints; the older message prefixes keep
+    checkpoints written before the trailer recognizable.
+    """
+    result = _git(cwd, 'log', '-1', '--format=%B', revision, check=False)
+    if result.returncode:
+        return False
+    body = result.stdout.strip()
+    if CHECKPOINT_TRAILER in body:
+        return True
+    subject = body.splitlines()[0] if body else ''
+    return subject.startswith(('Lane submission:', 'Lane checkpoint:'))
+
+
+def _reflog_trees(cwd, ref: str) -> dict[str, str]:
+    """Tree hash -> newest commit that pointed at it in REF's reflog."""
+    result = _git(cwd, 'reflog', 'show', '--format=%H %T', ref, check=False)
+    if result.returncode:
+        return {}
+    trees: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        commit, _, tree = line.partition(' ')
+        if commit and tree:
+            trees.setdefault(tree, commit)
+    return trees
+
+
+def replayed_tree(cwd, ref: str, tree: str) -> str | None:
+    """The commit whose tree TREE reproduces, when REF's reflog has had it.
+
+    A reflog is the authoritative record of states a ref has legitimately
+    occupied. Reproducing one of them is a stale checkout or a revert, not new
+    work: publishing it would delete the commits that moved the ref past that
+    state. An explicit commit remains the owner's way to revert.
+    """
+    return _reflog_trees(cwd, ref).get(tree)
+
+
+def _replayed_checkpoint(cwd, branch: str, tree: str) -> str | None:
+    """The prior state TREE reproduces in this lane's branch or checkout."""
+    return (replayed_tree(cwd, f'refs/heads/{branch}', tree)
+            or replayed_tree(cwd, 'HEAD', tree))
 
 
 def repository(path) -> Repository:
@@ -250,6 +315,15 @@ def _free_path(root: Path, branch: str) -> Path:
     slug = re.sub(r'[^A-Za-z0-9._-]+', '-', branch).strip('-.') or 'lane'
     candidate, number = root / slug, 1
     while os.path.lexists(candidate):
+        if candidate.is_symlink() and not candidate.exists():
+            # A dangling alias is residue, not a checkout: it must not force
+            # the next lane onto a suffixed path that no binding expects.
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+            else:
+                return candidate
         number += 1
         candidate = root / f'{slug}-{number}'
     return candidate
@@ -334,6 +408,11 @@ def restore_lane(path, branch: str) -> tuple[Path, str]:
     if _git(repo.top, 'rev-parse', f'{wip}^').stdout.strip() != tip:
         return target, (f'restored; the saved uncommitted work ({wip[:12]}) predates the '
                         f'branch tip, inspect it with `git show {wip[:12]}`')
+    replayed = _replayed_checkpoint(
+        target, branch, _git(repo.top, 'rev-parse', f'{wip}^{{tree}}').stdout.strip())
+    if replayed is not None:
+        return target, (f'restored; the saved work ({wip[:12]}) reproduces the tree of '
+                        f'{replayed[:12]}, a state this lane already left, so it was not applied')
     _git(target, 'read-tree', '-m', '-u', 'HEAD', wip)
     _git(target, 'reset', '-q')
     return target, ('recovered the branch and its saved uncommitted work'
@@ -385,6 +464,9 @@ def save_wip(checkout, *, capture=None) -> str | None:
     if tree == _git(checkout, 'rev-parse', 'HEAD^{tree}').stdout.strip():
         _git(checkout, 'update-ref', '-d', ref, check=False)
         return None
+    replayed = _replayed_checkpoint(checkout, branch, tree)
+    if replayed is not None:
+        raise StaleCheckoutError(replayed, branch)
     commit = _git(checkout, 'commit-tree', tree, '-p', head,
                   '-m', f'Uncommitted work of lane {branch}').stdout.strip()
     _git(checkout, 'update-ref', ref, commit)
@@ -424,8 +506,11 @@ def commit_checkpoint(checkout, *, capture=None, message: str = '') -> str | Non
     if tree == _git(checkout, 'rev-parse', 'HEAD^{tree}').stdout.strip():
         _git(checkout, 'update-ref', '-d', ref, check=False)
         return head
+    replayed = _replayed_checkpoint(checkout, branch, tree)
+    if replayed is not None:
+        raise StaleCheckoutError(replayed, branch)
     commit = _git(checkout, 'commit-tree', tree, '-p', head,
-                  '-m', message or f'Lane checkpoint: {branch}').stdout.strip()
+                  '-m', _checkpoint_message(branch, message)).stdout.strip()
     _git(checkout, 'update-ref', f'refs/heads/{branch}', commit, head)
     # HEAD moved to the exact tree already on disk; the index follows without
     # rewriting any working file.
@@ -473,16 +558,34 @@ def drop_wip(repo: Repository, branch: str) -> None:
     _git(repo.top, 'update-ref', '-d', WIP_REF_PREFIX + branch, check=False)
 
 
-def retire_lane(repo: Repository, checkout: Path, tip: str) -> str:
+def _retire_binding(repo: Repository, checkout: Path, release: bool,
+                    excluding: str) -> bool:
+    """Whether a conversation binding blocks retirement; release it when asked."""
+    try:
+        from lib.project_mod.workspace_binding import bound_roots, clear_path_bindings
+        if release:
+            clear_path_bindings(repo.top, checkout)
+            return False
+        return Path(os.path.realpath(checkout)) in bound_roots(repo.top, excluding=excluding)
+    except Exception:  # binding records are advice; never block a clean retirement
+        return False
+
+
+def retire_lane(repo: Repository, checkout: Path, tip: str, *,
+                release_bindings: bool = False, excluding_conversation: str = '') -> str:
     """Turn a landed lane's clean checkout into a spare at TIP.
 
     Returns ``spare``, ``removed`` (no room is left for a spare above the
     placement reserve) or ``kept`` (uncommitted or untracked work stays with its
-    owner, as ``git worktree remove`` would keep it).
+    owner, as ``git worktree remove`` would keep it). A checkout a conversation
+    is bound to is kept unless RELEASE_BINDINGS is true; releasing clears those
+    records before the checkout moves, so no record outlives its root.
     """
     from serverctl_pkg.local_placement import has_free_space
     status = _git(checkout, 'status', '--porcelain', '--untracked-files=normal', check=False)
     if status.returncode or status.stdout.strip():
+        return 'kept'
+    if _retire_binding(repo, checkout, release_bindings, excluding_conversation):
         return 'kept'
     root = Path(os.path.realpath(lane_root(repo)))
     # Only the directory new lanes come from can reuse a spare; a lane placed
@@ -525,7 +628,7 @@ def remove_lane(path, branch: str) -> tuple[Path, str]:
     if saved:
         raise LaneError(f'lane {branch} has saved uncommitted work at {WIP_REF_PREFIX}{branch}; '
                         f'inspect it with `git show {saved[:12]}`')
-    outcome = retire_lane(repo, checkout, tip)
+    outcome = retire_lane(repo, checkout, tip, release_bindings=True)
     if outcome == 'kept':
         raise LaneError(f'lane {branch} has uncommitted or untracked files in {checkout}')
     _git(repo.top, 'branch', '-q', '-d', branch)
@@ -712,7 +815,8 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
             tip = _branch_tip(repo, branch)
             ancestor = _git(repo.top, 'merge-base', '--is-ancestor', tip, trunk,
                             check=False).returncode == 0
-            outcome = retire_lane(repo, item.path, tip)
+            outcome = retire_lane(repo, item.path, tip, release_bindings=force,
+                                  excluding_conversation=active_conversation)
             if outcome == 'kept':
                 result['kept'].append({'branch': branch, 'checkout': str(item.path),
                                        'reason': 'retire-kept'})

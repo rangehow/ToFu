@@ -141,6 +141,25 @@ def test_a_new_lane_record_moves_the_task_from_its_previous_lane(tmp_path):
     assert task['_workspaceBinding']['branch'] == 'feat/rebind'
 
 
+def test_rebinding_removes_the_previous_lane_root_from_the_root_policy(tmp_path):
+    repo, old_lane, task = _bound(tmp_path, 'conv-leave')
+    restore_task_binding(task, force=True)
+    extra = tmp_path / 'extra'
+    extra.mkdir()
+    task['config']['projectPaths'] = [str(old_lane), str(extra)]
+    task['config']['readOnlyPaths'] = [str(old_lane)]
+    new_lane, _recycled = lanes.create_lane(repo, 'feat/leave')
+    records.write_binding(repo, 'conv-leave', new_lane, 'feat/leave')
+
+    cfg = restore_task_binding(task, force=True)
+
+    paths = {Path(value).resolve() for value in cfg['projectPaths']}
+    readonly = {Path(value).resolve() for value in cfg['readOnlyPaths']}
+    assert old_lane.resolve() not in paths
+    assert old_lane.resolve() not in readonly
+    assert extra.resolve() in paths
+
+
 def test_a_new_lane_record_is_applied_at_the_next_tool_admission(tmp_path):
     repo, old_lane, task = _bound(tmp_path, 'conv-rebind-auto')
     restore_task_binding(task, force=True)
@@ -214,6 +233,19 @@ def test_missing_lane_root_clears_the_record_and_releases(tmp_path):
     assert Path(cfg['projectPath']) == repo.resolve()
     assert task.get('_workspaceBinding') is None
     assert records.record_path(repo, 'conv-missing').exists() is False
+
+
+def test_a_vanished_current_root_returns_to_canonical_without_a_binding(tmp_path):
+    repo, lane, task = _bound(tmp_path, 'conv-vanished')
+    restore_task_binding(task, force=True)
+    records.clear_binding(repo, 'conv-vanished')
+    task.pop('_workspaceBinding', None)
+    shutil.rmtree(lane)
+
+    cfg = restore_task_binding(task, force=True)
+
+    assert Path(cfg['projectPath']) == repo.resolve()
+    assert task.get('_workspaceBinding') is None
 
 
 def test_stale_record_releases_a_bound_task(tmp_path):

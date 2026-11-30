@@ -402,6 +402,45 @@ changes block order, stable identity,
 reader-owned disclosure, actionable states or lazy result ownership. Historical
 pagination is visible only when there is earlier or later content to navigate.
 
+### Agentic input Turns share the grouped reply zones (2026-11-30)
+
+**Problem (owner report):** an Autopilot virtual-user Turn is not a plain user
+message. It owns a full verifier agent loop — 22 reasoning segments, 33 tool
+calls and 10 context-note segments in one observed Turn — and its final message
+is the next user message. The Surface grouped only `role === 'assistant'`, and
+`roleFor()` maps `virtual_user` to user, so this Turn rendered every segment in
+authored order: separate "Thinking Process" disclosures (eleven mounted in the
+reported view), tools and context notes alternating between narration
+paragraphs. A settled Turn also
+re-read as a wall of rows and its final message was crowded by process blocks;
+reasoning rows collapsed one by one as the next tool started, so text appeared
+to flash and vanish. The owner asked for one rendering approach for every
+agent role, reusing the existing renderer rather than a second Autopilot copy.
+
+**Decision:** `groupedTurnLayout` groups any Turn that carries agent process
+evidence (`ZONE_BY_KIND[block.kind] === 'process'`), not only assistant Turns.
+An Autopilot virtual-user Turn and a critic input therefore read exactly like
+a reply: one merged reasoning disclosure, one tool panel (open while its calls
+run, folded once the Turn settles with its own answer), interim narration in
+the bounded narration well, and the final message as content outside the panel.
+Its `virtual_user` actor and "Autopilot" header are unchanged; the final text
+is still the user message the next assistant Turn answers. A plain human or
+project-brain input has no process blocks and keeps authored order. The same
+`presentation/grouped-turn-layout.ts` and block renderers serve every Turn;
+no Autopilot-specific renderer or copy exists.
+
+**Alternatives rejected:** a second renderer for Autopilot would fork block
+identity, translation, lazy evidence and reader folds; an actor allowlist
+(`virtual_user`, `critic`) would miss the next agentic input role; grouping
+only by `kind` would tie presentation to a backend vocabulary that already
+varies between reply, flow_node and autopilot_virtual_user.
+
+**Evidence:** `presentation/grouped-turn-layout.test.ts` (agentic virtual-user
+and critic inputs, plain input unchanged), the jsdom Surface contract
+`test_agentic_virtual_user_turn_reads_with_grouped_reply_zones` in
+`tests/frontend/test_frontend_conversation_surface_vite.py`, and the real app
+journey `tests/visual/test_visual_goal_evidence.py`.
+
 ### Grouped reply zones (2026-10-28)
 
 **Problem (owner report):** the interleaved stream — reasoning, narration and
@@ -411,8 +450,9 @@ reading column became a wall of rows, receipts and repeated disclosures. The
 interleaving had been adopted only so failures could be shown where they
 happened.
 
-**Decision:** every assistant reply, live or settled, reads in grouped zones
-owned by `presentation/grouped-turn-layout.ts`: leading context; ONE reasoning
+**Decision:** every agent Turn — a reply, an Autopilot virtual-user input, or
+a critic input — reads in grouped zones owned by
+`presentation/grouped-turn-layout.ts`: leading context; ONE reasoning
 disclosure merging every round's reasoning; ONE tool panel; the prose
 (narration and answer, in authored order); then trailing receipts (file
 changes, plan execution, artifacts, generated images, accepted work, the
@@ -421,7 +461,10 @@ plus the process events between them — failures, retries, interventions,
 injections, rolled-back content — in authored order, so a failure sits
 directly below the call it followed. The view model stays chronological; only
 the Surface's mounted order is grouped, so activity anchors, round identity
-and Turn authority are untouched. Input Turns keep their authored order.
+and Turn authority are untouched. Role is not the predicate: a Turn with
+process evidence (thinking, tools, system notes, activity) groups even when
+it is an input Turn. A plain input Turn with no process keeps its authored
+order.
 
 The panel header (design port `toolPanelHeader` in `ui/surface-design.ts`;
 the engine owns its state and delegation) is a Surface-owned native button

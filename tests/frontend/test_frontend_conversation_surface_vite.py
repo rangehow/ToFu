@@ -4403,6 +4403,94 @@ dom.window.close();
     }
 
 
+def test_agentic_virtual_user_turn_reads_with_grouped_reply_zones(
+        conversation_bundle: Path):
+    """An Autopilot virtual user owns a real agent loop. Its input Turn must
+    read with the same reasoning/tool/prose zones as a reply, not the raw
+    alternating segment order; settlement must keep its answer mounted."""
+    result = _run(conversation_bundle, r"""
+const { JSDOM } = require('jsdom');
+const dom = new JSDOM('<main id="chat"></main>');
+global.Element = dom.window.Element;
+const document = dom.window.document;
+const segments = [
+  {type:'thinking', blockId:'think-0', llmRound:0, text:'Verify the workspace.'},
+  {type:'text', blockId:'narrate-0', llmRound:0, text:'Checking the workspace first.'},
+  {type:'tool_use', blockId:'tool-a', id:'call-a', name:'read_files',
+    input:{path:'a'}, result:{status:'done', content:'ok'}, llmRound:0},
+  {type:'system_note', blockId:'note-0', llmRound:1, text:'Directory rules'},
+  {type:'thinking', blockId:'think-1', llmRound:1, text:'Compare the results.'},
+  {type:'tool_use', blockId:'tool-b', id:'call-b', name:'run_command',
+    input:{command:'pytest -q'}, result:{status:'done', content:'ok'}, llmRound:1},
+  {type:'text', blockId:'answer', llmRound:2, text:'Verified; continue.',
+    terminal:true, deliverable:true},
+];
+const toolRounds = [
+  {toolCallId:'call-a', toolName:'read_files', llmRound:0, roundNum:1,
+    status:'done', toolContent:'ok'},
+  {toolCallId:'call-b', toolName:'run_command', llmRound:1, roundNum:2,
+    status:'done', toolContent:'ok'},
+];
+const makeTurn = status => ({
+  turnId:'vu', presentationId:'vu', conversationId:'conv-a', laneId:'main',
+  parentTurnId:null, ordinal:1, actor:'virtual_user', kind:'autopilot_virtual_user',
+  runId:'run-a', status, currentAttemptId:null,
+  projectionRevision:status === 'completed' ? 2 : 1,
+  settlement:status === 'completed' ? {outcome:'completed'} : {},
+  createdAt:1, updatedAt:2,
+  projection:{content:'Verified; continue.', segments, toolRounds},
+});
+const makeVm = status => feature.selectConversationViewModel({
+  conversationId:'conv-a', conversationRevision:status === 'completed' ? 2 : 1,
+  transport:'live', turnsById:{vu:makeTurn(status)}, laneOrder:{main:['vu']},
+  attemptsById:{}, queueItems:[], pendingEventsByTurn:{}, commandPending:{},
+  liveRoundUsageByTurn:{},
+});
+const surface = feature.createConversationSurface(
+  document.getElementById('chat'),
+  feature.createClassicConversationRenderers({renderSafeMarkdownHtml:value => value}),
+);
+const read = () => {
+  const turn = surface.root.querySelector('[data-turn-id="vu"]');
+  const nodes = [...turn.querySelectorAll('[data-block-id]')];
+  return {
+    ids:nodes.map(node => node.dataset.blockId),
+    thinking:turn.querySelectorAll('.thinking-block').length,
+    panel:turn.querySelector('.conversation-tool-panel')?.dataset.toolPanelState,
+    narration:[...turn.querySelectorAll('[data-narration-well] [data-block-id]')]
+      .map(node => node.dataset.blockId),
+  };
+};
+surface.render(makeVm('running'));
+const live = read();
+const answer = surface.root.querySelector('[data-block-id="answer"]');
+surface.render(makeVm('completed'));
+const settled = read();
+console.log(JSON.stringify({
+  live, settled,
+  sameAnswer:answer === surface.root.querySelector('[data-block-id="answer"]'),
+}));
+surface.dispose();
+dom.window.close();
+""")
+    assert result == {
+        "live": {
+            "ids": ["think-0", "layout:tool-panel", "tool-a", "note-0", "tool-b",
+                    "narrate-0", "answer", "live-status"],
+            "thinking": 1,
+            "panel": "open",
+            "narration": ["narrate-0"],
+        },
+        "settled": {
+            "ids": ["think-0", "layout:tool-panel", "narrate-0", "answer"],
+            "thinking": 1,
+            "panel": "closed",
+            "narration": ["narrate-0"],
+        },
+        "sameAnswer": True,
+    }
+
+
 def test_plan_documents_select_and_render_without_duplicate_tagged_prose(
         conversation_bundle: Path):
     result = _run(conversation_bundle, r"""

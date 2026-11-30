@@ -442,6 +442,32 @@ class TestPackageSessions:
         selected, _ = ts.select_tests(index, [_p('bundles', 'site/provider/adapter.py')])
         assert self.NESTED_TEST in selected
         assert _p('bundles', 'site/tests/test_parent.py') not in selected
+        # Pure documentation inside a package must not trigger its whole test suite.
+        doc_selected, _ = ts.select_tests(index, [_p('packages', 'demo/AGENTS.md')])
+        assert self.PACKAGE_TEST not in doc_selected and sibling not in doc_selected
+
+    def test_jsdom_guard_runs_only_for_frontend_inputs(self):
+        guards = {_p('tests', 'contracts/' + name): set() for name in ts.GUARD_CORE_BASENAMES}
+        jsdom = _p('tests', 'frontend/test_jsdom_runner_structured.py')
+        index = {
+            **guards,
+            ts.AGENT_WHEEL_BOUNDARY_GUARD: set(),
+            jsdom: set(),
+            self.ROOT_TEST: set(),
+        }
+        backend_selected, _ = ts.select_tests(index, ['lib/project_mod/merge_queue.py'])
+        assert jsdom not in backend_selected
+        frontend_selected, reasons = ts.select_tests(index, ['frontend/src/runtime/app.js'])
+        assert jsdom in frontend_selected and reasons[jsdom] == 'guard-frontend'
+
+    def test_lib_package_root_does_not_create_transitive_hub_into_search_or_project_mod(self):
+        """lib/__init__.py is a parent of every lib.* import, so an optional lazy
+        import inside it would transitively pull every test into unrelated edits."""
+        lib_init = os.path.join(os.path.dirname(_SCRIPT), '..', 'lib', '__init__.py')
+        with open(lib_init, encoding='utf-8') as handle:
+            refs = ts.source_references(handle.read(), 'lib/__init__.py')
+        assert 'lib/search/search_runtime.py' not in refs
+        assert 'lib/project_mod/merge_queue.py' not in refs
 
     def test_package_imports_and_configuration_resolve_at_the_test_path(self):
         refs = ts.refs_of_test_file('from demo.core import value\nimport lib.alpha\n')

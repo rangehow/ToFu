@@ -572,15 +572,40 @@ class Plan:
     recorded: int
 
 
+def _differs_between(record: Record, tip: Tree, merged: Tree, store: ImpactStore, root) -> str:
+    """First recorded dependency of RECORD that actually differs between TIP and MERGED."""
+    for path, (_recorded_blob, names) in record.deps.items():
+        before_blob = tip.blobs.get(path, '')
+        after_blob = merged.blobs.get(path, '')
+        if before_blob == after_blob:
+            continue
+        if not before_blob or not after_blob or names is WHOLE_FILE or not path.endswith('.py'):
+            return path
+        before = store.fingerprints(root, before_blob)
+        after = store.fingerprints(root, after_blob)
+        if before is None or after is None:
+            return path
+        if names == ALL_UNITS:
+            if before != after:
+                return path
+        elif any(before.get(name) != after.get(name) for name in names):
+            return path
+    for directory in record.dirs:
+        if tip.listing(directory) != merged.listing(directory):
+            return directory or 'the repository root'
+    return ''
+
+
 def plan(records: dict[str, Record], tests: list[str], static: dict[str, str],
          tip: Tree, merged: Tree, store: ImpactStore, root) -> Plan:
     """Which of TESTS must run on the merged tree, and why.
 
-    A recorded file runs when a dependency differs in the merged tree; when
-    it failed and the current branch differs from its recorded tree (so it may
-    pass there); or when static selection chooses an opaque file, whose
-    external inputs cannot be proved unchanged. An unrecorded file runs when
-    the static selector chose it.
+    A recorded file runs when a dependency differs in the merged tree (and, for
+    non-opaque records, either differs between TIP and MERGED or was statically
+    selected by the delta); when it failed and the current branch differs from
+    its recorded tree (so it may pass there); or when static selection chooses
+    an opaque file, whose external inputs cannot be proved unchanged. An
+    unrecorded file runs when the static selector chose it.
     """
     run, skipped = {}, 0
     for test in tests:
@@ -590,13 +615,18 @@ def plan(records: dict[str, Record], tests: list[str], static: dict[str, str],
             if reason is not None:
                 run[test] = f'not yet recorded; {reason}'
             continue
+        if record.opaque and reason is not None:
+            run[test] = 'selected test has inputs outside the recorded snapshot'
+            continue
         changed = affected(record, merged, store, root)
         if changed:
-            run[test] = f'executed code changed in {changed}'
+            if (not record.opaque and reason is None
+                    and not _differs_between(record, tip, merged, store, root)):
+                skipped += 1
+            else:
+                run[test] = f'executed code changed in {changed}'
         elif record.outcome == 'failed' and affected(record, tip, store, root):
             run[test] = 'previously failing; the current branch differs from its recorded run'
-        elif record.opaque and reason is not None:
-            run[test] = 'selected test has inputs outside the recorded snapshot'
         else:
             skipped += 1
     return Plan(run, skipped, sum(1 for test in tests if test in records))

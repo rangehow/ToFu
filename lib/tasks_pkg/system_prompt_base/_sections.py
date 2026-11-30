@@ -140,9 +140,9 @@ def section_gpt56_lean(is_code_context: bool = True,
     if tool_names and 'tools' not in omitted:
         lines.extend([
             '', '# Tools', '',
-            '- Use the relevant dedicated tool and its documented batching and '
-            'argument contract. Run independent reads in parallel and dependent '
-            'steps sequentially.',
+            '- Use dedicated tools and batch independent reads, searches, and edits '
+            'in one round; keep shell/test output concise and run dependent steps '
+            'sequentially.',
             '- Tool results may be cleared as context grows; retain compact '
             'findings and the evidence needed for the final answer.',
         ])
@@ -554,6 +554,11 @@ def section_using_tools(tool_names: set[str] | None = None, *,
         "Call independent tools in parallel in one response. Run dependent "
         "calls sequentially: wait for each prerequisite and use its result "
         "before issuing the next call.",
+        "Batch related operations to avoid serial single-tool round trips: "
+        "bundle independent file reads, searches, or multi-hunk edits into one "
+        "batch call when supported, request targeted line ranges on large "
+        "files, and prefer concise command output (e.g. `-q --tb=short`, "
+        "`--stat`) for tests and git checks.",
         "Each tool's own ``description`` (sent with the tools list) is "
         "authoritative for its arguments, batching pattern, and usage "
         "rules. Read it when unsure.",

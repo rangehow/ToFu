@@ -2203,6 +2203,13 @@
         "rework_of": {
           "$ref": "#/$defs/reworkOf"
         },
+        "tier": {
+          "enum": [
+            "standard",
+            "fast"
+          ],
+          "description": "Optional owner-configured Worker model tier (default \"standard\"). Use \"fast\" for routine, mechanical, or bounded read/format/test tasks when the owner configured fastWorkerModel; falls back to the standard Worker model when unconfigured and always escalates to \"standard\" on rework_of. Models never choose arbitrary model IDs."
+        },
         "review": {
           "type": "object",
           "additionalProperties": false,

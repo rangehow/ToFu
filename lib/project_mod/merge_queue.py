@@ -405,6 +405,14 @@ def _register(repo) -> None:
             _atomic_write(path, {'version': VERSION, 'repos': repos})
 
 
+def register_repo(repo_path) -> None:
+    """Register REPO_PATH with the shared merge-queue & Green Spine repository index."""
+    try:
+        _register(_repository(repo_path))
+    except (MergeQueueError, OSError):
+        pass
+
+
 def registered_repos() -> list[Path]:
     path = _registry_path()
     if path is None:

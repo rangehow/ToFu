@@ -487,3 +487,52 @@ def test_restored_checkpoint_protects_cold_results_on_first_round(recorder):
     assert saved > 0
     assert messages[:4] == restored
     assert messages[6]['content'].startswith('[read_files result compacted')
+
+
+def test_proven_cold_route_lifts_l1_prefix_fence_while_warm_or_other_route_keeps_it(recorder):
+    from lib.tasks_pkg.compaction._cache_evidence import COLD_ROUTE_READBACK_FAILURES
+    from lib.tasks_pkg.compaction._layer1 import micro_compact
+
+    notices, _ = recorder
+
+    def _make_history():
+        return [
+            {'role': 'user', 'content': 'previous task'},
+            _assistant('old'),
+            _text_result('old', 400),
+            {'role': 'assistant', 'content': 'previous task done'},
+            {'role': 'user', 'content': 'next task'},
+            _assistant('latest'),
+            _text_result('latest', 8),
+        ]
+
+    # Single failure (below COLD_ROUTE_READBACK_FAILURES) still protects the sent/restored prefix.
+    warm_task = _task('cold-route-fence')
+    warm_task['config']['_modelReplayProtectedCount'] = 4
+    warm_task['_compactionCacheObservation'] = {
+        'taskId': warm_task['id'], 'model': _MODEL, 'providerId': _PROVIDER,
+        'cacheReadTokens': 0, 'cacheWriteTokens': 50_000,
+        'readbackFailures': COLD_ROUTE_READBACK_FAILURES - 1,
+    }
+    warm_messages = _make_history()
+    warm_before = copy.deepcopy(warm_messages[:4])
+    micro_compact(warm_messages, conv_id=warm_task['convId'], task=warm_task,
+                  constant_overrides={'MICRO_HOT_TAIL': 1, 'MICRO_HOT_TAIL_TOKENS': 100})
+    assert warm_messages[:4] == warm_before
+
+    # Consecutive readback failures prove the route cache is cold: L1 compacts old cold tool results
+    # outside the hot tail and advertises the prefix rewrite.
+    cold_task = _task('cold-route-cleanup')
+    cold_task['config']['_modelReplayProtectedCount'] = 4
+    cold_task['_compactionCacheObservation'] = {
+        'taskId': cold_task['id'], 'model': _MODEL, 'providerId': _PROVIDER,
+        'cacheReadTokens': 0, 'cacheWriteTokens': 50_000,
+        'readbackFailures': COLD_ROUTE_READBACK_FAILURES,
+    }
+    cold_messages = _make_history()
+    saved = micro_compact(cold_messages, conv_id=cold_task['convId'], task=cold_task,
+                          constant_overrides={'MICRO_HOT_TAIL': 1, 'MICRO_HOT_TAIL_TOKENS': 100})
+    assert saved > 0
+    assert cold_messages[2]['content'].startswith('[read_files result compacted')
+    assert any(n['conv'] == cold_task['convId'] and n['intended_rewrite_index'] == 0
+               for n in notices)

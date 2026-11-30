@@ -243,7 +243,7 @@ def _run(python: str, root: Path, selector, tests: list[str], log: Path) -> _Run
     paths = _names(manifest) if manifest.returncode == 0 else None
     (plugin_dir / f'{_PLUGIN_MODULE}.py').write_text(impact_selection.plugin_source(paths),
                                                    encoding='utf-8')
-    env = _test_environment(root)
+    env = _test_environment(root, python=python)
     env.update(PYTHONPATH=os.pathsep.join([str(plugin_dir), str(root)]),
                PYTEST_DISABLE_PLUGIN_AUTOLOAD='1', TOFU_TEST_IMPACT_ROOT=str(root))
     engine, fingerprint = _native_test_engine(root)
@@ -408,22 +408,20 @@ def warm_checkout_path(top) -> Path:
     return _cache_dir(Path(top)) / 'checkout'
 
 
-def _test_environment(root: Path | None = None) -> dict[str, str]:
+def _test_environment(root: Path | None = None, *, python: str | None = None) -> dict[str, str]:
     """The test environment and the evidence-key input are one fixed description.
 
     Verification is launched by a conversation's ``make test`` or ``record``,
     the CI candidate check in the execution host, or another agent's tool call,
-    and each launcher contributes its own credentials, routing, shell and
-    session variables. Inheriting them partitioned the records by launcher, so
-    a run recorded by one launcher could never answer another. Only the user's
-    identity, the declared test fixtures, scenario controls and the host's tools
-    are inherited; the launcher's environment is the caller's business, never
-    the suite's input. Tests pin
-    their own runtime configuration in ``tests/conftest.py``, whose code is a
-    dependency of every record, and _run adds the recorder's variables.
+    and each launcher contributes its own interpreter, credentials, routing,
+    shell and session variables. Deriving PATH/VIRTUAL_ENV from the resolved
+    project test interpreter (PYTHON) instead of the launcher's sys.executable
+    keeps one canonical environment key across every caller.
     """
-    interpreter = os.path.realpath(sys.executable)
-    bins = [os.path.dirname(os.path.abspath(sys.executable)), os.path.dirname(interpreter)]
+    target_python = python or sys.executable
+    interpreter = os.path.realpath(target_python)
+    bins = list(dict.fromkeys([os.path.dirname(os.path.abspath(target_python)),
+                               os.path.dirname(interpreter)]))
     home = os.environ.get('HOME') or os.path.expanduser('~')
     from lib.tools.process_environment import apply_tool_paths
     env = {name: os.environ[name] for name in _INHERITED if name in os.environ}
@@ -490,7 +488,7 @@ def _environment_key(python: str, root: Path | None = None) -> str:
     listed = subprocess.run([python, '-I', '-c', probe], capture_output=True, text=True)
     if listed.returncode:
         raise OSError('the test interpreter could not identify its installed distributions')
-    context = json.dumps(_test_environment(root), sort_keys=True, separators=(',', ':'))
+    context = json.dumps(_test_environment(root, python=python), sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(f'{os.path.realpath(python)}\n{listed.returncode}\n'
                           f'{listed.stdout}\n{context}\n{_record_semantics()}\n'
                           f'{impact_selection.plugin_source()}'.encode('utf-8')).hexdigest()[:20]

@@ -61403,7 +61403,7 @@ paths:
       operationId: api_v1_router_v4_router_worker_model_3_post
       tags:
       - router
-      summary: Set or clear the Worker model of a bound Router (Global or Project)
+      summary: Set or clear the Worker model tiers or thinking depth of a bound Router (Global or Project)
       description: ''
       parameters: []
       responses:
@@ -61482,7 +61482,15 @@ paths:
               additionalProperties: false
               required:
               - path
-              - workerModel
+              anyOf:
+              - required:
+                - workerModel
+              - required:
+                - fastWorkerModel
+              - required:
+                - reviewerModel
+              - required:
+                - workerThinkingDepth
               properties:
                 path:
                   type: string
@@ -61498,6 +61506,36 @@ paths:
                     pattern: \S
                   - type: 'null'
                   description: Model for delegated Workers; null returns to the owner's default model.
+                fastWorkerModel:
+                  anyOf:
+                  - type: string
+                    minLength: 1
+                    maxLength: 256
+                    pattern: \S
+                  - type: 'null'
+                  description: Economical model for delegate_project_work(tier='fast'); null clears it and falls
+                    back to workerModel.
+                reviewerModel:
+                  anyOf:
+                  - type: string
+                    minLength: 1
+                    maxLength: 256
+                    pattern: \S
+                  - type: 'null'
+                  description: Model for independent review-loop reviewers; null clears it and falls back to
+                    workerModel.
+                workerThinkingDepth:
+                  anyOf:
+                  - enum:
+                    - 'off'
+                    - low
+                    - medium
+                    - high
+                    - xhigh
+                    - max
+                  - type: 'null'
+                  description: Thinking depth for delegated Workers decoupled from the Coordinator's own thinkingDepth;
+                    null restores inheritance.
       security:
       - bearerAuth:
         - conversations
@@ -61506,7 +61544,7 @@ paths:
         rule: /api/v4/router/worker-model
         transport: http
         responseContract: tofu.api/v4
-        summary: Set or clear the Worker model of a bound Router (Global or Project)
+        summary: Set or clear the Worker model tiers or thinking depth of a bound Router (Global or Project)
         tags:
         - router
         scope: conversations

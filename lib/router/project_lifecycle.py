@@ -105,7 +105,7 @@ class ProjectLifecycle:
                                                   include_messages=False)
             stored = (target.metadata.get('settings') if target is not None else None) or {}
             view['settings'] = {key: stored[key] for key in sorted(router_setting_keys()) if key in stored}
-            view['workerModel'] = bindings.worker_model(path)
+            view.update(bindings.worker_policy_settings(path))
         return view
 
     def _binding(self, path: str) -> dict:
@@ -220,12 +220,15 @@ class ProjectLifecycle:
         return patch
 
     def configure_router(self, path: str, *, settings: Mapping | None = None, worker_model=_UNCHANGED,
+                         fast_worker_model=_UNCHANGED, reviewer_model=_UNCHANGED,
+                         worker_thinking_depth=_UNCHANGED,
                          tenant_id: str | None = None, config: Mapping | None = None) -> dict:
         """Ensure the Project Router of ``path`` and write what the owner sets on it in the UI.
 
         Settings go through the composer's resolver over every current choice plus
-        this change, so keys the change does not name keep their values; the Worker
-        model goes through set_worker_model, the backend of /api/v4/router/worker-model.
+        this change, so keys the change does not name keep their values; Worker
+        model tiers and Worker thinking depth go through set_worker_policy, the
+        backend of /api/v4/router/worker-model.
         """
         patch = self.settings_patch(settings or {}, tenant_id=tenant_id)
         binding, created = self.ensure_router(path, config=config)
@@ -240,10 +243,19 @@ class ProjectLifecycle:
 
             if update_conversation_settings(binding['conversationId'], apply, user_id=self.user_id) is None:
                 raise PermissionError('The Project Router conversation is unavailable')
+        policy_updates = {}
         if worker_model is not _UNCHANGED:
+            policy_updates['worker_model'] = worker_model or None
+        if fast_worker_model is not _UNCHANGED:
+            policy_updates['fast_worker_model'] = fast_worker_model or None
+        if reviewer_model is not _UNCHANGED:
+            policy_updates['reviewer_model'] = reviewer_model or None
+        if worker_thinking_depth is not _UNCHANGED:
+            policy_updates['worker_thinking_depth'] = worker_thinking_depth or None
+        if policy_updates:
             from lib.conversations.project_coordination import ProjectCoordinationRepository
-            ProjectCoordinationRepository(self.user_id).set_worker_model(
-                path, worker_model or None, tenant_id=tenant_id)
+            ProjectCoordinationRepository(self.user_id).set_worker_policy(
+                path, tenant_id=tenant_id, **policy_updates)
         return {**self.read_router(path), 'created': created}
 
 
@@ -337,6 +349,20 @@ def _write(task: dict, scope: dict, arguments: dict, lifecycle: ProjectLifecycle
         if arguments['worker_model']:
             from lib.project_dispatch.delegation import admit_worker_model
             admit_worker_model(lifecycle.user_id, arguments['worker_model'], tenant_id=tenant)
+    for arg_name, field_name in (('fast_worker_model', 'fastWorkerModel'),
+                                 ('reviewer_model', 'reviewerModel')):
+        if arg_name in arguments:
+            options[arg_name] = arguments[arg_name]
+            if arguments[arg_name]:
+                from lib.project_dispatch.delegation import admit_worker_model
+                admit_worker_model(lifecycle.user_id, arguments[arg_name], tenant_id=tenant,
+                                   field=field_name)
+    if 'worker_thinking_depth' in arguments:
+        depth = arguments['worker_thinking_depth']
+        if depth not in _thinking_depths():
+            raise ValueError(f'worker_thinking_depth must be one of '
+                             f'{", ".join(sorted(_thinking_depths() - {""}))}, or empty to inherit')
+        options['worker_thinking_depth'] = depth
     return (_target(action, path=path),
             lambda: {'coordinator': lifecycle.configure_router(path, **options),
                      'next_step': 'Applied; the Project Router uses these settings from its next turn.'},

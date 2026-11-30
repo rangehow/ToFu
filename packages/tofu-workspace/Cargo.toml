@@ -22,4 +22,8 @@ tempfile = "3"
 name = "tofu-git"
 path = "src/bin/tofu_git.rs"
 
+[[bin]]
+name = "tofu-land"
+path = "src/bin/tofu_land.rs"
+
 [dev-dependencies]

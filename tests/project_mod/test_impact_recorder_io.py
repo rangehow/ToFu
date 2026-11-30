@@ -76,3 +76,18 @@ def test_a_directory_outside_the_snapshot_is_opaque_even_when_empty(recording, t
     recorder._observe(recording, 'os.listdir', (str(directory),))
     assert recording.dirs == {'not-in-snapshot'}
     assert recording.opaque
+
+
+def test_session_temp_root_reads_stay_hermetic(recording, tmp_path, monkeypatch):
+    session_tmp = tmp_path.parent / 'session-basetemp'
+    session_tmp.mkdir(exist_ok=True)
+    scratch = session_tmp / 'case.db'
+    scratch.write_text('ephemeral fixture')
+    monkeypatch.setattr(recorder, '_SESSION_TEMP_ROOT', str(session_tmp.resolve()))
+    recorder._observe(recording, 'open', (str(scratch), 'r', os.O_RDONLY))
+    recorder._observe(recording, 'os.listdir', (str(session_tmp),))
+    assert not recording.opaque
+    outside = tmp_path.parent / 'unrelated-external.txt'
+    outside.write_text('external')
+    recorder._observe(recording, 'open', (str(outside), 'r', os.O_RDONLY))
+    assert recording.opaque

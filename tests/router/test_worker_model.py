@@ -191,6 +191,67 @@ def test_set_worker_model_writes_and_clears_the_coordinator_setting(monkeypatch)
 
 def test_settings_vocabulary_declares_the_server_owned_worker_model():
     from lib.conversation_sync.settings_policy import CONVERSATION_SETTINGS_CONTRACT
-    declaration = CONVERSATION_SETTINGS_CONTRACT['keys']['workerModel']
-    assert declaration['author'] == 'server'
-    assert 'lib/conversations/project_coordination.py' in declaration['owners']
+    for key in ('workerModel', 'fastWorkerModel', 'reviewerModel', 'workerThinkingDepth'):
+        declaration = CONVERSATION_SETTINGS_CONTRACT['keys'][key]
+        assert declaration['author'] == 'server'
+        assert 'lib/conversations/project_coordination.py' in declaration['owners']
+
+
+def test_fast_tier_and_reviewer_role_resolve_owner_configured_models_with_fallback(task):
+    task.dispatch.settings.update(model='coord-model', workerModel='standard-worker')
+    _issue(task)
+    # Without fastWorkerModel / reviewerModel configured, both fall back to workerModel.
+    assert resolve_worker_model(task.dispatch, task.value, tier='fast') == 'standard-worker'
+    assert resolve_worker_model(task.dispatch, task.value, role='reviewer') == 'standard-worker'
+    task.dispatch.settings.update(fastWorkerModel='fast-worker', reviewerModel='audit-reviewer')
+    assert resolve_worker_model(task.dispatch, task.value, tier='standard') == 'standard-worker'
+    assert resolve_worker_model(task.dispatch, task.value, tier='fast') == 'fast-worker'
+    assert resolve_worker_model(task.dispatch, task.value, role='reviewer') == 'audit-reviewer'
+    # Reviewer role wins over tier when resolving review-loop delegates.
+    assert resolve_worker_model(task.dispatch, task.value, tier='fast', role='reviewer') == 'audit-reviewer'
+
+
+def test_set_worker_policy_validates_and_persists_tiers_and_thinking_depth(monkeypatch):
+    from lib.conversations.project_coordination import ProjectCoordinationRepository
+    from lib.conversations import settings_store
+    settings = {'projectPath': '/work/project'}
+
+    class Store:
+        def __call__(self, **kwargs):
+            return self
+
+        def query(self, operation, payload):
+            return {'value': {'user_id': OWNER, 'projectPath': '/work/project',
+                              'conversationId': 'coordinator'}, 'version': 1}
+
+    class Conversations:
+        def get(self, conversation_id, *, user_id, include_messages):
+            return SimpleNamespace(metadata={'settings': dict(settings)})
+
+    def update(conversation_id, mutate, *, user_id):
+        mutate(settings)
+        return settings
+
+    monkeypatch.setattr(settings_store, 'update_conversation_settings', update)
+    monkeypatch.setattr(delegation, 'admit_worker_model',
+                        lambda owner, model, *, tenant_id=None, field='workerModel': model.strip())
+    repository = ProjectCoordinationRepository(OWNER, client=Store(), conversations=Conversations())
+    updated = repository.set_worker_policy(
+        '/work/project',
+        worker_model='std-model',
+        fast_worker_model='fast-model',
+        reviewer_model='rev-model',
+        worker_thinking_depth='medium',
+    )
+    assert updated['workerModel'] == 'std-model'
+    assert updated['fastWorkerModel'] == 'fast-model'
+    assert updated['reviewerModel'] == 'rev-model'
+    assert updated['workerThinkingDepth'] == 'medium'
+    with pytest.raises(ValueError, match='workerThinkingDepth'):
+        repository.set_worker_policy('/work/project', worker_thinking_depth='invalid-depth')
+    cleared = repository.set_worker_policy(
+        '/work/project', fast_worker_model=None, reviewer_model=None, worker_thinking_depth=None)
+    assert cleared['workerModel'] == 'std-model'
+    assert cleared['fastWorkerModel'] == ''
+    assert cleared['reviewerModel'] == ''
+    assert cleared['workerThinkingDepth'] == ''

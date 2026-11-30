@@ -378,7 +378,7 @@ impl EntityOverlay {
         self.entries == 0
     }
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.by_key.node_bytes() + self.by_commit.node_bytes()
     }
     pub(crate) fn entries(&self) -> usize {
         self.entries
@@ -421,7 +421,7 @@ impl EntityOverlay {
                 continue;
             }
             let record = Record::new(key, value, sequence, &self.resident);
-            self.bytes += record.pending_bytes();
+            self.bytes += record.record_bytes();
             self.entries += 1;
             self.by_commit.insert(Arc::clone(&record));
             self.by_key.insert(record);
@@ -442,7 +442,7 @@ impl EntityOverlay {
                 continue;
             }
             let record = Record::new(key, value, sequence, &self.resident);
-            self.bytes += record.pending_bytes();
+            self.bytes += record.record_bytes();
             self.entries += 1;
             self.by_commit.insert(Arc::clone(&record));
             self.by_key.insert(record);
@@ -499,7 +499,7 @@ impl EntityOverlay {
             .collect();
         let newest = covered.last().map_or(0, |record| record.sequence);
         for record in covered {
-            self.bytes -= record.pending_bytes();
+            self.bytes -= record.record_bytes();
             self.entries -= 1;
             self.by_commit.remove(&record);
             self.by_key.remove(&record);

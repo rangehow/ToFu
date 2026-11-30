@@ -153,8 +153,8 @@
                 |id| database.writer_engine().unwrap().read_block(id),
                 |_, bytes| {
                     assert!(bytes.len() <= PAGE_MAX_BYTES);
-                    if let Page::Internal { children, .. } = Page::decode(bytes)? {
-                        assert!(children.len() >= MIN_INTERNAL_SPLIT_CHILDREN);
+                    if let Page::Internal(internal) = Page::decode(bytes)? {
+                        assert!(internal.len() >= MIN_INTERNAL_SPLIT_CHILDREN);
                         oversized_internal |= bytes.len() > PAGE_PACK_TARGET_BYTES;
                     }
                     Ok(())
@@ -857,29 +857,29 @@
     /// A root whose second child is a leaf transplanted below a key range
     /// that excludes its key.
     fn transplanted_leaf_graph() -> (BlockId, BTreeMap<BlockId, Vec<u8>>) {
-        let first_leaf = Page::Leaf(vec![(
+        let first_leaf = Page::Leaf(LeafPage::from_entries(vec![(
             b"a".to_vec(),
             EntityValue {
                 version: 1,
                 value: Some(b"first".to_vec()),
             },
-        )])
+        )]))
         .encode()
         .unwrap();
-        let transplanted_leaf = Page::Leaf(vec![(
+        let transplanted_leaf = Page::Leaf(LeafPage::from_entries(vec![(
             b"c".to_vec(),
             EntityValue {
                 version: 1,
                 value: Some(b"second".to_vec()),
             },
-        )])
+        )]))
         .encode()
         .unwrap();
         let first_id = BlockId::for_payload(&first_leaf);
         let transplanted_id = BlockId::for_payload(&transplanted_leaf);
-        let root = Page::Internal {
-            level: 1,
-            children: vec![
+        let root = Page::Internal(InternalPage::from_children(
+            1,
+            vec![
                 Child {
                     lower_bound: b"a".to_vec(),
                     block_id: first_id,
@@ -889,7 +889,7 @@
                     block_id: transplanted_id,
                 },
             ],
-        }
+        ))
         .encode()
         .unwrap();
         let root_id = BlockId::for_payload(&root);
@@ -1282,31 +1282,29 @@
         database.commit(pin).unwrap();
         let leaf_id = database.snapshot().root.unwrap();
         let engine = database.writer_engine().unwrap();
-        let Page::Leaf(entries) = Page::decode(&engine.read_block(leaf_id).unwrap()).unwrap() else {
+        let Page::Leaf(leaf) = Page::decode(&engine.read_block(leaf_id).unwrap()).unwrap() else {
             panic!("fixture: a one-leaf tree");
         };
-        let first = entries.first().unwrap().0.clone();
-        let mut past_last = entries.last().unwrap().0.clone();
+        let first = leaf.first_key().unwrap().to_vec();
+        let mut past_last = leaf.last_key().unwrap().to_vec();
         past_last.push(0xff);
         let encode = |page: Page| {
             let bytes = page.encode().unwrap();
             (BlockId::for_payload(&bytes), bytes)
         };
-        let (first_parent, first_parent_bytes) = encode(Page::Internal {
-            level: 1,
-            children: vec![Child { lower_bound: first.clone(), block_id: leaf_id }],
-        });
-        let (second_parent, second_parent_bytes) = encode(Page::Internal {
-            level: 1,
-            children: vec![Child { lower_bound: past_last.clone(), block_id: leaf_id }],
-        });
-        let (root, root_bytes) = encode(Page::Internal {
-            level: 2,
-            children: vec![
+        let (first_parent, first_parent_bytes) = encode(Page::Internal(
+            InternalPage::from_children(1, vec![Child { lower_bound: first.clone(), block_id: leaf_id }]),
+        ));
+        let (second_parent, second_parent_bytes) = encode(Page::Internal(
+            InternalPage::from_children(1, vec![Child { lower_bound: past_last.clone(), block_id: leaf_id }]),
+        ));
+        let (root, root_bytes) = encode(Page::Internal(InternalPage::from_children(
+            2,
+            vec![
                 Child { lower_bound: first, block_id: first_parent },
                 Child { lower_bound: past_last, block_id: second_parent },
             ],
-        });
+        )));
         let crafted = BTreeMap::from([
             (root, root_bytes),
             (first_parent, first_parent_bytes),
@@ -1374,9 +1372,9 @@
     fn tree_leaves(read: &dyn Fn(BlockId) -> io::Result<Vec<u8>>, root: BlockId) -> Vec<(BlockId, Vec<u8>, Vec<u8>)> {
         let mut leaves = Vec::new();
         visit_entity_page_graph(Some(root), read, |id, encoded| {
-            if let Page::Leaf(entries) = Page::decode(encoded)? {
-                if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
-                    leaves.push((id, first.0.clone(), last.0.clone()));
+            if let Page::Leaf(leaf) = Page::decode(encoded)? {
+                if let (Some(first), Some(last)) = (leaf.first_key(), leaf.last_key()) {
+                    leaves.push((id, first.to_vec(), last.to_vec()));
                 }
             }
             Ok(())
@@ -1484,14 +1482,14 @@
                         let mut parents = Vec::new();
                         for run in runs.into_iter().filter(|run| !run.is_empty()) {
                             let lower_bound = run[0].lower_bound.clone();
-                            if let Ok(bytes) = (Page::Internal { level: 1, children: run }).encode() {
+                            if let Ok(bytes) = Page::Internal(InternalPage::from_children(1, run)).encode() {
                                 let id = BlockId::for_payload(&bytes);
                                 crafted.insert(id, bytes);
                                 parents.push(Child { lower_bound, block_id: id });
                             }
                         }
                         if !parents.is_empty() {
-                            if let Ok(bytes) = (Page::Internal { level: 2, children: parents }).encode() {
+                            if let Ok(bytes) = Page::Internal(InternalPage::from_children(2, parents)).encode() {
                                 let id = BlockId::for_payload(&bytes);
                                 crafted.insert(id, bytes);
                                 roots.push(Some(id));
@@ -1627,9 +1625,12 @@
                 .unwrap()
                 .encoded()
                 .to_vec();
-            let bytes = Page::Leaf(vec![(key.clone(), EntityValue { version: 1, value: Some(vec![0x5a; 16]) })])
-                .encode()
-                .unwrap();
+            let bytes = Page::Leaf(LeafPage::from_entries(vec![(
+                key.clone(),
+                EntityValue { version: 1, value: Some(vec![0x5a; 16]) },
+            )]))
+            .encode()
+            .unwrap();
             let id = BlockId::for_payload(&bytes);
             pages.insert(id, bytes);
             level.push((key, id));
@@ -1639,13 +1640,13 @@
             let parents: Vec<(Vec<u8>, BlockId)> = level
                 .chunks(fanout)
                 .map(|children| {
-                    let bytes = Page::Internal {
-                        level: page_level,
-                        children: children
+                    let bytes = Page::Internal(InternalPage::from_children(
+                        page_level,
+                        children
                             .iter()
                             .map(|(lower_bound, block_id)| Child { lower_bound: lower_bound.clone(), block_id: *block_id })
                             .collect(),
-                    }
+                    ))
                     .encode()
                     .unwrap();
                     let id = BlockId::for_payload(&bytes);
@@ -1734,7 +1735,7 @@
 
     #[test]
     fn entity_page_encoding_reads_v1_golden_and_writes_v2_with_exact_capacity() {
-        let leaf = Page::Leaf(vec![
+        let leaf = Page::Leaf(LeafPage::from_entries(vec![
             (
                 b"a".to_vec(),
                 EntityValue {
@@ -1749,7 +1750,7 @@
                     value: None,
                 },
             ),
-        ]);
+        ]));
         let expected_leaf = b"TDBENT01\x01\0\0\0\0\0\x02\0\x01\0\x02\0\x07\0\0\0\0\0\0\0\0ahi\x01\0\0\0\x09\0\0\0\0\0\0\0\x01b";
         let encoded = leaf.encode().unwrap();
         let expected_compact_leaf = b"TDBENT01\x02\0\0\0\0\0\x02\0\0\0\x01\0\x02\0\x07\0\0\0\0\0\0\0\0ahi\0\0\x01\0\0\0\x09\0\0\0\0\0\0\0\x01b";
@@ -1760,13 +1761,13 @@
             Page::decode(expected_leaf).unwrap().encode().unwrap(),
             encoded
         );
-        let internal = Page::Internal {
-            level: 1,
-            children: vec![Child {
+        let internal = Page::Internal(InternalPage::from_children(
+            1,
+            vec![Child {
                 lower_bound: b"a".to_vec(),
                 block_id: BlockId([42; 32]),
             }],
-        };
+        ));
         let mut expected_internal = b"TDBENT01\x01\0\0\0\x01\x01\x01\0\x01\0a".to_vec();
         expected_internal.extend_from_slice(&[42; 32]);
         let encoded = internal.encode().unwrap();
@@ -1799,7 +1800,9 @@
                 },
             ),
         ];
-        let encoded = Page::Leaf(entries.clone()).encode().unwrap();
+        let encoded = Page::Leaf(LeafPage::from_entries(entries.clone()))
+            .encode()
+            .unwrap();
         assert_eq!(encoded.len(), PAGE_MAX_BYTES);
         assert_eq!(encoded.capacity(), PAGE_MAX_BYTES);
         assert_eq!(Page::decode(&encoded).unwrap().encode().unwrap(), encoded);
@@ -1811,7 +1814,10 @@
             },
         ));
         assert_eq!(
-            Page::Leaf(entries).encode().unwrap_err().kind(),
+            Page::Leaf(LeafPage::from_entries(entries))
+                .encode()
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
     }
@@ -3055,20 +3061,24 @@
             // below.
             let mut seed = database.begin(7, 11).unwrap();
             for index in 0..300_u16 {
-                database
-                    .put(&mut seed, key(index), vec![index as u8; 8 * 1024])
-                    .unwrap();
+                let mut payload = vec![0_u8; 8 * 1024];
+                blake3::Hasher::new()
+                    .update(b"open_reads_only_root_seed:")
+                    .update(&index.to_le_bytes())
+                    .finalize_xof()
+                    .fill(&mut payload);
+                database.put(&mut seed, key(index), payload).unwrap();
             }
             database.commit(seed).unwrap();
             database.writer_engine_mut().unwrap().checkpoint().unwrap();
             let root = database.snapshot().root.unwrap();
-            let Page::Internal { children, .. } =
+            let Page::Internal(internal) =
                 Page::decode(&database.writer_engine().unwrap().read_block(root).unwrap()).unwrap()
             else {
                 panic!("seeded entity root is not internal");
             };
-            child_id = children[0].block_id;
-            child_key = EntityKey(children[0].lower_bound.clone());
+            child_id = internal.block_id_at(0);
+            child_key = EntityKey(internal.key_at(0).to_vec());
             child_payload = database.writer_engine().unwrap().read_block(child_id).unwrap();
         }
 
@@ -3088,6 +3098,20 @@
                 .position(|window| window == child_payload.as_slice())
             {
                 file.write_all_at(offset as u64 + 16, &[bytes[offset + 16] ^ 0x5a]).unwrap();
+                file.sync_all().unwrap();
+                corrupted = true;
+            } else if let Some(index_pos) = bytes
+                .windows(32)
+                .rposition(|window| window == child_id.0.as_slice())
+            {
+                let payload_offset = u64::from_le_bytes(
+                    bytes[index_pos + 32..index_pos + 40].try_into().unwrap(),
+                ) as usize;
+                file.write_all_at(
+                    payload_offset as u64 + 4,
+                    &[bytes[payload_offset + 4] ^ 0x5a],
+                )
+                .unwrap();
                 file.sync_all().unwrap();
                 corrupted = true;
             }
@@ -3153,18 +3177,18 @@
 
     #[test]
     fn decoded_page_cache_admits_verified_misses_within_byte_budget() {
-        let mut cache = DecodedPageCache::new(1_000);
-        let node = || Arc::new(RootNode::Page(Page::Leaf(Vec::new())));
-        // charge = encoded_len * PAGE_CACHE_DECODED_EXPANSION + 256
-        cache.insert(BlockId([1; 32]), node(), 100);
-        cache.insert(BlockId([2; 32]), node(), 100);
+        let mut cache = DecodedPageCache::new(600);
+        let node = || Arc::new(RootNode::Page(Page::Leaf(LeafPage::empty())));
+        // charge = max(encoded_len, owned_allocation_bytes) + 256
+        cache.insert(BlockId([1; 32]), node(), 200);
+        cache.insert(BlockId([2; 32]), node(), 200);
         assert!(cache.get(BlockId([1; 32])).is_none());
         assert!(cache.get(BlockId([2; 32])).is_some());
-        cache.insert(BlockId([3; 32]), node(), 50);
+        cache.insert(BlockId([3; 32]), node(), 100);
         assert!(cache.get(BlockId([2; 32])).is_none());
         assert!(cache.get(BlockId([3; 32])).is_some());
-        cache.insert(BlockId([3; 32]), node(), 50);
-        assert_eq!(cache.resident_bytes, 456);
+        cache.insert(BlockId([3; 32]), node(), 100);
+        assert_eq!(cache.resident_bytes, 356);
         cache.insert(BlockId([9; 32]), node(), 4_096);
         assert!(cache.get(BlockId([9; 32])).is_none());
         cache.set_capacity_bytes(0);
@@ -3174,16 +3198,16 @@
 
     #[test]
     fn decoded_page_cache_hot_reads_use_one_clock_slot_and_receive_second_chance() {
-        let mut cache = DecodedPageCache::new(2 * 656);
-        let node = || Arc::new(RootNode::Page(Page::Leaf(Vec::new())));
-        cache.insert(BlockId([1; 32]), node(), 100);
-        cache.insert(BlockId([2; 32]), node(), 100);
+        let mut cache = DecodedPageCache::new(2 * 456);
+        let node = || Arc::new(RootNode::Page(Page::Leaf(LeafPage::empty())));
+        cache.insert(BlockId([1; 32]), node(), 200);
+        cache.insert(BlockId([2; 32]), node(), 200);
         for _ in 0..100_000 {
             assert!(cache.get(BlockId([1; 32])).is_some());
             assert!(cache.clock.len() == cache.entries.len());
         }
-        assert_eq!(cache.resident_bytes, 1312);
-        cache.insert(BlockId([3; 32]), node(), 100);
+        assert_eq!(cache.resident_bytes, 912);
+        cache.insert(BlockId([3; 32]), node(), 200);
         assert!(cache.get(BlockId([2; 32])).is_none());
         assert!(cache.get(BlockId([1; 32])).is_some());
         assert!(cache.get(BlockId([3; 32])).is_some());
@@ -3198,7 +3222,7 @@
         let directory = tempfile::tempdir().unwrap();
         let database = EntityDatabase::initialize(directory.path()).unwrap();
         let id = BlockId([77; 32]);
-        let node = Arc::new(RootNode::Page(Page::Leaf(Vec::new())));
+        let node = Arc::new(RootNode::Page(Page::Leaf(LeafPage::empty())));
         database.page_cache.write().unwrap().insert(id, Arc::clone(&node), 100);
         let cache = &database.page_cache;
         let replica_backend = ReplicaBlockIo {
@@ -3230,7 +3254,7 @@
         });
         database.set_page_cache_capacity_bytes(0).unwrap();
         assert!(cache.read().unwrap().get(id).is_none());
-        assert!(matches!(&*node, RootNode::Page(Page::Leaf(entries)) if entries.is_empty()));
+        assert!(matches!(&*node, RootNode::Page(Page::Leaf(leaf)) if leaf.is_empty()));
     }
 
     #[test]
@@ -3779,10 +3803,10 @@
                 .unwrap();
             let mut count = 0;
             for id in leaves {
-                if let RootNode::Page(Page::Leaf(entries)) = &*tree.load_node(id).unwrap() {
-                    count += entries
+                if let RootNode::Page(Page::Leaf(leaf)) = &*tree.load_node(id).unwrap() {
+                    count += leaf
                         .iter()
-                        .filter(|(_, value)| value.value.is_none())
+                        .filter(|(_, _, value)| value.is_none())
                         .count();
                 }
             }

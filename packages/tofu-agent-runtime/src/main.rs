@@ -78,21 +78,7 @@ impl Runtime {
     fn fork(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
         match self {
             Self::Codex(runtime) => runtime.fork(session),
-            Self::Acp(runtime) => runtime.fork(session),
-        }
-    }
-
-    fn list_sessions(&mut self) -> Result<Value, RuntimeError> {
-        match self {
-            Self::Codex(_) => Err(RuntimeError::unsupported("session/list")),
-            Self::Acp(runtime) => runtime.list_sessions(),
-        }
-    }
-
-    fn delete_session(&mut self, session: &RuntimeSession) -> Result<(), RuntimeError> {
-        match self {
-            Self::Codex(_) => Err(RuntimeError::unsupported("session/delete")),
-            Self::Acp(runtime) => runtime.delete_session(session),
+            Self::Acp(_) => Err(RuntimeError::unsupported("supports_native_fork")),
         }
     }
 
@@ -171,18 +157,6 @@ impl Service {
                 let session = session_param(params)?;
                 let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
                 Ok(serde_json::to_value(runtime.fork(&session)?).unwrap_or(Value::Null))
-            }
-            "list_sessions" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
-                runtime.list_sessions()
-            }
-            "delete_session" => {
-                let runtime = runtime_mut(params, &self.runtimes)?;
-                let session = session_param(params)?;
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
-                runtime.delete_session(&session)?;
-                Ok(json!({"deleted": true}))
             }
             "compact" => {
                 let runtime = runtime_mut(params, &self.runtimes)?;
@@ -356,7 +330,7 @@ fn open_runtime(params: &Value) -> Result<(String, Runtime), RuntimeError> {
     binding.validate()?;
     let runtime = match binding.driver.as_str() {
         "codex_app_server" => Runtime::Codex(CodexRuntime::new(binding.clone())?),
-        "acp" | "opencode_acp" => Runtime::Acp(AcpRuntime::new(binding.clone())?),
+        "acp" => Runtime::Acp(AcpRuntime::new(binding.clone())?),
         other => {
             return Err(RuntimeError::invalid(&format!(
                 "unknown runtime driver: {other}"

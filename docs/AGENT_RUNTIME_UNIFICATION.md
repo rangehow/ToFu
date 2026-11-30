@@ -102,29 +102,19 @@ not copied into portable events.
 
 ### Generic ACP (`src/acp.rs`)
 
-Two vendors are verified against live handshakes:
-
-* **Antigravity** (`acp`, executable `agy acp --sandbox`): protocolVersion 1,
-  `sessionCapabilities.resume/close`, `_meta.antigravity.systemPrompt.append`.
-* **OpenCode** (`opencode_acp`, executable `opencode acp`): protocolVersion 1,
-  `sessionCapabilities.resume/close/fork/list/delete`, and its model catalog is
-  returned as `configOptions` (`id/category = model`) rather than
-  `models.availableModels`.
-
-The adapter uses `session/new`, `session/prompt`, `session/cancel`,
-`session/resume`, conditional `session/fork`, `session/list`, `session/delete`
-and `session/close`, streams `session/update` notifications into portable
-events, and selects `reject_once` for permission requests. OpenCode advertises
-steering and HTTP MCP in its handshake, but this adapter does not yet own
-concurrent steering or a ToFu MCP bridge, so it does not claim either
-capability. It does not implement native compaction or background execution.
+Verified against a live `agy acp --sandbox` handshake: protocolVersion 1,
+`sessionCapabilities.resume/close`, and
+`_meta.antigravity.systemPrompt.append`. The adapter starts the installed CLI,
+uses `session/new`, `session/prompt`, `session/cancel`, `session/resume` and
+`session/close`, streams `session/update` notifications into portable events,
+and selects `reject_once` for permission requests. It does not implement
+native compaction, fork, MCP bridging or background execution.
 
 ### Local stdio service (`src/main.rs`)
 
 `tofu-agent-runtime` reads one JSON request per line and writes one response.
 Methods: `probe`, `open`/`open_session`, `run_turn`, `resume`, `fork`,
-`list_sessions`, `delete_session`, `compact`, `cancel`, `request_cancel`,
-`close_session`, `close`, `shutdown`.
+`compact`, `cancel`, `request_cancel`, `close_session`, `close`, `shutdown`.
 `run_turn` executes on a worker thread, so a concurrent `request_cancel` wakes
 the active request and sends the vendor's interrupt/cancel while the turn is
 still running. It owns sessions for its own process lifetime. It performs no
@@ -181,32 +171,25 @@ call without reimplementing the runtime.
 ## Current gaps (explicit)
 
 Implemented and tested: contracts and capability gates, context projection and
-handoff records, session bindings, Codex app-server, Antigravity ACP and
-OpenCode ACP stdio adapters, local stdio service with concurrent Stop, denied
-approvals, typed failure/status mapping. Real installed-CLI probes verify the
-Codex and OpenCode handshakes and model catalogs without a login or model turn.
+handoff records, session bindings, Codex and ACP stdio adapters, local stdio
+service, denied approvals, typed failure/status mapping.
 
 Not yet wired in this change:
 
-* Python task/Turn invocation still uses the existing ToFu model loop. The
-  owner deferred Python adaptation; the Rust crates are the target path.
+* Python task/Turn invocation still uses the existing ToFu model loop; a task
+  adapter that starts `tofu-agent-runtime` is the next integration step.
 * Durable runtime-session binding persistence belongs to the conversation
   owner; only the record codec and a process-local store exist.
-* ToFu MCP tool bridge, approval forwarding, concurrent steering, frontend
-  runtime selector, native-compaction UI and cross-runtime migration UI are not
-  implemented.
-* No live signed-in Codex/Antigravity/OpenCode model turn was executed in tests.
-  Real probes cover initialize, model catalog and (OpenCode) session
-  create/list/delete only; account entitlement and vendor policy remain
+* ToFu MCP tool bridge, approval forwarding, frontend runtime selector,
+  native-compaction UI and cross-runtime migration UI are not implemented.
+* No live signed-in Codex/Antigravity turn was executed in tests; protocol peers
+  are scripted fixtures. Real account entitlement and vendor policy remain
   adapter acceptance criteria.
-* Claude Code is not adapted yet; no installed CLI or verified protocol was
-  available in this change.
 
 ## Verification
 
 ```sh
 cargo test -p tofu-agent-runtime
-cargo test -p tofu-agent-runtime --test real_cli_probe -- --ignored
 cargo clippy -p tofu-agent-runtime --all-targets -- -D warnings
 cargo fmt --check -p tofu-agent-runtime
 ```

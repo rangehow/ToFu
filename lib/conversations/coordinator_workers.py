@@ -225,7 +225,7 @@ def _delegation_key(origin_attempt_id, idempotency_key):
 
 
 def delegate(task, scope, arguments, *, repository=None, service=None, create=None, early=False,
-             coverage_from=None):
+             coverage_from=None, _worker_role='worker'):
     """Admit a delegation and return its Worker's identity without waiting for birth.
 
     Owner decision 2026-11-11: delegating is as immediate as a human sending a
@@ -251,7 +251,7 @@ def delegate(task, scope, arguments, *, repository=None, service=None, create=No
     command = 'coordinator-delegate:' + key
     if arguments.get('attachments'):
         arguments = _admit_delegation_attachments(task, scope, arguments, repository, command,
-                                                 coverage_from=coverage_from)
+                                                 coverage_from=coverage_from, worker_role=_worker_role)
     from .coordinator_tools import refusal_payload, worker_identity
     birth = births.start(
         task, assignment_id=repository.command_identity(command),
@@ -260,7 +260,7 @@ def delegate(task, scope, arguments, *, repository=None, service=None, create=No
         # Unchanged arguments replay the same Worker, so contention reruns the
         # birth instead of leaving an uncertain outcome.
         run=lambda: _settled_birth(task, scope, arguments, repository, service, create, command,
-                                   coverage_from=coverage_from),
+                                   coverage_from=coverage_from, worker_role=_worker_role),
         refusal=lambda error: refusal_payload('delegate_project_work', error),
         conflict=lambda: CommandReused('Command identity reused with changed request/granter',
                                        repository.command_identity(command)),
@@ -292,12 +292,14 @@ def _with_review_loop(scope, key, arguments, assignment_id, result):
                           'an impasse is reported. Delegate other independent work meanwhile.')}
 
 
-def _settled_birth(task, scope, arguments, repository, service, create, command, *, coverage_from=None):
+def _settled_birth(task, scope, arguments, repository, service, create, command, *,
+                   coverage_from=None, worker_role='worker'):
     # A birth under the owner's delegation to every lead settles its lead_authority record.
     from lib.project_dispatch.delegation import lead_act
     with lead_act('delegate_project_work'):
         return reread_on_contention(task, lambda: _born(task, scope, arguments, repository, service,
-                                                        create, command, coverage_from=coverage_from),
+                                                        create, command, coverage_from=coverage_from,
+                                                        worker_role=worker_role),
                                     label='coordinator delegation')
 
 
@@ -335,7 +337,8 @@ def _coordinator_folder(task, scope):
     return kept[1]
 
 
-def _admit_delegation_attachments(task, scope, arguments, repository, command, *, coverage_from=None):
+def _admit_delegation_attachments(task, scope, arguments, repository, command, *,
+                                  coverage_from=None, worker_role='worker'):
     """Run the birth's read-only checks before retaining any attachment bytes."""
     from lib.project_dispatch.delegation import lead_act
     from .lead_attachments import admit
@@ -344,7 +347,8 @@ def _admit_delegation_attachments(task, scope, arguments, repository, command, *
 
     def preflight():
         with one_decision():
-            _checked_delegation_request(task, scope, bare, repository, command, coverage_from=coverage_from)
+            _checked_delegation_request(task, scope, bare, repository, command,
+                                        coverage_from=coverage_from, worker_role=worker_role)
 
     # This is a separate decision from birth: do not carry stale authority
     # through file admission or weaken the grant CAS. Keep payload-based replay.
@@ -355,10 +359,11 @@ def _admit_delegation_attachments(task, scope, arguments, repository, command, *
 
 
 def _checked_delegation_request(task, scope, arguments, repository, command, *,
-                                coverage_from=None, reserve_board=False):
+                                coverage_from=None, reserve_board=False, worker_role='worker'):
     request, key, actual, original = _delegation_request(task, scope, arguments, repository,
                                                        coverage_from=coverage_from,
-                                                       reserve_board=reserve_board)
+                                                       reserve_board=reserve_board,
+                                                       worker_role=worker_role)
     if actual != command:
         raise RuntimeError('This delegation changed identity before its Worker was born; delegate again')
     if original is not None and original['grant']['revoked']:
@@ -366,7 +371,8 @@ def _checked_delegation_request(task, scope, arguments, repository, command, *,
     return request, key, original
 
 
-def _born(task, scope, arguments, repository, service, create, command, *, coverage_from=None):
+def _born(task, scope, arguments, repository, service, create, command, *,
+          coverage_from=None, worker_role='worker'):
     """One delegation's Worker birth: validate, prepare the root, create, grant, dispatch.
 
     It reads each authority fact once (one decision); the Worker's own
@@ -374,7 +380,8 @@ def _born(task, scope, arguments, repository, service, create, command, *, cover
     """
     with one_decision():
         request, key, original = _checked_delegation_request(task, scope, arguments, repository, command,
-                                                            coverage_from=coverage_from, reserve_board=True)
+                                                            coverage_from=coverage_from, reserve_board=True,
+                                                            worker_role=worker_role)
         if original is None:
             # Refuse before any conversation or grant exists: every worker would fail binding.
             # Preparing a plain folder walks and commits its whole tree (6,931 s for
@@ -441,14 +448,20 @@ def _board_task_keys(repository, scope, keys):
     return list(keys)
 
 
-def _delegation_request(task, scope, arguments, repository, *, coverage_from=None, reserve_board=False):
+def _delegation_request(task, scope, arguments, repository, *, coverage_from=None,
+                        reserve_board=False, worker_role='worker'):
     """The Worker request this Coordinator attempt may delegate, refused before any effect."""
     _, source, attempt = source_for_task(repository, task, issued=True, delegated=True)
     key = _delegation_key(origin_attempt(repository, task), arguments['idempotency_key'])
     command = 'coordinator-delegate:' + key
     original = repository.find_command(command)
     recorded = original['request'] if original is not None else None
-    issued = issued_worker_policy(repository, task, recorded=recorded)
+    # Rework automatically escalates to the standard Worker model tier so a
+    # failed fast-tier delegation never retries on a weaker model.
+    effective_tier = ('standard' if arguments.get('rework_of')
+                      else (arguments.get('tier') or 'standard'))
+    issued = issued_worker_policy(
+        repository, task, recorded=recorded, tier=effective_tier, role=worker_role)
     policy = policy_for_task(repository, task, attempt)
     from lib.project_dispatch.continuation import original_delegation, ensure_open
     origin = original_delegation(task, policy, repository=repository)

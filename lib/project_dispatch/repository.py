@@ -1227,7 +1227,7 @@ class ProjectDispatchRepository:
         (``source_for_task(issued=True)``).
         """
         from .delegation import (source_for_task, policy_for_task, validate_delegation_policy,
-                                 issued_worker_policy, worker_profile)
+                                 allowed_worker_models, issued_worker_policy, worker_profile)
         from .continuation import original_delegation, original_granter, ensure_open
         # One admission decision: the checks repeated inside the grant CAS
         # observe the external authority read before it, so that read never
@@ -1238,10 +1238,13 @@ class ProjectDispatchRepository:
             original = self.find_command(command_id)
             recorded = original['request'] if original is not None else None
             issued = issued_worker_policy(self, task, recorded=recorded)
+            admitted_models = allowed_worker_models(
+                self, task, fallback=issued.model or '', recorded=recorded,
+                allow_tiers=not bool(request.get('reworkOf')))
             policy = policy_for_task(self, task, attempt)
             expected = original_delegation(task, policy, repository=self)
             if (request.get('authorizationSource') != source or request.get('delegation') != expected
-                    or request.get('model') != issued.model
+                    or request.get('model') not in admitted_models
                     or request.get('profile', {}).get('mode') != 'project'
                     or request['profile']['tools'] != list(issued.tools)
                     or request['profile'].get('mcpServers', []) != worker_profile(issued).get('mcpServers', [])):

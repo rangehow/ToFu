@@ -104,6 +104,63 @@ def routed(worker_runtime, monkeypatch):
                            conversation_id=result['conversation_id'], scope=scope)
 
 
+def test_worker_thinking_depth_decouples_workers_from_coordinator_effort(routed):
+    from lib.project_dispatch.admission import TrustedDispatch, validated_dispatch
+    m = routed
+    coord_settings = m.r.c.conversations.rows['coordinator']['settings']
+    coord_settings.update(thinkingDepth='low', workerThinkingDepth='medium')
+    trusted = TrustedDispatch(m.r.c.repo.admission(m.row['id']))
+    captured = trusted.capture({}, 7, trusted.principal, m.conversation_id)
+    assert captured['thinkingDepth'] == 'medium'
+    assert captured['thinkingEnabled'] is True
+    # Must pass live dispatch validation without violating capability-policy checks.
+    captured['_turnOwnerUserId'] = 7
+    task = {'id': m.attempts_task_id if hasattr(m, 'attempts_task_id') else m.r.attempts[
+                m.row['execution']['attemptId']]['taskId'],
+            'convId': m.conversation_id, '_turnId': m.row['execution']['turnId'],
+            '_attemptId': m.row['execution']['attemptId'],
+            '_principalContext': trusted.principal.to_payload(),
+            '_attended': False, 'config': captured}
+    validated_dispatch(task, require_account=False)
+    # Turning worker thinking off sets thinkingEnabled=False cleanly.
+    coord_settings['workerThinkingDepth'] = 'off'
+    off_cfg = trusted.capture({}, 7, trusted.principal, m.conversation_id)
+    assert off_cfg['thinkingDepth'] == 'off' and off_cfg['thinkingEnabled'] is False
+    # An explicit per-Worker thinkingDepth still wins over Coordinator's workerThinkingDepth.
+    m.r.c.conversations.rows[m.conversation_id]['settings']['thinkingDepth'] = 'high'
+    override_cfg = trusted.capture({}, 7, trusted.principal, m.conversation_id)
+    assert override_cfg['thinkingDepth'] == 'high' and override_cfg['thinkingEnabled'] is True
+
+
+def test_fast_tier_delegation_uses_fast_model_and_rework_escalates_to_standard(routed):
+    m = routed
+    coord_settings = m.r.c.conversations.rows['coordinator']['settings']
+    coord_settings.update(workerModel='std-worker', fastWorkerModel='fast-worker')
+    fast_res = m.r.call('delegate_project_work', title='Format file', brief='Format file.',
+                        idempotency_key='fast-one', tier='fast')
+    assert 'error' not in fast_res, fast_res
+    fast_row = m.r.c.repo.read(fast_res['assignment_id'])
+    assert fast_row['request']['model'] == 'fast-worker'
+    # Complete and mark rework on the fast-tier Worker, then verify rework
+    # escalates to standard workerModel even if tier='fast' is requested.
+    m.r.attempts[fast_row['execution']['attemptId']]['status'] = 'completed'
+    m.r.turns[fast_row['execution']['turnId']]['status'] = 'completed'
+    rev = m.r.turns[fast_row['execution']['turnId']]['projectionRevision']
+    reviewed = m.r.call('review_project_work', assignment_id=fast_row['id'],
+                        result_revision=rev, decision='rework', note='Missed edge case')
+    assert 'error' not in reviewed, reviewed
+    rework_res = m.r.call(
+        'delegate_project_work', title='Fix format', brief='Repair missed edge case.',
+        idempotency_key='rework-one', tier='fast',
+        rework_of={'assignmentId': fast_row['id'],
+                   'grantRevision': fast_row['grant']['revision'],
+                   'resultRevision': rev},
+    )
+    assert 'error' not in rework_res, rework_res
+    rework_row = m.r.c.repo.read(rework_res['assignment_id'])
+    assert rework_row['request']['model'] == 'std-worker'
+
+
 def _set(m, **kwargs):
     arguments = {'conversation_id': m.conversation_id, 'turn_id': m.row['execution']['turnId'],
                  'attempt_id': m.row['execution']['attemptId'], 'model': 'model-b',

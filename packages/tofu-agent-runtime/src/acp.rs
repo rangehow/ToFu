@@ -6,16 +6,17 @@
 //! `configOptions` instead of `models.availableModels`. The vendor CLI owns its
 //! login and never hands Tofu a token.
 
+use crate::approval::{ApprovalMode, ApprovalSpec, ServerReply};
 use crate::contracts::{
     ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
-use crate::process::JsonLineProcess;
+use crate::process::{CancelHandle, Incoming, JsonLineProcess};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const DRIVER: &str = "acp";
 pub const OPENCODE_DRIVER: &str = "opencode_acp";
@@ -86,7 +87,6 @@ pub struct AcpRuntime {
     handshake: Handshake,
     models: Vec<RuntimeModel>,
     sequence: u64,
-    pending_events: Arc<Mutex<Vec<RuntimeEvent>>>,
 }
 
 impl AcpRuntime {
@@ -102,7 +102,6 @@ impl AcpRuntime {
             handshake: Handshake::default(),
             models: Vec::new(),
             sequence: 0,
-            pending_events: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -124,7 +123,7 @@ impl AcpRuntime {
         }
     }
 
-    pub fn cancel_handle(&self) -> Option<crate::process::CancelHandle> {
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
         self.process.as_ref().map(JsonLineProcess::cancel_handle)
     }
 
@@ -248,35 +247,77 @@ impl AcpRuntime {
         if cwd.is_empty() {
             return Err(RuntimeError::invalid("runtime cwd is unavailable"));
         }
-        let pending_events = Arc::clone(&self.pending_events);
         let handler = Arc::new(move |method: &str, params: &Value| {
             if method != "session/request_permission" {
                 return Err(RuntimeError::protocol("unsupported ACP server request"));
             }
-            if let Ok(mut events) = pending_events.lock() {
-                events.push(RuntimeEvent {
-                    kind: EventKind::ApprovalRequested,
-                    origin: crate::contracts::ExecutionOrigin::RuntimeNative,
-                    turn_id: String::new(),
-                    sequence: 0,
-                    payload: json!({
-                        "method": method,
-                        "session_id": params.get("sessionId").and_then(Value::as_str).unwrap_or_default(),
-                    }),
-                });
-            }
-            let mut outcome = json!({"outcome": "cancelled"});
+            let summary = BTreeMap::from([
+                (
+                    "session_id".to_string(),
+                    json!(params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+                (
+                    "tool_call_id".to_string(),
+                    json!(params
+                        .get("toolCall")
+                        .and_then(|tool| tool.get("toolCallId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+                (
+                    "title".to_string(),
+                    json!(params
+                        .get("toolCall")
+                        .and_then(|tool| tool.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+            ]);
+            let mut descriptors = Vec::new();
+            let mut responses = BTreeMap::new();
+            let mut allow = json!({"outcome": "cancelled"});
+            let mut allow_for_session = json!({"outcome": "cancelled"});
+            let mut deny = json!({"outcome": "cancelled"});
             if let Some(options) = params.get("options").and_then(Value::as_array) {
                 for option in options {
-                    if option.get("kind").and_then(Value::as_str) == Some("reject_once") {
-                        if let Some(option_id) = option.get("optionId").and_then(Value::as_str) {
-                            outcome = json!({"outcome": "selected", "optionId": option_id});
-                            break;
-                        }
+                    let Some(option_id) = option.get("optionId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let kind = option
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let response = json!({
+                        "outcome": {"outcome": "selected", "optionId": option_id}
+                    });
+                    descriptors.push(json!({
+                        "option_id": option_id,
+                        "kind": kind,
+                        "name": option.get("name").and_then(Value::as_str).unwrap_or_default(),
+                    }));
+                    responses.insert(option_id.to_string(), response.clone());
+                    match kind {
+                        "allow_once" => allow = response,
+                        "allow_always" => allow_for_session = response,
+                        "reject_once" => deny = response,
+                        _ => {}
                     }
                 }
             }
-            Ok(json!({"outcome": outcome}))
+            Ok(ServerReply::Approval(
+                ApprovalSpec::new(
+                    method,
+                    allow,
+                    allow_for_session,
+                    deny,
+                    json!({"outcome": "cancelled"}),
+                )
+                .with_summary(summary)
+                .with_options(descriptors, responses),
+            ))
         });
         let arguments = self.launch_arguments();
         let process = JsonLineProcess::spawn(
@@ -286,6 +327,7 @@ impl AcpRuntime {
             Some(environment),
             Some("2.0"),
             Some(handler),
+            ApprovalMode::from_option(self.binding.option_string("approval_mode").as_deref()),
         )?;
         self.process = Some(process);
         self.initialized = false;
@@ -454,15 +496,23 @@ impl AcpRuntime {
                 "sessionId": session.external_session_id,
                 "prompt": [{"type": "text", "text": request.text}],
             }),
-            &mut |value| {
-                notification(
+            &mut |message| match message {
+                Incoming::Notification(value) => notification(
                     &value,
                     &session.external_session_id,
                     &turn_id,
                     &mut text,
                     &mut sequence,
                     events,
-                );
+                ),
+                Incoming::Approval(approval) => {
+                    sequence += 1;
+                    events(
+                        &RuntimeEvent::new(EventKind::ApprovalRequested, &turn_id, sequence)
+                            .with_payload(approval.payload()),
+                    );
+                }
+                _ => {}
             },
         ) {
             Ok(result) => result,
@@ -471,13 +521,11 @@ impl AcpRuntime {
                     "session/cancel",
                     Some(json!({"sessionId": session.external_session_id})),
                 );
-                self.drain_pending_events(events);
                 return Ok(cancelled_result(session, &turn_id));
             }
             Err(error) => return Err(error),
         };
         self.sequence = sequence;
-        self.drain_pending_events(events);
         let stop_reason = result
             .get("stopReason")
             .and_then(Value::as_str)
@@ -518,17 +566,6 @@ impl AcpRuntime {
                 error: format!("ACP turn stopped: {other}"),
                 metadata: BTreeMap::new(),
             }),
-        }
-    }
-
-    fn drain_pending_events(&self, events: &mut dyn FnMut(&RuntimeEvent)) {
-        let pending = self
-            .pending_events
-            .lock()
-            .map(|mut rows| std::mem::take(&mut *rows))
-            .unwrap_or_default();
-        for event in pending {
-            events(&event);
         }
     }
 

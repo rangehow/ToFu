@@ -14,6 +14,7 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tofu_agent_runtime::acp::AcpRuntime;
+use tofu_agent_runtime::approval::ApprovalDecision;
 use tofu_agent_runtime::codex::CodexRuntime;
 use tofu_agent_runtime::contracts::{
     RuntimeBinding, RuntimeError, RuntimeEvent, RuntimeSession, TurnRequest,
@@ -51,14 +52,13 @@ impl Runtime {
         &mut self,
         session: &RuntimeSession,
         request: &TurnRequest,
-    ) -> Result<(Value, Vec<RuntimeEvent>), RuntimeError> {
-        let mut events = Vec::new();
-        let mut sink = |event: &RuntimeEvent| events.push(event.clone());
+        events: &mut dyn FnMut(&RuntimeEvent),
+    ) -> Result<Value, RuntimeError> {
         let result = match self {
-            Self::Codex(runtime) => runtime.run_turn(session, request, &mut sink)?,
-            Self::Acp(runtime) => runtime.run_turn(session, request, &mut sink)?,
+            Self::Codex(runtime) => runtime.run_turn(session, request, events)?,
+            Self::Acp(runtime) => runtime.run_turn(session, request, events)?,
         };
-        Ok((serde_json::to_value(result).unwrap_or(Value::Null), events))
+        Ok(serde_json::to_value(result).unwrap_or(Value::Null))
     }
 
     fn cancel(&mut self, session: &RuntimeSession, turn_id: &str) -> Result<(), RuntimeError> {
@@ -210,6 +210,23 @@ impl Service {
                 handle.request_cancel();
                 Ok(json!({"cancel_requested": true}))
             }
+            "resolve_approval" => {
+                let id = runtime_id(params)?;
+                let handle = self
+                    .cancels
+                    .get(id)
+                    .ok_or_else(|| RuntimeError::unavailable("runtime_not_open"))?;
+                let approval_id = params
+                    .get("approval_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| RuntimeError::invalid("approval_id is required"))?;
+                let decision = approval_decision(params.get("decision"))?;
+                if handle.resolve_approval(approval_id, decision) {
+                    Ok(json!({"resolved": true}))
+                } else {
+                    Err(RuntimeError::unavailable("approval_not_pending"))
+                }
+            }
             "close_session" => {
                 let runtime = runtime_mut(params, &self.runtimes)?;
                 let session = session_param(params)?;
@@ -262,15 +279,16 @@ impl Service {
             }
         };
         let output = Arc::clone(&self.output);
+        let event_output = Arc::clone(&self.output);
         let worker = thread::spawn(move || {
             let result = {
                 let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
-                runtime.run_turn(&session, &request)
+                runtime.run_turn(&session, &request, &mut |event| {
+                    write_response(&event_output, json!({"event": event}));
+                })
             };
             let response = match result {
-                Ok((result, events)) => json!({
-                    "id": id, "result": {"result": result, "events": events}
-                }),
+                Ok(result) => json!({"id": id, "result": result}),
                 Err(error) => error_response(id, error),
             };
             write_response(&output, response);
@@ -298,6 +316,30 @@ fn write_response(output: &Arc<Mutex<std::io::Stdout>>, response: Value) {
     if let Ok(mut output) = output.lock() {
         let _ = writeln!(output, "{response}");
         let _ = output.flush();
+    }
+}
+
+fn approval_decision(value: Option<&Value>) -> Result<ApprovalDecision, RuntimeError> {
+    match value {
+        Some(Value::String(name)) => match name.as_str() {
+            "allow" => Ok(ApprovalDecision::Allow),
+            "allow_for_session" => Ok(ApprovalDecision::AllowForSession),
+            "deny" => Ok(ApprovalDecision::Deny),
+            "cancel" => Ok(ApprovalDecision::Cancel),
+            other => Err(RuntimeError::invalid(&format!(
+                "unknown approval decision: {other}"
+            ))),
+        },
+        Some(Value::Object(object)) => {
+            let option_id = object
+                .get("select")
+                .or_else(|| object.get("option_id"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| RuntimeError::invalid("approval select needs an option id"))?;
+            Ok(ApprovalDecision::Select(option_id.to_string()))
+        }
+        _ => Err(RuntimeError::invalid("approval decision is required")),
     }
 }
 

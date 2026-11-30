@@ -124,13 +124,16 @@ capability. It does not implement native compaction or background execution.
 `tofu-agent-runtime` reads one JSON request per line and writes one response.
 Methods: `probe`, `open`/`open_session`, `run_turn`, `resume`, `fork`,
 `list_sessions`, `delete_session`, `compact`, `cancel`, `request_cancel`,
-`close_session`, `close`, `shutdown`.
-`run_turn` executes on a worker thread, so a concurrent `request_cancel` wakes
-the active request and sends the vendor's interrupt/cancel while the turn is
-still running. It owns sessions for its own process lifetime. It performs no
-conversation, routing, storage or authorization decision; the caller supplies
-an explicit binding/session. This is the boundary a Python task adapter can
-call without reimplementing the runtime.
+`resolve_approval`, `close_session`, `close`, `shutdown`.
+`run_turn` executes on a worker thread and streams `{"event": ...}` frames
+while it runs, so a caller can resolve an approval or cancel the active turn
+before it returns. The final `{"id": ..., "result": ...}` frame carries the
+turn result. `approval_mode = "forward"` on the binding enables approval
+forwarding; the default remains immediate deny. It owns sessions for its own
+process lifetime. It performs no conversation, routing, storage or
+authorization decision; the caller supplies an explicit binding/session. This
+is the boundary a future Rust task engine can call without reimplementing the
+runtime.
 
 ## Tool, memory and multi-agent boundaries
 
@@ -151,6 +154,13 @@ call without reimplementing the runtime.
 * `RuntimeUnavailable` is retryable; `RuntimeAuthRequired` marks the vendor
   login as needing re-login; `RuntimeProtocolError` means the peer broke its
   declared protocol; `RuntimeCancelled` claims no result.
+* Approval forwarding is opt-in per binding (`approval_mode = "forward"`).
+  Codex command/file approvals map allow / allow-for-session / deny / cancel
+  to the v2 decision values; ACP permissions expose the vendor's offered
+  options and accept an explicit option id. Default `deny` never waits and
+  emits no resolvable approval event. Permission-profile upgrades and dynamic
+  ToFu tool results still require their own bridge and remain immediate safe
+  denials.
 * A failed or interrupted turn is returned as a typed status, not converted to
   success. A completed turn commits the native turn id into the session binding;
   a failed turn does not advance `last_committed_turn_id`.
@@ -192,9 +202,11 @@ Not yet wired in this change:
   owner deferred Python adaptation; the Rust crates are the target path.
 * Durable runtime-session binding persistence belongs to the conversation
   owner; only the record codec and a process-local store exist.
-* ToFu MCP tool bridge, approval forwarding, concurrent steering, frontend
-  runtime selector, native-compaction UI and cross-runtime migration UI are not
-  implemented.
+* ToFu MCP tool bridge, concurrent steering, frontend runtime selector,
+  native-compaction UI and cross-runtime migration UI are not implemented.
+* Approval forwarding covers Codex command/file approval and ACP permission
+  options. Permission-profile upgrades and dynamic tool-call results still need
+  dedicated bridges.
 * No live signed-in Codex/Antigravity/OpenCode model turn was executed in tests.
   Real probes cover initialize, model catalog and (OpenCode) session
   create/list/delete only; account entitlement and vendor policy remain

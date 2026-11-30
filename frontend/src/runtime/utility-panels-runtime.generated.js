@@ -1205,7 +1205,9 @@ function _restartStopTimers() {
   if (_restartPreparationStop) _restartPreparationStop();
   _restartPreparationStop = null;
   if (_restartVisibilityHandler) {
-    document.removeEventListener('visibilitychange', _restartVisibilityHandler);
+    if (typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', _restartVisibilityHandler);
+    }
     _restartVisibilityHandler = null;
   }
   if (_restartRaf !== null) cancelAnimationFrame(_restartRaf);
@@ -1375,15 +1377,17 @@ function _restartBeginExperience() {
   _restartBeginAvailabilityScope();
   // A backgrounded tab throttles the poll interval; repaint and probe
   // immediately when the operator returns instead of showing stale progress.
-  _restartVisibilityHandler = function () {
-    if (document.visibilityState === 'visible' && _restartActive && !_restartDone) {
-      const now = Date.now();
-      _paintRestartProgress(_restartCurrentProgress(now),
-        Math.max(0, (now - _restartT0) / 1000));
-      void _restartCheckHealth();
-    }
-  };
-  document.addEventListener('visibilitychange', _restartVisibilityHandler);
+  if (typeof document.addEventListener === 'function') {
+    _restartVisibilityHandler = function () {
+      if (document.visibilityState === 'visible' && _restartActive && !_restartDone) {
+        const now = Date.now();
+        _paintRestartProgress(_restartCurrentProgress(now),
+          Math.max(0, (now - _restartT0) / 1000));
+        void _restartCheckHealth();
+      }
+    };
+    document.addEventListener('visibilitychange', _restartVisibilityHandler);
+  }
   _restartRaf = requestAnimationFrame(_restartAnimate);
 }
 

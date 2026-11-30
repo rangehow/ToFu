@@ -8,6 +8,7 @@ instead of calling an external embedding API, eliminating the ~11s embedding
 latency from the search pipeline.
 """
 
+import functools
 import importlib
 import math
 import re
@@ -232,11 +233,94 @@ def _bm25_scores(query_terms: list[str], doc_texts: list[str]) -> list[float]:
     return scores
 
 
-# The Python body above is the parity oracle; the native kernel replaces it
-# when the extension is installed. Priors, fusion and diversity stay below.
-PYTHON_KERNELS = {'_bm25_scores': _bm25_scores}
+# The Python bodies above are the parity oracle; the native kernels replace
+# them when the extension is installed. Priors, fusion and logging stay below.
+PYTHON_KERNELS = {
+    '_bm25_scores': _bm25_scores,
+    '_build_doc_text': _build_doc_text,
+    '_diversify_by_entity': _diversify_by_entity,
+    '_domain_key': _domain_key,
+    '_diversify_by_domain': _diversify_by_domain,
+    'build_scoring_texts': build_scoring_texts,
+}
 if _native is not None:
     _bm25_scores = _native.bm25_scores
+
+    @functools.wraps(PYTHON_KERNELS['_build_doc_text'])
+    def _build_doc_text(r: dict, query: str) -> str:
+        fields = (r.get('full_content'), r.get('title'), r.get('snippet'))
+        if type(query) is str and all(type(value) in (str, type(None)) for value in fields):
+            try:
+                return _native.build_doc_text(*fields, query)
+            except UnicodeEncodeError:  # lone surrogates cannot cross into Rust
+                pass
+        return PYTHON_KERNELS['_build_doc_text'](r, query)
+
+    @functools.wraps(PYTHON_KERNELS['_diversify_by_entity'])
+    def _diversify_by_entity(
+        query: str, scored: list[tuple[float, int, dict]], top_k: int
+    ) -> list[dict] | None:
+        if type(query) is str and type(top_k) is int:
+            try:
+                scores = [row[0] for row in scored]
+                urls = []
+                for _score, _idx, result in scored:
+                    url = result.get('url') or ''
+                    if type(url) is not str:
+                        raise TypeError
+                    urls.append(url)
+                deferred, ranks = _native.diversify_by_entity(query, scores, urls, top_k)
+                if not deferred:
+                    return None if ranks is None else [scored[rank][2] for rank in ranks]
+            except (UnicodeEncodeError, OverflowError, TypeError):
+                pass
+        return PYTHON_KERNELS['_diversify_by_entity'](query, scored, top_k)
+
+    @functools.wraps(PYTHON_KERNELS['_domain_key'])
+    def _domain_key(url: str) -> str:
+        if type(url) is str:
+            try:
+                return _native.domain_key(url)
+            except UnicodeEncodeError:  # lone surrogates cannot cross into Rust
+                pass
+        return PYTHON_KERNELS['_domain_key'](url)
+
+    @functools.wraps(PYTHON_KERNELS['_diversify_by_domain'])
+    def _diversify_by_domain(
+        query: str, scored: list[tuple[float, int, dict]], top_k: int,
+        max_per_domain: int = 2,
+    ) -> list[dict]:
+        if (type(query) in (str, type(None)) and type(top_k) is int
+                and type(max_per_domain) is int):
+            try:
+                scores = [row[0] for row in scored]
+                urls = []
+                for _score, _idx, result in scored:
+                    url = result.get('url') or ''
+                    if type(url) is not str:
+                        raise TypeError
+                    urls.append(url)
+                ranks = _native.diversify_by_domain(
+                    query, scores, urls, top_k, max_per_domain)
+                return [scored[rank][2] for rank in ranks]
+            except (UnicodeEncodeError, OverflowError, TypeError):
+                pass
+        return PYTHON_KERNELS['_diversify_by_domain'](query, scored, top_k, max_per_domain)
+
+    @functools.wraps(PYTHON_KERNELS['build_scoring_texts'])
+    def build_scoring_texts(query: str, results: list[dict]) -> list[str]:
+        if type(query) is str:
+            try:
+                rows = []
+                for row in results:
+                    fields = (row.get('full_content'), row.get('title'), row.get('snippet'))
+                    if not all(type(value) in (str, type(None)) for value in fields):
+                        raise TypeError
+                    rows.append((fields[0] if fields[0] else None, fields[1], fields[2]))
+                return _native.build_scoring_texts(query, rows)
+            except (UnicodeEncodeError, TypeError):
+                pass
+        return PYTHON_KERNELS['build_scoring_texts'](query, results)
 
 
 def _rank_candidates(query: str, results: list[dict], top_k: int, *,

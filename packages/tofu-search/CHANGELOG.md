@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The pure rerank helpers now run in the native extension: `_build_doc_text`,
+  `build_scoring_texts`, `_domain_key`, `_diversify_by_entity` and
+  `_diversify_by_domain` keep their Python bodies in `PYTHON_KERNELS` as the
+  fallback and parity oracle. BM25, authority priors, RRF fusion, logging and
+  result assembly are unchanged; non-ASCII hosts defer entity attribution to
+  Python's IDNA 2003 codec.
 - `_native_kernels` records its selected backend once per process
   (`backend=native|python reason=… interpreter=… extension=…`). A source copy
   without the extension previously fell back to Python silently, so a deployment

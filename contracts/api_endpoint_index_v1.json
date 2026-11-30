@@ -4687,6 +4687,54 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/devices/fabric",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services, graph)",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "routes/api_v1/devices.py",
+      "handler": "device_fabric"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/devices/fabric/config",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants, services, network exports)",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "routes/api_v1/devices.py",
+      "handler": "update_device_fabric_config"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/devices/fabric/ssh-hosts/<node_id>/discover",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Run basic read-only discovery on an owner-registered SSH host without installing ToFu",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "routes/api_v1/devices.py",
+      "handler": "discover_ssh_host"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/devices/permissions",
       "transport": "http",
       "responseContract": "tofu.api/v4",

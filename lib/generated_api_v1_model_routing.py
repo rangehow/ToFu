@@ -563,6 +563,33 @@ EXTERNAL_DEFS = {'__document': {'$defs': {'capabilities': {'items': {'$ref': '#/
                                                         'gateway_namespace': {'maxLength': 256,
                                                                               'type': 'string'},
                                                         'inference_profile': {'$ref': '#/$defs/inferenceProfile'},
+                                                        'location': {'additionalProperties': False,
+                                                                     'description': 'Optional '
+                                                                                    'Resource '
+                                                                                    'Fabric '
+                                                                                    'service '
+                                                                                    'location. '
+                                                                                    'Names where '
+                                                                                    'the model '
+                                                                                    'service runs '
+                                                                                    'and how the '
+                                                                                    'Home reaches '
+                                                                                    'it; '
+                                                                                    'credentials '
+                                                                                    'remain in the '
+                                                                                    'existing '
+                                                                                    'vault.',
+                                                                     'properties': {'node_id': {'pattern': '^[A-Za-z0-9_.-]{1,128}$',
+                                                                                                'type': 'string'},
+                                                                                    'service_id': {'pattern': '^[A-Za-z0-9_.-]{1,128}$',
+                                                                                                   'type': 'string'},
+                                                                                    'transport': {'enum': ['direct',
+                                                                                                           'node_service',
+                                                                                                           'egress']}},
+                                                                     'required': ['node_id',
+                                                                                  'service_id',
+                                                                                  'transport'],
+                                                                     'type': 'object'},
                                                         'priority': {'maximum': 1000000,
                                                                      'minimum': 0,
                                                                      'type': 'integer'},
@@ -1528,6 +1555,21 @@ EXTERNAL_DEFS = {'__document': {'$defs': {'capabilities': {'items': {'$ref': '#/
                                                  'type': 'object'},
                                'gateway_namespace': {'maxLength': 256, 'type': 'string'},
                                'inference_profile': {'$ref': '#/$defs/inferenceProfile'},
+                               'location': {'additionalProperties': False,
+                                            'description': 'Optional Resource Fabric service '
+                                                           'location. Names where the model '
+                                                           'service runs and how the Home reaches '
+                                                           'it; credentials remain in the existing '
+                                                           'vault.',
+                                            'properties': {'node_id': {'pattern': '^[A-Za-z0-9_.-]{1,128}$',
+                                                                       'type': 'string'},
+                                                           'service_id': {'pattern': '^[A-Za-z0-9_.-]{1,128}$',
+                                                                          'type': 'string'},
+                                                           'transport': {'enum': ['direct',
+                                                                                  'node_service',
+                                                                                  'egress']}},
+                                            'required': ['node_id', 'service_id', 'transport'],
+                                            'type': 'object'},
                                'priority': {'maximum': 1000000, 'minimum': 0, 'type': 'integer'},
                                'protocol': {'enum': ['openai',
                                                      'openai_responses',

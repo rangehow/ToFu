@@ -2062,7 +2062,7 @@
       "assets/LDIbaomQNQcsA88c7O9yZ4KMCoOg4IA6-91aHEjcWuA_TknNSg-Cndjl-RQ.woff2"
     ],
     "tofuI18nCatalogSha256": "078c2b34e0ea033be560330147dafbd2a62f16f0e34b5b46d239a79f7a64a529",
-    "tofuAuthoringSha256": "0c97440ea402a0f01b95cf5812176713869c5e600291255c1436529c9f085dd8"
+    "tofuAuthoringSha256": "992bc5092a1ece8ab7e624f26c591748c2d2f45c06faa69db81bb26fad950bc3"
   },
   "frontend/src/plugin.ts": {
     "file": "assets/plugin-chpxx19l.js",

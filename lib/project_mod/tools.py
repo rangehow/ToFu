@@ -1018,18 +1018,33 @@ def _exec_run_command(fn_args, base_path, conv_id, task_id, kwargs):
             return _fast_path_command_result(command_str, _find_outcome)
         # Exact-total modes (wc -l / sort) exhausted the walk budget: fall
         # through to the native find segment with its own timeout budget.
-    destructive = _is_destructive_command(admission_str)
-
-    # Read-only root guard: refuse a destructive command whose directory (the
-    #   start directory, or where a leading literal `cd` chain leads) lies
-    #   inside a root marked read-only. Read-only commands (grep/ls/cat/…)
-    #   still run — only writes are blocked. This mirrors the write-tool guard
-    #   so every mutation path honours RO uniformly.
-    if destructive:
-        from lib.project_mod.config import is_readonly_path
-        from lib.project_mod.git_command_scope import leading_cd_directory
-        directory = leading_cd_directory(admission_str, cwd)
-        if is_readonly_path(directory, conv_id=conv_id):
+    # Read-only root guard: admit a command whose directory (the start
+    #   directory, or where a leading literal `cd` chain leads) is read-only
+    #   only when every segment is a known read-only command, a shell move, or
+    #   a cache-suppressed pytest verification run. Other commands could write
+    #   there, so they are refused; this mirrors the write-tool guard.
+    from lib.project_mod.config import is_readonly_path
+    from lib.project_mod.git_command_scope import leading_cd_directory
+    from lib.project_mod.command_analysis import readonly_command_verdict
+    directory = leading_cd_directory(admission_str, cwd)
+    if is_readonly_path(directory, conv_id=conv_id):
+        verdict = readonly_command_verdict(admission_str)
+        if verdict == 'pytest':
+            writable_start = (
+                not is_readonly_path(cwd, conv_id=conv_id)
+                and os.path.realpath(cwd) != os.path.realpath(directory))
+            alternative = (
+                f"; or run it from the writable start directory '{cwd}'"
+                if writable_start else '')
+            return (
+                f"run_command refused: pytest executes project code and "
+                f"writes bytecode/caches by default, so it is not allowed "
+                f"in '{directory}', a READ-ONLY workspace root, in this "
+                f"form. Run it with `PYTHONDONTWRITEBYTECODE=1` before the "
+                f"interpreter and `-p no:cacheprovider` in its arguments, "
+                f"without report, coverage or snapshot-output options"
+                f"{alternative}.")
+        if verdict == 'writes':
             if (not is_readonly_path(cwd, conv_id=conv_id)
                     and os.path.realpath(cwd) != os.path.realpath(directory)):
                 return (

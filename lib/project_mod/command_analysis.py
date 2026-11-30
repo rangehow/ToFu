@@ -3047,20 +3047,96 @@ def _filter_changes_by_targets(changes, write_targets, cwd):
     return filtered
 
 
-def _is_destructive_command(command):
-    """Analyze whether a shell command could modify the filesystem.
+# A pytest verification run is not a sandbox: it executes the project's test
+# code. Read-only-root admission accepts it only in the form that keeps its
+# own caches out of the root: no bytecode writes (the environment assignment
+# propagates to child Python processes) and no pytest cache provider. Report,
+# coverage and snapshot-output options write project files and stay refused.
+_PYTHON_PROGRAM_RE = _re.compile(
+    r'^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$', _re.IGNORECASE)
+_PYTEST_PROGRAMS = frozenset({'pytest', 'py.test'})
+_PYTEST_DISABLED_CACHE = 'no:cacheprovider'
+_PYTEST_OUTPUT_OPTIONS = (
+    '--basetemp', '--benchmark-autosave', '--benchmark-json',
+    '--benchmark-save', '--cache-clear', '--cov', '--cov-config',
+    '--cov-report', '--html', '--junit-xml', '--junitxml', '--log-file',
+    '--report-log', '--result-log', '--snapshot-update', '--stepwise',
+    '--update-snapshots',
+)
+_NO_BYTECODE_VALUES = frozenset({'1', 'true', 'yes', 'on'})
 
-    Returns True if the command is potentially destructive and file
-    change tracking (snapshot/diff) should be performed.
 
-    This is a best-effort snapshot heuristic, not a safety/admission proof.
-    Common inspection/filter binaries skip tracking even though some options
-    or embedded programs can write. Unknown binaries, interpreters and build
-    tools are assumed destructive. Writer exclusion uses the separate
-    fail-closed lease parser, never this heuristic.
+def _pytest_arguments(parts):
+    """pytest's own arguments when *parts* is one pytest invocation, else None."""
+    if not parts:
+        return None
+    base = parts[0].split('/')[-1]
+    if base in _PYTEST_PROGRAMS:
+        return parts[1:]
+    if not _PYTHON_PROGRAM_RE.match(base):
+        return None
+    index = 1
+    while index < len(parts):
+        argument = parts[index]
+        if argument in ('-u', '-s', '-q', '-B'):
+            index += 1
+            continue
+        if (argument == '-m' and index + 1 < len(parts)
+                and parts[index + 1] == 'pytest'):
+            return parts[index + 2:]
+        return None
+    return None
+
+
+def _pytest_run_keeps_caches_out(arguments, env_values):
+    """The cache-suppressed pytest form; test code still runs and may write."""
+    if env_values.get('PYTHONDONTWRITEBYTECODE', '').strip().lower() \
+            not in _NO_BYTECODE_VALUES:
+        return False
+    cache_disabled = False
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == '-p':
+            if index + 1 >= len(arguments):
+                return False
+            plugin = arguments[index + 1]
+            if not plugin.startswith('no:'):
+                return False
+            cache_disabled = cache_disabled or plugin == _PYTEST_DISABLED_CACHE
+            index += 2
+            continue
+        if argument.startswith('-p'):
+            plugin = argument[2:]
+            if not plugin.startswith('no:'):
+                return False
+            cache_disabled = cache_disabled or plugin == _PYTEST_DISABLED_CACHE
+            index += 1
+            continue
+        if argument == '-o' or (argument.startswith('-o') and len(argument) > 2):
+            return False
+        if any(argument == option or argument.startswith(option + '=')
+               for option in _PYTEST_OUTPUT_OPTIONS):
+            return False
+        index += 1
+    return cache_disabled
+
+
+def _command_effect_verdict(command, *, allow_read_only_test_run=False):
+    """Classify one shell command for read-only-root admission.
+
+    ``'read-only'``: every segment is a known read-only command, a shell
+    directory move, or — when *allow_read_only_test_run* — a cache-suppressed
+    pytest run. ``'pytest'``: the only refused segments are pytest runs
+    lacking that suppression (the caller can show the admissible form).
+    ``'writes'``: another writer is present.
+
+    The default keeps the historical snapshot/approval judgment, in which any
+    pytest run is destructive because it executes project code. This remains a
+    best-effort textual verdict, not a filesystem boundary.
     """
     if not command or not command.strip():
-        return False
+        return 'read-only'
 
     cmd = command.strip()
 
@@ -3068,44 +3144,47 @@ def _is_destructive_command(command):
     # Conservatively reject even quoted expansion markers; token-only parsing
     # is not evidence that a command substitution or variable is harmless.
     if shell_source_has_expansion(cmd, pathname=False):
-        return True
+        return 'writes'
 
-    # Output redirection → always destructive (writes to file).
-    # First strip harmless redirects to /dev/null (e.g. 2>/dev/null),
-    # then check if any real file-writing redirects remain.
+    # Output redirection → always a write. Strip harmless redirects to
+    # /dev/null (e.g. 2>/dev/null) first, then judge the rest.
     cmd_no_devnull = _REDIRECT_TO_DEV_NULL.sub('', cmd)
     if _REDIRECT_PATTERN.search(cmd_no_devnull):
-        return True
+        return 'writes'
 
-    # sed -i (in-place edit) → destructive even though sed itself is a filter
+    # sed -i (in-place edit) writes even though sed itself is a filter.
     if _SED_INPLACE.search(cmd):
-        return True
+        return 'writes'
 
-    # gawk/goawk -i inplace → destructive for the same reason as sed -i
+    # gawk/goawk -i inplace writes for the same reason.
     if _AWK_INPLACE.search(cmd):
-        return True
+        return 'writes'
 
+    verdict = 'read-only'
     # Split pipeline into individual commands and check each segment
     # e.g. "grep foo | sort | wc -l" → ['grep', 'sort', 'wc']
-    segments = _split_pipeline(cmd)
-    for seg in segments:
+    for seg in _split_pipeline(cmd):
         if not seg:
             continue
-        # Strip leading env vars (FOO=bar cmd ...)
+        # Strip leading env vars (FOO=bar cmd ...), remembering values for
+        # the pytest cache-suppression check.
+        env_values = {}
         while _re.match(r'^\w+=\S*\s', seg):
+            assignment = _re.match(r'^(\w+)=(\S*)\s', seg)
+            if assignment is not None:
+                env_values[assignment.group(1)] = assignment.group(2)
             seg = _re.sub(r'^\w+=\S*\s+', '', seg, count=1)
-        # Get base command name
         try:
             parts = command_segment_words(seg)
         except ValueError:
-            return True
+            return 'writes'
         if not parts:
             continue
         base = parts[0].split('/')[-1]  # handle /usr/bin/rm → rm
 
         # env with arguments may execute a writer (env git stash apply).
         if base == 'env' and len(parts) > 1:
-            return True
+            return 'writes'
 
         # ── Special-case: git ──
         if base == 'git':
@@ -3114,14 +3193,14 @@ def _is_destructive_command(command):
                     and not _re.search(r'[$`]', seg)):
                 continue
             # Any other git sub-command (including destructive ones
-            # and unknown future ones) → destructive
-            return True
+            # and unknown future ones) → a write.
+            return 'writes'
 
         # sd is a stdin filter unless it names FILES, which it rewrites in place.
         if base == 'sd':
             parsed = command_segment_targets(seg)
             if parsed.targets or not parsed.complete:
-                return True
+                return 'writes'
             continue
 
         # cd/pushd/popd only move the shell (expansions and redirects were
@@ -3135,11 +3214,43 @@ def _is_destructive_command(command):
         if base in _READONLY_COMMANDS:
             continue  # this segment is safe
 
-        # ── Everything else → destructive ──
+        pytest_args = _pytest_arguments(parts)
+        if pytest_args is not None:
+            if (allow_read_only_test_run
+                    and _pytest_run_keeps_caches_out(pytest_args, env_values)):
+                continue
+            verdict = 'pytest' if allow_read_only_test_run else 'writes'
+            continue
+
+        # ── Everything else → a write ──
         # This includes: interpreters (python, node, ruby, perl, bash),
         # build tools (make, cmake, cargo, go), package managers (npm, pip),
         # file ops (rm, mv, cp, touch, chmod, tar, …), and any unknown binary.
-        return True
+        return 'writes'
+    return verdict
+
+
+def readonly_command_verdict(command):
+    """Read-only-root admission: ``'read-only'``, ``'pytest'`` or ``'writes'``."""
+    return _command_effect_verdict(command, allow_read_only_test_run=True)
+
+
+def _is_destructive_command(command):
+    """Analyze whether a shell command could modify the filesystem.
+
+    Returns True if the command is potentially destructive and file
+    change tracking (snapshot/diff) should be performed.
+
+    This is a best-effort snapshot heuristic, not a safety/admission proof.
+    Common inspection/filter binaries skip tracking even though some options
+    or embedded programs can write. Unknown binaries, interpreters and build
+    tools are assumed destructive; so is every pytest run, even the
+    cache-suppressed form read-only-root admission accepts. Writer exclusion
+    uses the separate fail-closed lease parser, never this heuristic.
+    """
+    if not command or not command.strip():
+        return False
+    return _command_effect_verdict(command) != 'read-only'
 
 
 # ── Catastrophic top-level deletion guard ───────────────────────────

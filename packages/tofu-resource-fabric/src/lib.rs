@@ -23,16 +23,20 @@
 pub mod access;
 pub mod adapters;
 pub mod capability;
+pub mod discovery;
 pub mod domain;
 pub mod error;
 pub mod fixtures;
 pub mod graph;
 pub mod ids;
 pub mod inventory;
+pub mod joint_placement;
+pub mod network;
 pub mod path;
 pub mod placement;
 pub mod policy;
 pub mod receipt;
+pub mod resource_graph;
 pub mod service;
 pub mod summary;
 pub mod versioning;
@@ -42,13 +46,32 @@ pub mod workspace;
 mod test_support;
 
 pub use access::{AccessKind, AccessPath, Health};
-pub use capability::Capability;
+pub use capability::{
+    BidirectionalPermission, Capability, ResourceCapabilityReport, ResourceDimension,
+};
+pub use discovery::{
+    apply_delta, InventoryDelta, ManifestMergeOutcome, NodeManifest, ProtocolFeatures,
+    ProtocolNegotiation, MANIFEST_DELTA_SCHEMA, MANIFEST_SCHEMA,
+};
 pub use domain::{Grant, HomeRecord, Inventory, Node, Resource, ResourceKind};
 pub use error::{FabricError, Result};
 pub use ids::{NodeId, ResourceId, ServiceId, WorkspaceId};
+pub use joint_placement::{
+    place_joint, JointPlacementDecision, JointPlacementRequest, ModelResidencyConstraint,
+};
+pub use network::{
+    classify_http_status, evaluate_export_permission, place_network, settle_task_grants,
+    BridgeKind, DataClassification, DataPolicy, EvidenceSource, NetworkObservation,
+    NetworkPlacementDecision, NetworkPlacementMode, NetworkPlacementRequest, NetworkServiceExport,
+    NetworkTopology, ReachabilityCell, ReachabilityMatrix, ReachabilityState, ReachabilityTable,
+    TaskNetworkGrant,
+};
 pub use placement::{place, PlacementDecision, PlacementRequest, PlacementSignals};
 pub use policy::{OperationKind, PlacementMode, PlacementPolicy};
 pub use receipt::{ExecutionOutcome, ExecutionReceipt, RetryAction, RetryDecision};
+pub use resource_graph::{
+    EdgeKind, EntityKind, GraphEdge, GraphEntity, ResourceGraph, RESOURCE_GRAPH_SCHEMA,
+};
 pub use summary::{resource_center, ResourceCenter};
 pub use versioning::{check_write, FileVersion, VersionState};
 pub use workspace::{resolve, resolve_uri, DistributedWorkspace, ResolvedPath, WorkspaceBinding};
@@ -57,4 +80,9 @@ pub use workspace::{resolve, resolve_uri, DistributedWorkspace, ResolvedPath, Wo
 pub const CONTRACT: &str = "tofu.resource-fabric/v1";
 pub const WORKSPACE_CONTRACT: &str = "tofu.distributed-workspace/v1";
 pub const SERVICE_CONTRACT: &str = "tofu.service-resource/v1";
+pub const MANIFEST_CONTRACT: &str = "tofu.node-manifest/v1";
+pub const RESOURCE_GRAPH_CONTRACT: &str = "tofu.resource-graph/v1";
+pub const CAPABILITY_CONTRACT: &str = "tofu.resource-capability/v1";
+pub const NETWORK_OBSERVATION_CONTRACT: &str = "tofu.network-observation/v1";
+pub const NETWORK_EXPORT_CONTRACT: &str = "tofu.network-service-export/v1";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

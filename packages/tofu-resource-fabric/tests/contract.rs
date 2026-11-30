@@ -38,6 +38,11 @@ impl Validator {
             "resource_fabric_v1.schema.json",
             "distributed_workspace_v1.schema.json",
             "service_resource_v1.schema.json",
+            "node_manifest_v1.schema.json",
+            "resource_graph_v1.schema.json",
+            "resource_capability_v1.schema.json",
+            "network_observation_v1.schema.json",
+            "network_service_export_v1.schema.json",
         ] {
             let path = dir.join(name);
             let text = std::fs::read_to_string(&path)
@@ -268,6 +273,7 @@ impl Validator {
         match reference.split_once('#') {
             Some((file, pointer)) if !file.is_empty() => (file.to_string(), pointer.to_string()),
             Some((_, pointer)) => (root_file.to_string(), pointer.to_string()),
+            None if !reference.is_empty() => (reference.to_string(), String::new()),
             None => (root_file.to_string(), String::new()),
         }
     }
@@ -614,4 +620,264 @@ fn a_capability_is_namespaced_and_opaque() {
     assert!(tofu_resource_fabric::Capability::parse("read").is_err());
     let inventory: Inventory = fixture_inventory();
     assert!(inventory.validate().is_ok());
+}
+
+#[test]
+fn v2_manifest_network_export_capability_and_graph_contracts_validate() {
+    use tofu_resource_fabric::capability::{
+        BidirectionalPermission, ResourceCapabilityReport, ResourceDimension,
+    };
+    use tofu_resource_fabric::discovery::{
+        AcceleratorFact, ComputeFacts, DeclaredModel, DiscoveryPolicy, DiscoveryScope,
+        DiscoverySource, DiscoveryState, DynamicState, InventoryDelta, InventoryMeta,
+        ManifestNodeKind, NetworkExportPolicy, NetworkFacts, NodeIdentityFacts, NodeManifest,
+        ProtocolFeatures, ProtocolNegotiation, RuntimeFacts, ToolchainFact, MANIFEST_DELTA_SCHEMA,
+        MANIFEST_SCHEMA,
+    };
+    use tofu_resource_fabric::ids::{GrantId, NodeId, ServiceId};
+    use tofu_resource_fabric::network::{
+        place_network, BridgeKind, DataClassification, DataPolicy, EvidenceSource,
+        NetworkObservation, NetworkPlacementRequest, NetworkServiceExport, NetworkTopology,
+        ReachabilityState, TaskNetworkGrant,
+    };
+    use tofu_resource_fabric::resource_graph::ResourceGraph;
+    use tofu_resource_fabric::AccessKind;
+
+    let obs = NetworkObservation {
+        source_node_id: NodeId::parse("frontend-server").unwrap(),
+        target: "registered:github".into(),
+        access_kind: AccessKind::Native,
+        protocol: "https".into(),
+        state: ReachabilityState::Reachable,
+        evidence_source: EvidenceSource::RealRequest,
+        observed_at: 1_000.0,
+        ttl_seconds: 300.0,
+        revision: 3,
+        http_status: Some(200),
+        latency_ms: Some(18.5),
+        detail: None,
+    };
+    assert_valid(
+        "network_observation_v1.schema.json",
+        &json!({"observations": [obs]}),
+    );
+
+    let manifest = NodeManifest {
+        schema: MANIFEST_SCHEMA.into(),
+        protocol: Some(ProtocolNegotiation {
+            bridge_version: 3,
+            features: ProtocolFeatures::full_v1(),
+        }),
+        node: NodeIdentityFacts {
+            id: NodeId::parse("frontend-server").unwrap(),
+            name: "Frontend Server".into(),
+            kind: ManifestNodeKind::Server,
+            platform: "linux".into(),
+            architecture: "x86_64".into(),
+            boot_id: Some("boot-1".into()),
+            home_id: Some(NodeId::parse("home").unwrap()),
+        },
+        inventory: InventoryMeta {
+            generation: 1,
+            discovery_state: DiscoveryState::Complete,
+            discovery_source: DiscoverySource::Native,
+            collected_at: 1_000.0,
+            ttl_seconds: 300.0,
+        },
+        compute: Some(ComputeFacts {
+            cpu_cores: Some(16),
+            memory_gib: Some(64.0),
+            accelerators: vec![AcceleratorFact {
+                kind: "gpu".into(),
+                model: Some("L40S".into()),
+                count: 1,
+                memory_gib_per_device: Some(48.0),
+            }],
+        }),
+        storage: None,
+        runtime: Some(RuntimeFacts {
+            toolchains: BTreeMap::from([(
+                "node".into(),
+                ToolchainFact {
+                    available: true,
+                    version: Some("22.6.0".into()),
+                },
+            )]),
+            shells: vec!["sh".into()],
+        }),
+        network: Some(NetworkFacts {
+            connection_kind: Some("direct".into()),
+            reachability: vec![obs.clone()],
+            exported_services: Vec::new(),
+            gateway_refs: Vec::new(),
+        }),
+        models: vec![DeclaredModel {
+            resource_id: ResourceId::parse("frontend.llm").unwrap(),
+            service_id: ServiceId::parse("local-llm").unwrap(),
+            name: Some("local".into()),
+            protocol: "openai".into(),
+            endpoint_ref: Some("http://127.0.0.1:8000/v1".into()),
+            models: vec!["qwen".into()],
+            context_limit: Some(32768),
+            authorization: "required".into(),
+        }],
+        services: Vec::new(),
+        interaction: None,
+        dynamic_state: Some(DynamicState {
+            cpu_load_1m: Some(0.5),
+            memory_available_gib: Some(48.0),
+            accelerator_free_gib: Some(40.0),
+            active_tasks: Some(1),
+            observed_at: 1_000.0,
+        }),
+        capabilities: BTreeSet::from([capability("workspace.read")]),
+        policy: Some(DiscoveryPolicy {
+            network_export: NetworkExportPolicy::DeclaredOnly,
+            discovery_scope: DiscoveryScope::RegisteredResources,
+        }),
+    };
+    assert_valid(
+        "node_manifest_v1.schema.json",
+        &serde_json::to_value(&manifest).unwrap(),
+    );
+
+    let delta = InventoryDelta {
+        schema: MANIFEST_DELTA_SCHEMA.into(),
+        node_id: NodeId::parse("frontend-server").unwrap(),
+        boot_id: Some("boot-1".into()),
+        base_generation: 1,
+        generation: 2,
+        collected_at: 1_005.0,
+        ttl_seconds: 300.0,
+        dynamic_state: manifest.dynamic_state.clone(),
+        runtime: None,
+        network_observations: vec![obs.clone()],
+        capabilities: None,
+        added_roots: Vec::new(),
+        removed_root_ids: Vec::new(),
+        added_models: Vec::new(),
+        removed_model_ids: Vec::new(),
+        added_services: Vec::new(),
+        removed_service_ids: Vec::new(),
+    };
+    assert_valid_def(
+        "node_manifest_v1.schema.json",
+        "inventoryDelta",
+        &serde_json::to_value(&delta).unwrap(),
+    );
+
+    let export = NetworkServiceExport {
+        id: "exp-github".into(),
+        provider_node_id: NodeId::parse("frontend-server").unwrap(),
+        owner_home_id: Some(NodeId::parse("home").unwrap()),
+        bridge_kind: BridgeKind::ServiceRelay,
+        target: "registered:github".into(),
+        service_scope: "repo.read".into(),
+        protocol: "https".into(),
+        home_allowed: true,
+        node_exported: true,
+        resource_allowed: true,
+        allowed_consumers: BTreeSet::from([NodeId::parse("backend-server").unwrap()]),
+        allowed_task_scopes: BTreeSet::new(),
+        max_hops: 1,
+        data_policy: DataPolicy {
+            allow_source_egress: false,
+            max_classification: DataClassification::Public,
+            allowed_environments: BTreeSet::new(),
+        },
+        expires_at: None,
+        revoked: false,
+    };
+    let grant = TaskNetworkGrant {
+        id: GrantId::parse("tg-1").unwrap(),
+        task_id: "task-1".into(),
+        export_id: "exp-github".into(),
+        consumer_node_id: NodeId::parse("backend-server").unwrap(),
+        provider_node_id: NodeId::parse("frontend-server").unwrap(),
+        target: "registered:github".into(),
+        bridge_kind: BridgeKind::ServiceRelay,
+        granted_at: 990.0,
+        expires_at: Some(2_000.0),
+        revoked: false,
+        settled: false,
+        settled_reason: None,
+        data_policy: DataPolicy::default(),
+    };
+    assert_valid(
+        "network_service_export_v1.schema.json",
+        &json!({"exports": [export], "task_grants": [grant]}),
+    );
+
+    let mut inventory = fixture_inventory();
+    inventory.manifests.push(manifest);
+    inventory.network_observations.push(obs);
+    inventory.network_exports.push(export);
+    inventory.task_network_grants.push(grant);
+    inventory.validate().unwrap();
+    assert_valid(
+        "resource_fabric_v1.schema.json",
+        &serde_json::to_value(&inventory).unwrap(),
+    );
+
+    let topology = NetworkTopology::build(&inventory, 1_010.0).unwrap();
+    let matrix = topology.matrix(&inventory, 1_010.0);
+    assert_valid_def(
+        "network_observation_v1.schema.json",
+        "reachabilityMatrix",
+        &serde_json::to_value(&matrix).unwrap(),
+    );
+
+    let req = NetworkPlacementRequest {
+        task_id: Some("task-1".into()),
+        task_scope: None,
+        consumer_node_id: NodeId::parse("backend-server").unwrap(),
+        home_id: Some(NodeId::parse("home").unwrap()),
+        target: "registered:github".into(),
+        protocol: "https".into(),
+        configured_proxy_available: false,
+        data_classification: DataClassification::Public,
+        requires_source_egress: false,
+        preferred_provider_nodes: Vec::new(),
+        excluded_provider_nodes: BTreeSet::new(),
+    };
+    assert_valid_def(
+        "network_service_export_v1.schema.json",
+        "networkPlacementRequest",
+        &serde_json::to_value(&req).unwrap(),
+    );
+    let decision = place_network(&inventory, &req, 1_010.0).unwrap();
+    assert_valid_def(
+        "network_service_export_v1.schema.json",
+        "networkPlacementDecision",
+        &serde_json::to_value(&decision).unwrap(),
+    );
+
+    let graph = ResourceGraph::project(&inventory, 1_010.0).unwrap();
+    assert_valid(
+        "resource_graph_v1.schema.json",
+        &serde_json::to_value(&graph).unwrap(),
+    );
+
+    let cap_report = ResourceCapabilityReport {
+        schema: tofu_resource_fabric::CAPABILITY_CONTRACT.into(),
+        resource_id: ResourceId::parse("backend").unwrap(),
+        dimension: ResourceDimension::Storage,
+        declared: BTreeSet::from([capability("workspace.read")]),
+        granted: BTreeSet::from([capability("workspace.read")]),
+        available: BTreeSet::from([capability("workspace.read")]),
+        effective: BTreeSet::from([capability("workspace.read")]),
+        usable: BTreeSet::from([capability("workspace.read")]),
+        network_permission: Some(BidirectionalPermission::evaluate(true, true, true, true)),
+    };
+    assert_valid(
+        "resource_capability_v1.schema.json",
+        &serde_json::to_value(&cap_report).unwrap(),
+    );
+
+    let center = resource_center(&inventory, 1_010.0);
+    assert_valid_def(
+        "resource_fabric_v1.schema.json",
+        "resourceCenter",
+        &serde_json::to_value(&center).unwrap(),
+    );
 }

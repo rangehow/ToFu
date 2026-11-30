@@ -8,6 +8,7 @@ pub mod config;
 pub mod contract;
 pub mod host_identity;
 pub mod http;
+pub mod inventory;
 pub mod journal;
 pub mod links;
 pub mod log;

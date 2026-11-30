@@ -177,6 +177,14 @@ pub struct InventoryProjection {
     pub workspaces: Vec<DistributedWorkspace>,
     #[serde(default)]
     pub services: Vec<ServiceEntry>,
+    #[serde(default)]
+    pub manifests: Vec<crate::discovery::NodeManifest>,
+    #[serde(default)]
+    pub network_observations: Vec<crate::network::NetworkObservation>,
+    #[serde(default)]
+    pub network_exports: Vec<crate::network::NetworkServiceExport>,
+    #[serde(default)]
+    pub task_network_grants: Vec<crate::network::TaskNetworkGrant>,
 }
 
 fn cap(name: &str) -> Capability {
@@ -282,6 +290,10 @@ pub struct InventoryBuilder {
     grants: Vec<Grant>,
     workspaces: Vec<DistributedWorkspace>,
     services: Vec<ServiceEntry>,
+    manifests: Vec<crate::discovery::NodeManifest>,
+    network_observations: Vec<crate::network::NetworkObservation>,
+    network_exports: Vec<crate::network::NetworkServiceExport>,
+    task_network_grants: Vec<crate::network::TaskNetworkGrant>,
 }
 
 impl InventoryBuilder {
@@ -295,6 +307,10 @@ impl InventoryBuilder {
             grants: Vec::new(),
             workspaces: Vec::new(),
             services: Vec::new(),
+            manifests: Vec::new(),
+            network_observations: Vec::new(),
+            network_exports: Vec::new(),
+            task_network_grants: Vec::new(),
         }
     }
 
@@ -714,6 +730,29 @@ impl InventoryBuilder {
         self
     }
 
+    pub fn manifests(mut self, manifests: Vec<crate::discovery::NodeManifest>) -> Self {
+        self.manifests.extend(manifests);
+        self
+    }
+
+    pub fn network_observations(
+        mut self,
+        observations: Vec<crate::network::NetworkObservation>,
+    ) -> Self {
+        self.network_observations.extend(observations);
+        self
+    }
+
+    pub fn network_exports(mut self, exports: Vec<crate::network::NetworkServiceExport>) -> Self {
+        self.network_exports.extend(exports);
+        self
+    }
+
+    pub fn task_network_grants(mut self, grants: Vec<crate::network::TaskNetworkGrant>) -> Self {
+        self.task_network_grants.extend(grants);
+        self
+    }
+
     pub fn build(self) -> Result<Inventory> {
         let inventory = Inventory {
             home: self.home,
@@ -721,6 +760,10 @@ impl InventoryBuilder {
             grants: self.grants,
             workspaces: self.workspaces,
             services: self.services,
+            manifests: self.manifests,
+            network_observations: self.network_observations,
+            network_exports: self.network_exports,
+            task_network_grants: self.task_network_grants,
         };
         inventory.validate()?;
         Ok(inventory)
@@ -747,6 +790,10 @@ pub fn build(projection: &InventoryProjection) -> Result<Inventory> {
         .grants(projection.grants.clone())
         .workspaces(projection.workspaces.clone())
         .services(projection.services.clone())
+        .manifests(projection.manifests.clone())
+        .network_observations(projection.network_observations.clone())
+        .network_exports(projection.network_exports.clone())
+        .task_network_grants(projection.task_network_grants.clone())
         .build()
 }
 
@@ -832,6 +879,10 @@ mod tests {
             grants: Vec::new(),
             workspaces: Vec::new(),
             services: Vec::new(),
+            manifests: Vec::new(),
+            network_observations: Vec::new(),
+            network_exports: Vec::new(),
+            task_network_grants: Vec::new(),
         }
     }
 

@@ -518,6 +518,14 @@ pub struct Inventory {
     pub workspaces: Vec<DistributedWorkspace>,
     #[serde(default)]
     pub services: Vec<ServiceEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<crate::discovery::NodeManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_observations: Vec<crate::network::NetworkObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_exports: Vec<crate::network::NetworkServiceExport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_network_grants: Vec<crate::network::TaskNetworkGrant>,
 }
 
 impl Inventory {
@@ -685,7 +693,45 @@ impl Inventory {
         }
 
         crate::service::validate_services(&self.services)?;
+
+        let mut manifest_nodes = BTreeSet::new();
+        for manifest in &self.manifests {
+            manifest.validate()?;
+            if !manifest_nodes.insert(&manifest.node.id) {
+                return Err(FabricError::new(
+                    codes::DUPLICATE,
+                    format!("duplicate manifest for node {}", manifest.node.id),
+                ));
+            }
+        }
+        for obs in &self.network_observations {
+            obs.validate()?;
+        }
+        let mut export_ids = BTreeSet::new();
+        for export in &self.network_exports {
+            export.validate()?;
+            if !export_ids.insert(&export.id) {
+                return Err(FabricError::new(
+                    codes::DUPLICATE,
+                    format!("duplicate network export {}", export.id),
+                ));
+            }
+        }
+        let mut task_grant_ids = BTreeSet::new();
+        for grant in &self.task_network_grants {
+            grant.validate()?;
+            if !task_grant_ids.insert(&grant.id) {
+                return Err(FabricError::new(
+                    codes::DUPLICATE,
+                    format!("duplicate task network grant {}", grant.id),
+                ));
+            }
+        }
         Ok(())
+    }
+
+    pub fn manifest(&self, id: &NodeId) -> Option<&crate::discovery::NodeManifest> {
+        self.manifests.iter().find(|m| &m.node.id == id)
     }
 
     pub fn node(&self, id: &NodeId) -> Option<&Node> {

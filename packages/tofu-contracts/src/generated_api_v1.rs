@@ -3898,7 +3898,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/database/backup"),
         rule: "/api/v4/database/backup",
-        operation_id: Some("api_v1_database_panel_v4_database_backup_now_6_post"),
+        operation_id: Some("api_v1_database_panel_v4_database_backup_now_7_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -6058,7 +6058,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/oauth/accounts"),
         rule: "/api/v4/oauth/accounts",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_inventory_10_get"),
+        operation_id: Some("api_v1_oauth_v4_oauth_accounts_inventory_13_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -6073,7 +6073,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/oauth/accounts/commands"),
         rule: "/api/v4/oauth/accounts/commands",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_command_11_post"),
+        operation_id: Some("api_v1_oauth_v4_oauth_accounts_command_16_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -6088,7 +6088,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/oauth/accounts/flows/{flow_id}"),
         rule: "/api/v4/oauth/accounts/flows/<flow_id>",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_flow_12_get"),
+        operation_id: Some("api_v1_oauth_v4_oauth_accounts_flow_17_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -6133,7 +6133,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/oauth/antigravity/install"),
         rule: "/api/v4/oauth/antigravity/install",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_install_9_post"),
+        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_install_11_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -6148,7 +6148,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/oauth/antigravity/login"),
         rule: "/api/v4/oauth/antigravity/login",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_login_8_post"),
+        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_login_10_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -6281,6 +6281,21 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/oauth/subscriptions"),
+        rule: "/api/v4/oauth/subscriptions",
+        operation_id: Some("api_v1_oauth_v4_oauth_subscription_directory_12_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        documented: true,
+        owner: "routes/api_v1/oauth_accounts.py",
+        handler: "register_accounts.<locals>.oauth_subscription_directory",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/oauth/test"),
         rule: "/api/v4/oauth/test",
         operation_id: Some("api_v1_oauth_v4_oauth_test_1_get"),
@@ -6293,6 +6308,36 @@ pub static OPERATIONS: &[Operation] = &[
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_test",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/oauth/usage"),
+        rule: "/api/v4/oauth/usage",
+        operation_id: Some("api_v1_oauth_v4_oauth_subscription_usage_14_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        documented: true,
+        owner: "routes/api_v1/oauth_accounts.py",
+        handler: "register_accounts.<locals>.oauth_subscription_usage",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/oauth/usage/quotas"),
+        rule: "/api/v4/oauth/usage/quotas",
+        operation_id: Some("api_v1_oauth_v4_oauth_subscription_plan_quotas_15_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        documented: true,
+        owner: "routes/api_v1/oauth_accounts.py",
+        handler: "register_accounts.<locals>.oauth_subscription_plan_quotas",
     },
     Operation {
         method: "GET",
@@ -6973,7 +7018,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/deepen/abort/{task_id}"),
         rule: "/api/v4/paper/deepen/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_28_post"),
+        operation_id: Some("api_v1_paper_v4__abort_30_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -6988,7 +7033,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/deepen/poll/{task_id}"),
         rule: "/api/v4/paper/deepen/poll/<task_id>",
-        operation_id: Some("api_v1_paper_v4__poll_27_get"),
+        operation_id: Some("api_v1_paper_v4__poll_29_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7363,7 +7408,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/podcast/abort/{task_id}"),
         rule: "/api/v4/paper/podcast/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_26_post"),
+        operation_id: Some("api_v1_paper_v4__abort_28_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7378,7 +7423,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}"),
         rule: "/api/v4/paper/podcast/audio/<paper_hash>/<mode>/<lang>/<voice>",
-        operation_id: Some("api_v1_paper_v4_serve_podcast_audio_22_get"),
+        operation_id: Some("api_v1_paper_v4_serve_podcast_audio_24_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7393,7 +7438,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/podcast/lookup"),
         rule: "/api/v4/paper/podcast/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_podcast_20_post"),
+        operation_id: Some("api_v1_paper_v4_lookup_podcast_22_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7408,7 +7453,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/podcast/poll"),
         rule: "/api/v4/paper/podcast/poll",
-        operation_id: Some("api_v1_paper_v4_poll_podcast_task_19_get"),
+        operation_id: Some("api_v1_paper_v4_poll_podcast_task_21_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7423,7 +7468,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/podcast/script"),
         rule: "/api/v4/paper/podcast/script",
-        operation_id: Some("api_v1_paper_v4_get_podcast_script_21_get"),
+        operation_id: Some("api_v1_paper_v4_get_podcast_script_23_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7438,7 +7483,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/podcast/start"),
         rule: "/api/v4/paper/podcast/start",
-        operation_id: Some("api_v1_paper_v4_start_podcast_task_16_post"),
+        operation_id: Some("api_v1_paper_v4_start_podcast_task_18_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7453,7 +7498,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/podcast/status"),
         rule: "/api/v4/paper/podcast/status",
-        operation_id: Some("api_v1_paper_v4_podcast_status_15_get"),
+        operation_id: Some("api_v1_paper_v4_podcast_status_17_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7513,7 +7558,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/qa/abort/{task_id}"),
         rule: "/api/v4/paper/qa/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_24_post"),
+        operation_id: Some("api_v1_paper_v4__abort_26_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7528,7 +7573,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/qa/poll"),
         rule: "/api/v4/paper/qa/poll",
-        operation_id: Some("api_v1_paper_v4_poll_qa_task_30_get"),
+        operation_id: Some("api_v1_paper_v4_poll_qa_task_32_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7543,7 +7588,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/qa/start"),
         rule: "/api/v4/paper/qa/start",
-        operation_id: Some("api_v1_paper_v4_start_qa_task_29_post"),
+        operation_id: Some("api_v1_paper_v4_start_qa_task_31_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7558,7 +7603,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/recommend"),
         rule: "/api/v4/paper/recommend",
-        operation_id: Some("api_v1_paper_v4_recommend_papers_route_36_post"),
+        operation_id: Some("api_v1_paper_v4_recommend_papers_route_38_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7573,7 +7618,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/recommend/abort"),
         rule: "/api/v4/paper/recommend/abort",
-        operation_id: Some("api_v1_paper_v4_abort_recommend_task_39_post"),
+        operation_id: Some("api_v1_paper_v4_abort_recommend_task_41_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7588,7 +7633,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/recommend/poll"),
         rule: "/api/v4/paper/recommend/poll",
-        operation_id: Some("api_v1_paper_v4_poll_recommend_task_38_get"),
+        operation_id: Some("api_v1_paper_v4_poll_recommend_task_40_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7603,7 +7648,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/recommend/start"),
         rule: "/api/v4/paper/recommend/start",
-        operation_id: Some("api_v1_paper_v4_start_recommend_task_37_post"),
+        operation_id: Some("api_v1_paper_v4_start_recommend_task_39_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7633,7 +7678,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/report/abort/{task_id}"),
         rule: "/api/v4/paper/report/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_23_post"),
+        operation_id: Some("api_v1_paper_v4__abort_25_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7648,7 +7693,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/report/cache"),
         rule: "/api/v4/paper/report/cache",
-        operation_id: Some("api_v1_paper_v4_get_report_cache_45_post"),
+        operation_id: Some("api_v1_paper_v4_get_report_cache_47_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7663,7 +7708,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/report/export"),
         rule: "/api/v4/paper/report/export",
-        operation_id: Some("api_v1_paper_v4_export_report_44_get"),
+        operation_id: Some("api_v1_paper_v4_export_report_46_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: true,
@@ -7678,7 +7723,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/report/lookup"),
         rule: "/api/v4/paper/report/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_report_task_43_post"),
+        operation_id: Some("api_v1_paper_v4_lookup_report_task_45_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7693,7 +7738,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/report/poll"),
         rule: "/api/v4/paper/report/poll",
-        operation_id: Some("api_v1_paper_v4_poll_report_task_41_get"),
+        operation_id: Some("api_v1_paper_v4_poll_report_task_43_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7708,7 +7753,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/report/start"),
         rule: "/api/v4/paper/report/start",
-        operation_id: Some("api_v1_paper_v4_start_report_task_40_post"),
+        operation_id: Some("api_v1_paper_v4_start_report_task_42_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7723,7 +7768,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/review/venues"),
         rule: "/api/v4/paper/review/venues",
-        operation_id: Some("api_v1_paper_v4_list_review_venues_42_get"),
+        operation_id: Some("api_v1_paper_v4_list_review_venues_44_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7738,7 +7783,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/search-arxiv"),
         rule: "/api/v4/paper/search-arxiv",
-        operation_id: Some("api_v1_paper_v4_search_arxiv_route_35_post"),
+        operation_id: Some("api_v1_paper_v4_search_arxiv_route_37_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7753,7 +7798,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/translate/abort/{task_id}"),
         rule: "/api/v4/paper/translate/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_25_post"),
+        operation_id: Some("api_v1_paper_v4__abort_27_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7768,7 +7813,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/translate/cache"),
         rule: "/api/v4/paper/translate/cache",
-        operation_id: Some("api_v1_paper_v4_get_translate_cache_34_post"),
+        operation_id: Some("api_v1_paper_v4_get_translate_cache_36_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7783,7 +7828,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/translate/lookup"),
         rule: "/api/v4/paper/translate/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_translate_task_33_post"),
+        operation_id: Some("api_v1_paper_v4_lookup_translate_task_35_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7828,7 +7873,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/translate/poll"),
         rule: "/api/v4/paper/translate/poll",
-        operation_id: Some("api_v1_paper_v4_poll_translate_task_32_get"),
+        operation_id: Some("api_v1_paper_v4_poll_translate_task_34_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7843,7 +7888,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/translate/start"),
         rule: "/api/v4/paper/translate/start",
-        operation_id: Some("api_v1_paper_v4_start_translate_task_31_post"),
+        operation_id: Some("api_v1_paper_v4_start_translate_task_33_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7858,7 +7903,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/video/lookup"),
         rule: "/api/v4/paper/video/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_video_abstract_18_get"),
+        operation_id: Some("api_v1_paper_v4_lookup_video_abstract_20_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -7873,7 +7918,7 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/video/start"),
         rule: "/api/v4/paper/video/start",
-        operation_id: Some("api_v1_paper_v4_start_video_abstract_task_17_post"),
+        operation_id: Some("api_v1_paper_v4_start_video_abstract_task_19_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -11832,6 +11877,8 @@ pub enum TypedErrorEnvelopeKind {
     ContentFilter,
     #[serde(rename = "content_refused")]
     ContentRefused,
+    #[serde(rename = "context_compaction")]
+    ContextCompaction,
     #[serde(rename = "dispatch_authority_lost")]
     DispatchAuthorityLost,
     #[serde(rename = "dispatch_exhausted")]
@@ -15538,12 +15585,22 @@ pub enum ConversationSyncV3TurnFileChangesBlockState {
 pub struct ConversationSyncV3TurnForwardedFrom {
     #[serde(rename = "conversationId")]
     pub conversation_id: String,
+    #[serde(rename = "excerpt", default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
     #[serde(
         rename = "instructionId",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub instruction_id: Option<String>,
+    #[serde(rename = "question", default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    #[serde(
+        rename = "questionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub question_id: Option<String>,
     #[serde(rename = "steerId", default, skip_serializing_if = "Option::is_none")]
     pub steer_id: Option<String>,
     #[serde(rename = "turnId")]
@@ -19354,6 +19411,24 @@ pub type ResponseAssetsResponseArtifactGetResponseN429 = ErrorEnvelope;
 /// `500` JSON response of `GET /api/response-assets/artifacts/{artifact_id}`.
 pub type ResponseAssetsResponseArtifactGetResponseN500 = ErrorEnvelope;
 
+/// `400` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN400 = ErrorEnvelope;
+
+/// `401` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN401 = ErrorEnvelope;
+
+/// `403` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN403 = ErrorEnvelope;
+
+/// `404` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN404 = ErrorEnvelope;
+
+/// `429` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN429 = ErrorEnvelope;
+
+/// `500` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN500 = ErrorEnvelope;
+
 /// JSON request body of `POST /api/push/debug/presence`.
 pub type PushDebugPresencePostRequest = serde_json::Map<String, serde_json::Value>;
 
@@ -19402,24 +19477,6 @@ pub type PushPushWsGetResponseN429 = ErrorEnvelope;
 
 /// `500` JSON response of `GET /api/push`.
 pub type PushPushWsGetResponseN500 = ErrorEnvelope;
-
-/// `400` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN400 = ErrorEnvelope;
-
-/// `401` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN401 = ErrorEnvelope;
-
-/// `403` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN403 = ErrorEnvelope;
-
-/// `404` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN404 = ErrorEnvelope;
-
-/// `429` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN429 = ErrorEnvelope;
-
-/// `500` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN500 = ErrorEnvelope;
 
 /// JSON request body of `POST /v1/chat/completions`.
 pub type CompatOpenaiChatCompletionsPostRequest = serde_json::Map<String, serde_json::Value>;
@@ -45074,128 +45131,6 @@ pub type ApiV1OauthV4OauthTest1GetResponseN429 = Problem;
 /// `500` JSON response of `GET /api/v4/oauth/test`.
 pub type ApiV1OauthV4OauthTest1GetResponseN500 = Problem;
 
-/// `200` JSON response of `GET /api/v4/oauth/accounts`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAccountsInventory10GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAccountsInventory10GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAccountsInventory10GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostRequest = serde_json::Value;
-
-/// `200` JSON response of `POST /api/v4/oauth/accounts/commands`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAccountsCommand11PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAccountsCommand11PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAccountsCommand11PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN500 = Problem;
-
-/// Path and query parameters of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAccountsFlow12GetParams {
-    #[serde(rename = "flow_id")]
-    pub flow_id: String,
-}
-
-/// `200` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAccountsFlow12GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAccountsFlow12GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAccountsFlow12GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN500 = Problem;
-
 /// `200` JSON response of `GET /api/v4/oauth/device-login`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45314,6 +45249,83 @@ pub type ApiV1OauthV4OauthResetOfferConsume3PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/oauth/reset-offer/consume`.
 pub type ApiV1OauthV4OauthResetOfferConsume3PostResponseN500 = Problem;
 
+/// `200` JSON response of `GET /api/v4/oauth/egress-agent`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/oauth/egress-agent`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN500 = Problem;
+
 /// `200` JSON response of `GET /api/v4/oauth/antigravity`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45396,18 +45408,18 @@ pub type ApiV1OauthV4OauthAntigravityPrompt7PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/oauth/antigravity`.
 pub type ApiV1OauthV4OauthAntigravityPrompt7PostResponseN500 = Problem;
 
-/// `200` JSON response of `POST /api/v4/oauth/antigravity/install`.
+/// `200` JSON response of `POST /api/v4/oauth/antigravity/verify`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAntigravityInstall9PostResponseN200 {
+pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAntigravityInstall9PostResponseN200Data,
+    pub data: ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAntigravityInstall9PostResponseN200Data {
+pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -45415,60 +45427,23 @@ pub struct ApiV1OauthV4OauthAntigravityInstall9PostResponseN200Data {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `400` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN400 = Problem;
+/// `400` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN400 = Problem;
 
-/// `401` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN401 = Problem;
+/// `401` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN401 = Problem;
 
-/// `403` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN403 = Problem;
+/// `403` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN403 = Problem;
 
-/// `404` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN404 = Problem;
+/// `404` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN404 = Problem;
 
-/// `429` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN429 = Problem;
+/// `429` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN429 = Problem;
 
-/// `500` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN500 = Problem;
-
-/// `200` JSON response of `POST /api/v4/oauth/antigravity/login`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAntigravityLogin8PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAntigravityLogin8PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAntigravityLogin8PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN500 = Problem;
+/// `500` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN500 = Problem;
 
 /// `200` JSON response of `POST /api/v4/oauth/antigravity/logout`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45507,18 +45482,18 @@ pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/oauth/antigravity/logout`.
 pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN500 = Problem;
 
-/// `200` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+/// `200` JSON response of `POST /api/v4/oauth/antigravity/login`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200 {
+pub struct ApiV1OauthV4OauthAntigravityLogin10PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data,
+    pub data: ApiV1OauthV4OauthAntigravityLogin10PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data {
+pub struct ApiV1OauthV4OauthAntigravityLogin10PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -45526,36 +45501,36 @@ pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `400` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN400 = Problem;
+/// `400` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN400 = Problem;
 
-/// `401` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN401 = Problem;
+/// `401` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN401 = Problem;
 
-/// `403` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN403 = Problem;
+/// `403` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN403 = Problem;
 
-/// `404` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN404 = Problem;
+/// `404` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN404 = Problem;
 
-/// `429` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN429 = Problem;
+/// `429` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN429 = Problem;
 
-/// `500` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN500 = Problem;
+/// `500` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN500 = Problem;
 
-/// `200` JSON response of `GET /api/v4/oauth/egress-agent`.
+/// `200` JSON response of `POST /api/v4/oauth/antigravity/install`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200 {
+pub struct ApiV1OauthV4OauthAntigravityInstall11PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data,
+    pub data: ApiV1OauthV4OauthAntigravityInstall11PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data {
+pub struct ApiV1OauthV4OauthAntigravityInstall11PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -45563,39 +45538,36 @@ pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `400` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN400 = Problem;
+/// `400` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN400 = Problem;
 
-/// `401` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN401 = Problem;
+/// `401` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN401 = Problem;
 
-/// `403` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN403 = Problem;
+/// `403` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN403 = Problem;
 
-/// `404` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN404 = Problem;
+/// `404` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN404 = Problem;
 
-/// `429` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN429 = Problem;
+/// `429` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN429 = Problem;
 
-/// `500` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN500 = Problem;
+/// `500` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN500 = Problem;
 
-/// JSON request body of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/oauth/egress-agent`.
+/// `200` JSON response of `GET /api/v4/oauth/subscriptions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200 {
+pub struct ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data,
+    pub data: ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data {
+pub struct ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -45603,23 +45575,219 @@ pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `400` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN400 = Problem;
+/// `400` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN400 = Problem;
 
-/// `401` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN401 = Problem;
+/// `401` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN401 = Problem;
 
-/// `403` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN403 = Problem;
+/// `403` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN403 = Problem;
 
-/// `404` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN404 = Problem;
+/// `404` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN404 = Problem;
 
-/// `429` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN429 = Problem;
+/// `429` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN429 = Problem;
 
-/// `500` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN500 = Problem;
+/// `500` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/oauth/accounts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAccountsInventory13GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthAccountsInventory13GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthAccountsInventory13GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/oauth/usage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthSubscriptionUsage14GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthSubscriptionUsage14GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthSubscriptionUsage14GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/oauth/usage/quotas`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostRequest = serde_json::Value;
+
+/// `200` JSON response of `POST /api/v4/oauth/accounts/commands`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAccountsCommand16PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthAccountsCommand16PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthAccountsCommand16PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAccountsFlow17GetParams {
+    #[serde(rename = "flow_id")]
+    pub flow_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAccountsFlow17GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthAccountsFlow17GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthAccountsFlow17GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/adapter/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49701,7 +49869,7 @@ pub type ApiV1RouterV4RouterWorkerModel3PostResponseN500 = Problem;
 pub struct ApiV1RouterV4RouterSessionModel4PostRequest {
     #[serde(rename = "conversationId")]
     pub conversation_id: String,
-    /// Model for this session's next accepted attempt; null restores its original model.
+    /// Model for this session's next accepted attempt; null clears the override and returns to the session's normal model selection.
     #[serde(rename = "model")]
     pub model: Option<String>,
     /// Why the owner changed the model (for example a provider content-filter refusal).
@@ -49945,53 +50113,6 @@ pub type ApiV1RouterV4RouterInstructionResume8PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/router/instructions/resume`.
 pub type ApiV1RouterV4RouterInstructionResume8PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/router/questions/confirm-default`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostRequest {
-    #[serde(rename = "coordinatorId")]
-    pub coordinator_id: String,
-    #[serde(rename = "guidanceId")]
-    pub guidance_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/router/questions/confirm-default`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/router/watchdog`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50325,7 +50446,7 @@ pub type ApiV1RouterV4RouterOwnerDelegationRead16GetResponseN500 = Problem;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiV1RouterV4RouterOwnerDelegation18PostRequest {
-    /// true grants (only the owner acting in the Tofu UI); false revokes at once.
+    /// true restores the standing delegation the owner revoked (only the owner acting in the Tofu UI); false revokes it at once.
     #[serde(rename = "granted")]
     pub granted: bool,
 }
@@ -50450,6 +50571,53 @@ pub type ApiV1RouterV4RouterOwnerDelegationHistory17GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/router/owner-delegation/history`.
 pub type ApiV1RouterV4RouterOwnerDelegationHistory17GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/router/questions/confirm-default`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostRequest {
+    #[serde(rename = "coordinatorId")]
+    pub coordinator_id: String,
+    #[serde(rename = "guidanceId")]
+    pub guidance_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/router/questions/confirm-default`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/project/integration/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53448,853 +53616,6 @@ pub type ApiV1PaperV4ReparsePaper14PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/paper/reparse`.
 pub type ApiV1PaperV4ReparsePaper14PostResponseN500 = Problem;
 
-/// `200` JSON response of `GET /api/v4/paper/podcast/status`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PodcastStatus15GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PodcastStatus15GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PodcastStatus15GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/podcast/start`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartPodcastTask16PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartPodcastTask16PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartPodcastTask16PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostRequest =
-    serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/video/start`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartVideoAbstractTask17PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartVideoAbstractTask17PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartVideoAbstractTask17PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/video/lookup`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4LookupVideoAbstract18GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4LookupVideoAbstract18GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4LookupVideoAbstract18GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/podcast/poll`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollPodcastTask19GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollPodcastTask19GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollPodcastTask19GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/podcast/lookup`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4LookupPodcast20PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4LookupPodcast20PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4LookupPodcast20PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/podcast/script`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4GetPodcastScript21GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4GetPodcastScript21GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4GetPodcastScript21GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN500 = Problem;
-
-/// Path and query parameters of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4ServePodcastAudio22GetParams {
-    #[serde(rename = "paper_hash")]
-    pub paper_hash: String,
-    #[serde(rename = "mode")]
-    pub mode: String,
-    #[serde(rename = "lang")]
-    pub lang: String,
-    #[serde(rename = "voice")]
-    pub voice: String,
-}
-
-/// `200` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4ServePodcastAudio22GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4ServePodcastAudio22GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4ServePodcastAudio22GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/report/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort23PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort23PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort23PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort23PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/qa/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort24PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort24PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort24PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort24PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/translate/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort25PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort25PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort25PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort25PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/podcast/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort26PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort26PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort26PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort26PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN500 = Problem;
-
-/// Path and query parameters of `GET /api/v4/paper/deepen/poll/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Poll27GetParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-    #[serde(rename = "cursor", default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<i64>,
-}
-
-/// `200` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Poll27GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Poll27GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Poll27GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/deepen/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort28PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort28PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort28PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort28PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/qa/start`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartQaTask29PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartQaTask29PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartQaTask29PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/qa/poll`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollQaTask30GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollQaTask30GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollQaTask30GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/translate/start`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartTranslateTask31PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartTranslateTask31PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartTranslateTask31PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/translate/poll`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollTranslateTask32GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollTranslateTask32GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollTranslateTask32GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/translate/lookup`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4LookupTranslateTask33PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4LookupTranslateTask33PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4LookupTranslateTask33PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/translate/cache`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4GetTranslateCache34PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4GetTranslateCache34PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4GetTranslateCache34PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `400` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN500 = Problem;
-
 /// `200` JSON response of `GET /api/v4/paper/translate/pdf/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54332,21 +53653,868 @@ pub type ApiV1PaperV4PaperPdfTranslationStatus15GetResponseN429 = Problem;
 /// `500` JSON response of `GET /api/v4/paper/translate/pdf/status`.
 pub type ApiV1PaperV4PaperPdfTranslationStatus15GetResponseN500 = Problem;
 
-/// JSON request body of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostRequest = serde_json::Map<String, serde_json::Value>;
+/// JSON request body of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostRequest = serde_json::Map<String, serde_json::Value>;
 
-/// `200` JSON response of `POST /api/v4/paper/search-arxiv`.
+/// `400` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/podcast/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4SearchArxivRoute35PostResponseN200 {
+pub struct ApiV1PaperV4PodcastStatus17GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4SearchArxivRoute35PostResponseN200Data,
+    pub data: ApiV1PaperV4PodcastStatus17GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4SearchArxivRoute35PostResponseN200Data {
+pub struct ApiV1PaperV4PodcastStatus17GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/podcast/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4StartPodcastTask18PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4StartPodcastTask18PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4StartPodcastTask18PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostRequest =
+    serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/video/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4StartVideoAbstractTask19PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4StartVideoAbstractTask19PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4StartVideoAbstractTask19PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/video/lookup`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4LookupVideoAbstract20GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4LookupVideoAbstract20GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4LookupVideoAbstract20GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/podcast/poll`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4PollPodcastTask21GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4PollPodcastTask21GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4PollPodcastTask21GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/podcast/lookup`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4LookupPodcast22PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4LookupPodcast22PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4LookupPodcast22PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/podcast/script`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4GetPodcastScript23GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4GetPodcastScript23GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4GetPodcastScript23GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4ServePodcastAudio24GetParams {
+    #[serde(rename = "paper_hash")]
+    pub paper_hash: String,
+    #[serde(rename = "mode")]
+    pub mode: String,
+    #[serde(rename = "lang")]
+    pub lang: String,
+    #[serde(rename = "voice")]
+    pub voice: String,
+}
+
+/// `200` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4ServePodcastAudio24GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4ServePodcastAudio24GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4ServePodcastAudio24GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/report/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort25PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort25PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort25PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort25PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/qa/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort26PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort26PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort26PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort26PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/translate/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort27PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort27PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort27PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort27PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/podcast/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort28PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort28PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort28PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort28PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/paper/deepen/poll/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Poll29GetParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+    #[serde(rename = "cursor", default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<i64>,
+}
+
+/// `200` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Poll29GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Poll29GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Poll29GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/deepen/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort30PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort30PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort30PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort30PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/qa/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4StartQaTask31PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4StartQaTask31PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4StartQaTask31PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/qa/poll`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4PollQaTask32GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4PollQaTask32GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4PollQaTask32GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/translate/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4StartTranslateTask33PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4StartTranslateTask33PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4StartTranslateTask33PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/translate/poll`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4PollTranslateTask34GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4PollTranslateTask34GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4PollTranslateTask34GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/translate/lookup`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4LookupTranslateTask35PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4LookupTranslateTask35PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4LookupTranslateTask35PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/translate/cache`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4GetTranslateCache36PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4GetTranslateCache36PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4GetTranslateCache36PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/search-arxiv`.
+pub type ApiV1PaperV4SearchArxivRoute37PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/search-arxiv`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4SearchArxivRoute37PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4SearchArxivRoute37PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4SearchArxivRoute37PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54355,38 +54523,38 @@ pub struct ApiV1PaperV4SearchArxivRoute35PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN400 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN401 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN403 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN404 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN429 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN500 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4RecommendPapersRoute38PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/recommend`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4RecommendPapersRoute36PostResponseN200 {
+pub struct ApiV1PaperV4RecommendPapersRoute38PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4RecommendPapersRoute36PostResponseN200Data,
+    pub data: ApiV1PaperV4RecommendPapersRoute38PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4RecommendPapersRoute36PostResponseN200Data {
+pub struct ApiV1PaperV4RecommendPapersRoute38PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54395,38 +54563,38 @@ pub struct ApiV1PaperV4RecommendPapersRoute36PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN400 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN401 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN403 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN404 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN429 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN500 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4StartRecommendTask39PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/recommend/start`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartRecommendTask37PostResponseN200 {
+pub struct ApiV1PaperV4StartRecommendTask39PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartRecommendTask37PostResponseN200Data,
+    pub data: ApiV1PaperV4StartRecommendTask39PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartRecommendTask37PostResponseN200Data {
+pub struct ApiV1PaperV4StartRecommendTask39PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54435,35 +54603,35 @@ pub struct ApiV1PaperV4StartRecommendTask37PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN400 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN401 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN403 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN404 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN429 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN500 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/paper/recommend/poll`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollRecommendTask38GetResponseN200 {
+pub struct ApiV1PaperV4PollRecommendTask40GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollRecommendTask38GetResponseN200Data,
+    pub data: ApiV1PaperV4PollRecommendTask40GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollRecommendTask38GetResponseN200Data {
+pub struct ApiV1PaperV4PollRecommendTask40GetResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54472,38 +54640,38 @@ pub struct ApiV1PaperV4PollRecommendTask38GetResponseN200Data {
 }
 
 /// `400` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN400 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN400 = Problem;
 
 /// `401` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN401 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN401 = Problem;
 
 /// `403` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN403 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN404 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN404 = Problem;
 
 /// `429` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN429 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN500 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4AbortRecommendTask41PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/recommend/abort`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4AbortRecommendTask39PostResponseN200 {
+pub struct ApiV1PaperV4AbortRecommendTask41PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4AbortRecommendTask39PostResponseN200Data,
+    pub data: ApiV1PaperV4AbortRecommendTask41PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4AbortRecommendTask39PostResponseN200Data {
+pub struct ApiV1PaperV4AbortRecommendTask41PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54512,38 +54680,38 @@ pub struct ApiV1PaperV4AbortRecommendTask39PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN400 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN401 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN403 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN404 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN429 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN500 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4StartReportTask42PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/report/start`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartReportTask40PostResponseN200 {
+pub struct ApiV1PaperV4StartReportTask42PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartReportTask40PostResponseN200Data,
+    pub data: ApiV1PaperV4StartReportTask42PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartReportTask40PostResponseN200Data {
+pub struct ApiV1PaperV4StartReportTask42PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54552,35 +54720,35 @@ pub struct ApiV1PaperV4StartReportTask40PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN400 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN401 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN403 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN404 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN429 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN500 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/paper/report/poll`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollReportTask41GetResponseN200 {
+pub struct ApiV1PaperV4PollReportTask43GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollReportTask41GetResponseN200Data,
+    pub data: ApiV1PaperV4PollReportTask43GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollReportTask41GetResponseN200Data {
+pub struct ApiV1PaperV4PollReportTask43GetResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54589,35 +54757,35 @@ pub struct ApiV1PaperV4PollReportTask41GetResponseN200Data {
 }
 
 /// `400` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN400 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN400 = Problem;
 
 /// `401` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN401 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN401 = Problem;
 
 /// `403` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN403 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN404 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN404 = Problem;
 
 /// `429` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN429 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN500 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/paper/review/venues`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4ListReviewVenues42GetResponseN200 {
+pub struct ApiV1PaperV4ListReviewVenues44GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4ListReviewVenues42GetResponseN200Data,
+    pub data: ApiV1PaperV4ListReviewVenues44GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4ListReviewVenues42GetResponseN200Data {
+pub struct ApiV1PaperV4ListReviewVenues44GetResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54626,38 +54794,38 @@ pub struct ApiV1PaperV4ListReviewVenues42GetResponseN200Data {
 }
 
 /// `400` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN400 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN400 = Problem;
 
 /// `401` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN401 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN401 = Problem;
 
 /// `403` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN403 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN404 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN404 = Problem;
 
 /// `429` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN429 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN500 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4LookupReportTask45PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/report/lookup`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4LookupReportTask43PostResponseN200 {
+pub struct ApiV1PaperV4LookupReportTask45PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4LookupReportTask43PostResponseN200Data,
+    pub data: ApiV1PaperV4LookupReportTask45PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4LookupReportTask43PostResponseN200Data {
+pub struct ApiV1PaperV4LookupReportTask45PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54666,56 +54834,56 @@ pub struct ApiV1PaperV4LookupReportTask43PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN400 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN401 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN403 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN404 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN429 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN500 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN500 = Problem;
 
 /// `400` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN400 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN400 = Problem;
 
 /// `401` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN401 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN401 = Problem;
 
 /// `403` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN403 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN404 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN404 = Problem;
 
 /// `429` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN429 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN500 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4GetReportCache47PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/report/cache`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4GetReportCache45PostResponseN200 {
+pub struct ApiV1PaperV4GetReportCache47PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4GetReportCache45PostResponseN200Data,
+    pub data: ApiV1PaperV4GetReportCache47PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4GetReportCache45PostResponseN200Data {
+pub struct ApiV1PaperV4GetReportCache47PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54724,22 +54892,22 @@ pub struct ApiV1PaperV4GetReportCache45PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN400 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN401 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN403 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN404 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN429 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN500 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/documents/overleaf/select`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60534,6 +60702,9 @@ pub struct ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutbo
     pub reply_to: Option<String>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewStateOutboxState,
+    /// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+    #[serde(rename = "deliveryEvidence", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewDeliveryEvidence>,
     #[serde(rename = "origin")]
     pub origin: ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewOriginOutboxOrigin,
     #[serde(rename = "createdAtMs")]
@@ -60542,8 +60713,12 @@ pub struct ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutbo
     pub updated_at_ms: i64,
     #[serde(rename = "externalId")]
     pub external_id: Option<String>,
+    /// The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code.
     #[serde(rename = "error")]
     pub error: Option<String>,
+    /// The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.
+    #[serde(rename = "errorDetail", default, deserialize_with = "crate::wire::present", skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Option<String>>,
     /// Files sent with the text, originals in the order given and each original's preview copies after it.
     #[serde(rename = "attachments")]
     pub attachments: Vec<ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentView>,
@@ -60579,6 +60754,16 @@ pub enum ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxI
     Failed,
     #[serde(rename = "discarded")]
     Discarded,
+}
+
+/// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewDeliveryEvidence
+{
+    #[serde(rename = "acceptance_unverified")]
+    AcceptanceUnverified,
+    #[serde(rename = "delivery_unconfirmed")]
+    DeliveryUnconfirmed,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin`.
@@ -60644,6 +60829,9 @@ pub struct ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutbo
     pub rendition_of: Option<i64>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewStateOutboxAttachmentState,
+    /// The provider accepted the file message; not proof of handset delivery.
+    #[serde(rename = "confirmation", default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewConfirmation>,
     #[serde(rename = "error")]
     pub error: Option<String>,
     /// The registered project the file came from (channel_send {path, project}, docs/CHANNEL_PROTOCOL.md P13); absent for the sending conversation's own files, artifacts and decks.
@@ -60671,6 +60859,14 @@ pub enum ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxI
     Sent,
     #[serde(rename = "failed")]
     Failed,
+}
+
+/// The provider accepted the file message; not proof of handset delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewConfirmation
+{
+    #[serde(rename = "provider_ack")]
+    ProviderAck,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAuthority`.
@@ -60791,6 +60987,9 @@ pub struct ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutbox
     pub reply_to: Option<String>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewStateOutboxState,
+    /// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+    #[serde(rename = "deliveryEvidence", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewDeliveryEvidence>,
     #[serde(rename = "origin")]
     pub origin: ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewOriginOutboxOrigin,
     #[serde(rename = "createdAtMs")]
@@ -60799,8 +60998,12 @@ pub struct ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutbox
     pub updated_at_ms: i64,
     #[serde(rename = "externalId")]
     pub external_id: Option<String>,
+    /// The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code.
     #[serde(rename = "error")]
     pub error: Option<String>,
+    /// The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.
+    #[serde(rename = "errorDetail", default, deserialize_with = "crate::wire::present", skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Option<String>>,
     /// Files sent with the text, originals in the order given and each original's preview copies after it.
     #[serde(rename = "attachments")]
     pub attachments: Vec<ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentView>,
@@ -60836,6 +61039,16 @@ pub enum ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxIt
     Failed,
     #[serde(rename = "discarded")]
     Discarded,
+}
+
+/// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewDeliveryEvidence
+{
+    #[serde(rename = "acceptance_unverified")]
+    AcceptanceUnverified,
+    #[serde(rename = "delivery_unconfirmed")]
+    DeliveryUnconfirmed,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1audit/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin`.
@@ -60901,6 +61114,9 @@ pub struct ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutbox
     pub rendition_of: Option<i64>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewStateOutboxAttachmentState,
+    /// The provider accepted the file message; not proof of handset delivery.
+    #[serde(rename = "confirmation", default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewConfirmation>,
     #[serde(rename = "error")]
     pub error: Option<String>,
     /// The registered project the file came from (channel_send {path, project}, docs/CHANNEL_PROTOCOL.md P13); absent for the sending conversation's own files, artifacts and decks.
@@ -60928,6 +61144,14 @@ pub enum ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxIt
     Sent,
     #[serde(rename = "failed")]
     Failed,
+}
+
+/// The provider accepted the file message; not proof of handset delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewConfirmation
+{
+    #[serde(rename = "provider_ack")]
+    ProviderAck,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1audit/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAuthority`.
@@ -61051,6 +61275,9 @@ pub struct ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200Data {
     pub reply_to: Option<String>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataStateOutboxState,
+    /// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+    #[serde(rename = "deliveryEvidence", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataDeliveryEvidence>,
     #[serde(rename = "origin")]
     pub origin: ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataOriginOutboxOrigin,
     #[serde(rename = "createdAtMs")]
@@ -61059,8 +61286,12 @@ pub struct ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200Data {
     pub updated_at_ms: i64,
     #[serde(rename = "externalId")]
     pub external_id: Option<String>,
+    /// The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code.
     #[serde(rename = "error")]
     pub error: Option<String>,
+    /// The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.
+    #[serde(rename = "errorDetail", default, deserialize_with = "crate::wire::present", skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Option<String>>,
     /// Files sent with the text, originals in the order given and each original's preview copies after it.
     #[serde(rename = "attachments")]
     pub attachments: Vec<ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsItemOutboxAttachmentView>,
@@ -61094,6 +61325,15 @@ pub enum ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataStateOutboxS
     Failed,
     #[serde(rename = "discarded")]
     Discarded,
+}
+
+/// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataDeliveryEvidence {
+    #[serde(rename = "acceptance_unverified")]
+    AcceptanceUnverified,
+    #[serde(rename = "delivery_unconfirmed")]
+    DeliveryUnconfirmed,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin`.
@@ -61159,6 +61399,9 @@ pub struct ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachment
     pub rendition_of: Option<i64>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsItemOutboxAttachmentViewStateOutboxAttachmentState,
+    /// The provider accepted the file message; not proof of handset delivery.
+    #[serde(rename = "confirmation", default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsItemOutboxAttachmentViewConfirmation>,
     #[serde(rename = "error")]
     pub error: Option<String>,
     /// The registered project the file came from (channel_send {path, project}, docs/CHANNEL_PROTOCOL.md P13); absent for the sending conversation's own files, artifacts and decks.
@@ -61186,6 +61429,14 @@ pub enum ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsI
     Sent,
     #[serde(rename = "failed")]
     Failed,
+}
+
+/// The provider accepted the file message; not proof of handset delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsItemOutboxAttachmentViewConfirmation
+{
+    #[serde(rename = "provider_ack")]
+    ProviderAck,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAuthority`.
@@ -61278,6 +61529,9 @@ pub struct ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200Data {
     pub reply_to: Option<String>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataStateOutboxState,
+    /// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+    #[serde(rename = "deliveryEvidence", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataDeliveryEvidence>,
     #[serde(rename = "origin")]
     pub origin: ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataOriginOutboxOrigin,
     #[serde(rename = "createdAtMs")]
@@ -61286,8 +61540,12 @@ pub struct ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200Data {
     pub updated_at_ms: i64,
     #[serde(rename = "externalId")]
     pub external_id: Option<String>,
+    /// The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code.
     #[serde(rename = "error")]
     pub error: Option<String>,
+    /// The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.
+    #[serde(rename = "errorDetail", default, deserialize_with = "crate::wire::present", skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Option<String>>,
     /// Files sent with the text, originals in the order given and each original's preview copies after it.
     #[serde(rename = "attachments")]
     pub attachments: Vec<ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsItemOutboxAttachmentView>,
@@ -61321,6 +61579,15 @@ pub enum ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataStateOutboxS
     Failed,
     #[serde(rename = "discarded")]
     Discarded,
+}
+
+/// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataDeliveryEvidence {
+    #[serde(rename = "acceptance_unverified")]
+    AcceptanceUnverified,
+    #[serde(rename = "delivery_unconfirmed")]
+    DeliveryUnconfirmed,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1discard/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin`.
@@ -61386,6 +61653,9 @@ pub struct ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachment
     pub rendition_of: Option<i64>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsItemOutboxAttachmentViewStateOutboxAttachmentState,
+    /// The provider accepted the file message; not proof of handset delivery.
+    #[serde(rename = "confirmation", default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsItemOutboxAttachmentViewConfirmation>,
     #[serde(rename = "error")]
     pub error: Option<String>,
     /// The registered project the file came from (channel_send {path, project}, docs/CHANNEL_PROTOCOL.md P13); absent for the sending conversation's own files, artifacts and decks.
@@ -61413,6 +61683,14 @@ pub enum ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsI
     Sent,
     #[serde(rename = "failed")]
     Failed,
+}
+
+/// The provider accepted the file message; not proof of handset delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsItemOutboxAttachmentViewConfirmation
+{
+    #[serde(rename = "provider_ack")]
+    ProviderAck,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1discard/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAuthority`.
@@ -63552,21 +63830,21 @@ pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN429 = Problem;
 pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostRequest =
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostRequest =
     serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/database/backup`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN200 {
+pub struct ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN200Data,
+    pub data: ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN200Data {
+pub struct ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -63575,22 +63853,22 @@ pub struct ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN400 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN401 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN403 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN404 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN429 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN500 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/webhooks`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

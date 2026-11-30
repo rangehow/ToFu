@@ -7,8 +7,9 @@ license = "MIT"
 description = "Phase 1e of the Rust front door: the WS /api/push multiplex (PushHub) with a Python publish bridge"
 publish = false
 
-# Standalone library manifest and lock; no parent executable host or manifest
-# is tracked under packages/tofu-front-rs. A host may depend on this crate by path.
+# Standalone library manifest and lock. The sibling `host/` crate is a tracked
+# front-door foundation, not a selected production host; it depends on this crate
+# by path.
 [workspace]
 
 [dependencies]

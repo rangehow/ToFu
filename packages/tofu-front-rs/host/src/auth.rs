@@ -141,24 +141,53 @@ impl AuthContext {
     }
 }
 
+fn decimal_digit(character: char) -> Option<u32> {
+    // Python `int(text, 10)` accepts every Unicode Nd digit. This port covers
+    // the decimal blocks a repository owner is realistically encoded in and
+    // records the remaining Nd blocks as an intentional narrowing in AGENTS.md.
+    let code = character as u32;
+    let zero = match code {
+        0x30..=0x39 => 0x30,
+        0x0660..=0x0669 => 0x0660,
+        0x06f0..=0x06f9 => 0x06f0,
+        0x0966..=0x096f => 0x0966,
+        0xff10..=0xff19 => 0xff10,
+        _ => return None,
+    };
+    Some(code - zero)
+}
+
 fn parse_owner_text(text: &str) -> Option<i64> {
-    let text = text.trim();
-    if text.contains('_') {
-        let chars: Vec<char> = text.chars().collect();
-        for (index, character) in chars.iter().enumerate() {
-            if *character == '_'
-                && (index == 0
-                    || index + 1 == chars.len()
-                    || !chars[index - 1].is_ascii_digit()
-                    || !chars[index + 1].is_ascii_digit())
+    // Python `int(text, 10)` accepts Unicode decimal digits and underscores
+    // between digits. Repository owner ids are bounded to i64 in this port;
+    // a larger integer is intentionally rejected (recorded in AGENTS.md).
+    let mut chars = text.trim().chars().peekable();
+    let mut normalized = String::new();
+    if let Some(sign @ ('+' | '-')) = chars.peek().copied() {
+        normalized.push(sign);
+        chars.next();
+    }
+    let digits: Vec<char> = chars.collect();
+    let mut saw_digit = false;
+    for (index, character) in digits.iter().enumerate() {
+        if *character == '_' {
+            if index == 0
+                || index + 1 == digits.len()
+                || decimal_digit(digits[index - 1]).is_none()
+                || decimal_digit(digits[index + 1]).is_none()
             {
                 return None;
             }
+            continue;
         }
-        text.replace('_', "").parse().ok()
-    } else {
-        text.parse().ok()
+        let digit = decimal_digit(*character)?;
+        normalized.push(char::from_digit(digit, 10)?);
+        saw_digit = true;
     }
+    if !saw_digit {
+        return None;
+    }
+    normalized.parse().ok()
 }
 
 fn require_value_user_id(value: i64, context: &str) -> Result<i64, String> {
@@ -197,6 +226,8 @@ mod tests {
         assert_eq!(require_user_id(&json!(" 3 "), "test").unwrap(), 3);
         assert_eq!(require_user_id(&json!("+4"), "test").unwrap(), 4);
         assert_eq!(require_user_id(&json!("1_0"), "test").unwrap(), 10);
+        assert_eq!(require_user_id(&json!("١٢٣"), "test").unwrap(), 123);
+        assert_eq!(require_user_id(&json!("１２３"), "test").unwrap(), 123);
         for rejected in [
             json!(0),
             json!(-1),
@@ -205,6 +236,7 @@ mod tests {
             json!(""),
             json!("1.0"),
             json!("1__0"),
+            json!("9223372036854775808"),
             json!("abc"),
             json!(null),
         ] {

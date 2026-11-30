@@ -17,8 +17,11 @@
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 pub mod auth;
+pub mod authz;
 pub mod credential;
 pub mod proxy_identity;
+pub mod storage_auth;
+use crate::storage_auth::{AuthGate, GateDecision};
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -104,6 +107,7 @@ pub struct FrontHost {
     client: Client<HttpConnector, BoxBody>,
     push: Option<Arc<PushFrontDoor>>,
     proxy_secret: Option<String>,
+    auth: Option<Arc<AuthGate>>,
 }
 
 impl FrontHost {
@@ -130,7 +134,17 @@ impl FrontHost {
             client: Client::builder(TokioExecutor::new()).build_http(),
             push,
             proxy_secret: config.proxy_secret,
+            auth: None,
         }))
+    }
+
+    /// Attach the storage-backed auth gate. Without it the host keeps the
+    /// legacy proxy-only behavior; the Phase 1 cutover requires the gate.
+    pub fn with_auth(mut self: Arc<Self>, gate: Arc<AuthGate>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("auth attaches before the host is shared")
+            .auth = Some(gate);
+        self
     }
 
     pub async fn handle(
@@ -142,6 +156,23 @@ impl FrontHost {
             if PushFrontDoor::accepts(&request) {
                 let response = push.handle(request, peer).await;
                 return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
+            }
+        }
+        if let Some(auth) = &self.auth {
+            let path = request.uri().path();
+            let upgrade = request.headers().get(http::header::UPGRADE).is_some();
+            if path.starts_with("/api/") && !upgrade {
+                let decision = auth
+                    .authorize(
+                        request.headers(),
+                        request.method().as_str(),
+                        path,
+                        request.uri().query(),
+                    )
+                    .await;
+                if decision != GateDecision::Allow {
+                    return Ok(gate_response(decision));
+                }
             }
         }
         if request.method() == Method::GET && matches!(request.uri().path(), "/" | "/index.html") {
@@ -284,6 +315,12 @@ pub async fn serve(
             }
         }
     }
+}
+
+fn gate_response(decision: GateDecision) -> Response<BoxBody> {
+    let status = decision.status();
+    let body = decision.body();
+    json_response(status, body)
 }
 
 fn safe_relative(path: &str) -> Option<PathBuf> {

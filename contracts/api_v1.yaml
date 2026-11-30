@@ -3944,6 +3944,75 @@ paths:
         documented: true
         owner: routes/response_assets.py
         handler: response_artifact
+  /api/push/front-door-bridge:
+    get:
+      operationId: push_push_front_door_bridge_get
+      tags:
+      - legacy
+      summary: push.push_front_door_bridge
+      description: ''
+      parameters: []
+      responses:
+        '101':
+          description: WebSocket upgrade
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Not Found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth: []
+      x-tofu-transport: websocket
+      x-tofu-route:
+        rule: /api/push/front-door-bridge
+        transport: websocket
+        responseContract: null
+        summary: ''
+        tags: []
+        scope: null
+        public: null
+        requiredScopes: null
+        documented: false
+        owner: routes/push.py
+        handler: push_front_door_bridge
   /api/push/debug/presence:
     post:
       operationId: push_debug_presence_post
@@ -4095,75 +4164,6 @@ paths:
         documented: false
         owner: routes/push.py
         handler: push_ws
-  /api/push/front-door-bridge:
-    get:
-      operationId: push_push_front_door_bridge_get
-      tags:
-      - legacy
-      summary: push.push_front_door_bridge
-      description: ''
-      parameters: []
-      responses:
-        '101':
-          description: WebSocket upgrade
-        '400':
-          description: Bad Request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-        '401':
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-        '403':
-          description: Forbidden
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-        '404':
-          description: Not Found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-        '500':
-          description: Internal Server Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
-      security:
-      - bearerAuth: []
-      x-tofu-transport: websocket
-      x-tofu-route:
-        rule: /api/push/front-door-bridge
-        transport: websocket
-        responseContract: null
-        summary: ''
-        tags: []
-        scope: null
-        public: null
-        requiredScopes: null
-        documented: false
-        owner: routes/push.py
-        handler: push_front_door_bridge
   /v1/chat/completions:
     post:
       operationId: compat_openai_chat_completions_post
@@ -37704,9 +37704,9 @@ paths:
       tags:
       - capabilities
       summary: The Home ceiling, device switch and effective permissions of the caller's devices
-      description: 'Shape: PermissionsListing in contracts/device_routing_v1.schema.json. Covers bridge devices,
-        confirmed registry nodes (even before their first poll), and stored ceilings; a device without a ceiling
-        is read-only.'
+      description: 'Shape: PermissionsListing in contracts/device_routing_v1.schema.json. Covers bridge
+        devices, confirmed registry nodes (even before their first poll), and stored ceilings; a device
+        without a ceiling is read-only.'
       parameters: []
       responses:
         '200':
@@ -37721,8 +37721,9 @@ paths:
                 - meta
                 properties:
                   data:
-                    description: Includes bridge devices, active registry nodes including before their first
-                      poll, and devices with stored ceilings. All rows carry the same authoritative owner revision.
+                    description: Includes bridge devices, active registry nodes including before their
+                      first poll, and devices with stored ceilings. All rows carry the same authoritative
+                      owner revision.
                     type: object
                     required:
                     - permissions
@@ -37745,8 +37746,8 @@ paths:
                               minLength: 1
                               maxLength: 256
                             home:
-                              description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (tests/desktop/test_device_routing.py
-                                pins the equality).
+                              description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
+                                (tests/desktop/test_device_routing.py pins the equality).
                               type: object
                               required:
                               - read
@@ -37796,10 +37797,11 @@ paths:
                                     type: boolean
                                 additionalProperties: false
                               - type: 'null'
-                              description: null while this Home process has never received a poll from the node.
+                              description: null while this Home process has never received a poll from
+                                the node.
                             effective:
-                              description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (tests/desktop/test_device_routing.py
-                                pins the equality).
+                              description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
+                                (tests/desktop/test_device_routing.py pins the equality).
                               type: object
                               required:
                               - read
@@ -37834,10 +37836,10 @@ paths:
                     additionalProperties: false
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
         '503':
           description: Device policy storage unavailable; retry the read.
           content:
@@ -37867,9 +37869,9 @@ paths:
       - capabilities
       summary: Set the Home permission ceiling of one of the caller's devices
       description: 'Body: CeilingRequest; response: DevicePermissions plus execution (contracts/device_routing_v1.schema.json).
-        Effective permissions are this ceiling AND the device''s own switch; raising the ceiling never raises
-        the device. Requires expected_revision from a fresh permissions snapshot. Applies to running Turns on
-        their next device call.'
+        Effective permissions are this ceiling AND the device''s own switch; raising the ceiling never
+        raises the device. Requires expected_revision from a fresh permissions snapshot. Applies to running
+        Turns on their next device call.'
       parameters:
       - name: node_id
         in: path
@@ -37929,8 +37931,8 @@ paths:
                         additionalProperties: false
                       device:
                         oneOf:
-                        - description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (tests/desktop/test_device_routing.py
-                            pins the equality).
+                        - description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
+                            (tests/desktop/test_device_routing.py pins the equality).
                           type: object
                           required:
                           - read
@@ -37991,10 +37993,10 @@ paths:
                     additionalProperties: false
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -38063,8 +38065,8 @@ paths:
                 expected_revision:
                   type: integer
                   minimum: 0
-                  description: Owner policy rev from a permissions read or successful write. Unversioned writes
-                    are rejected.
+                  description: Owner policy rev from a permissions read or successful write. Unversioned
+                    writes are rejected.
                 tiers:
                   type: object
                   properties:
@@ -38104,8 +38106,8 @@ paths:
       tags:
       - capabilities
       summary: The caller's default device per kind
-      description: 'Shape: DefaultsResponse in contracts/device_routing_v1.schema.json. A call that names no
-        device runs on the default of its kind.'
+      description: 'Shape: DefaultsResponse in contracts/device_routing_v1.schema.json. A call that names
+        no device runs on the default of its kind.'
       parameters: []
       responses:
         '200':
@@ -38157,10 +38159,10 @@ paths:
                     additionalProperties: false
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
         '503':
           description: Device policy storage unavailable; retry the read.
           content:
@@ -38249,10 +38251,10 @@ paths:
                     additionalProperties: false
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -46967,40 +46969,101 @@ paths:
                     properties:
                       today_token_costs:
                         type: object
-                        description: >-
-                          Recorded main-lane Turn usage for the server calendar's current date.
-                          Omitted outside the current month or when the usage scan fails. Costs
-                          are catalog estimates in CNY, not invoice amounts. Cache reads and writes
-                          are input; cached output is not separately measured. Model estimates
-                          apply standard catalog rates to the same observed token mix.
-                        required: [date, buckets, total_cny, models, partial, used_fallback_rates]
+                        description: Recorded main-lane Turn usage for the server calendar's current date.
+                          Omitted outside the current month or when the usage scan fails. Costs are catalog
+                          estimates in CNY, not invoice amounts. Cache reads and writes are input; cached
+                          output is not separately measured. Model estimates apply standard catalog rates
+                          to the same observed token mix.
+                        required:
+                        - date
+                        - buckets
+                        - total_cny
+                        - models
+                        - partial
+                        - used_fallback_rates
                         properties:
-                          date: {type: string, format: date}
+                          date:
+                            type: string
+                            format: date
                           buckets:
                             type: object
-                            required: [input, output, cache_read, cache_write]
+                            required:
+                            - input
+                            - output
+                            - cache_read
+                            - cache_write
                             properties:
-                              input: &daily_token_bucket
+                              input:
                                 type: object
-                                required: [tokens, cost_cny]
+                                required:
+                                - tokens
+                                - cost_cny
                                 properties:
-                                  tokens: {type: integer, minimum: 0}
-                                  cost_cny: {type: number, minimum: 0}
-                              output: *daily_token_bucket
-                              cache_read: *daily_token_bucket
-                              cache_write: *daily_token_bucket
-                          total_cny: {type: number, minimum: 0}
+                                  tokens:
+                                    type: integer
+                                    minimum: 0
+                                  cost_cny:
+                                    type: number
+                                    minimum: 0
+                              output:
+                                type: object
+                                required:
+                                - tokens
+                                - cost_cny
+                                properties:
+                                  tokens:
+                                    type: integer
+                                    minimum: 0
+                                  cost_cny:
+                                    type: number
+                                    minimum: 0
+                              cache_read:
+                                type: object
+                                required:
+                                - tokens
+                                - cost_cny
+                                properties:
+                                  tokens:
+                                    type: integer
+                                    minimum: 0
+                                  cost_cny:
+                                    type: number
+                                    minimum: 0
+                              cache_write:
+                                type: object
+                                required:
+                                - tokens
+                                - cost_cny
+                                properties:
+                                  tokens:
+                                    type: integer
+                                    minimum: 0
+                                  cost_cny:
+                                    type: number
+                                    minimum: 0
+                          total_cny:
+                            type: number
+                            minimum: 0
                           models:
                             type: array
                             items:
                               type: object
-                              required: [id, name, cost_cny]
+                              required:
+                              - id
+                              - name
+                              - cost_cny
                               properties:
-                                id: {type: string}
-                                name: {type: string}
-                                cost_cny: {type: number, minimum: 0}
-                          partial: {type: boolean}
-                          used_fallback_rates: {type: boolean}
+                                id:
+                                  type: string
+                                name:
+                                  type: string
+                                cost_cny:
+                                  type: number
+                                  minimum: 0
+                          partial:
+                            type: boolean
+                          used_fallback_rates:
+                            type: boolean
                       ok:
                         type: boolean
                         const: false
@@ -49362,452 +49425,6 @@ paths:
         documented: true
         owner: routes/api_v1/oauth.py
         handler: oauth_test
-  /api/v4/oauth/accounts:
-    get:
-      operationId: api_v1_oauth_v4_oauth_accounts_inventory_10_get
-      tags:
-      - capabilities
-      summary: List direct Codex subscription accounts
-      description: ''
-      parameters: []
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required:
-                - data
-                - meta
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      ok:
-                        type: boolean
-                        const: false
-                  meta:
-                    $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and
-                  empty responses retain their declared boundaries.
-        '400':
-          description: Bad Request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '404':
-          description: Not Found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '500':
-          description: Internal Server Error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-      security:
-      - bearerAuth:
-        - admin
-      x-tofu-http-response-contract: tofu.api/v4
-      x-tofu-route:
-        rule: /api/v4/oauth/accounts
-        transport: http
-        responseContract: tofu.api/v4
-        summary: List direct Codex subscription accounts
-        tags:
-        - capabilities
-        scope: admin
-        public: false
-        requiredScopes:
-        - admin
-        documented: true
-        owner: routes/api_v1/oauth_accounts.py
-        handler: register_accounts.<locals>.oauth_accounts_inventory
-  /api/v4/oauth/accounts/commands:
-    post:
-      operationId: api_v1_oauth_v4_oauth_accounts_command_11_post
-      tags:
-      - capabilities
-      summary: Manage a direct Codex account or authorization flow
-      description: ''
-      parameters: []
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required:
-                - data
-                - meta
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      ok:
-                        type: boolean
-                        const: false
-                  meta:
-                    $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and
-                  empty responses retain their declared boundaries.
-        '400':
-          description: Bad Request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '404':
-          description: Not Found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '500':
-          description: Internal Server Error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              oneOf:
-              - type: object
-                additionalProperties: false
-                required:
-                - action
-                - provider
-                - method
-                - expected_revision
-                properties:
-                  action:
-                    const: add
-                  provider:
-                    const: codex
-                  method:
-                    enum:
-                    - browser
-                    - device
-                  expected_revision:
-                    type: integer
-                    minimum: 0
-              - type: object
-                additionalProperties: false
-                required:
-                - action
-                - provider
-                - method
-                - account_id
-                - expected_revision
-                properties:
-                  action:
-                    const: reauth
-                  provider:
-                    const: codex
-                  method:
-                    enum:
-                    - browser
-                    - device
-                  account_id:
-                    type: string
-                    pattern: ^oa_[a-f0-9]{32}$
-                  expected_revision:
-                    type: integer
-                    minimum: 0
-              - type: object
-                additionalProperties: false
-                required:
-                - action
-                - provider
-                - account_id
-                - alias
-                - expected_revision
-                properties:
-                  action:
-                    const: rename
-                  provider:
-                    const: codex
-                  account_id:
-                    type: string
-                    pattern: ^oa_[a-f0-9]{32}$
-                  alias:
-                    type: string
-                    maxLength: 128
-                  expected_revision:
-                    type: integer
-                    minimum: 0
-              - type: object
-                additionalProperties: false
-                required:
-                - action
-                - provider
-                - account_id
-                - expected_revision
-                properties:
-                  action:
-                    const: default
-                  provider:
-                    const: codex
-                  account_id:
-                    type: string
-                    pattern: ^oa_[a-f0-9]{32}$
-                  expected_revision:
-                    type: integer
-                    minimum: 0
-              - type: object
-                additionalProperties: false
-                required:
-                - action
-                - provider
-                - account_id
-                - expected_revision
-                properties:
-                  action:
-                    const: remove
-                  provider:
-                    const: codex
-                  account_id:
-                    type: string
-                    pattern: ^oa_[a-f0-9]{32}$
-                  expected_revision:
-                    type: integer
-                    minimum: 0
-              - type: object
-                additionalProperties: false
-                required:
-                - action
-                - provider
-                - account_id
-                - expected_revision
-                properties:
-                  action:
-                    const: admit_supply
-                  provider:
-                    const: codex
-                  account_id:
-                    type: string
-                    pattern: ^oa_[a-f0-9]{32}$
-                  expected_revision:
-                    type: integer
-                    minimum: 0
-              - type: object
-                additionalProperties: false
-                required:
-                - action
-                - provider
-                - flow_id
-                - code
-                - state
-                properties:
-                  action:
-                    const: complete
-                  provider:
-                    const: codex
-                  flow_id:
-                    type: string
-                    pattern: ^[a-f0-9]{32}$
-                  code:
-                    type: string
-                    minLength: 1
-                    maxLength: 16384
-                  state:
-                    type: string
-                    minLength: 1
-                    maxLength: 4096
-              - type: object
-                additionalProperties: false
-                required:
-                - action
-                - provider
-                - flow_id
-                properties:
-                  action:
-                    const: poll
-                  provider:
-                    const: codex
-                  flow_id:
-                    type: string
-                    pattern: ^[a-f0-9]{32}$
-      security:
-      - bearerAuth:
-        - admin
-      x-tofu-http-response-contract: tofu.api/v4
-      x-tofu-route:
-        rule: /api/v4/oauth/accounts/commands
-        transport: http
-        responseContract: tofu.api/v4
-        summary: Manage a direct Codex account or authorization flow
-        tags:
-        - capabilities
-        scope: admin
-        public: false
-        requiredScopes:
-        - admin
-        documented: true
-        owner: routes/api_v1/oauth_accounts.py
-        handler: register_accounts.<locals>.oauth_accounts_command
-  /api/v4/oauth/accounts/flows/{flow_id}:
-    get:
-      operationId: api_v1_oauth_v4_oauth_accounts_flow_12_get
-      tags:
-      - capabilities
-      summary: Read an exact direct Codex authorization flow
-      description: ''
-      parameters:
-      - name: flow_id
-        in: path
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required:
-                - data
-                - meta
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      ok:
-                        type: boolean
-                        const: false
-                  meta:
-                    $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and
-                  empty responses retain their declared boundaries.
-        '400':
-          description: Bad Request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '404':
-          description: Not Found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '500':
-          description: Internal Server Error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-      security:
-      - bearerAuth:
-        - admin
-      x-tofu-http-response-contract: tofu.api/v4
-      x-tofu-route:
-        rule: /api/v4/oauth/accounts/flows/<flow_id>
-        transport: http
-        responseContract: tofu.api/v4
-        summary: Read an exact direct Codex authorization flow
-        tags:
-        - capabilities
-        scope: admin
-        public: false
-        requiredScopes:
-        - admin
-        documented: true
-        owner: routes/api_v1/oauth_accounts.py
-        handler: register_accounts.<locals>.oauth_accounts_flow
   /api/v4/oauth/device-login:
     get:
       operationId: api_v1_oauth_v4_oauth_device_login_2_get
@@ -49817,9 +49434,12 @@ paths:
       description: 'Mints a user code (OpenAI deviceauth for ``codex``; the RFC 8628 Kimi Code device
         grant for ``kimi``) and starts the server-side poll thread. This path never touches the localhost:1455
         redirect: the user enters the displayed code at the verification URL in ANY browser. It requires
-        one working server proxy/direct/desktop-agent route; a transport outage is returned as 503 so
-        the UI can fall back to the browser callback-copy flow. Completion is observed via the regular
-        /api/v1/oauth/status projection (device.user_code + status transitions).'
+        one working server proxy/direct/desktop-agent route; a transport outage is returned as 503 with
+        a machine-readable ``reason`` (egress_blocked = every server route is policy/geo-rejected, egress_network
+        / egress_recovery_pending = transient outage) plus the actionable ``error`` text, so the UI can
+        show precise guidance and only fall back to the browser callback-copy flow when recovery is possible.
+        Completion is observed via the regular /api/v1/oauth/status projection (device.user_code + status
+        transitions).'
       parameters: []
       responses:
         '200':
@@ -49912,9 +49532,12 @@ paths:
       description: 'Mints a user code (OpenAI deviceauth for ``codex``; the RFC 8628 Kimi Code device
         grant for ``kimi``) and starts the server-side poll thread. This path never touches the localhost:1455
         redirect: the user enters the displayed code at the verification URL in ANY browser. It requires
-        one working server proxy/direct/desktop-agent route; a transport outage is returned as 503 so
-        the UI can fall back to the browser callback-copy flow. Completion is observed via the regular
-        /api/v1/oauth/status projection (device.user_code + status transitions).'
+        one working server proxy/direct/desktop-agent route; a transport outage is returned as 503 with
+        a machine-readable ``reason`` (egress_blocked = every server route is policy/geo-rejected, egress_network
+        / egress_recovery_pending = transient outage) plus the actionable ``error`` text, so the UI can
+        show precise guidance and only fall back to the browser callback-copy flow when recovery is possible.
+        Completion is observed via the regular /api/v1/oauth/status projection (device.user_code + status
+        transitions).'
       parameters: []
       responses:
         '200':
@@ -50109,6 +49732,197 @@ paths:
         documented: true
         owner: routes/api_v1/oauth.py
         handler: oauth_reset_offer_consume
+  /api/v4/oauth/egress-agent:
+    get:
+      operationId: api_v1_oauth_v4_oauth_egress_agent_get_4_get
+      tags:
+      - capabilities
+      summary: Egress agent pin state + online agents
+      description: Returns ``{pinned, agents}`` — the caller's pinned desktop egress agent and the online
+        agents (with capabilities) eligible for subscription egress routing.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/oauth/egress-agent
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Egress agent pin state + online agents
+        tags:
+        - capabilities
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: routes/api_v1/oauth.py
+        handler: oauth_egress_agent_get
+    post:
+      operationId: api_v1_oauth_v4_oauth_egress_agent_set_5_post
+      tags:
+      - capabilities
+      summary: Pin the desktop egress agent for this user
+      description: Body ``{agent_id}`` — pins the caller's subscription egress to one online egress-capable
+        agent owned by the caller. Empty agent_id clears the pin. The owner-scoped preference is persisted
+        by the Storage Sidecar.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/oauth/egress-agent
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Pin the desktop egress agent for this user
+        tags:
+        - capabilities
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: routes/api_v1/oauth.py
+        handler: oauth_egress_agent_set
   /api/v4/oauth/antigravity:
     get:
       operationId: api_v1_oauth_v4_oauth_antigravity_status_6_get
@@ -50308,15 +50122,15 @@ paths:
         documented: true
         owner: routes/api_v1/oauth.py
         handler: oauth_antigravity_prompt
-  /api/v4/oauth/antigravity/install:
+  /api/v4/oauth/antigravity/verify:
     post:
-      operationId: api_v1_oauth_v4_oauth_antigravity_install_9_post
+      operationId: api_v1_oauth_v4_oauth_antigravity_verify_8_post
       tags:
-      - capabilities
-      summary: Install the official Antigravity CLI on the Tofu host
-      description: Same-origin personal-owner UI only. Downloads the Google release manifest and native
-        binary through subscription network policy, verifies SHA512, and atomically installs into ~/.local/bin
-        without running a shell.
+      - subscriptions
+      summary: Verify and record the Antigravity subscription account
+      description: Same-origin personal-owner UI only. Opens one authenticated ACP session as possession
+        proof, records the host profile binding, and reports the CLI model catalog. The Google credential
+        never enters Tofu.
       parameters: []
       responses:
         '200':
@@ -50340,8 +50154,8 @@ paths:
                     $ref: '#/components/schemas/ResponseMeta'
                 description: Generic projected product JSON success. Data preserves the domain JSON value.
                   Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and
-                  empty responses retain their declared boundaries.
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -50390,22 +50204,116 @@ paths:
         - admin
       x-tofu-http-response-contract: tofu.api/v4
       x-tofu-route:
-        rule: /api/v4/oauth/antigravity/install
+        rule: /api/v4/oauth/antigravity/verify
         transport: http
         responseContract: tofu.api/v4
-        summary: Install the official Antigravity CLI on the Tofu host
+        summary: Verify and record the Antigravity subscription account
         tags:
-        - capabilities
+        - subscriptions
         scope: admin
         public: false
         requiredScopes:
         - admin
         documented: true
         owner: routes/api_v1/oauth.py
-        handler: oauth_antigravity_install
+        handler: oauth_antigravity_verify
+  /api/v4/oauth/antigravity/logout:
+    post:
+      operationId: api_v1_oauth_v4_oauth_antigravity_logout_9_post
+      tags:
+      - subscriptions
+      summary: Sign out of the local Antigravity account
+      description: Same-origin personal-owner UI only. Uses the ACP logout capability to purge the official
+        CLI credential, then forgets the Tofu binding.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/oauth/antigravity/logout
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Sign out of the local Antigravity account
+        tags:
+        - subscriptions
+        scope: admin
+        public: false
+        requiredScopes:
+        - admin
+        documented: true
+        owner: routes/api_v1/oauth.py
+        handler: oauth_antigravity_logout
   /api/v4/oauth/antigravity/login:
     post:
-      operationId: api_v1_oauth_v4_oauth_antigravity_login_8_post
+      operationId: api_v1_oauth_v4_oauth_antigravity_login_10_post
       tags:
       - capabilities
       summary: Start personal Google sign-in through the local Antigravity CLI
@@ -50496,203 +50404,15 @@ paths:
         documented: true
         owner: routes/api_v1/oauth.py
         handler: oauth_antigravity_login
-  /api/v4/oauth/antigravity/logout:
+  /api/v4/oauth/antigravity/install:
     post:
-      operationId: api_v1_oauth_v4_oauth_antigravity_logout_9_post
-      tags:
-      - subscriptions
-      summary: Sign out of the local Antigravity account
-      description: Same-origin personal-owner UI only. Uses the ACP logout capability to purge the official
-        CLI credential, then forgets the Tofu binding.
-      parameters: []
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required:
-                - data
-                - meta
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      ok:
-                        type: boolean
-                        const: false
-                  meta:
-                    $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
-        '400':
-          description: Bad Request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '404':
-          description: Not Found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '500':
-          description: Internal Server Error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-      security:
-      - bearerAuth:
-        - admin
-      x-tofu-http-response-contract: tofu.api/v4
-      x-tofu-route:
-        rule: /api/v4/oauth/antigravity/logout
-        transport: http
-        responseContract: tofu.api/v4
-        summary: Sign out of the local Antigravity account
-        tags:
-        - subscriptions
-        scope: admin
-        public: false
-        requiredScopes:
-        - admin
-        documented: true
-        owner: routes/api_v1/oauth.py
-        handler: oauth_antigravity_logout
-  /api/v4/oauth/antigravity/verify:
-    post:
-      operationId: api_v1_oauth_v4_oauth_antigravity_verify_8_post
-      tags:
-      - subscriptions
-      summary: Verify and record the Antigravity subscription account
-      description: Same-origin personal-owner UI only. Opens one authenticated ACP session as possession proof,
-        records the host profile binding, and reports the CLI model catalog. The Google credential never enters
-        Tofu.
-      parameters: []
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required:
-                - data
-                - meta
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      ok:
-                        type: boolean
-                        const: false
-                  meta:
-                    $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
-        '400':
-          description: Bad Request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '404':
-          description: Not Found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '500':
-          description: Internal Server Error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-      security:
-      - bearerAuth:
-        - admin
-      x-tofu-http-response-contract: tofu.api/v4
-      x-tofu-route:
-        rule: /api/v4/oauth/antigravity/verify
-        transport: http
-        responseContract: tofu.api/v4
-        summary: Verify and record the Antigravity subscription account
-        tags:
-        - subscriptions
-        scope: admin
-        public: false
-        requiredScopes:
-        - admin
-        documented: true
-        owner: routes/api_v1/oauth.py
-        handler: oauth_antigravity_verify
-  /api/v4/oauth/egress-agent:
-    get:
-      operationId: api_v1_oauth_v4_oauth_egress_agent_get_4_get
+      operationId: api_v1_oauth_v4_oauth_antigravity_install_11_post
       tags:
       - capabilities
-      summary: Egress agent pin state + online agents
-      description: Returns ``{pinned, agents}`` — the caller's pinned desktop egress agent and the online
-        agents (with capabilities) eligible for subscription egress routing.
+      summary: Install the official Antigravity CLI on the Tofu host
+      description: Same-origin personal-owner UI only. Downloads the Google release manifest and native
+        binary through subscription network policy, verifies SHA512, and atomically installs into ~/.local/bin
+        without running a shell.
       parameters: []
       responses:
         '200':
@@ -50762,29 +50482,402 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
       security:
-      - bearerAuth: []
+      - bearerAuth:
+        - admin
       x-tofu-http-response-contract: tofu.api/v4
       x-tofu-route:
-        rule: /api/v4/oauth/egress-agent
+        rule: /api/v4/oauth/antigravity/install
         transport: http
         responseContract: tofu.api/v4
-        summary: Egress agent pin state + online agents
+        summary: Install the official Antigravity CLI on the Tofu host
         tags:
         - capabilities
-        scope: ''
+        scope: admin
         public: false
-        requiredScopes: null
+        requiredScopes:
+        - admin
         documented: true
         owner: routes/api_v1/oauth.py
-        handler: oauth_egress_agent_get
-    post:
-      operationId: api_v1_oauth_v4_oauth_egress_agent_set_5_post
+        handler: oauth_antigravity_install
+  /api/v4/oauth/subscriptions:
+    get:
+      operationId: api_v1_oauth_v4_oauth_subscription_directory_12_get
       tags:
       - capabilities
-      summary: Pin the desktop egress agent for this user
-      description: Body ``{agent_id}`` — pins the caller's subscription egress to one online egress-capable
-        agent owned by the caller. Empty agent_id clears the pin. The owner-scoped preference is persisted
-        by the Storage Sidecar.
+      summary: List every subscription with account and connection status
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/oauth/subscriptions
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List every subscription with account and connection status
+        tags:
+        - capabilities
+        scope: admin
+        public: false
+        requiredScopes:
+        - admin
+        documented: true
+        owner: routes/api_v1/oauth_accounts.py
+        handler: register_accounts.<locals>.oauth_subscription_directory
+  /api/v4/oauth/accounts:
+    get:
+      operationId: api_v1_oauth_v4_oauth_accounts_inventory_13_get
+      tags:
+      - capabilities
+      summary: List one subscription’s accounts
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/oauth/accounts
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List one subscription’s accounts
+        tags:
+        - capabilities
+        scope: admin
+        public: false
+        requiredScopes:
+        - admin
+        documented: true
+        owner: routes/api_v1/oauth_accounts.py
+        handler: register_accounts.<locals>.oauth_accounts_inventory
+  /api/v4/oauth/usage:
+    get:
+      operationId: api_v1_oauth_v4_oauth_subscription_usage_14_get
+      tags:
+      - capabilities
+      summary: Local subscription usage record per login
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/oauth/usage
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Local subscription usage record per login
+        tags:
+        - capabilities
+        scope: admin
+        public: false
+        requiredScopes:
+        - admin
+        documented: true
+        owner: routes/api_v1/oauth_accounts.py
+        handler: register_accounts.<locals>.oauth_subscription_usage
+  /api/v4/oauth/usage/quotas:
+    get:
+      operationId: api_v1_oauth_v4_oauth_subscription_plan_quotas_15_get
+      tags:
+      - capabilities
+      summary: Provider-reported plan quota meters
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/oauth/usage/quotas
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Provider-reported plan quota meters
+        tags:
+        - capabilities
+        scope: admin
+        public: false
+        requiredScopes:
+        - admin
+        documented: true
+        owner: routes/api_v1/oauth_accounts.py
+        handler: register_accounts.<locals>.oauth_subscription_plan_quotas
+  /api/v4/oauth/accounts/commands:
+    post:
+      operationId: api_v1_oauth_v4_oauth_accounts_command_16_post
+      tags:
+      - capabilities
+      summary: Manage a subscription account or authorization flow
+      description: ''
       parameters: []
       responses:
         '200':
@@ -50854,28 +50947,353 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: true
+              oneOf:
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - method
+                - expected_revision
+                properties:
+                  action:
+                    const: add
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  method:
+                    enum:
+                    - browser
+                    - device
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+                  alias:
+                    type: string
+                    maxLength: 128
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - method
+                - api_key
+                - expected_revision
+                properties:
+                  action:
+                    const: add
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  method:
+                    const: api_key
+                  api_key:
+                    type: string
+                    minLength: 1
+                    maxLength: 16384
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+                  alias:
+                    type: string
+                    maxLength: 128
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - method
+                - account_id
+                - expected_revision
+                properties:
+                  action:
+                    const: reauth
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  method:
+                    enum:
+                    - browser
+                    - device
+                  account_id:
+                    type: string
+                    pattern: ^oa_[a-f0-9]{32}$
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+                  alias:
+                    type: string
+                    maxLength: 128
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - method
+                - account_id
+                - api_key
+                - expected_revision
+                properties:
+                  action:
+                    const: reauth
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  method:
+                    const: api_key
+                  account_id:
+                    type: string
+                    pattern: ^oa_[a-f0-9]{32}$
+                  api_key:
+                    type: string
+                    minLength: 1
+                    maxLength: 16384
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+                  alias:
+                    type: string
+                    maxLength: 128
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - account_id
+                - alias
+                - expected_revision
+                properties:
+                  action:
+                    const: rename
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  account_id:
+                    type: string
+                    pattern: ^oa_[a-f0-9]{32}$
+                  alias:
+                    type: string
+                    maxLength: 128
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - account_id
+                - expected_revision
+                properties:
+                  action:
+                    enum:
+                    - default
+                    - remove
+                    - admit_supply
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  account_id:
+                    type: string
+                    pattern: ^oa_[a-f0-9]{32}$
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - tier
+                - expected_revision
+                properties:
+                  action:
+                    const: select_tier
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  tier:
+                    type: string
+                    minLength: 1
+                    maxLength: 128
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - expected_revision
+                properties:
+                  action:
+                    const: clear_tier
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - flow_id
+                - code
+                - state
+                properties:
+                  action:
+                    const: complete
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  flow_id:
+                    type: string
+                    pattern: ^[a-f0-9]{32}$
+                  code:
+                    type: string
+                    minLength: 1
+                    maxLength: 16384
+                  state:
+                    type: string
+                    minLength: 1
+                    maxLength: 4096
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - flow_id
+                properties:
+                  action:
+                    const: poll
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  flow_id:
+                    type: string
+                    pattern: ^[a-f0-9]{32}$
       security:
-      - bearerAuth: []
+      - bearerAuth:
+        - admin
       x-tofu-http-response-contract: tofu.api/v4
       x-tofu-route:
-        rule: /api/v4/oauth/egress-agent
+        rule: /api/v4/oauth/accounts/commands
         transport: http
         responseContract: tofu.api/v4
-        summary: Pin the desktop egress agent for this user
+        summary: Manage a subscription account or authorization flow
         tags:
         - capabilities
-        scope: ''
+        scope: admin
         public: false
-        requiredScopes: null
+        requiredScopes:
+        - admin
         documented: true
-        owner: routes/api_v1/oauth.py
-        handler: oauth_egress_agent_set
+        owner: routes/api_v1/oauth_accounts.py
+        handler: register_accounts.<locals>.oauth_accounts_command
+  /api/v4/oauth/accounts/flows/{flow_id}:
+    get:
+      operationId: api_v1_oauth_v4_oauth_accounts_flow_17_get
+      tags:
+      - capabilities
+      summary: Read an exact subscription authorization flow
+      description: ''
+      parameters:
+      - name: flow_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/oauth/accounts/flows/<flow_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read an exact subscription authorization flow
+        tags:
+        - capabilities
+        scope: admin
+        public: false
+        requiredScopes:
+        - admin
+        documented: true
+        owner: routes/api_v1/oauth_accounts.py
+        handler: register_accounts.<locals>.oauth_accounts_flow
   /api/v4/adapter/status:
     get:
       operationId: api_v1_adapter_v4_adapter_status_route_0_get
@@ -58517,6 +58935,20 @@ paths:
                             type: string
                             minLength: 1
                             maxLength: 256
+                          predecessor:
+                            type: object
+                            additionalProperties: false
+                            required:
+                            - assignmentId
+                            - grantRevision
+                            properties:
+                              assignmentId:
+                                type: string
+                                minLength: 1
+                                maxLength: 256
+                              grantRevision:
+                                type: integer
+                                minimum: 1
                           frontier:
                             type: string
                             pattern: ^[a-f0-9]{64}$
@@ -60958,8 +61390,8 @@ paths:
                     maxLength: 256
                     pattern: \S
                   - type: 'null'
-                  description: Model for this session's next accepted attempt; null restores its original
-                    model.
+                  description: Model for this session's next accepted attempt; null clears the override
+                    and returns to the session's normal model selection.
                 reason:
                   type: string
                   minLength: 1
@@ -61424,120 +61856,6 @@ paths:
         documented: true
         owner: routes/api_v1/router.py
         handler: router_instruction_resume
-  /api/v4/router/questions/confirm-default:
-    post:
-      operationId: api_v1_router_v4_router_question_confirm_default_19_post
-      tags:
-      - router
-      summary: Settle an open non-blocking owner question on its stated default; nothing is sent to the lead
-      description: ''
-      parameters: []
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required:
-                - data
-                - meta
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      ok:
-                        type: boolean
-                        const: false
-                  meta:
-                    $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
-        '400':
-          description: Bad Request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '404':
-          description: Not Found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '500':
-          description: Internal Server Error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required:
-              - coordinatorId
-              - guidanceId
-              description: The owner accepts an open non-blocking owner question's stated default from its card
-                (docs/ROUTER.md R10, 'The owner confirms a default'). Nothing is sent to the lead.
-              properties:
-                coordinatorId:
-                  type: string
-                  minLength: 1
-                  maxLength: 256
-                guidanceId:
-                  type: string
-                  minLength: 1
-                  maxLength: 256
-      security:
-      - bearerAuth:
-        - conversations
-      x-tofu-http-response-contract: tofu.api/v4
-      x-tofu-route:
-        rule: /api/v4/router/questions/confirm-default
-        transport: http
-        responseContract: tofu.api/v4
-        summary: Settle an open non-blocking owner question on its stated default; nothing is sent to the lead
-        tags:
-        - router
-        scope: conversations
-        public: false
-        requiredScopes:
-        - conversations
-        documented: true
-        owner: routes/api_v1/router.py
-        handler: router_question_confirm_default
   /api/v4/router/watchdog:
     get:
       operationId: api_v1_router_v4_router_watchdog_read_9_get
@@ -62345,13 +62663,13 @@ paths:
       tags:
       - router
       summary: Restore or revoke the owner's standing delegation to every lead
-      description: 'The delegation is standing (owner decision 2026-11-25, docs/ROUTER.md R9): it needs no
-        grant and covers every lead and every scope it can cover (restarts, Continue/Stop of sessions,
+      description: 'The delegation is standing (owner decision 2026-11-25, docs/ROUTER.md R9): it needs
+        no grant and covers every lead and every scope it can cover (restarts, Continue/Stop of sessions,
         reversible settings and channel toggles, project setup and repair, pausing or resuming scheduled
-        tasks), a scope added later included. This admin endpoint is the owner''s emergency control:
-        granted=true restores a delegation the owner revoked and needs the owner acting in the Tofu UI
-        (the UI session, or the loopback open-mode UI, with same-origin browser evidence; API keys,
-        scripts and agents get 403); granted=false revokes it at once for any authenticated owner request.'
+        tasks), a scope added later included. This admin endpoint is the owner''s emergency control: granted=true
+        restores a delegation the owner revoked and needs the owner acting in the Tofu UI (the UI session,
+        or the loopback open-mode UI, with same-origin browser evidence; API keys, scripts and agents
+        get 403); granted=false revokes it at once for any authenticated owner request.'
       parameters: []
       responses:
         '200':
@@ -62432,7 +62750,8 @@ paths:
               properties:
                 granted:
                   type: boolean
-                  description: true grants (only the owner acting in the Tofu UI); false revokes at once.
+                  description: true restores the standing delegation the owner revoked (only the owner
+                    acting in the Tofu UI); false revokes it at once.
       security:
       - bearerAuth:
         - admin
@@ -62441,7 +62760,7 @@ paths:
         rule: /api/v4/router/owner-delegation
         transport: http
         responseContract: tofu.api/v4
-        summary: Grant or revoke the main coordinator's delegation to act for the owner
+        summary: Restore or revoke the owner's standing delegation to every lead
         tags:
         - router
         scope: admin
@@ -62583,6 +62902,123 @@ paths:
         documented: true
         owner: routes/api_v1/router.py
         handler: router_owner_delegation_history
+  /api/v4/router/questions/confirm-default:
+    post:
+      operationId: api_v1_router_v4_router_question_confirm_default_19_post
+      tags:
+      - router
+      summary: Settle an open non-blocking owner question on its stated default; nothing is sent to the
+        lead
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - coordinatorId
+              - guidanceId
+              description: The owner accepts an open non-blocking owner question's stated default from
+                its card (docs/ROUTER.md R10, 'The owner confirms a default'). Nothing is sent to the
+                lead.
+              properties:
+                coordinatorId:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                guidanceId:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/router/questions/confirm-default
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Settle an open non-blocking owner question on its stated default; nothing is sent to
+          the lead
+        tags:
+        - router
+        scope: conversations
+        public: false
+        requiredScopes:
+        - conversations
+        documented: true
+        owner: routes/api_v1/router.py
+        handler: router_question_confirm_default
   /api/v4/project/integration/status:
     get:
       operationId: api_v1_integration_v4_integration_status_route_0_get
@@ -68902,12 +69338,184 @@ paths:
         documented: false
         owner: routes/paper_pkg/_pdf.py
         handler: reparse_paper
-  /api/v4/paper/podcast/status:
+  /api/v4/paper/translate/pdf/status:
     get:
-      operationId: api_v1_paper_v4_podcast_status_15_get
+      operationId: api_v1_paper_v4_paper_pdf_translation_status_15_get
       tags:
       - v4
-      summary: api_v1_paper_v4.podcast_status_15
+      summary: api_v1_paper_v4.paper_pdf_translation_status_15
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/paper/translate/pdf/status
+        transport: http
+        responseContract: tofu.api/v4
+        summary: ''
+        tags: []
+        scope: null
+        public: null
+        requiredScopes: null
+        documented: false
+        owner: routes/paper_pkg/_pdf_translation.py
+        handler: paper_pdf_translation_status
+  /api/v4/paper/translate/pdf:
+    post:
+      operationId: api_v1_paper_v4_translate_paper_pdf_16_post
+      tags:
+      - v4
+      summary: api_v1_paper_v4.translate_paper_pdf_16
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-raw-success-response: true
+      x-tofu-route:
+        rule: /api/v4/paper/translate/pdf
+        transport: http
+        responseContract: tofu.api/v4
+        rawSuccess: true
+        summary: ''
+        tags: []
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: routes/paper_pkg/_pdf_translation.py
+        handler: translate_paper_pdf
+  /api/v4/paper/podcast/status:
+    get:
+      operationId: api_v1_paper_v4_podcast_status_17_get
+      tags:
+      - v4
+      summary: api_v1_paper_v4.podcast_status_17
       description: ''
       parameters: []
       responses:
@@ -68994,10 +69602,10 @@ paths:
         handler: podcast_status
   /api/v4/paper/podcast/start:
     post:
-      operationId: api_v1_paper_v4_start_podcast_task_16_post
+      operationId: api_v1_paper_v4_start_podcast_task_18_post
       tags:
       - v4
-      summary: api_v1_paper_v4.start_podcast_task_16
+      summary: api_v1_paper_v4.start_podcast_task_18
       description: ''
       parameters: []
       responses:
@@ -69091,10 +69699,10 @@ paths:
         handler: start_podcast_task
   /api/v4/paper/video/start:
     post:
-      operationId: api_v1_paper_v4_start_video_abstract_task_17_post
+      operationId: api_v1_paper_v4_start_video_abstract_task_19_post
       tags:
       - v4
-      summary: api_v1_paper_v4.start_video_abstract_task_17
+      summary: api_v1_paper_v4.start_video_abstract_task_19
       description: ''
       parameters: []
       responses:
@@ -69188,10 +69796,10 @@ paths:
         handler: start_video_abstract_task
   /api/v4/paper/video/lookup:
     get:
-      operationId: api_v1_paper_v4_lookup_video_abstract_18_get
+      operationId: api_v1_paper_v4_lookup_video_abstract_20_get
       tags:
       - v4
-      summary: api_v1_paper_v4.lookup_video_abstract_18
+      summary: api_v1_paper_v4.lookup_video_abstract_20
       description: ''
       parameters: []
       responses:
@@ -69278,10 +69886,10 @@ paths:
         handler: lookup_video_abstract
   /api/v4/paper/podcast/poll:
     get:
-      operationId: api_v1_paper_v4_poll_podcast_task_19_get
+      operationId: api_v1_paper_v4_poll_podcast_task_21_get
       tags:
       - v4
-      summary: api_v1_paper_v4.poll_podcast_task_19
+      summary: api_v1_paper_v4.poll_podcast_task_21
       description: ''
       parameters: []
       responses:
@@ -69368,10 +69976,10 @@ paths:
         handler: poll_podcast_task
   /api/v4/paper/podcast/lookup:
     post:
-      operationId: api_v1_paper_v4_lookup_podcast_20_post
+      operationId: api_v1_paper_v4_lookup_podcast_22_post
       tags:
       - v4
-      summary: api_v1_paper_v4.lookup_podcast_20
+      summary: api_v1_paper_v4.lookup_podcast_22
       description: ''
       parameters: []
       responses:
@@ -69465,10 +70073,10 @@ paths:
         handler: lookup_podcast
   /api/v4/paper/podcast/script:
     get:
-      operationId: api_v1_paper_v4_get_podcast_script_21_get
+      operationId: api_v1_paper_v4_get_podcast_script_23_get
       tags:
       - v4
-      summary: api_v1_paper_v4.get_podcast_script_21
+      summary: api_v1_paper_v4.get_podcast_script_23
       description: ''
       parameters: []
       responses:
@@ -69555,10 +70163,10 @@ paths:
         handler: get_podcast_script
   /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}:
     get:
-      operationId: api_v1_paper_v4_serve_podcast_audio_22_get
+      operationId: api_v1_paper_v4_serve_podcast_audio_24_get
       tags:
       - v4
-      summary: api_v1_paper_v4.serve_podcast_audio_22
+      summary: api_v1_paper_v4.serve_podcast_audio_24
       description: ''
       parameters:
       - name: paper_hash
@@ -69665,7 +70273,7 @@ paths:
         handler: serve_podcast_audio
   /api/v4/paper/report/abort/{task_id}:
     post:
-      operationId: api_v1_paper_v4__abort_23_post
+      operationId: api_v1_paper_v4__abort_25_post
       tags:
       - tasks
       summary: Abort paper-report task
@@ -69761,7 +70369,7 @@ paths:
         handler: register_task_routes.<locals>._abort
   /api/v4/paper/qa/abort/{task_id}:
     post:
-      operationId: api_v1_paper_v4__abort_24_post
+      operationId: api_v1_paper_v4__abort_26_post
       tags:
       - tasks
       summary: Abort paper-qa task
@@ -69857,7 +70465,7 @@ paths:
         handler: register_task_routes.<locals>._abort
   /api/v4/paper/translate/abort/{task_id}:
     post:
-      operationId: api_v1_paper_v4__abort_25_post
+      operationId: api_v1_paper_v4__abort_27_post
       tags:
       - tasks
       summary: Abort paper-translate task
@@ -69953,7 +70561,7 @@ paths:
         handler: register_task_routes.<locals>._abort
   /api/v4/paper/podcast/abort/{task_id}:
     post:
-      operationId: api_v1_paper_v4__abort_26_post
+      operationId: api_v1_paper_v4__abort_28_post
       tags:
       - tasks
       summary: Abort paper-podcast task
@@ -70049,7 +70657,7 @@ paths:
         handler: register_task_routes.<locals>._abort
   /api/v4/paper/deepen/poll/{task_id}:
     get:
-      operationId: api_v1_paper_v4__poll_27_get
+      operationId: api_v1_paper_v4__poll_29_get
       tags:
       - tasks
       summary: Poll paper-deepen task events
@@ -70152,7 +70760,7 @@ paths:
         handler: register_task_routes.<locals>._poll
   /api/v4/paper/deepen/abort/{task_id}:
     post:
-      operationId: api_v1_paper_v4__abort_28_post
+      operationId: api_v1_paper_v4__abort_30_post
       tags:
       - tasks
       summary: Abort paper-deepen task
@@ -70248,10 +70856,10 @@ paths:
         handler: register_task_routes.<locals>._abort
   /api/v4/paper/qa/start:
     post:
-      operationId: api_v1_paper_v4_start_qa_task_29_post
+      operationId: api_v1_paper_v4_start_qa_task_31_post
       tags:
       - v4
-      summary: api_v1_paper_v4.start_qa_task_29
+      summary: api_v1_paper_v4.start_qa_task_31
       description: ''
       parameters: []
       responses:
@@ -70345,10 +70953,10 @@ paths:
         handler: start_qa_task
   /api/v4/paper/qa/poll:
     get:
-      operationId: api_v1_paper_v4_poll_qa_task_30_get
+      operationId: api_v1_paper_v4_poll_qa_task_32_get
       tags:
       - v4
-      summary: api_v1_paper_v4.poll_qa_task_30
+      summary: api_v1_paper_v4.poll_qa_task_32
       description: ''
       parameters: []
       responses:
@@ -70435,10 +71043,10 @@ paths:
         handler: poll_qa_task
   /api/v4/paper/translate/start:
     post:
-      operationId: api_v1_paper_v4_start_translate_task_31_post
+      operationId: api_v1_paper_v4_start_translate_task_33_post
       tags:
       - v4
-      summary: api_v1_paper_v4.start_translate_task_31
+      summary: api_v1_paper_v4.start_translate_task_33
       description: ''
       parameters: []
       responses:
@@ -70532,10 +71140,10 @@ paths:
         handler: start_translate_task
   /api/v4/paper/translate/poll:
     get:
-      operationId: api_v1_paper_v4_poll_translate_task_32_get
+      operationId: api_v1_paper_v4_poll_translate_task_34_get
       tags:
       - v4
-      summary: api_v1_paper_v4.poll_translate_task_32
+      summary: api_v1_paper_v4.poll_translate_task_34
       description: ''
       parameters: []
       responses:
@@ -70622,10 +71230,10 @@ paths:
         handler: poll_translate_task
   /api/v4/paper/translate/lookup:
     post:
-      operationId: api_v1_paper_v4_lookup_translate_task_33_post
+      operationId: api_v1_paper_v4_lookup_translate_task_35_post
       tags:
       - v4
-      summary: api_v1_paper_v4.lookup_translate_task_33
+      summary: api_v1_paper_v4.lookup_translate_task_35
       description: ''
       parameters: []
       responses:
@@ -70719,10 +71327,10 @@ paths:
         handler: lookup_translate_task
   /api/v4/paper/translate/cache:
     post:
-      operationId: api_v1_paper_v4_get_translate_cache_34_post
+      operationId: api_v1_paper_v4_get_translate_cache_36_post
       tags:
       - v4
-      summary: api_v1_paper_v4.get_translate_cache_34
+      summary: api_v1_paper_v4.get_translate_cache_36
       description: ''
       parameters: []
       responses:
@@ -70814,184 +71422,12 @@ paths:
         documented: false
         owner: routes/paper_pkg/_qa_translate.py
         handler: get_translate_cache
-  /api/v4/paper/translate/pdf:
-    post:
-      operationId: api_v1_paper_v4_translate_paper_pdf_16_post
-      tags:
-      - v4
-      summary: api_v1_paper_v4.translate_paper_pdf_16
-      description: ''
-      parameters: []
-      responses:
-        '200':
-          description: OK
-          content:
-            application/pdf:
-              schema:
-                type: string
-                format: binary
-        '400':
-          description: Bad Request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '404':
-          description: Not Found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '500':
-          description: Internal Server Error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      security:
-      - bearerAuth: []
-      x-tofu-raw-success-response: true
-      x-tofu-route:
-        rule: /api/v4/paper/translate/pdf
-        transport: http
-        responseContract: tofu.api/v4
-        rawSuccess: true
-        summary: ''
-        tags: []
-        scope: ''
-        public: false
-        requiredScopes: null
-        documented: true
-        owner: routes/paper_pkg/_pdf_translation.py
-        handler: translate_paper_pdf
-  /api/v4/paper/translate/pdf/status:
-    get:
-      operationId: api_v1_paper_v4_paper_pdf_translation_status_15_get
-      tags:
-      - v4
-      summary: api_v1_paper_v4.paper_pdf_translation_status_15
-      description: ''
-      parameters: []
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required:
-                - data
-                - meta
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      ok:
-                        type: boolean
-                        const: false
-                  meta:
-                    $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
-        '400':
-          description: Bad Request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '404':
-          description: Not Found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '429':
-          description: Too Many Requests
-          headers:
-            Retry-After:
-              schema:
-                type: integer
-            X-RateLimit-Remaining-Requests:
-              schema:
-                type: integer
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '500':
-          description: Internal Server Error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-      security:
-      - bearerAuth: []
-      x-tofu-http-response-contract: tofu.api/v4
-      x-tofu-route:
-        rule: /api/v4/paper/translate/pdf/status
-        transport: http
-        responseContract: tofu.api/v4
-        summary: ''
-        tags: []
-        scope: null
-        public: null
-        requiredScopes: null
-        documented: false
-        owner: routes/paper_pkg/_pdf_translation.py
-        handler: paper_pdf_translation_status
   /api/v4/paper/search-arxiv:
     post:
-      operationId: api_v1_paper_v4_search_arxiv_route_35_post
+      operationId: api_v1_paper_v4_search_arxiv_route_37_post
       tags:
       - v4
-      summary: api_v1_paper_v4.search_arxiv_route_35
+      summary: api_v1_paper_v4.search_arxiv_route_37
       description: ''
       parameters: []
       responses:
@@ -71085,10 +71521,10 @@ paths:
         handler: search_arxiv_route
   /api/v4/paper/recommend:
     post:
-      operationId: api_v1_paper_v4_recommend_papers_route_36_post
+      operationId: api_v1_paper_v4_recommend_papers_route_38_post
       tags:
       - v4
-      summary: api_v1_paper_v4.recommend_papers_route_36
+      summary: api_v1_paper_v4.recommend_papers_route_38
       description: ''
       parameters: []
       responses:
@@ -71182,10 +71618,10 @@ paths:
         handler: recommend_papers_route
   /api/v4/paper/recommend/start:
     post:
-      operationId: api_v1_paper_v4_start_recommend_task_37_post
+      operationId: api_v1_paper_v4_start_recommend_task_39_post
       tags:
       - v4
-      summary: api_v1_paper_v4.start_recommend_task_37
+      summary: api_v1_paper_v4.start_recommend_task_39
       description: ''
       parameters: []
       responses:
@@ -71279,10 +71715,10 @@ paths:
         handler: start_recommend_task
   /api/v4/paper/recommend/poll:
     get:
-      operationId: api_v1_paper_v4_poll_recommend_task_38_get
+      operationId: api_v1_paper_v4_poll_recommend_task_40_get
       tags:
       - v4
-      summary: api_v1_paper_v4.poll_recommend_task_38
+      summary: api_v1_paper_v4.poll_recommend_task_40
       description: ''
       parameters: []
       responses:
@@ -71369,10 +71805,10 @@ paths:
         handler: poll_recommend_task
   /api/v4/paper/recommend/abort:
     post:
-      operationId: api_v1_paper_v4_abort_recommend_task_39_post
+      operationId: api_v1_paper_v4_abort_recommend_task_41_post
       tags:
       - v4
-      summary: api_v1_paper_v4.abort_recommend_task_39
+      summary: api_v1_paper_v4.abort_recommend_task_41
       description: ''
       parameters: []
       responses:
@@ -71466,10 +71902,10 @@ paths:
         handler: abort_recommend_task
   /api/v4/paper/report/start:
     post:
-      operationId: api_v1_paper_v4_start_report_task_40_post
+      operationId: api_v1_paper_v4_start_report_task_42_post
       tags:
       - v4
-      summary: api_v1_paper_v4.start_report_task_40
+      summary: api_v1_paper_v4.start_report_task_42
       description: ''
       parameters: []
       responses:
@@ -71563,10 +71999,10 @@ paths:
         handler: start_report_task
   /api/v4/paper/report/poll:
     get:
-      operationId: api_v1_paper_v4_poll_report_task_41_get
+      operationId: api_v1_paper_v4_poll_report_task_43_get
       tags:
       - v4
-      summary: api_v1_paper_v4.poll_report_task_41
+      summary: api_v1_paper_v4.poll_report_task_43
       description: ''
       parameters: []
       responses:
@@ -71653,10 +72089,10 @@ paths:
         handler: poll_report_task
   /api/v4/paper/review/venues:
     get:
-      operationId: api_v1_paper_v4_list_review_venues_42_get
+      operationId: api_v1_paper_v4_list_review_venues_44_get
       tags:
       - v4
-      summary: api_v1_paper_v4.list_review_venues_42
+      summary: api_v1_paper_v4.list_review_venues_44
       description: ''
       parameters: []
       responses:
@@ -71743,10 +72179,10 @@ paths:
         handler: list_review_venues
   /api/v4/paper/report/lookup:
     post:
-      operationId: api_v1_paper_v4_lookup_report_task_43_post
+      operationId: api_v1_paper_v4_lookup_report_task_45_post
       tags:
       - v4
-      summary: api_v1_paper_v4.lookup_report_task_43
+      summary: api_v1_paper_v4.lookup_report_task_45
       description: ''
       parameters: []
       responses:
@@ -71840,10 +72276,10 @@ paths:
         handler: lookup_report_task
   /api/v4/paper/report/export:
     get:
-      operationId: api_v1_paper_v4_export_report_44_get
+      operationId: api_v1_paper_v4_export_report_46_get
       tags:
       - v4
-      summary: api_v1_paper_v4.export_report_44
+      summary: api_v1_paper_v4.export_report_46
       description: ''
       parameters: []
       responses:
@@ -71917,10 +72353,10 @@ paths:
         handler: export_report
   /api/v4/paper/report/cache:
     post:
-      operationId: api_v1_paper_v4_get_report_cache_45_post
+      operationId: api_v1_paper_v4_get_report_cache_47_post
       tags:
       - v4
-      summary: api_v1_paper_v4.get_report_cache_45
+      summary: api_v1_paper_v4.get_report_cache_47
       description: ''
       parameters: []
       responses:
@@ -73830,6 +74266,13 @@ paths:
                 document_id:
                   type: string
                   pattern: ^[0-9a-f]{64}$
+                venue_year:
+                  type: integer
+                  minimum: 1
+                  maximum: 9999
+                  description: Conference year this previewed source is for. When present it must equal
+                    the year of the pinned venue template the source loads (the submission path's exact-year
+                    rule); when absent, an older document asserts no year and previews under that default.
               allOf:
               - if:
                   properties:
@@ -82466,6 +82909,16 @@ paths:
                             - 'null'
                           state:
                             $ref: '#/paths/~1api~1v4~1channels~1outbox/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxState'
+                          deliveryEvidence:
+                            enum:
+                            - acceptance_unverified
+                            - delivery_unconfirmed
+                            description: 'Personal 微信 only: acceptance_unverified means recorded as sent,
+                              but provider acceptance of the complete message is unverified; the stored
+                              state alone is not explicit provider proof. delivery_unconfirmed means the
+                              send may have reached iLink; check before requesting another send. Neither
+                              value proves handset delivery. Omitted for queued work, drafts and other
+                              states without either outcome.'
                           origin:
                             $ref: '#/paths/~1api~1v4~1channels~1outbox/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin'
                           createdAtMs:
@@ -82482,6 +82935,17 @@ paths:
                             type:
                             - string
                             - 'null'
+                            description: The typed refusal code. `invalid_input` is the provider refusing
+                              this message; `context_expired` is the provider refusing the chat's stale
+                              reply context (the peer must write again, not the owner log in again); a
+                              missing bridge is never reported as either code.
+                          errorDetail:
+                            type:
+                            - string
+                            - 'null'
+                            description: 'The sender''s or platform''s own reason text for `error`, for
+                              example `iLink sendmessage returned -2: prepare failed`. Null when the sender
+                              gave none.'
                           attachments:
                             type: array
                             items:
@@ -82596,6 +83060,11 @@ paths:
                               page image); null for an original.
                           state:
                             $ref: '#/paths/~1api~1v4~1channels~1outbox/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAttachmentState'
+                          confirmation:
+                            enum:
+                            - provider_ack
+                            description: The provider accepted the file message; not proof of handset
+                              delivery.
                           error:
                             type:
                             - string
@@ -82783,6 +83252,16 @@ paths:
                             - 'null'
                           state:
                             $ref: '#/paths/~1api~1v4~1channels~1audit/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxState'
+                          deliveryEvidence:
+                            enum:
+                            - acceptance_unverified
+                            - delivery_unconfirmed
+                            description: 'Personal 微信 only: acceptance_unverified means recorded as sent,
+                              but provider acceptance of the complete message is unverified; the stored
+                              state alone is not explicit provider proof. delivery_unconfirmed means the
+                              send may have reached iLink; check before requesting another send. Neither
+                              value proves handset delivery. Omitted for queued work, drafts and other
+                              states without either outcome.'
                           origin:
                             $ref: '#/paths/~1api~1v4~1channels~1audit/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin'
                           createdAtMs:
@@ -82799,6 +83278,17 @@ paths:
                             type:
                             - string
                             - 'null'
+                            description: The typed refusal code. `invalid_input` is the provider refusing
+                              this message; `context_expired` is the provider refusing the chat's stale
+                              reply context (the peer must write again, not the owner log in again); a
+                              missing bridge is never reported as either code.
+                          errorDetail:
+                            type:
+                            - string
+                            - 'null'
+                            description: 'The sender''s or platform''s own reason text for `error`, for
+                              example `iLink sendmessage returned -2: prepare failed`. Null when the sender
+                              gave none.'
                           attachments:
                             type: array
                             items:
@@ -82913,6 +83403,11 @@ paths:
                               page image); null for an original.
                           state:
                             $ref: '#/paths/~1api~1v4~1channels~1audit/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAttachmentState'
+                          confirmation:
+                            enum:
+                            - provider_ack
+                            description: The provider accepted the file message; not proof of handset
+                              delivery.
                           error:
                             type:
                             - string
@@ -83168,6 +83663,16 @@ paths:
                         - 'null'
                       state:
                         $ref: '#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxState'
+                      deliveryEvidence:
+                        enum:
+                        - acceptance_unverified
+                        - delivery_unconfirmed
+                        description: 'Personal 微信 only: acceptance_unverified means recorded as sent,
+                          but provider acceptance of the complete message is unverified; the stored state
+                          alone is not explicit provider proof. delivery_unconfirmed means the send may
+                          have reached iLink; check before requesting another send. Neither value proves
+                          handset delivery. Omitted for queued work, drafts and other states without either
+                          outcome.'
                       origin:
                         $ref: '#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin'
                       createdAtMs:
@@ -83184,6 +83689,16 @@ paths:
                         type:
                         - string
                         - 'null'
+                        description: The typed refusal code. `invalid_input` is the provider refusing
+                          this message; `context_expired` is the provider refusing the chat's stale reply
+                          context (the peer must write again, not the owner log in again); a missing bridge
+                          is never reported as either code.
+                      errorDetail:
+                        type:
+                        - string
+                        - 'null'
+                        description: 'The sender''s or platform''s own reason text for `error`, for example
+                          `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.'
                       attachments:
                         type: array
                         items:
@@ -83299,6 +83814,11 @@ paths:
                               page image); null for an original.
                           state:
                             $ref: '#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAttachmentState'
+                          confirmation:
+                            enum:
+                            - provider_ack
+                            description: The provider accepted the file message; not proof of handset
+                              delivery.
                           error:
                             type:
                             - string
@@ -83461,6 +83981,16 @@ paths:
                         - 'null'
                       state:
                         $ref: '#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1discard/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxState'
+                      deliveryEvidence:
+                        enum:
+                        - acceptance_unverified
+                        - delivery_unconfirmed
+                        description: 'Personal 微信 only: acceptance_unverified means recorded as sent,
+                          but provider acceptance of the complete message is unverified; the stored state
+                          alone is not explicit provider proof. delivery_unconfirmed means the send may
+                          have reached iLink; check before requesting another send. Neither value proves
+                          handset delivery. Omitted for queued work, drafts and other states without either
+                          outcome.'
                       origin:
                         $ref: '#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1discard/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin'
                       createdAtMs:
@@ -83477,6 +84007,16 @@ paths:
                         type:
                         - string
                         - 'null'
+                        description: The typed refusal code. `invalid_input` is the provider refusing
+                          this message; `context_expired` is the provider refusing the chat's stale reply
+                          context (the peer must write again, not the owner log in again); a missing bridge
+                          is never reported as either code.
+                      errorDetail:
+                        type:
+                        - string
+                        - 'null'
+                        description: 'The sender''s or platform''s own reason text for `error`, for example
+                          `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.'
                       attachments:
                         type: array
                         items:
@@ -83592,6 +84132,11 @@ paths:
                               page image); null for an original.
                           state:
                             $ref: '#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1discard/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAttachmentState'
+                          confirmation:
+                            enum:
+                            - provider_ack
+                            description: The provider accepted the file message; not proof of handset
+                              delivery.
                           error:
                             type:
                             - string
@@ -88652,16 +89197,9 @@ paths:
       tags:
       - system
       summary: Abandon the current SQLite→TofuDB migration
-      description: 'Stops the snapshot/import, releases the write pause and removes only
-        migration-owned artifacts. The SQLite source is never modified.'
+      description: Stops the snapshot/import, releases the write pause and removes only migration-owned
+        artifacts. The SQLite source is never modified.
       parameters: []
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
       responses:
         '200':
           description: OK
@@ -88729,6 +89267,13 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
       security:
       - bearerAuth:
         - admin
@@ -88749,7 +89294,7 @@ paths:
         handler: database_migration_cancel
   /api/v4/database/backup:
     post:
-      operationId: api_v1_database_panel_v4_database_backup_now_6_post
+      operationId: api_v1_database_panel_v4_database_backup_now_7_post
       tags:
       - system
       summary: Mirror one verified backup to the stable directory now
@@ -92322,6 +92867,7 @@ components:
           - budget_exceeded
           - content_filter
           - content_refused
+          - context_compaction
           - dispatch_authority_lost
           - dispatch_exhausted
           - dispatch_grant_revoked
@@ -95804,7 +96350,15 @@ components:
       properties:
         conversationId:
           type: string
+        excerpt:
+          maxLength: 64
+          type: string
         instructionId:
+          type: string
+        question:
+          type: string
+        questionId:
+          maxLength: 256
           type: string
         steerId:
           type: string

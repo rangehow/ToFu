@@ -6579,7 +6579,7 @@
       "path": "/api/v4/oauth/accounts",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "List direct Codex subscription accounts",
+      "summary": "List one subscription’s accounts",
       "tags": [
         "capabilities"
       ],
@@ -6597,7 +6597,7 @@
       "path": "/api/v4/oauth/accounts/commands",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Manage a direct Codex account or authorization flow",
+      "summary": "Manage a subscription account or authorization flow",
       "tags": [
         "capabilities"
       ],
@@ -6615,7 +6615,7 @@
       "path": "/api/v4/oauth/accounts/flows/<flow_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Read an exact direct Codex authorization flow",
+      "summary": "Read an exact subscription authorization flow",
       "tags": [
         "capabilities"
       ],
@@ -6834,6 +6834,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/oauth/subscriptions",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List every subscription with account and connection status",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/oauth_accounts.py",
+      "handler": "register_accounts.<locals>.oauth_subscription_directory"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/oauth/test",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -6849,6 +6867,42 @@
       "documented": true,
       "owner": "routes/api_v1/oauth.py",
       "handler": "oauth_test"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/oauth/usage",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Local subscription usage record per login",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/oauth_accounts.py",
+      "handler": "register_accounts.<locals>.oauth_subscription_usage"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/oauth/usage/quotas",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Provider-reported plan quota meters",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/oauth_accounts.py",
+      "handler": "register_accounts.<locals>.oauth_subscription_plan_quotas"
     },
     {
       "method": "GET",
@@ -10764,7 +10818,7 @@
       "path": "/api/v4/router/owner-delegation",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Grant or revoke the main coordinator's delegation to act for the owner",
+      "summary": "Restore or revoke the owner's standing delegation to every lead",
       "tags": [
         "router"
       ],

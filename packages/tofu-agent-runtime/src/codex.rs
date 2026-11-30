@@ -4,16 +4,17 @@
 //! adapter never reads, copies or refreshes OAuth token files; `initialize`,
 //! `thread/*` and `turn/*` are served by the installed Codex process.
 
+use crate::approval::{ApprovalMode, ApprovalSpec, ServerReply};
 use crate::contracts::{
     ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
-use crate::process::{Incoming, JsonLineProcess};
+use crate::process::{CancelHandle, Incoming, JsonLineProcess};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const DRIVER: &str = "codex_app_server";
 const PROTOCOL: &str = "codex-app-server-v2";
@@ -67,7 +68,6 @@ pub struct CodexRuntime {
     initialized: bool,
     sessions: BTreeMap<String, RuntimeSession>,
     sequence: u64,
-    pending_events: Arc<Mutex<Vec<RuntimeEvent>>>,
 }
 
 impl CodexRuntime {
@@ -82,7 +82,6 @@ impl CodexRuntime {
             initialized: false,
             sessions: BTreeMap::new(),
             sequence: 0,
-            pending_events: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -96,7 +95,7 @@ impl CodexRuntime {
         }
     }
 
-    pub fn cancel_handle(&self) -> Option<crate::process::CancelHandle> {
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
         self.process.as_ref().map(JsonLineProcess::cancel_handle)
     }
 
@@ -202,34 +201,65 @@ impl CodexRuntime {
                 "runtime cwd must be an existing absolute path",
             ));
         }
-        let pending_events = Arc::clone(&self.pending_events);
         let handler = Arc::new(move |method: &str, params: &Value| {
-            if let Ok(mut events) = pending_events.lock() {
-                events.push(RuntimeEvent {
-                    kind: EventKind::ApprovalRequested,
-                    origin: crate::contracts::ExecutionOrigin::RuntimeNative,
-                    turn_id: params
+            let summary = BTreeMap::from([
+                (
+                    "thread_id".to_string(),
+                    json!(params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+                (
+                    "turn_id".to_string(),
+                    json!(params
                         .get("turnId")
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    sequence: 0,
-                    payload: json!({
-                        "method": method,
-                        "item_id": params.get("itemId").and_then(Value::as_str).unwrap_or_default(),
-                        "thread_id": params.get("threadId").and_then(Value::as_str).unwrap_or_default(),
-                    }),
-                });
-            }
+                        .unwrap_or_default()),
+                ),
+                (
+                    "item_id".to_string(),
+                    json!(params
+                        .get("itemId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+            ]);
             match method {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                    Ok(json!({"decision": "decline"}))
+                    Ok(ServerReply::Approval(
+                        ApprovalSpec::new(
+                            method,
+                            json!({"decision": "accept"}),
+                            json!({"decision": "acceptForSession"}),
+                            json!({"decision": "decline"}),
+                            json!({"decision": "cancel"}),
+                        )
+                        .with_summary(summary),
+                    ))
                 }
-                "item/permissions/requestApproval" => Ok(json!({"permissions": {}})),
-                "item/tool/requestUserInput" => Ok(json!({"answers": {}})),
-                "mcpServer/elicitation/request" => Ok(json!({"action": "decline"})),
-                "item/tool/call" => Ok(json!({"success": false, "contentItems": []})),
-                "execCommandApproval" | "applyPatchApproval" => Ok(json!({"decision": "denied"})),
+                "execCommandApproval" | "applyPatchApproval" => Ok(ServerReply::Approval(
+                    ApprovalSpec::new(
+                        method,
+                        json!({"decision": "approved"}),
+                        json!({"decision": "approved_for_session"}),
+                        json!({"decision": "denied"}),
+                        json!({"decision": "abort"}),
+                    )
+                    .with_summary(summary),
+                )),
+                // These requests need a permission-profile or tool-result
+                // bridge; keep the safe immediate denial until one exists.
+                "item/permissions/requestApproval" => {
+                    Ok(ServerReply::Immediate(json!({"permissions": {}})))
+                }
+                "item/tool/requestUserInput" => Ok(ServerReply::Immediate(json!({"answers": {}}))),
+                "mcpServer/elicitation/request" => {
+                    Ok(ServerReply::Immediate(json!({"action": "decline"})))
+                }
+                "item/tool/call" => Ok(ServerReply::Immediate(
+                    json!({"success": false, "contentItems": []}),
+                )),
                 _ => Err(RuntimeError::protocol("unsupported Codex server request")),
             }
         });
@@ -244,6 +274,7 @@ impl CodexRuntime {
             Some(environment),
             None,
             Some(handler),
+            ApprovalMode::from_option(self.binding.option_string("approval_mode").as_deref()),
         )?;
         self.process = Some(process);
         self.initialized = false;
@@ -429,7 +460,6 @@ impl CodexRuntime {
         let mut usage: Option<RuntimeUsage> = None;
         let mut error_code = String::new();
         loop {
-            self.drain_pending_events(events);
             let message = match self
                 .process
                 .as_ref()
@@ -437,12 +467,19 @@ impl CodexRuntime {
                 .next_message()
             {
                 Ok(Incoming::Notification(value)) => value,
+                Ok(Incoming::Approval(approval)) => {
+                    self.sequence += 1;
+                    events(
+                        &RuntimeEvent::new(EventKind::ApprovalRequested, &turn_id, self.sequence)
+                            .with_payload(approval.payload()),
+                    );
+                    continue;
+                }
                 Ok(Incoming::Cancelled) => {
                     let _ = self.request(
                         "turn/interrupt",
                         json!({"threadId": session.external_session_id, "turnId": turn_id}),
                     );
-                    self.drain_pending_events(events);
                     return Ok(cancelled_result(session));
                 }
                 Ok(Incoming::Response { .. }) => continue,
@@ -602,17 +639,6 @@ impl CodexRuntime {
                 }
                 _ => {}
             }
-        }
-    }
-
-    fn drain_pending_events(&self, events: &mut dyn FnMut(&RuntimeEvent)) {
-        let pending = self
-            .pending_events
-            .lock()
-            .map(|mut rows| std::mem::take(&mut *rows))
-            .unwrap_or_default();
-        for event in pending {
-            events(&event);
         }
     }
 

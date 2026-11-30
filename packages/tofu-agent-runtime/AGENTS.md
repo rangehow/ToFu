@@ -24,9 +24,13 @@ installed CLI owns its login, native history and native tools.
   bounded handoff when a session opens; a resumed native session gets only the
   new user turn. Durable summaries and recall stay with ToFu's local compactor.
 - Unsupported operations return a typed `RuntimeError`; never simulate success.
-- Approval requests are denied by default until an explicit approval bridge
-  exists. Do not copy raw command text or provider diagnostics into portable
-  events or error messages.
+- `approval_mode` defaults to `deny`. With `approval_mode = "forward"` the
+  transport streams an `approval.requested` event carrying `approval_id` and
+  vendor options; the caller resolves it with the `resolve_approval` service
+  request. Permission-profile and dynamic-tool-result requests still use the
+  safe immediate denial/empty result until those bridges exist. Do not copy
+  raw command text or provider diagnostics into portable events or error
+  messages.
 - Child processes are owned process groups. Bound frames and notification
   buffers, fail the transport on malformed/oversized input, and reap on close.
   Stop cancels the active request and sends `turn/interrupt` or `session/cancel`.

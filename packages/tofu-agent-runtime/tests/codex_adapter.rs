@@ -105,7 +105,8 @@ fn codex_session_turn_usage_and_denied_approval() {
         (usage.input_tokens, usage.output_tokens, usage.total_tokens),
         (Some(10), Some(5), Some(15))
     );
-    assert!(events
+    // Default approval mode denies without forwarding a resolvable event.
+    assert!(!events
         .iter()
         .any(|event| event.kind == EventKind::ApprovalRequested));
     assert!(events

@@ -81,10 +81,11 @@ fn acp_probe_prompt_denial_and_resume() {
     assert_eq!(result.text, "fake reply");
     assert!(events
         .iter()
-        .any(|event| event.kind == EventKind::ApprovalRequested));
-    assert!(events
-        .iter()
         .any(|event| event.kind == EventKind::AgentMessageDelta));
+    // Default approval mode denies without forwarding a resolvable event.
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == EventKind::ApprovalRequested));
 
     assert_eq!(
         runtime.resume(&session).unwrap().external_session_id,

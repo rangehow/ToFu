@@ -142,23 +142,25 @@ def oauth_status():
         context='OAuth status')
     owner_scope = str(owner_user_id)
     provider = request.args.get('provider', '')
-    if provider == 'codex':
-        # Settings makes one explicit owner-initiated status read on open.
-        # Settle every connected subscription's catalog before status.
-        from lib.model_routing import OwnerBoundary
-        from lib.provider.subscription_catalog import refresh_subscription_catalogs
-        from lib.oauth.plan_accounts import refresh_plan_supplies
-        refresh_subscription_catalogs(OwnerBoundary.create(owner_user_id))
-        # Plan-key subscriptions settle their members from their own listing
-        # here too, so opening Settings never shows a roster the plan no
-        # longer serves.
-        refresh_plan_supplies(OwnerBoundary.create(owner_user_id))
-    try:
-        from lib.oauth.manager import get_all_oauth_status, get_oauth_status
-        from lib.oauth.token_store import token_snapshot
-        # One credential read per provider serves reconciliation, the cards
-        # and the reset offer of this response.
-        with token_snapshot():
+    from lib.oauth.token_store import token_snapshot
+
+    with token_snapshot():
+        if provider == 'codex':
+            # Settings makes one explicit owner-initiated status read on open.
+            # Settle every connected subscription's catalog before status.
+            from lib.model_routing import OwnerBoundary
+            from lib.provider.subscription_catalog import refresh_subscription_catalogs
+            from lib.oauth.plan_accounts import refresh_plan_supplies
+            boundary = OwnerBoundary.create(owner_user_id)
+            refresh_subscription_catalogs(boundary)
+            # Plan-key subscriptions settle their members from their own listing
+            # here too, so opening Settings never shows a roster the plan no
+            # longer serves.
+            refresh_plan_supplies(boundary)
+        try:
+            from lib.oauth.manager import get_all_oauth_status, get_oauth_status
+            # One credential read per provider serves catalog settlement,
+            # reconciliation, the cards and the reset offer of this response.
             reconciled = _reconcile_oauth_throttled(owner_user_id)
             if provider:
                 from lib.oauth.outbound import OAUTH_PROVIDERS
@@ -176,9 +178,9 @@ def oauth_status():
                                _with_egress_state(s, p, owner_scope),
                                p, owner_scope)
                            for p, s in all_status.items()})
-    except Exception as e:
-        logger.error('[OAuth.v1] status check failed: %s', e, exc_info=True)
-        return api_internal_error(e, source='api_v1.oauth.status')
+        except Exception as e:
+            logger.error('[OAuth.v1] status check failed: %s', e, exc_info=True)
+            return api_internal_error(e, source='api_v1.oauth.status')
 
 
 @api_v1_oauth_bp.route('/api/v1/oauth/test', methods=['GET'])

@@ -71,6 +71,13 @@ _refresh_lock = threading.Lock()
 _schedule_lock = threading.Lock()
 _refresh_scheduled = False
 _last_attempt = 0.0
+_feed_cache_lock = threading.Lock()
+_feed_cache: tuple | None = None
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
 
 
 def _disabled() -> bool:
@@ -242,8 +249,24 @@ def recipes_from_catalog(rows: list, *, template_key='openrouter') -> dict[str, 
 
 def load_cached_feed() -> dict | None:
     """Read a bounded v2 cache; v1's cross-provider inferences are unusable."""
+    global _feed_cache
+    path_str = str(_CACHE_PATH)
     try:
-        with open(_CACHE_PATH, 'rb') as handle:
+        st = os.stat(path_str)
+    except OSError:
+        return None
+    if st.st_size > _MAX_BYTES:
+        return None
+    witness = (path_str, st.st_mtime_ns, st.st_size, st.st_ino)
+    cached = _feed_cache
+    if cached is not None and cached[0] == witness:
+        if cached[1] is None:
+            return None
+        if cached[2] is not None and _orjson is not None:
+            return _orjson.loads(cached[2])
+        return copy.deepcopy(cached[1])
+    try:
+        with open(path_str, 'rb') as handle:
             raw_bytes = handle.read(_MAX_BYTES + 1)
         if len(raw_bytes) > _MAX_BYTES:
             return None
@@ -251,9 +274,13 @@ def load_cached_feed() -> dict | None:
     except (OSError, ValueError):
         return None
     if not isinstance(raw, dict) or raw.get('version') != _CACHE_VERSION:
+        with _feed_cache_lock:
+            _feed_cache = (witness, None, None)
         return None
     templates, sources = raw.get('templates'), raw.get('sources')
     if not isinstance(templates, dict) or not isinstance(sources, dict):
+        with _feed_cache_lock:
+            _feed_cache = (witness, None, None)
         return None
     cleaned, metadata = {}, {}
     for key, spec in PUBLIC_CATALOGS.items():
@@ -272,8 +299,14 @@ def load_cached_feed() -> dict | None:
             metadata[key] = {'url': spec['url'], 'fetched_at': _timestamp(source['fetched_at']),
                              'listed_at': _seed_times(source.get('listed_at'), cleaned[key])}
     if not cleaned:
+        with _feed_cache_lock:
+            _feed_cache = (witness, None, None)
         return None
-    return {'version': _CACHE_VERSION, 'templates': cleaned, 'sources': metadata}
+    result = {'version': _CACHE_VERSION, 'templates': cleaned, 'sources': metadata}
+    encoded = _orjson.dumps(result) if _orjson is not None else None
+    with _feed_cache_lock:
+        _feed_cache = (witness, result, encoded)
+    return _orjson.loads(encoded) if (encoded is not None and _orjson is not None) else copy.deepcopy(result)
 
 
 async def _fetch_rows(stream, spec, deadline):

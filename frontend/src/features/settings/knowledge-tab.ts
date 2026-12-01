@@ -8,6 +8,16 @@ import type {FeatureCallable} from '../../runtime-bridge';
 
 let generation = 0;
 let loaded = false;
+let preloading = false;
+
+export function preloadKnowledgeSettingsTab(): void {
+  if (loaded || preloading) return;
+  preloading = true;
+  void import('../../runtime/knowledge-presenters.generated.js').then(
+    () => { loaded = true; },
+    () => { preloading = false; },
+  );
+}
 
 function active(session: SettingsReadSession | null): boolean {
   return !!session?.isCurrent()
@@ -59,3 +69,4 @@ export function destroyKnowledgeSettingsTab(): void {
 featureRegistry._deactivateKnowledgeSettingsTab = deactivateKnowledgeSettingsTab;
 featureRegistry._populateKnowledgeTab = populateKnowledgeSettingsTab;
 featureRegistry._destroyKnowledgeTab = destroyKnowledgeSettingsTab;
+featureRegistry._preloadKnowledgeTab = preloadKnowledgeSettingsTab;

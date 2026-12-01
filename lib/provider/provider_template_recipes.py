@@ -16,15 +16,55 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import threading
 from datetime import date
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
 from lib.log import get_logger
 from lib.model_registration import normalize_model_entry
 
 logger = get_logger(__name__)
+
+_AUTHORED_CACHE_LOCK = threading.Lock()
+_AUTHORED_CACHE: tuple | None = None
+
+
+def _directory_witness(template_directories: list[Path]) -> tuple:
+    """Exact filesystem witness across all template layers (no TTL)."""
+    layers = []
+    for template_directory in template_directories:
+        dir_str = str(template_directory)
+        entries = []
+        try:
+            with os.scandir(dir_str) as it:
+                for entry in it:
+                    if not entry.name.endswith('.json'):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    entries.append((entry.name, st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            layers.append((dir_str, None))
+            continue
+        entries.sort()
+        layers.append((dir_str, tuple(entries)))
+    return tuple(layers)
+
+
+def _clone_templates(templates: list[dict], encoded: bytes | None) -> list[dict]:
+    if encoded is not None and _orjson is not None:
+        return _orjson.loads(encoded)
+    return copy.deepcopy(templates)
 
 
 RECIPE_VERSION = 'tofu.provider-offering-recipe/v1'
@@ -283,8 +323,6 @@ def load_provider_templates() -> list[dict]:
     against the native Messages API, and the ``custom`` form placeholder
     with an empty model id).
     """
-    sources: list[dict] = []
-    override_keys: set[str] = set()
     # Layered catalog (docs/SITE_PACKS.md §4): package defaults, deployment
     # overrides, release-tiered bundles, then user-tier drop-ins — later
     # layers win by key.
@@ -296,49 +334,63 @@ def load_provider_templates() -> list[dict]:
     template_directories.extend(bundle_directories('provider_templates'))
     from lib.config_dir import config_path
     template_directories.append(Path(config_path('provider_templates')))
-    for layer_index, template_directory in enumerate(template_directories):
-        if not template_directory.is_dir():
-            continue
-        for path in sorted(template_directory.glob('*.json')):
-            # A template file being hot-edited (transiently invalid JSON) or
-            # a malformed deployment drop-in must not take down the whole
-            # picker — skip the offending file and keep serving the rest.
-            try:
-                raw = json.loads(path.read_text(encoding='utf-8'))
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.warning(
-                    'skipping unreadable provider template %s: %s',
-                    path.name, exc)
-                continue
-            if not isinstance(raw, dict):
-                logger.warning(
-                    'skipping provider template %s: not a JSON object',
-                    path.name)
-                continue
-            try:
-                normalized = normalize_provider_template(raw)
-                sources.append(normalized)
-                if layer_index > 0:
-                    override_keys.add(normalized['key'])
-            except ProviderTemplateRecipeError as exc:
-                logger.warning(
-                    'skipping invalid provider template %s: %s',
-                    path.name, exc)
 
-    # Deployment-local files intentionally override a package recipe by key.
-    by_key: dict[str, dict] = {}
-    for normalized in sources:
-        if (normalized['offering_recipes']
-                or normalized.get('category') == 'local'
-                or normalized.get('catalog_mode') == 'discovery'):
-            by_key[normalized['key']] = normalized
-    templates = sorted(
-        by_key.values(),
-        key=lambda row: (
-            str(row.get('category') or ''),
-            str(row.get('name') or row['key']).casefold(),
-        ),
-    )
+    global _AUTHORED_CACHE
+    witness = _directory_witness(template_directories)
+    cached = _AUTHORED_CACHE
+    if cached is not None and cached[0] == witness:
+        templates = _clone_templates(cached[1], cached[2])
+        override_keys = set(cached[3])
+    else:
+        sources: list[dict] = []
+        override_keys = set()
+        for layer_index, template_directory in enumerate(template_directories):
+            if not template_directory.is_dir():
+                continue
+            for path in sorted(template_directory.glob('*.json')):
+                # A template file being hot-edited (transiently invalid JSON) or
+                # a malformed deployment drop-in must not take down the whole
+                # picker — skip the offending file and keep serving the rest.
+                try:
+                    raw = json.loads(path.read_text(encoding='utf-8'))
+                except (OSError, json.JSONDecodeError) as exc:
+                    logger.warning(
+                        'skipping unreadable provider template %s: %s',
+                        path.name, exc)
+                    continue
+                if not isinstance(raw, dict):
+                    logger.warning(
+                        'skipping provider template %s: not a JSON object',
+                        path.name)
+                    continue
+                try:
+                    normalized = normalize_provider_template(raw)
+                    sources.append(normalized)
+                    if layer_index > 0:
+                        override_keys.add(normalized['key'])
+                except ProviderTemplateRecipeError as exc:
+                    logger.warning(
+                        'skipping invalid provider template %s: %s',
+                        path.name, exc)
+
+        # Deployment-local files intentionally override a package recipe by key.
+        by_key: dict[str, dict] = {}
+        for normalized in sources:
+            if (normalized['offering_recipes']
+                    or normalized.get('category') == 'local'
+                    or normalized.get('catalog_mode') == 'discovery'):
+                by_key[normalized['key']] = normalized
+        templates = sorted(
+            by_key.values(),
+            key=lambda row: (
+                str(row.get('category') or ''),
+                str(row.get('name') or row['key']).casefold(),
+            ),
+        )
+        encoded = _orjson.dumps(templates) if _orjson is not None else None
+        with _AUTHORED_CACHE_LOCK:
+            _AUTHORED_CACHE = (witness, templates, encoded, frozenset(override_keys))
+        templates = _clone_templates(templates, encoded)
     # Dynamic feed overlay (docs/PROVIDER_TEMPLATE_RECIPES.md — Dynamic
     # feed): a provider-owned cache replaces only that provider's seed list
     # at the matching endpoint. Missing/expired cache never blocks the picker

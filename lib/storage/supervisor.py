@@ -1000,6 +1000,82 @@ def _resolve_tofudb_binary() -> str:
     raise EngineAdmissionRefusedError('TOFUDB_BIN must name an executable tofu-db binary')
 
 
+def _sql_authority_checkout_root() -> Path:
+    """This checkout's root for Rust SQL authority discovery; replaceable in tests."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _sql_authority_binary_name() -> str:
+    """The platform's executable filename for the Rust SQL authority."""
+    return (
+        'tofu-sql-authority.exe'
+        if sys.platform.startswith('win')
+        else 'tofu-sql-authority'
+    )
+
+
+def _bundled_sql_authority_candidates() -> list[Path]:
+    """Where a pre-built tofu-sql-authority ships inside a packaged install."""
+    name = _sql_authority_binary_name()
+    candidates: list[Path] = []
+    bundle_root = getattr(sys, '_MEIPASS', None)
+    if bundle_root:
+        candidates.append(Path(bundle_root) / name)
+    if getattr(sys, 'frozen', False):
+        candidates.append(Path(sys.executable).resolve().parent / name)
+    return candidates
+
+
+def _resolve_sql_authority_binary() -> str | None:
+    """Resolve the compiled Rust SQLite authority binary, or ``None`` if absent.
+
+    Resolution order, first executable hit wins:
+      1. a prebuilt binary bundled inside a packaged install (frozen bundle);
+      2. this checkout's own release build
+         (``packages/tofu-sql-authority/target/release/tofu-sql-authority``);
+      3. a ``tofu-sql-authority`` executable on ``PATH``.
+
+    ``TOFU_TEST_SQL_AUTHORITY_BIN`` is deliberately never read here: test
+    fixtures inject a candidate explicitly via ``sql_authority_command`` so
+    production and maintenance launches stay fail-closed against inherited
+    test environment variables.
+    """
+    for bundled in _bundled_sql_authority_candidates():
+        resolved = _executable(bundled)
+        if resolved:
+            return resolved
+    source_build = (
+        _sql_authority_checkout_root()
+        / 'packages/tofu-sql-authority/target/release'
+        / _sql_authority_binary_name()
+    )
+    resolved = _executable(source_build)
+    if resolved:
+        return resolved
+    installed = shutil.which(_sql_authority_binary_name())
+    if installed:
+        return _executable(Path(installed))
+    return None
+
+
+def _native_checkpoint_configured(
+    environ: dict[str, str] | os._Environ[str] | None = None,
+) -> bool:
+    """Whether explicit SQL native-checkpoint control is configured in the launch env.
+
+    Reads the contract-declared environment key from
+    ``generated_checkpoint_storage_contract`` rather than duplicating the name.
+    ``tofu-sql-authority`` refuses configured native-checkpoint control
+    fail-closed, so configured launches continue routing through the Python
+    SQL authority until native checkpoint control is ported.
+    """
+    from lib.native_binary.generated_checkpoint_storage_contract import SPEC
+
+    env_map = os.environ if environ is None else environ
+    key = SPEC['application']['environment']
+    return bool(env_map.get(key, ''))
+
+
 def _tofudb_scope_ids() -> tuple[int, int | None]:
     """Resolve personal composition identity; scopes remain explicit on RPCs."""
     from lib.identity import PERSONAL_USER_ID
@@ -1425,6 +1501,35 @@ class StorageSupervisor:
                 holder += f" pid={lease['pid']}"
             raise StorageStartDeferred(f'the project lease is held by {holder}')
 
+    def _resolve_sql_authority_command(
+        self,
+        expected_backend: str,
+        *,
+        environ: dict[str, str] | os._Environ[str] | None = None,
+    ) -> list[str]:
+        """Select the child command for one SQL storage authority launch.
+
+        Explicit ``sql_authority_command`` always wins (preserving exact
+        Python-vs-Rust identity isolation in differential tests). Otherwise,
+        SQLite launches without configured native-checkpoint control select the
+        compiled Rust ``tofu-sql-authority`` binary when present, falling back
+        to Python ``lib.storage_authority_sql`` when absent or when PostgreSQL
+        or native-checkpoint mode is selected.
+        """
+        if self._sql_authority_command is not None:
+            return list(self._sql_authority_command)
+        if (expected_backend == 'sqlite'
+                and not _native_checkpoint_configured(environ)):
+            rust_binary = _resolve_sql_authority_binary()
+            if rust_binary is not None:
+                root = (
+                    self._project_root
+                    if self._project_root is not None
+                    else self._native_data_directory().parent
+                )
+                return [rust_binary, '--root', str(root)]
+        return [sys.executable, '-m', 'lib.storage_authority_sql']
+
     def start(self) -> StorageClient:
         if self._connection_file is not None:
             return self._attach_external_sidecar()
@@ -1445,8 +1550,8 @@ class StorageSupervisor:
         self._defer_while_lease_held()
         expected_protocol = PROTOCOL_VERSION
         launch_command = (
-            list(self._sql_authority_command)
-            if self._sql_authority_command is not None and native_scope is None
+            self._resolve_sql_authority_command(expected_backend)
+            if native_scope is None
             else [sys.executable, '-m', 'lib.storage_authority_sql'])
         verified_artifact = ''
         native_plan = None

@@ -950,6 +950,11 @@ struct SimulatedState {
     operation_count: u64,
     faults: Vec<FaultRule>,
     trace: Vec<Operation>,
+    /// Paths whose entries a test listing read since the last fault reset.
+    /// `trace` records only the operation kind, so a specification that must
+    /// separate a data-root scan from a block-shard listing reads this.
+    #[cfg(test)]
+    directory_reads: Vec<PathBuf>,
     #[cfg(test)]
     operation_fault: Option<(Operation, usize, FaultAction, bool)>,
     #[cfg(test)]
@@ -1119,6 +1124,8 @@ impl DeterministicVfs {
                 faults: fault.into_iter().collect(),
                 trace: Vec::new(),
                 #[cfg(test)]
+                directory_reads: Vec::new(),
+                #[cfg(test)]
                 operation_fault: None,
                 #[cfg(test)]
                 capacity: FilesystemCapacity::default(),
@@ -1149,6 +1156,8 @@ impl DeterministicVfs {
                 operation_count: 0,
                 faults: Vec::new(),
                 trace: Vec::new(),
+                #[cfg(test)]
+                directory_reads: Vec::new(),
                 #[cfg(test)]
                 operation_fault: None,
                 #[cfg(test)]
@@ -1187,6 +1196,7 @@ impl DeterministicVfs {
         state.trace.clear();
         #[cfg(test)]
         {
+            state.directory_reads.clear();
             state.operation_fault = None;
         }
         let mut rules = faults.to_vec();
@@ -1220,6 +1230,15 @@ impl DeterministicVfs {
 
     pub fn trace(&self) -> io::Result<Vec<Operation>> {
         Ok(state(&self.shared)?.trace.clone())
+    }
+
+    /// Paths whose entries a test directory listing read since the last
+    /// [`Self::arm_fault`] reset, in call order. The operation trace names only
+    /// the kind, so a specification that must separate a data-root scan from a
+    /// block-shard listing reads this.
+    #[cfg(test)]
+    pub(crate) fn directory_reads(&self) -> io::Result<Vec<PathBuf>> {
+        Ok(state(&self.shared)?.directory_reads.clone())
     }
 
     pub fn durable_file(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -1384,6 +1403,8 @@ impl Vfs for DeterministicVfs {
     fn read_directory(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
         let mut state = state(&self.shared)?;
         before(&mut state, Operation::ReadDirectory)?;
+        #[cfg(test)]
+        state.directory_reads.push(path.to_path_buf());
         if !state.working_directories.contains(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1404,6 +1425,8 @@ impl Vfs for DeterministicVfs {
     fn read_directory_entries(&self, path: &Path) -> io::Result<Vec<DirectoryEntry>> {
         let mut state = state(&self.shared)?;
         before(&mut state, Operation::ReadDirectory)?;
+        #[cfg(test)]
+        state.directory_reads.push(path.to_path_buf());
         if !state.working_directories.contains(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1444,6 +1467,8 @@ impl Vfs for DeterministicVfs {
         }
         let mut state = state(&self.shared)?;
         before(&mut state, Operation::ReadDirectory)?;
+        #[cfg(test)]
+        state.directory_reads.push(path.to_path_buf());
         if !state.working_directories.contains(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1479,6 +1504,8 @@ impl Vfs for DeterministicVfs {
         }
         let mut state = state(&self.shared)?;
         before(&mut state, Operation::ReadDirectory)?;
+        #[cfg(test)]
+        state.directory_reads.push(path.to_path_buf());
         if !state.working_directories.contains(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,

@@ -70,7 +70,7 @@ def test_final_admission_compacts_before_crossing_provider_price_tier(monkeypatc
     result = owner.enforce_dispatch_prompt_limit(
         messages, [], task, round_num=1, model=MODEL)
 
-    assert result['totalTokens'] == 40_000
+    assert result['totalTokens'] == 40_000 < PRICE_TIER
     assert len(state['compactions']) == 1
     kwargs = state['compactions'][0]
     assert kwargs['force'] is True
@@ -144,7 +144,7 @@ def test_pricing_guard_prefers_deterministic_l1_before_summary(monkeypatch):
         [{'role': 'user', 'content': 'continue the work'}], [], task,
         round_num=2, model=MODEL)
 
-    assert result['totalTokens'] == 250_000
+    assert result['totalTokens'] == 250_000 < PRICE_TIER
     assert state['compactions'] == []
     assert task['_lastPromptAdmission']['action'] == 'pricing_tier_l1_admit'
 

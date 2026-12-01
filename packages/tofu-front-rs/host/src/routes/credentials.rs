@@ -1,0 +1,659 @@
+//! Native Rust handlers for API key / bearer credential management and
+//! caller identity introspection (mirrors `routes/api_v1/keys.py` +
+//! `lib/api_keys/_crud.py`):
+//! - `GET` / `HEAD` `/api/v4/keys/whoami`
+//! - `GET` / `HEAD` `/api/v4/keys`
+//! - `POST` `/api/v4/keys` (CSPRNG `tofu_live_`/`tofu_admin_` token minting +
+//!   SHA-256 hashing over `credential.create`)
+//! - `GET` / `HEAD` `/api/v4/keys/{key_id}`
+//! - `PATCH` `/api/v4/keys/{key_id}`
+//! - `DELETE` `/api/v4/keys/{key_id}`
+//!
+//! Intentionally kept proxied to Python:
+//! - `/api/v4/credentials*` (the separate Fernet-encrypted local machine-secret
+//!   vault in `lib/credentials_vault.py`, not bearer API keys).
+
+use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES};
+use crate::routes::{
+    now_seconds, optional_bool, optional_int, optional_list_str, optional_str, parse_json_body,
+    percent_decode_segment, random_hex, require_owner_id, require_str, sha256_hex, tenant_id_str,
+    v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+
+const KEY_CREATE_FIELDS: [&str; 7] = [
+    "admin",
+    "expires_at",
+    "metadata",
+    "name",
+    "rate_limit_rpm",
+    "rate_limit_tpd",
+    "scopes",
+];
+
+const KEY_UPDATE_FIELDS: [&str; 7] = [
+    "disabled",
+    "expires_at",
+    "metadata",
+    "name",
+    "rate_limit_rpm",
+    "rate_limit_tpd",
+    "scopes",
+];
+
+/// Mirror `lib/api_keys/_crud.py`: `prefix = plaintext[:len('tofu_xxxx_') + 6]`.
+const TOKEN_PREFIX_DISPLAY_LEN: usize = 16;
+
+fn match_key_id_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/v4/keys/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let decoded = percent_decode_segment(rest)?;
+    if decoded == "whoami" {
+        return None;
+    }
+    Some(decoded)
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    if path == "/api/v4/keys" && method == Method::POST {
+        return true;
+    }
+    if matches!(method, &Method::PATCH | &Method::DELETE) && match_key_id_path(path).is_some() {
+        return true;
+    }
+    false
+}
+
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/keys/whoami" {
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
+        return Some(handle_whoami(method, headers, principal, request_id));
+    }
+    if path == "/api/v4/keys" {
+        return match *method {
+            Method::GET | Method::HEAD => {
+                Some(handle_list_keys(routes, method, headers, principal, request_id).await)
+            }
+            Method::POST => {
+                Some(handle_create_key(routes, method, headers, body, principal, request_id).await)
+            }
+            _ => None,
+        };
+    }
+    if let Some(key_id) = match_key_id_path(path) {
+        return match *method {
+            Method::GET | Method::HEAD => Some(
+                handle_get_key(
+                    routes, method, path, &key_id, headers, principal, request_id,
+                )
+                .await,
+            ),
+            Method::PATCH => Some(
+                handle_update_key(
+                    routes, method, path, &key_id, headers, body, principal, request_id,
+                )
+                .await,
+            ),
+            Method::DELETE => {
+                Some(handle_delete_key(routes, method, path, &key_id, principal, request_id).await)
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+fn handle_whoami(
+    method: &Method,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal.filter(|context| context.is_authenticated()) else {
+        return v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"authenticated": false}),
+            request_id,
+        );
+    };
+    let scopes: Vec<String> = ctx.scopes.iter().cloned().collect();
+    let account_user_id = if ctx.account_user_id.is_empty() {
+        Value::Null
+    } else {
+        Value::String(ctx.account_user_id.clone())
+    };
+    let data = json!({
+        "account_user_id": account_user_id,
+        "authenticated": true,
+        "key_id": ctx.key_id,
+        "name": ctx.name,
+        "owner_id": ctx.owner_user_id,
+        "rate_limit_rpm": ctx.rate_limit_rpm,
+        "rate_limit_tpd": ctx.rate_limit_tpd,
+        "scopes": scopes,
+    });
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+fn boundary_payload(owner_user_id: i64, tenant_id: &str) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
+    payload
+}
+
+async fn handle_list_keys(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/keys";
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, instance, request_id);
+    };
+    let tenant_id = tenant_id_str(principal);
+    let rows = match routes
+        .query(
+            "credential.list",
+            boundary_payload(owner_user_id, &tenant_id),
+        )
+        .await
+    {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => Vec::new(),
+        Err(error) => return v4_storage_problem(method, &error, instance, request_id, false),
+    };
+    v4_conditional_read_response(method, headers, &json!({"keys": rows}), request_id)
+}
+
+fn parse_expires_at(value: Option<&Value>) -> Result<Value, &'static str> {
+    let Some(val) = value else {
+        return Ok(Value::Null);
+    };
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    let parsed = match val {
+        Value::Number(num) => num.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match parsed.filter(|v| v.is_finite()) {
+        Some(ts) => Ok(serde_json::Number::from_f64(ts)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)),
+        None => Err("credential limits and expiry must be numeric"),
+    }
+}
+
+fn find_unknown_scopes(scopes: &[String]) -> Vec<String> {
+    scopes
+        .iter()
+        .filter(|scope| !ALL_SCOPES.contains(&scope.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn clean_scope_set(scopes: &[String]) -> BTreeSet<String> {
+    scopes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && (*s == ADMIN_SCOPE || ALL_SCOPES.contains(s)))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn handle_create_key(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/keys";
+    let parsed = match parse_json_body(body, headers, false, false, Some(&KEY_CREATE_FIELDS)) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let name = match require_str(&parsed, "name", Some(80)) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let scopes = match optional_list_str(&parsed, "scopes") {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let rpm = match optional_int(&parsed, "rate_limit_rpm", Some(0), Some(0), Some(100_000)) {
+        Ok(val) => val.unwrap_or(0),
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let tpd = match optional_int(
+        &parsed,
+        "rate_limit_tpd",
+        Some(0),
+        Some(0),
+        Some(10_000_000_000),
+    ) {
+        Ok(val) => val.unwrap_or(0),
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let admin = match optional_bool(&parsed, "admin", false) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let metadata = match parsed.get("metadata") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return v4_bad_request(method, "metadata must be an object", instance, request_id);
+        }
+    };
+    if !scopes.is_empty() {
+        let unknown = find_unknown_scopes(&scopes);
+        if !unknown.is_empty() {
+            return v4_bad_request(
+                method,
+                &format!("Unknown scopes: {}", unknown.join(", ")),
+                instance,
+                request_id,
+            );
+        }
+    }
+    if scopes.is_empty() && !admin {
+        return v4_bad_request(
+            method,
+            "At least one scope is required (or admin=true)",
+            instance,
+            request_id,
+        );
+    }
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, instance, request_id);
+    };
+    let tenant_id = tenant_id_str(principal);
+    let account_user_id = principal
+        .map(|ctx| ctx.account_user_id.trim().to_owned())
+        .unwrap_or_default();
+
+    let expires_at = match parse_expires_at(parsed.get("expires_at")) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, detail, instance, request_id),
+    };
+    let mut scope_set = clean_scope_set(&scopes);
+    if admin {
+        scope_set.insert(ADMIN_SCOPE.to_owned());
+    }
+    if scope_set.is_empty() {
+        return v4_bad_request(method, "at least one scope required", instance, request_id);
+    }
+
+    let token_kind = if scope_set.contains(ADMIN_SCOPE) {
+        "admin"
+    } else {
+        "live"
+    };
+    let token_rand = match random_hex(16) {
+        Ok(hex) => hex,
+        Err(msg) => {
+            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &err, instance, request_id, false);
+        }
+    };
+    let key_rand = match random_hex(8) {
+        Ok(hex) => hex,
+        Err(msg) => {
+            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &err, instance, request_id, false);
+        }
+    };
+    let plaintext = format!("tofu_{token_kind}_{token_rand}");
+    let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
+    let key_id = format!("k_{key_rand}");
+    let secret_hash = sha256_hex(plaintext.as_bytes());
+    let sorted_scopes: Vec<Value> = scope_set.into_iter().map(Value::String).collect();
+
+    let mut payload = boundary_payload(owner_user_id, &tenant_id);
+    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
+    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
+    payload.insert("name".to_owned(), Value::String(name));
+    payload.insert("prefix".to_owned(), Value::String(prefix));
+    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
+    payload.insert("scopes".to_owned(), Value::Array(sorted_scopes));
+    payload.insert("rate_limit_rpm".to_owned(), Value::from(rpm));
+    payload.insert("rate_limit_tpd".to_owned(), Value::from(tpd));
+    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
+    payload.insert("expires_at".to_owned(), expires_at);
+    payload.insert("metadata".to_owned(), Value::Object(metadata));
+
+    let row = match routes
+        .command(
+            "credential.create",
+            payload,
+            Some(format!("credential.create:{key_id}")),
+        )
+        .await
+    {
+        Ok(row) if !row.is_null() => row,
+        Ok(_) => {
+            let err = RouteStorageError::new(
+                "database_integrity",
+                "credential.create returned null",
+                false,
+                None,
+                None,
+            );
+            return v4_storage_problem(method, &err, instance, request_id, false);
+        }
+        Err(error) => return v4_storage_problem(method, &error, instance, request_id, false),
+    };
+    v4_json_response(
+        method,
+        StatusCode::CREATED,
+        &json!({"key": row, "token": plaintext}),
+        request_id,
+    )
+}
+
+async fn handle_get_key(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    key_id: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let tenant_id = tenant_id_str(principal);
+    let mut payload = boundary_payload(owner_user_id, &tenant_id);
+    payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
+    match routes.query("credential.get", payload).await {
+        Ok(Value::Null) => v4_not_found(method, "Key not found", path, request_id),
+        Ok(row) => v4_conditional_read_response(method, headers, &json!({"key": row}), request_id),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_update_key(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    key_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let parsed = match parse_json_body(body, headers, false, false, Some(&KEY_UPDATE_FIELDS)) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+
+    let mut fields = Map::new();
+    if parsed.contains_key("name") {
+        let name = match optional_str(&parsed, "name", "", Some(80)) {
+            Ok(val) => val,
+            Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+        };
+        fields.insert("name".to_owned(), Value::String(name));
+    }
+    if parsed.contains_key("scopes") {
+        let scopes = match optional_list_str(&parsed, "scopes") {
+            Ok(val) => val,
+            Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+        };
+        let unknown = find_unknown_scopes(&scopes);
+        if !unknown.is_empty() {
+            return v4_bad_request(
+                method,
+                &format!("Unknown scopes: {}", unknown.join(", ")),
+                path,
+                request_id,
+            );
+        }
+        fields.insert(
+            "scopes".to_owned(),
+            Value::Array(scopes.into_iter().map(Value::String).collect()),
+        );
+    }
+    if parsed.contains_key("rate_limit_rpm") {
+        let rpm = match optional_int(&parsed, "rate_limit_rpm", Some(0), Some(0), Some(100_000)) {
+            Ok(val) => val.unwrap_or(0),
+            Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+        };
+        fields.insert("rate_limit_rpm".to_owned(), Value::from(rpm));
+    }
+    if parsed.contains_key("rate_limit_tpd") {
+        let tpd = match optional_int(
+            &parsed,
+            "rate_limit_tpd",
+            Some(0),
+            Some(0),
+            Some(10_000_000_000),
+        ) {
+            Ok(val) => val.unwrap_or(0),
+            Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+        };
+        fields.insert("rate_limit_tpd".to_owned(), Value::from(tpd));
+    }
+    if parsed.contains_key("expires_at") {
+        let expires = match parse_expires_at(parsed.get("expires_at")) {
+            Ok(val) => val,
+            Err(detail) => return v4_bad_request(method, detail, path, request_id),
+        };
+        fields.insert("expires_at".to_owned(), expires);
+    }
+    if parsed.contains_key("disabled") {
+        let disabled = match optional_bool(&parsed, "disabled", false) {
+            Ok(val) => val,
+            Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+        };
+        fields.insert("disabled".to_owned(), Value::Bool(disabled));
+    }
+    if parsed.contains_key("metadata") {
+        let md = match parsed.get("metadata") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map.clone(),
+            Some(_) => {
+                return v4_bad_request(method, "metadata must be an object", path, request_id);
+            }
+        };
+        fields.insert("metadata".to_owned(), Value::Object(md));
+    }
+    if fields.is_empty() {
+        return v4_bad_request(method, "No updatable fields provided", path, request_id);
+    }
+
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let tenant_id = tenant_id_str(principal);
+
+    let mut get_payload = boundary_payload(owner_user_id, &tenant_id);
+    get_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
+    let existing = match routes.query("credential.get", get_payload.clone()).await {
+        Ok(Value::Null) => return v4_not_found(method, "Key not found", path, request_id),
+        Ok(row) => row,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+
+    let had_admin = existing
+        .get("scopes")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(ADMIN_SCOPE)));
+
+    let mut updates = Map::new();
+    for (key, value) in fields {
+        let normalized = match key.as_str() {
+            "name" => {
+                let s = value.as_str().unwrap_or("").trim();
+                if s.is_empty() {
+                    return v4_bad_request(method, "name required", path, request_id);
+                }
+                let clipped: String = s.chars().take(80).collect();
+                Value::String(clipped)
+            }
+            "scopes" => {
+                let list: Vec<String> = value
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut set = clean_scope_set(&list);
+                if had_admin {
+                    set.insert(ADMIN_SCOPE.to_owned());
+                } else {
+                    set.remove(ADMIN_SCOPE);
+                }
+                if set.is_empty() {
+                    return v4_bad_request(method, "at least one scope required", path, request_id);
+                }
+                Value::Array(set.into_iter().map(Value::String).collect())
+            }
+            _ => value,
+        };
+        if existing.get(&key) != Some(&normalized) {
+            updates.insert(key, normalized);
+        }
+    }
+
+    if !updates.is_empty() {
+        let suffix = match random_hex(8) {
+            Ok(hex) => hex,
+            Err(msg) => {
+                let err =
+                    RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+                return v4_storage_problem(method, &err, path, request_id, false);
+            }
+        };
+        let mut cmd_payload = boundary_payload(owner_user_id, &tenant_id);
+        cmd_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
+        cmd_payload.insert("updates".to_owned(), Value::Object(updates));
+        match routes
+            .command(
+                "credential.update",
+                cmd_payload,
+                Some(format!("credential.update:{key_id}:{suffix}")),
+            )
+            .await
+        {
+            Ok(Value::Null) => return v4_not_found(method, "Key not found", path, request_id),
+            Ok(_) => {}
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        }
+    }
+
+    match routes.query("credential.get", get_payload).await {
+        Ok(row) => v4_json_response(method, StatusCode::OK, &json!({"key": row}), request_id),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+async fn handle_delete_key(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    key_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let tenant_id = tenant_id_str(principal);
+    let suffix = match random_hex(8) {
+        Ok(hex) => hex,
+        Err(msg) => {
+            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+    };
+    let mut cmd_payload = boundary_payload(owner_user_id, &tenant_id);
+    cmd_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
+    cmd_payload.insert("revoked_at".to_owned(), Value::from(now_seconds()));
+    let result = match routes
+        .command(
+            "credential.revoke",
+            cmd_payload,
+            Some(format!(
+                "credential.revoke:{owner_user_id}:{key_id}:{suffix}"
+            )),
+        )
+        .await
+    {
+        Ok(val) => val,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    if !result
+        .get("revoked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return v4_not_found(method, "Key not found", path, request_id);
+    }
+    if result
+        .get("metadata")
+        .and_then(|m| m.get("origin"))
+        .and_then(Value::as_str)
+        == Some("bootstrap_personal_key")
+    {
+        let token_file = routes.config_dir().join(".first_run_token");
+        let _ = tokio::fs::remove_file(token_file).await;
+    }
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"revoked": key_id}),
+        request_id,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_id_matcher_excludes_whoami() {
+        assert_eq!(match_key_id_path("/api/v4/keys/whoami"), None);
+        assert_eq!(
+            match_key_id_path("/api/v4/keys/k_0123456789abcdef"),
+            Some("k_0123456789abcdef".to_owned())
+        );
+        assert_eq!(match_key_id_path("/api/v4/keys/k_1/extra"), None);
+    }
+
+    #[test]
+    fn token_prefix_length_matches_python_formula() {
+        let live = format!("tofu_live_{}", "0".repeat(32));
+        let admin = format!("tofu_admin_{}", "a".repeat(32));
+        assert_eq!(&live[..TOKEN_PREFIX_DISPLAY_LEN], "tofu_live_000000");
+        assert_eq!(&admin[..TOKEN_PREFIX_DISPLAY_LEN], "tofu_admin_aaaaa");
+    }
+}

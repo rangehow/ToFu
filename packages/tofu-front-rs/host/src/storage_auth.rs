@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tofu_storage_client::{ClientConfig, StorageV2Client, WriteRedactor};
+use tofu_storage_client::{ClientConfig, StorageV2Client};
 
 const TOKEN_PREFIXES: [&str; 2] = ["tofu_live_", "tofu_admin_"];
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -147,10 +147,11 @@ pub fn open_storage_client(path: &Path, owner_id: u64) -> Result<Arc<StorageV2Cl
     let tenant = document.get("tenantId").and_then(Value::as_u64);
     let mut config = ClientConfig::new(host, port, token.as_bytes(), owner_id, tenant);
     config.timeout = Duration::from_secs(5);
-    let client =
-        StorageV2Client::new(config).map_err(|error| AuthError::Storage(error.code.clone()))?;
-    client.set_write_redactor(Arc::new(AuditTouchRedactor));
-    Ok(Arc::new(client))
+    let client = Arc::new(
+        StorageV2Client::new(config).map_err(|error| AuthError::Storage(error.code.clone()))?,
+    );
+    client.install_credential_redaction(&crate::auth_mode::config_dir());
+    Ok(client)
 }
 
 impl StorageAuth {
@@ -444,16 +445,6 @@ fn decide_scopes(method: &str, path: &str, context: &AuthContext) -> GateDecisio
         AuthDecision::Unauthorized => GateDecision::Unauthorized,
         AuthDecision::Forbidden { missing_scope } => GateDecision::Forbidden { missing_scope },
         AuthDecision::NotFound => GateDecision::NotFound,
-    }
-}
-
-/// A dedicated client for credential validation/touch only. The touch payload
-/// contains no secret; never install this redactor on a general write client.
-struct AuditTouchRedactor;
-
-impl WriteRedactor for AuditTouchRedactor {
-    fn redact(&self, payload: &Map<String, Value>, _owner_user_id: u64) -> Map<String, Value> {
-        payload.clone()
     }
 }
 

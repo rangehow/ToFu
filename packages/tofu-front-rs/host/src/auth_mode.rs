@@ -115,16 +115,16 @@ fn dir_is_populated(path: &std::path::Path) -> bool {
         .is_some()
 }
 
-/// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/config_dir.py:CONFIG_DIR`.
-pub(crate) fn auth_config_path() -> PathBuf {
+/// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/runtime/runtime_paths.py:data_root`.
+pub(crate) fn data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_DATA_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
             return if path.file_name().is_some_and(|name| name == "data") {
-                path.join("config").join("auth.json")
+                path
             } else {
-                path.join("data").join("config").join("auth.json")
+                path.join("data")
             };
         }
     }
@@ -134,7 +134,7 @@ pub(crate) fn auth_config_path() -> PathBuf {
         .to_ascii_lowercase();
     let intree = PathBuf::from("data");
     if layout == "intree" || (layout != "xdg" && dir_is_populated(&intree)) {
-        return intree.join("config").join("auth.json");
+        return intree;
     }
     let xdg_base = std::env::var("XDG_DATA_HOME")
         .ok()
@@ -144,11 +144,17 @@ pub(crate) fn auth_config_path() -> PathBuf {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
             PathBuf::from(home).join(".local").join("share")
         });
-    xdg_base
-        .join("Tofu")
-        .join("data")
-        .join("config")
-        .join("auth.json")
+    xdg_base.join("Tofu").join("data")
+}
+
+/// Mirror `lib/config_dir.py:CONFIG_DIR`.
+pub(crate) fn config_dir() -> PathBuf {
+    data_dir().join("config")
+}
+
+/// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/config_dir.py:CONFIG_DIR`.
+pub(crate) fn auth_config_path() -> PathBuf {
+    config_dir().join("auth.json")
 }
 
 pub fn open_mode_allows_remote() -> bool {

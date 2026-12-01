@@ -482,7 +482,6 @@ def test_shard_manual_detect_crosses_primary_command_control(monkeypatch, detect
             tool_results = []
             monkeypatch.setattr(execution_host, 'write_record', lambda *_: None)
             monkeypatch.setattr(execution_host, 'process_matches', lambda *_: True)
-            monkeypatch.setattr(execution_host, '_claim_gate', lambda *_: None)
 
             async def lifespan(app, stopped, ready, *, before_shutdown):
                 request = asyncio.create_task(asyncio.to_thread(tool))
@@ -497,7 +496,7 @@ def test_shard_manual_detect_crosses_primary_command_control(monkeypatch, detect
 
             monkeypatch.setattr(execution_lifespan, 'run_execution_lifespan', lifespan)
             args = SimpleNamespace(manager_fd=reader, manager_pid=os.getpid(), manager_start=1,
-                                   state_file='unused', report_fd=1)
+                                   state_file='unused')
             try:
                 await execution_host._run_application(args, {'plan': {}}, asyncio.Event(), shutdown,
                     lambda stop, plan: SimpleNamespace(extensions={'tofu_shutdown_requested': stop}))

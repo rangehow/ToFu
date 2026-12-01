@@ -64,20 +64,9 @@ retain the launch lease through physical cleanup. Verify
 `ExecutionService.recover` and `readiness_error` own executor reconciliation
 and readiness; the manager injects its existing failure budget and retains the
 single recovery record. Verify `test_execution_composition.py` for those ports.
-`execution_shards.py` lets the execution host manage on-demand
-`execution_shard` hosts (the same `execution_host.py`, `--report-fd`) through
-`ResidentService`: each is forked by one single-threaded fork server
-(`execution_shard_boot.py --fork-server`, spawned from `PinnedHelperSource`)
-that preloaded the primary's frozen pins, so a later merge never splits one
-generation across processes and a shard skips interpreter start and imports.
-The fork server refuses to fork once any thread exists; never start a thread
-in `preload_shard_image`. Claim placement is a `DurableWorkerService` claim
-gate: one job per shard; a claim the busy primary owns is placed before any
-handler (`place`), parked under its lease with one shard started for it, and
-handed back to the queue for the first idle shard. Controls fan out from the
-primary; idle shards and the fork server retire after
-`TOFU_EXECUTOR_IDLE_SECONDS`. Never size shards from hardware or add a count.
-Verify `tests/server/test_execution_shards.py` and the harness concurrent phase.
+Python execution shards (`execution_shards.py` / `execution_shard_boot.py`)
+were retired in Phase 4 once `tofu-manager` cut over to supervising the native
+multi-threaded `tofu-engine serve` daemon (`packages/tofu-core-rs`).
 `execution_plan.py` prepares a source/environment/configuration digest before
 host admission; it uses the existing pinned-source discovery boundary and
 `runtime_replica`'s install fingerprint, and never copies an app.

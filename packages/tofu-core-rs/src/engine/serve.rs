@@ -33,16 +33,13 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_storage_client::{Cancellation, ClientConfig, StorageV2Client};
 
-use crate::route::RouteSpec;
 use crate::wire::Protocol;
 
 use super::cancel::CancelToken;
-use super::ports::{
-    DurableStore, EventSink, ProviderPort, ProviderRequest, StoreError, StreamItem,
-};
+use super::ports::{DurableStore, EventSink, StoreError};
 use super::provider_routing::{RouteLookup, StorageProviderResolver};
 use super::provider_wire::{
-    prepare, stream_decode, HttpStreamingTransport, RequestOptions, StreamingTransportPort,
+    HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use super::recovery::{
     parse_checkpoint_messages, retire_dead_source_attempt, verify_and_adopt_checkpoint,
@@ -64,8 +61,10 @@ use super::storage_v2::{
     SteerRequeue, StorageCredentialRedactor, StorageIdentity, StorageProjection,
     StorageV2DurableStore, WorkerClaim,
 };
-use super::tools::{McpHostClient, ProductionToolPort};
-use super::types::{Message, ProviderOutcome, Role};
+use super::tools::{
+    McpHostClient, ProductionToolPort, SearchCliClient, SearchProviderKind, WebToolConfig,
+};
+use super::types::{Message, Role};
 
 /// Contract format for `tofu-manager` execution host state files (`--state-file`).
 pub const EXECUTION_SERVICE_FORMAT: &str = "tofu.execution-service/v1";
@@ -92,6 +91,8 @@ pub struct ServeConfig {
     pub provider_base_url: Option<String>,
     pub proxy_url: Option<String>,
     pub mcp_host_bin: Option<PathBuf>,
+    pub search_cli_bin: Option<PathBuf>,
+    pub search_endpoint: Option<String>,
     pub worker_id: Option<String>,
     pub service_id: Option<String>,
     pub manager_pid: Option<u32>,
@@ -1048,118 +1049,7 @@ impl DurableStore for ResidentDurableStore {
 
 // ── Streaming provider & resident tool bindings ──────────────────────────────
 
-#[derive(Clone)]
-struct ResolvedWireTarget {
-    wire_model_id: String,
-    base_url: String,
-    api_key: String,
-    protocol: Protocol,
-    extra_headers: Vec<(String, String)>,
-    inference_profile: Option<Value>,
-    max_tokens: u64,
-}
-
-struct ResidentStreamingProvider {
-    routes: HashMap<String, ResolvedWireTarget>,
-    temperature: Option<f64>,
-    tools: Option<Vec<Value>>,
-    reasoning: Option<Value>,
-    lineage: String,
-    working_dir: String,
-    trace_id: String,
-    transport: Arc<HttpStreamingTransport>,
-}
-
-impl ProviderPort for ResidentStreamingProvider {
-    fn stream(
-        &self,
-        request: &ProviderRequest,
-        on_item: &mut dyn FnMut(StreamItem),
-        cancel: &CancelToken,
-    ) -> ProviderOutcome {
-        let Some(target) = self.routes.get(&request.model) else {
-            return ProviderOutcome::Internal {
-                detail: format!(
-                    "undeclared model {:?} refused by resident provider route",
-                    request.model
-                ),
-            };
-        };
-        let wire_request = ProviderRequest {
-            model: target.wire_model_id.clone(),
-            messages: request.messages.clone(),
-            round: request.round,
-        };
-        let route = RouteSpec {
-            base_url: &target.base_url,
-            api_key: &target.api_key,
-            gateway_profiles: &[],
-            inference_profile: target.inference_profile.as_ref(),
-            extended_cache_ttl: false,
-            lineage: &self.lineage,
-            working_dir: &self.working_dir,
-        };
-        let options = RequestOptions {
-            protocol: target.protocol,
-            route,
-            max_tokens: target.max_tokens,
-            temperature: self.temperature,
-            tools: self.tools.as_deref(),
-            reasoning: self.reasoning.as_ref(),
-        };
-        let mut prepared = match prepare(&wire_request, &options) {
-            Ok(p) => p,
-            Err(err) => {
-                return ProviderOutcome::Internal {
-                    detail: err.to_string(),
-                };
-            }
-        };
-        // Merge route/deployment/credential extra headers without clobbering transport framing.
-        for (name, value) in &target.extra_headers {
-            if name.eq_ignore_ascii_case("host")
-                || name.eq_ignore_ascii_case("content-length")
-                || name.eq_ignore_ascii_case("connection")
-                || name.eq_ignore_ascii_case("content-type")
-            {
-                continue;
-            }
-            if let Some(slot) = prepared
-                .sealed
-                .headers
-                .iter_mut()
-                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
-            {
-                slot.1 = value.clone();
-            } else {
-                prepared.sealed.headers.push((name.clone(), value.clone()));
-            }
-        }
-        if cancel.is_cancelled() {
-            return ProviderOutcome::Cancelled {
-                partial_text: String::new(),
-            };
-        }
-        match self
-            .transport
-            .open_stream(&prepared.sealed, &self.trace_id, cancel)
-        {
-            Ok(stream) => stream_decode(&prepared, stream, &self.trace_id, on_item, cancel).outcome,
-            Err(super::provider_wire::TransportFailure::Cancelled) => ProviderOutcome::Cancelled {
-                partial_text: String::new(),
-            },
-            Err(super::provider_wire::TransportFailure::Dropped(detail)) => {
-                ProviderOutcome::Dropped {
-                    partial_text: String::new(),
-                    detail,
-                }
-            }
-            Err(super::provider_wire::TransportFailure::Internal(detail)) => {
-                ProviderOutcome::Internal { detail }
-            }
-        }
-    }
-}
+type ResidentStreamingProvider = ResilientStreamingProvider<Arc<HttpStreamingTransport>>;
 
 // ── Per-job lease heartbeat guard ────────────────────────────────────────────
 
@@ -1266,6 +1156,8 @@ struct ServeContext {
     transport: Arc<HttpStreamingTransport>,
     redactor: Arc<dyn SettlementRedactor>,
     mcp_client: Option<Arc<McpHostClient>>,
+    web_config: WebToolConfig,
+    search_cli: Option<Arc<SearchCliClient>>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -1483,7 +1375,7 @@ fn build_provider_from_config(
         .cloned();
     let reasoning = attempt_config.get("reasoning").cloned();
 
-    let mut routes: HashMap<String, ResolvedWireTarget> = HashMap::new();
+    let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
 
     if let Some(base_url) = explicit_base_url {
         // Explicit test override (`--provider-base-url` or attempt config override).
@@ -1501,7 +1393,7 @@ fn build_provider_from_config(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let make_target = |m: &str| ResolvedWireTarget {
+        let make_target = |m: &str| WireEndpointTarget {
             wire_model_id: m.to_owned(),
             base_url: base_url.clone(),
             api_key: api_key.clone(),
@@ -1510,12 +1402,13 @@ fn build_provider_from_config(
             inference_profile: None,
             max_tokens: default_max_tokens,
         };
-        routes.insert(model.to_owned(), make_target(model));
+        routes.insert(model.to_owned(), vec![make_target(model)]);
         if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
-            routes.insert(fb.to_owned(), make_target(fb));
+            routes.insert(fb.to_owned(), vec![make_target(fb)]);
         }
     } else {
-        // Production storage-backed resolution from owner's `tofu.model-routing/v2`.
+        // Production storage-backed resolution from owner's `tofu.model-routing/v2`,
+        // retaining ALL ranked authorized endpoints for transient 429/5xx failover.
         let config_dir = if ctx.data_root.join("config").is_dir() {
             ctx.data_root.join("config")
         } else {
@@ -1524,34 +1417,35 @@ fn build_provider_from_config(
         let resolver =
             StorageProviderResolver::for_storage_client(Arc::clone(&ctx.client), config_dir);
         let primary_lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
-        let resolved = resolver
-            .resolve(&primary_lookup)
+        let resolved_list = resolver
+            .resolve_all(&primary_lookup)
             .map_err(|err| format!("storage provider route failed for {model:?}: {err}"))?;
-        let primary_max = attempt_config
+        let config_max = attempt_config
             .get("maxTokens")
             .or_else(|| attempt_config.get("max_tokens"))
             .and_then(Value::as_u64)
-            .filter(|&n| n > 0)
-            .or(resolved.max_output_tokens)
-            .unwrap_or(default_max_tokens);
-        routes.insert(
-            model.to_owned(),
-            ResolvedWireTarget {
+            .filter(|&n| n > 0);
+        let primary_targets: Vec<WireEndpointTarget> = resolved_list
+            .into_iter()
+            .map(|resolved| WireEndpointTarget {
                 wire_model_id: resolved.wire_model_id,
                 base_url: resolved.base_url,
                 api_key: resolved.api_key,
                 protocol: resolved.dialect.to_protocol(),
                 extra_headers: resolved.extra_headers,
                 inference_profile: resolved.inference_profile,
-                max_tokens: primary_max,
-            },
-        );
+                max_tokens: config_max
+                    .or(resolved.max_output_tokens)
+                    .unwrap_or(default_max_tokens),
+            })
+            .collect();
+        routes.insert(model.to_owned(), primary_targets);
         if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
             let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
-            if let Ok(fb_resolved) = resolver.resolve(&fb_lookup) {
-                routes.insert(
-                    fb.to_owned(),
-                    ResolvedWireTarget {
+            if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
+                let fb_targets: Vec<WireEndpointTarget> = fb_list
+                    .into_iter()
+                    .map(|fb_resolved| WireEndpointTarget {
                         wire_model_id: fb_resolved.wire_model_id,
                         base_url: fb_resolved.base_url,
                         api_key: fb_resolved.api_key,
@@ -1559,21 +1453,26 @@ fn build_provider_from_config(
                         extra_headers: fb_resolved.extra_headers,
                         inference_profile: fb_resolved.inference_profile,
                         max_tokens: fb_resolved.max_output_tokens.unwrap_or(default_max_tokens),
-                    },
-                );
+                    })
+                    .collect();
+                if !fb_targets.is_empty() {
+                    routes.insert(fb.to_owned(), fb_targets);
+                }
             }
         }
     }
 
-    Ok(ResidentStreamingProvider {
+    Ok(ResilientStreamingProvider {
         routes,
+        transport: Arc::clone(&ctx.transport),
+        retry: RetryBackoffConfig::default(),
         temperature,
         tools,
         reasoning,
         lineage: conversation_id.to_owned(),
         working_dir: ctx.data_root.to_string_lossy().into_owned(),
         trace_id: format!("resident-{attempt_id}"),
-        transport: Arc::clone(&ctx.transport),
+        sleep_fn: None,
     })
 }
 
@@ -2010,13 +1909,47 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    let mut turn_web_cfg = ctx.web_config.clone();
+    if let Some(endpoint) = attempt_config
+        .get("searchEndpoint")
+        .or_else(|| attempt_config.get("search_endpoint"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        turn_web_cfg.search_endpoint = Some(endpoint.to_owned());
+    }
+    if let Some(provider_kind) = attempt_config
+        .get("searchProvider")
+        .or_else(|| attempt_config.get("search_provider"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        turn_web_cfg.search_provider = SearchProviderKind::parse(provider_kind);
+    }
+    if let Some(api_key) = attempt_config
+        .get("searchApiKey")
+        .or_else(|| attempt_config.get("search_api_key"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        turn_web_cfg.search_api_key = Some(api_key.to_owned());
+    }
+    if let Some(allow_private) = attempt_config
+        .get("allowPrivateWebIps")
+        .and_then(Value::as_bool)
+    {
+        turn_web_cfg.allow_private_ips = allow_private;
+    }
+
     let tools = ProductionToolPort::new(
         ctx.data_root.clone(),
         ctx.owner_user_id,
         task_id,
         Some(Arc::clone(&ctx.registry)),
         ctx.mcp_client.clone(),
-    );
+    )
+    .with_storage(Arc::clone(&ctx.client), conversation_id)
+    .with_web(turn_web_cfg, ctx.search_cli.clone());
     let pause_cancel = cancel.clone();
     let pause = move |seconds: f64| {
         if seconds <= 0.0 || pause_cancel.is_cancelled() {
@@ -2389,6 +2322,14 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let redactor = install_redactor(&authority.client, &config.data_root);
     let mcp_client = McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), None)
         .map(McpHostClient::new);
+    let search_cli_bin = SearchCliClient::discover_binary(config.search_cli_bin.as_deref(), None);
+    let search_cli = search_cli_bin.clone().map(SearchCliClient::new);
+    let web_config = WebToolConfig {
+        search_cli_bin,
+        search_endpoint: config.search_endpoint.clone(),
+        proxy_url: config.proxy_url.clone(),
+        ..WebToolConfig::default()
+    };
 
     let registry = ActiveTurnRegistry::new();
     let handler = match compute_self_binary_fingerprint() {
@@ -2583,6 +2524,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         transport,
         redactor,
         mcp_client: mcp_client.clone(),
+        web_config,
+        search_cli: search_cli.clone(),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -2718,6 +2661,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     registry.shutdown_background_commands();
     if let Some(ref mcp) = mcp_client {
         mcp.close();
+    }
+    if let Some(ref scli) = search_cli {
+        scli.close();
     }
     control_server.close();
 

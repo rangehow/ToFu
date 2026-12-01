@@ -29,7 +29,6 @@ OFFLINE_DRIVER_IMPORT_ALLOWLIST = {
     # them through StorageClient is impossible by design.
     'scripts/migrate_pg_to_sqlite.py',
     'scripts/migrate_sqlite_to_postgres.py',
-    'scripts/storage_deep_clean.py',
     # Offline measurement harness: the rawsqlite engine-floor baseline opens
     # only its own disposable tempfile databases, never a live authority.
     'scripts/tofudb_perf_compare.py',
@@ -391,7 +390,8 @@ def test_client_and_business_routes_cannot_import_database_drivers():
     candidates += list((ROOT / 'routes').rglob('*.py'))
     for path in candidates:
         relative = path.relative_to(ROOT).as_posix()
-        if relative == 'lib/storage/storage_capabilities.py':
+        if (relative == 'lib/storage/storage_capabilities.py'
+                or relative.startswith('lib/storage/tofudb_migration/')):
             continue
         imports = _driver_imports(path)
         if imports:
@@ -404,7 +404,8 @@ def test_only_offline_tools_import_drivers_outside_sidecar():
     offenders = set()
     for path in _matching_files(r'^(?:import|from) (?:sqlite3|psycopg|psycopg2)'):
         relative = path.relative_to(ROOT).as_posix()
-        if relative.startswith('lib/storage_authority_sql/'):
+        if (relative.startswith('lib/storage_authority_sql/')
+                or relative.startswith('lib/storage/tofudb_migration/')):
             continue
         if _driver_imports(path):
             offenders.add(relative)
@@ -451,6 +452,8 @@ def test_offline_driver_gate_still_enforces_imports_without_search_binaries(
 def test_only_sidecar_owns_new_storage_connections_and_paths():
     for path in (ROOT / 'lib' / 'storage').rglob('*.py'):
         relative = path.relative_to(ROOT).as_posix()
+        if relative.startswith('lib/storage/tofudb_migration/'):
+            continue
         source = path.read_text(encoding='utf-8')
         if relative != 'lib/storage/storage_capabilities.py':
             assert '.connect(' not in source

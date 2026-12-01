@@ -1,0 +1,2423 @@
+//! Comprehensive unit & integration tests for Wave 6B `tofu-core-rs` capabilities:
+//! 1. Provider streaming parity across OpenAI Chat Completions, OpenAI Responses API,
+//!    and Anthropic Messages API (incremental text + thinking/reasoning deltas,
+//!    multi-chunk & zero-arg tool_use/function_call assembly, usage token accounting).
+//! 2. Bounded transient HTTP 429 (`Retry-After`) / 5xx retry & ranked multi-endpoint
+//!    failover via `ResilientStreamingProvider` + `StorageProviderResolver::resolve_all`,
+//!    non-retryable fail-fast, zero retry after partial deltas, and instant cancellation.
+//! 3. Native Rust `web_fetch` / `fetch_url` & `web_search` built-in tool adapters
+//!    (SSRF fail-closed refusal on initial URL & redirects, HTTP & HTTPS/TLS with
+//!    rustls + gzip + 302 redirects + HTML extraction + concurrent batch + cancellation +
+//!    `tofu-search-cli jsonl` integration & pure-Rust fallback).
+//! 4. Owner-scoped storage-backed `memory`, `schedule`, and `subagent`/`swarm` +
+//!    artifact tool adapters tested against a real isolated `tofu-db` daemon.
+//! 5. Full end-to-end multi-turn `tofu-engine serve` integration test streaming
+//!    Anthropic thinking + tool calls (`create_memory`, `schedule_create`, `web_fetch`)
+//!    behind durable `tool_effect` barriers without Python.
+
+#![cfg(unix)]
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::URL_SAFE;
+use base64::Engine as _;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde_json::{json, Value};
+use tofu_core_rs::engine::cancel::CancelToken;
+use tofu_core_rs::engine::ports::{ProviderPort, ProviderRequest, StreamItem, ToolPort};
+use tofu_core_rs::engine::provider_routing::{
+    seal_secret, RouteLookup, StorageProviderResolver, MODEL_ROUTING_CONTRACT_VERSION,
+};
+use tofu_core_rs::engine::provider_wire::{
+    HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+};
+use tofu_core_rs::engine::storage_v2::{
+    dispatch_attempt_worker, read_all_task_events, read_turn_record,
+};
+use tofu_core_rs::engine::tools::{
+    http_fetch, is_forbidden_ip, ProductionToolPort, SearchCliClient, SearchProviderKind,
+    WebToolConfig, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE, WEB_SEARCH_MAX_QUERY_CHARS,
+};
+use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
+use tofu_core_rs::wire::Protocol;
+use tofu_db::daemon::{serve_supervised, DaemonConfig};
+use tofu_db::engine::Engine;
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+const OWNER_ID: u64 = 7;
+const TENANT_ID: u64 = 1;
+const WATCHDOG: Duration = Duration::from_secs(60);
+
+// RFC 5280 test Root CA (CA:TRUE) and signed leaf cert (SAN: DNS:localhost, IP:127.0.0.1).
+const TEST_TLS_CA_CERT_B64: &str = "MIIBazCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFUb2Z1IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTIzNTk1OVowHDEaMBgGA1UEAwwRVG9mdSBUZXN0IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARd9X9SBjHwcefCxbF9BQi5s8i79EuAnWdwHV2bnAEJtE05H3LGIU+mfh6N2W2uK1IY9rC/8KsLf3Or0dyk7zExo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQU0zzzJJ3OmhejeqJ2c/U1zu09ibQwCgYIKoZIzj0EAwIDSAAwRQIhAOkA9w92N2S1NYelx5ic+EWFG86k2NZVvwI4pgsy2hHvAiAI2ijTo5Mcvul0p9jGf08J6h8VvBjMcWCniAjDP+vnZw==";
+const TEST_TLS_LEAF_CERT_B64: &str = "MIIBtDCCAVqgAwIBAgIBAjAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFUb2Z1IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTIzNTk1OVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkUdOeFFNFcBGl23eTNriydPqWTU9VlpQjYUqN/sT1hegS5MktgrN1aWDOZwDBz1tpdyheSYKxMkgSJRAQzA/h6OBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwHQYDVR0OBBYEFFdA9j4pnwUTG+3ivo/5huDwMNTjMB8GA1UdIwQYMBaAFNM88ySdzpoXo3qidnP1Nc7tPYm0MAoGCCqGSM49BAMCA0gAMEUCIE2g+0LKYAI4DNZHwEoszXQY2SbPgOPsDRCf0zy7dNeoAiEAuHGerFkz8fRojzULWGiCaepYoBreP5K/ylB3Szx2iQc=";
+const TEST_TLS_LEAF_KEY_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOjsAyDF7y/zZnfMUC/BzlCZPiAzRV81Yha3i0mvdQoShRANCAASRR054UU0VwEaXbd5M2uLJ0+pZNT1WWlCNhSo3+xPWF6BLkyS2Cs3VpYM5nAMHPW2l3KF5JgrEySBIlEBDMD+H";
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn unique_test_dir(prefix: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "tofu-w6b-{prefix}-{}-{seq}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let ca_der = base64::engine::general_purpose::STANDARD
+        .decode(TEST_TLS_CA_CERT_B64)
+        .unwrap();
+    let leaf_der = base64::engine::general_purpose::STANDARD
+        .decode(TEST_TLS_LEAF_CERT_B64)
+        .unwrap();
+    let key_der = base64::engine::general_purpose::STANDARD
+        .decode(TEST_TLS_LEAF_KEY_B64)
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+        )
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der)).unwrap();
+    let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (Arc::new(server_cfg), Arc::new(client_cfg))
+}
+
+struct IsolatedTofuDb {
+    lease: Option<UnixStream>,
+    worker: Option<JoinHandle<()>>,
+    port: u16,
+}
+
+impl IsolatedTofuDb {
+    fn start(db_dir: &Path) -> Self {
+        if !db_dir.exists() {
+            drop(Engine::initialize(db_dir).unwrap());
+        }
+        let config =
+            DaemonConfig::new(db_dir, OWNER_ID, Some(TENANT_ID), &mut AUTH_SECRET.to_vec())
+                .unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        Self {
+            lease: Some(lease),
+            worker: Some(worker),
+            port: readiness["port"].as_u64().unwrap() as u16,
+        }
+    }
+
+    fn write_storage_config(&self, path: &Path) {
+        let cfg = json!({
+            "backend": "tofudb",
+            "host": "127.0.0.1",
+            "port": self.port,
+            "owner_user_id": OWNER_ID,
+            "tenant_id": TENANT_ID,
+            "token": std::str::from_utf8(AUTH_SECRET).unwrap(),
+            "authority_id": format!("tofudb:127.0.0.1:{}", self.port),
+        });
+        fs::write(path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    }
+
+    fn client(&self) -> Arc<StorageV2Client> {
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                self.port,
+                AUTH_SECRET,
+                OWNER_ID,
+                Some(TENANT_ID),
+            ))
+            .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        client
+    }
+}
+
+impl Drop for IsolatedTofuDb {
+    fn drop(&mut self) {
+        self.lease.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct RawHttpRequest {
+    request_line: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read_http_request<S: Read>(stream: &mut S) -> RawHttpRequest {
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.push(byte[0]);
+    }
+    let header_text = String::from_utf8_lossy(&raw).into_owned();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("").to_owned();
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        stream.read_exact(&mut body).unwrap();
+    }
+    RawHttpRequest {
+        request_line,
+        headers,
+        body,
+    }
+}
+
+fn write_chunked_sse(stream: &mut impl Write, chunks: &[&str]) {
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream\r\n\
+                Transfer-Encoding: chunked\r\n\
+                Connection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    for chunk in chunks {
+        write!(stream, "{:x}\r\n{}\r\n", chunk.len(), chunk).unwrap();
+        stream.flush().unwrap();
+    }
+    stream.write_all(b"0\r\n\r\n").unwrap();
+    stream.flush().unwrap();
+}
+
+type SleepFn = Arc<dyn Fn(Duration, &CancelToken) -> bool + Send + Sync>;
+
+fn make_resilient_provider(
+    model: &str,
+    targets: Vec<WireEndpointTarget>,
+    retry: RetryBackoffConfig,
+    sleep_log: Option<Arc<Mutex<Vec<Duration>>>>,
+) -> ResilientStreamingProvider<Arc<HttpStreamingTransport>> {
+    let mut routes = HashMap::new();
+    routes.insert(model.to_owned(), targets);
+    let sleep_fn: Option<SleepFn> = sleep_log.map(|log| {
+        Arc::new(move |d: Duration, cancel: &CancelToken| -> bool {
+            log.lock().unwrap().push(d);
+            !cancel.is_cancelled()
+        }) as SleepFn
+    });
+    ResilientStreamingProvider {
+        routes,
+        transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+        retry,
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: "test-conv".into(),
+        working_dir: "/tmp".into(),
+        trace_id: "trace-w6b".into(),
+        sleep_fn,
+    }
+}
+
+fn simple_request(model: &str) -> ProviderRequest {
+    ProviderRequest {
+        model: model.to_owned(),
+        messages: vec![Message::text(Role::User, "hello")],
+        round: 1,
+    }
+}
+
+// ── 1. Provider streaming parity across all 3 protocols ──────────────────────
+
+#[test]
+fn openai_chat_streams_thinking_text_tool_calls_and_usage() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        assert!(req.request_line.starts_with("POST /v1/chat/completions "));
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-chat-test")
+        );
+        let c1 = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"reasoning_content":"step 1; "}}]})
+        );
+        let c2 = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"reasoning_content":"step 2","content":"Checking "}}]})
+        );
+        let c3 = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"content":"now.","tool_calls":[{"index":0,"id":"call_oai_1","type":"function","function":{"name":"web_search","arguments":"{\"query\":"}}]}}]})
+        );
+        let c4 = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"rust tls\"}"}}]}}]})
+        );
+        let c5 = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices":[{"delta":{},"finish_reason":"tool_calls"}],
+                "usage":{
+                    "prompt_tokens": 120,
+                    "completion_tokens": 45,
+                    "prompt_tokens_details": {"cached_tokens": 30}
+                }
+            })
+        );
+        write_chunked_sse(&mut sock, &[&c1, &c2, &c3, &c4, &c5]);
+    });
+
+    let provider = make_resilient_provider(
+        "gpt-4.1",
+        vec![WireEndpointTarget {
+            wire_model_id: "gpt-4.1".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-chat-test".into(),
+            protocol: Protocol::OpenAi,
+            extra_headers: vec![],
+            inference_profile: None,
+            max_tokens: 1024,
+        }],
+        RetryBackoffConfig::default(),
+        None,
+    );
+
+    let mut items = Vec::new();
+    let outcome = provider.stream(
+        &simple_request("gpt-4.1"),
+        &mut |item| items.push(item),
+        &CancelToken::new(),
+    );
+    server.join().unwrap();
+
+    assert_eq!(
+        items,
+        vec![
+            StreamItem::Thinking("step 1; ".into()),
+            StreamItem::Thinking("step 2".into()),
+            StreamItem::Text("Checking ".into()),
+            StreamItem::Text("now.".into()),
+            StreamItem::ToolCall(ToolCall {
+                id: "call_oai_1".into(),
+                name: "web_search".into(),
+                arguments: r#"{"query":"rust tls"}"#.into(),
+            }),
+        ]
+    );
+    match outcome {
+        ProviderOutcome::Completed {
+            finish_reason,
+            usage,
+            ..
+        } => {
+            assert_eq!(finish_reason, "tool_calls");
+            assert_eq!(usage["prompt_tokens"], 120);
+            assert_eq!(usage["completion_tokens"], 45);
+            assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 30);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+#[test]
+fn openai_responses_streams_reasoning_text_zero_arg_tool_and_usage() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        assert!(req.request_line.starts_with("POST /v1/responses "));
+        let chunks = [
+            format!(
+                "event: response.reasoning_summary_text.delta\ndata: {}\n\n",
+                json!({"type":"response.reasoning_summary_text.delta","delta":"thinking deeply"})
+            ),
+            format!(
+                "event: response.output_text.delta\ndata: {}\n\n",
+                json!({"type":"response.output_text.delta","delta":"Running tools."})
+            ),
+            format!(
+                "event: response.output_item.added\ndata: {}\n\n",
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_resp_1","name":"create_memory","arguments":""}})
+            ),
+            format!(
+                "event: response.function_call_arguments.delta\ndata: {}\n\n",
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"content\":"})
+            ),
+            format!(
+                "event: response.function_call_arguments.delta\ndata: {}\n\n",
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"\"fact\"}"})
+            ),
+            format!(
+                "event: response.function_call_arguments.done\ndata: {}\n\n",
+                json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\"content\":\"fact\"}"})
+            ),
+            format!(
+                "event: response.output_item.added\ndata: {}\n\n",
+                json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_resp_zero","name":"schedule_list","arguments":""}})
+            ),
+            format!(
+                "event: response.function_call_arguments.done\ndata: {}\n\n",
+                json!({"type":"response.function_call_arguments.done","output_index":1,"arguments":""})
+            ),
+            format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":80,"output_tokens":25,"input_tokens_details":{"cached_tokens":10}}}})
+            ),
+        ];
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        write_chunked_sse(&mut sock, &refs);
+    });
+
+    let provider = make_resilient_provider(
+        "o3-mini",
+        vec![WireEndpointTarget {
+            wire_model_id: "o3-mini".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-resp-test".into(),
+            protocol: Protocol::Responses,
+            extra_headers: vec![],
+            inference_profile: None,
+            max_tokens: 1024,
+        }],
+        RetryBackoffConfig::default(),
+        None,
+    );
+
+    let mut items = Vec::new();
+    let outcome = provider.stream(
+        &simple_request("o3-mini"),
+        &mut |item| items.push(item),
+        &CancelToken::new(),
+    );
+    server.join().unwrap();
+
+    assert_eq!(
+        items,
+        vec![
+            StreamItem::Thinking("thinking deeply".into()),
+            StreamItem::Text("Running tools.".into()),
+            StreamItem::ToolCall(ToolCall {
+                id: "call_resp_1".into(),
+                name: "create_memory".into(),
+                arguments: r#"{"content":"fact"}"#.into(),
+            }),
+            StreamItem::ToolCall(ToolCall {
+                id: "call_resp_zero".into(),
+                name: "schedule_list".into(),
+                arguments: "{}".into(),
+            }),
+        ]
+    );
+    match outcome {
+        ProviderOutcome::Completed {
+            finish_reason,
+            usage,
+            ..
+        } => {
+            assert_eq!(finish_reason, "tool_calls");
+            assert_eq!(usage["prompt_tokens"], 80);
+            assert_eq!(usage["completion_tokens"], 25);
+            assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 10);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+#[test]
+fn anthropic_messages_streams_thinking_signature_text_tool_use_and_usage() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        assert!(req.request_line.starts_with("POST /v1/messages "));
+        assert_eq!(
+            req.headers.get("x-api-key").map(String::as_str),
+            Some("sk-ant-test")
+        );
+        let chunks = [
+            format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":10}}})
+            ),
+            format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan A; "}})
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan B"}})
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc123"}})
+            ),
+            format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                json!({"type":"content_block_stop","index":0})
+            ),
+            format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Working..."}})
+            ),
+            format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                json!({"type":"content_block_stop","index":1})
+            ),
+            format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"web_fetch","input":{}}})
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"url\":"}})
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"https://example.com\"}"}})
+            ),
+            format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                json!({"type":"content_block_stop","index":2})
+            ),
+            format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_zero","name":"list_artifacts","input":{}}})
+            ),
+            format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                json!({"type":"content_block_stop","index":3})
+            ),
+            format!(
+                "event: message_delta\ndata: {}\n\n",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":55}})
+            ),
+            format!(
+                "event: message_stop\ndata: {}\n\n",
+                json!({"type":"message_stop"})
+            ),
+        ];
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        write_chunked_sse(&mut sock, &refs);
+    });
+
+    let provider = make_resilient_provider(
+        "claude-sonnet-4",
+        vec![WireEndpointTarget {
+            wire_model_id: "claude-sonnet-4".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-ant-test".into(),
+            protocol: Protocol::Anthropic,
+            extra_headers: vec![],
+            inference_profile: None,
+            max_tokens: 1024,
+        }],
+        RetryBackoffConfig::default(),
+        None,
+    );
+
+    let mut items = Vec::new();
+    let outcome = provider.stream(
+        &simple_request("claude-sonnet-4"),
+        &mut |item| items.push(item),
+        &CancelToken::new(),
+    );
+    server.join().unwrap();
+
+    assert_eq!(
+        items,
+        vec![
+            StreamItem::Thinking("plan A; ".into()),
+            StreamItem::Thinking("plan B".into()),
+            StreamItem::Text("Working...".into()),
+            StreamItem::ToolCall(ToolCall {
+                id: "toolu_1".into(),
+                name: "web_fetch".into(),
+                arguments: r#"{"url":"https://example.com"}"#.into(),
+            }),
+            StreamItem::ToolCall(ToolCall {
+                id: "toolu_zero".into(),
+                name: "list_artifacts".into(),
+                arguments: "{}".into(),
+            }),
+        ]
+    );
+    match outcome {
+        ProviderOutcome::Completed {
+            finish_reason,
+            usage,
+            ..
+        } => {
+            assert_eq!(finish_reason, "tool_calls");
+            assert_eq!(usage["prompt_tokens"], 150); // 100 + 40 + 10
+            assert_eq!(usage["completion_tokens"], 55);
+            assert_eq!(usage["cache_read_input_tokens"], 40);
+            assert_eq!(usage["cache_creation_input_tokens"], 10);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+// ── 2. Bounded transient retry, Retry-After, failover, no-retry invariants ───
+
+#[test]
+fn resilient_provider_retries_429_with_retry_after_and_503_then_succeeds() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = thread::spawn(move || {
+        for attempt in 0..3 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut sock);
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            match attempt {
+                0 => {
+                    sock.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait",
+                    )
+                    .unwrap();
+                }
+                1 => {
+                    sock.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    let ok = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"delta":{"content":"recovered!"},"finish_reason":"stop"}]})
+                    );
+                    write_chunked_sse(&mut sock, &[&ok]);
+                }
+            }
+        }
+    });
+
+    let sleeps = Arc::new(Mutex::new(Vec::new()));
+    let provider = make_resilient_provider(
+        "gpt-4.1",
+        vec![WireEndpointTarget {
+            wire_model_id: "gpt-4.1".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-retry".into(),
+            protocol: Protocol::OpenAi,
+            extra_headers: vec![],
+            inference_profile: None,
+            max_tokens: 1024,
+        }],
+        RetryBackoffConfig {
+            max_retries_per_endpoint: 2,
+            max_total_attempts: 4,
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(10),
+        },
+        Some(Arc::clone(&sleeps)),
+    );
+
+    let mut items = Vec::new();
+    let outcome = provider.stream(
+        &simple_request("gpt-4.1"),
+        &mut |item| items.push(item),
+        &CancelToken::new(),
+    );
+    server.join().unwrap();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(items, vec![StreamItem::Text("recovered!".into())]);
+    assert!(matches!(outcome, ProviderOutcome::Completed { .. }));
+    let recorded = sleeps.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![Duration::from_secs(3), Duration::from_millis(500)]
+    );
+}
+
+#[test]
+fn resilient_provider_fails_over_across_ranked_endpoints_from_storage_resolver() {
+    let dir = unique_test_dir("failover");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let config_dir = dir.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // Primary returns 503; secondary succeeds on Anthropic SSE.
+    let primary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let secondary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let secondary_addr = secondary_listener.local_addr().unwrap();
+
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let p_hits = Arc::clone(&primary_hits);
+    let primary_srv = thread::spawn(move || {
+        let (mut sock, _) = primary_listener.accept().unwrap();
+        let _ = read_http_request(&mut sock);
+        p_hits.fetch_add(1, Ordering::SeqCst);
+        sock.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown",
+        )
+        .unwrap();
+    });
+
+    let secondary_seen_key = Arc::new(Mutex::new(None::<String>));
+    let sec_key = Arc::clone(&secondary_seen_key);
+    let secondary_srv = thread::spawn(move || {
+        let (mut sock, _) = secondary_listener.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        *sec_key.lock().unwrap() = req.headers.get("x-api-key").cloned();
+        let chunks = [
+            format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({"type":"message_start","message":{"id":"msg_fo","usage":{"input_tokens":12}}})
+            ),
+            format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"secondary-ok"}})
+            ),
+            format!(
+                "event: message_delta\ndata: {}\n\n",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}})
+            ),
+            format!(
+                "event: message_stop\ndata: {}\n\n",
+                json!({"type":"message_stop"})
+            ),
+        ];
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        write_chunked_sse(&mut sock, &refs);
+    });
+
+    // Seed Fernet key + 2 secrets + 2 ranked deployments in real `tofu-db`.
+    let fernet_key = URL_SAFE.encode([0x42u8; 32]).into_bytes();
+    fs::write(config_dir.join(".secret_encryption.key"), &fernet_key).unwrap();
+    for (idx, (sec_ref, key_val)) in [
+        ("sec-primary", "sk-primary-key"),
+        ("sec-secondary", "sk-secondary-key"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let env_plain =
+            json!({"format": "tofu.credential-secret/v1", "api_key": key_val}).to_string();
+        let sealed = seal_secret(
+            &env_plain,
+            OWNER_ID,
+            sec_ref,
+            &fernet_key,
+            [0x10u8 + idx as u8; 16],
+            1_700_000_000,
+        )
+        .unwrap();
+        client
+            .command(
+                "model_routing.secret.put",
+                json!({
+                    "owner_user_id": OWNER_ID,
+                    "tenant_id": "",
+                    "secret_reference": sec_ref,
+                    "ciphertext": sealed,
+                    "key_hint": "…key",
+                    "updated_at": 10.0,
+                })
+                .as_object(),
+                Some(&format!("seed-sec-{idx}")),
+                None,
+            )
+            .unwrap();
+    }
+
+    let routing_doc = json!({
+        "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+        "revision": 1,
+        "creators": [{"creator_id": "anthropic", "name": "Anthropic"}],
+        "models": [{
+            "creator_id": "anthropic",
+            "model_id": "claude-sonnet-4",
+            "display_name": "Claude Sonnet 4",
+            "capabilities": ["text"],
+            "context_window": 200000,
+            "quality_rank": 95.0,
+        }],
+        "providers": [{"provider_id": "p_mock", "name": "Mock", "scope": "public"}],
+        "provider_accesses": [{
+            "provider_access_id": "acc-1",
+            "provider_id": "p_mock",
+            "enabled": true,
+            "quota_policy": {},
+        }],
+        "connections": [
+            {
+                "connection_id": "conn-primary",
+                "provider_access_id": "acc-1",
+                "base_url": format!("http://{primary_addr}/v1"),
+                "protocol": "anthropic",
+                "priority": 1,
+                "enabled": true,
+            },
+            {
+                "connection_id": "conn-secondary",
+                "provider_access_id": "acc-1",
+                "base_url": format!("http://{secondary_addr}/v1"),
+                "protocol": "anthropic",
+                "priority": 2,
+                "enabled": true,
+            }
+        ],
+        "credentials": [
+            {
+                "credential_id": "cred-primary",
+                "provider_access_id": "acc-1",
+                "kind": "api_key",
+                "enabled": true,
+                "secret_reference": "sec-primary",
+                "authorization": {
+                    "connection_ids": ["conn-primary"],
+                    "models": [{"creator_id": "anthropic", "model_id": "claude-sonnet-4"}],
+                },
+                "quota_policy": {},
+            },
+            {
+                "credential_id": "cred-secondary",
+                "provider_access_id": "acc-1",
+                "kind": "api_key",
+                "enabled": true,
+                "secret_reference": "sec-secondary",
+                "authorization": {
+                    "connection_ids": ["conn-secondary"],
+                    "models": [{"creator_id": "anthropic", "model_id": "claude-sonnet-4"}],
+                },
+                "quota_policy": {},
+            }
+        ],
+        "offerings": [{
+            "offering_id": "off-1",
+            "provider_access_id": "acc-1",
+            "identity_state": "confirmed",
+            "model": {"creator_id": "anthropic", "model_id": "claude-sonnet-4"},
+            "capabilities": ["text"],
+            "context_window": 200000,
+            "enabled": true,
+            "stale": false,
+            "priority": 1,
+        }],
+        "deployments": [
+            {
+                "deployment_id": "dep-primary",
+                "offering_id": "off-1",
+                "connection_id": "conn-primary",
+                "wire_model_id": "claude-sonnet-4",
+                "priority": 1,
+                "max_output_tokens": 4096,
+                "identity_confidence": "high",
+                "probe_status": "passed",
+            },
+            {
+                "deployment_id": "dep-secondary",
+                "offering_id": "off-1",
+                "connection_id": "conn-secondary",
+                "wire_model_id": "claude-sonnet-4",
+                "priority": 2,
+                "max_output_tokens": 4096,
+                "identity_confidence": "high",
+                "probe_status": "passed",
+            }
+        ],
+        "revocation_history": [],
+    });
+    client
+        .command(
+            "model_routing.commit",
+            json!({
+                "owner_user_id": OWNER_ID,
+                "tenant_id": "",
+                "expected_revision": 0,
+                "document": routing_doc,
+                "updated_at": 11.0,
+            })
+            .as_object(),
+            Some("seed-routing-failover"),
+            None,
+        )
+        .unwrap();
+
+    let resolver = StorageProviderResolver::for_storage_client(Arc::clone(&client), config_dir);
+    let resolved = resolver
+        .resolve_all(&RouteLookup::for_model(OWNER_ID, "claude-sonnet-4"))
+        .unwrap();
+    assert_eq!(resolved.len(), 2, "must resolve both ranked endpoints");
+    assert_eq!(resolved[0].deployment_id, "dep-primary");
+    assert_eq!(resolved[1].deployment_id, "dep-secondary");
+
+    let targets: Vec<WireEndpointTarget> = resolved
+        .into_iter()
+        .map(|r| WireEndpointTarget {
+            wire_model_id: r.wire_model_id,
+            base_url: r.base_url,
+            api_key: r.api_key,
+            protocol: r.dialect.to_protocol(),
+            extra_headers: r.extra_headers,
+            inference_profile: r.inference_profile,
+            max_tokens: r.max_output_tokens.unwrap_or(1024),
+        })
+        .collect();
+
+    let provider = make_resilient_provider(
+        "claude-sonnet-4",
+        targets,
+        RetryBackoffConfig {
+            max_retries_per_endpoint: 0, // immediate failover to next ranked endpoint
+            max_total_attempts: 4,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_secs(1),
+        },
+        None,
+    );
+
+    let mut items = Vec::new();
+    let outcome = provider.stream(
+        &simple_request("claude-sonnet-4"),
+        &mut |item| items.push(item),
+        &CancelToken::new(),
+    );
+    primary_srv.join().unwrap();
+    secondary_srv.join().unwrap();
+
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        secondary_seen_key.lock().unwrap().as_deref(),
+        Some("sk-secondary-key")
+    );
+    assert_eq!(items, vec![StreamItem::Text("secondary-ok".into())]);
+    assert!(matches!(outcome, ProviderOutcome::Completed { .. }));
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_backoff() {
+    // Sub-case A: HTTP 400 fails fast without retries.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut sock);
+            h.fetch_add(1, Ordering::SeqCst);
+            sock.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+            )
+            .unwrap();
+        });
+        let provider = make_resilient_provider(
+            "gpt-4.1",
+            vec![WireEndpointTarget {
+                wire_model_id: "gpt-4.1".into(),
+                base_url: format!("http://{addr}/v1"),
+                api_key: "sk".into(),
+                protocol: Protocol::OpenAi,
+                extra_headers: vec![],
+                inference_profile: None,
+                max_tokens: 1024,
+            }],
+            RetryBackoffConfig {
+                max_retries_per_endpoint: 3,
+                max_total_attempts: 6,
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+            },
+            None,
+        );
+        let outcome = provider.stream(&simple_request("gpt-4.1"), &mut |_| {}, &CancelToken::new());
+        srv.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            outcome,
+            ProviderOutcome::HttpError { status: 400, .. }
+        ));
+    }
+
+    // Sub-case B: mid-stream drop AFTER first emitted delta MUST NOT retry or failover.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut sock);
+            h.fetch_add(1, Ordering::SeqCst);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).unwrap();
+            let first = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":"partial-"}}]})
+            );
+            write!(sock, "{:x}\r\n{}\r\n", first.len(), first).unwrap();
+            sock.flush().unwrap();
+            // Drop socket abruptly without terminating chunked encoding.
+            drop(sock);
+        });
+        let target = WireEndpointTarget {
+            wire_model_id: "gpt-4.1".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk".into(),
+            protocol: Protocol::OpenAi,
+            extra_headers: vec![],
+            inference_profile: None,
+            max_tokens: 1024,
+        };
+        let provider = make_resilient_provider(
+            "gpt-4.1",
+            vec![target.clone(), target],
+            RetryBackoffConfig {
+                max_retries_per_endpoint: 2,
+                max_total_attempts: 6,
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+            },
+            None,
+        );
+        let mut items = Vec::new();
+        let outcome = provider.stream(
+            &simple_request("gpt-4.1"),
+            &mut |i| items.push(i),
+            &CancelToken::new(),
+        );
+        srv.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(items, vec![StreamItem::Text("partial-".into())]);
+        assert!(matches!(outcome, ProviderOutcome::Dropped { .. }));
+    }
+
+    // Sub-case C: cancellation during retry backoff wakes immediately.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut sock);
+            sock.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            )
+            .unwrap();
+        });
+        let provider = make_resilient_provider(
+            "gpt-4.1",
+            vec![WireEndpointTarget {
+                wire_model_id: "gpt-4.1".into(),
+                base_url: format!("http://{addr}/v1"),
+                api_key: "sk".into(),
+                protocol: Protocol::OpenAi,
+                extra_headers: vec![],
+                inference_profile: None,
+                max_tokens: 1024,
+            }],
+            RetryBackoffConfig {
+                max_retries_per_endpoint: 2,
+                max_total_attempts: 4,
+                initial_backoff: Duration::from_secs(15),
+                max_backoff: Duration::from_secs(30),
+            },
+            None, // real interruptible sleep!
+        );
+        let cancel = CancelToken::new();
+        let cancel_bg = cancel.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_bg.cancel("user_abort");
+        });
+        let started = Instant::now();
+        let outcome = provider.stream(&simple_request("gpt-4.1"), &mut |_| {}, &cancel);
+        trigger.join().unwrap();
+        srv.join().unwrap();
+        assert!(matches!(outcome, ProviderOutcome::Cancelled { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "backoff sleep must wake immediately on cancel"
+        );
+    }
+}
+
+// ── 3. Native Rust `web_fetch` / `fetch_url` & `web_search` built-in tools ───
+
+#[test]
+fn web_fetch_refuses_ssrf_targets_and_disallowed_schemes_fail_closed() {
+    // Direct IP classification invariants.
+    for blocked in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.5",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let ip: IpAddr = blocked.parse().unwrap();
+        assert!(is_forbidden_ip(ip), "{blocked} must be forbidden");
+    }
+    for allowed in [
+        "93.184.216.34",
+        "1.1.1.1",
+        "2606:2800:220:1:248:1893:25c8:1946",
+    ] {
+        let ip: IpAddr = allowed.parse().unwrap();
+        assert!(!is_forbidden_ip(ip), "{allowed} should be allowed");
+    }
+
+    // Production default WebToolConfig (`allow_private_ips: false`) refuses private/metadata URLs.
+    let ws = unique_test_dir("web-ssrf");
+    let port = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-ssrf", None, None);
+    let cancel = CancelToken::new();
+
+    for url in [
+        "http://127.0.0.1:8080/secret",
+        "http://[::1]:8080/secret",
+        "http://169.254.169.254/latest/meta-data/iam",
+        "http://10.0.0.1/internal",
+        "http://192.168.1.1/admin",
+        "file:///etc/passwd",
+        "ftp://example.com/file",
+    ] {
+        let res = port.run(
+            &ToolCall {
+                id: "ssrf-1".into(),
+                name: "web_fetch".into(),
+                arguments: json!({"url": url}).to_string(),
+            },
+            &cancel,
+        );
+        match res {
+            ToolRun::RefusedBeforeEntry { .. } => {}
+            ToolRun::Finished { output, is_error } => {
+                assert!(is_error, "expected SSRF/scheme refusal for {url}: {output}");
+            }
+            other => panic!("unexpected result for {url}: {other:?}"),
+        }
+    }
+
+    // Redirect to a disallowed scheme (`file:///etc/passwd`) must also fail closed!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut sock);
+        sock.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    });
+    let cfg = WebToolConfig {
+        allow_private_ips: true,
+        ..WebToolConfig::default()
+    };
+    let err = http_fetch(
+        &cfg,
+        "GET",
+        &format!("http://{addr}/hop"),
+        &[],
+        None,
+        false,
+        &cancel,
+    )
+    .unwrap_err();
+    srv.join().unwrap();
+    assert!(
+        err.to_string().contains("unsupported URL scheme") || err.to_string().contains("invalid"),
+        "unexpected redirect error: {err}"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
+    let ws = unique_test_dir("web-fetch");
+
+    // 1. Plain HTTP server serving redirect + gzip HTML + slow stall endpoint.
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_srv = thread::spawn(move || {
+        // Expect 4 connections: /redirect -> /article, batch /article, /slow
+        for _ in 0..4 {
+            let (mut sock, _) = http_listener.accept().unwrap();
+            let req = read_http_request(&mut sock);
+            if req.request_line.starts_with("GET /redirect ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{http_addr}/article\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            } else if req.request_line.starts_with("GET /article ") {
+                let html = "<html><head><title>Rust Native Fetch</title><style>body{color:red}</style></head>\
+                            <body><script>evil()</script><article><h1>Hello</h1><p>Zero-GIL &amp; fast!</p></article></body></html>";
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(html.as_bytes()).unwrap();
+                let gz = enc.finish().unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    gz.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(&gz).unwrap();
+            } else if req.request_line.starts_with("GET /slow ") {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.flush();
+                // Hold connection open until client shuts down on cancel.
+                let mut sink = [0u8; 64];
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = sock.read(&mut sink);
+            }
+        }
+    });
+
+    // 2. HTTPS/TLS server with RFC 5280 test CA + leaf cert.
+    let (server_tls, client_tls) = test_tls_configs();
+    let https_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let https_addr = https_listener.local_addr().unwrap();
+    let https_srv = thread::spawn(move || {
+        let (tcp, _) = https_listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(server_tls).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let req = read_http_request(&mut tls);
+        assert!(req.request_line.starts_with("GET /tls-doc "));
+        let body = "<html><title>TLS Verified</title><body><p>Encrypted OK</p></body></html>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tls.write_all(resp.as_bytes()).unwrap();
+        tls.flush().unwrap();
+    });
+
+    let web_cfg = WebToolConfig {
+        allow_private_ips: true,
+        tls_config: Some(client_tls),
+        ..WebToolConfig::default()
+    };
+    let port = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-fetch", None, None)
+        .with_web(web_cfg, None);
+
+    // Single fetch through 302 redirect + gzip + HTML extraction.
+    let single = port.run(
+        &ToolCall {
+            id: "f1".into(),
+            name: "web_fetch".into(),
+            arguments: json!({"url": format!("http://{http_addr}/redirect")}).to_string(),
+        },
+        &CancelToken::new(),
+    );
+    match single {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "single web_fetch failed: {output}");
+            assert!(output.contains("Rust Native Fetch"), "{output}");
+            assert!(output.contains("Zero-GIL & fast!"), "{output}");
+            assert!(
+                !output.contains("evil()"),
+                "script must be stripped: {output}"
+            );
+            assert!(
+                !output.contains("color:red"),
+                "style must be stripped: {output}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Concurrent batch `fetch_url` across HTTP + HTTPS/TLS simultaneously!
+    let batch = port.run(
+        &ToolCall {
+            id: "f2".into(),
+            name: "fetch_url".into(),
+            arguments: json!({
+                "urls": [
+                    format!("http://{http_addr}/article"),
+                    format!("https://localhost:{}/tls-doc", https_addr.port())
+                ]
+            })
+            .to_string(),
+        },
+        &CancelToken::new(),
+    );
+    match batch {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "batch fetch_url failed: {output}");
+            assert!(output.contains("Zero-GIL & fast!"), "{output}");
+            assert!(output.contains("TLS Verified"), "{output}");
+            assert!(output.contains("Encrypted OK"), "{output}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Cancellation during stalled `/slow` fetch aborts immediately!
+    let cancel = CancelToken::new();
+    let cancel_bg = cancel.clone();
+    let trigger = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        cancel_bg.cancel("user_abort");
+    });
+    let started = Instant::now();
+    let cancelled = port.run(
+        &ToolCall {
+            id: "f3".into(),
+            name: "web_fetch".into(),
+            arguments: json!({"url": format!("http://{http_addr}/slow")}).to_string(),
+        },
+        &cancel,
+    );
+    trigger.join().unwrap();
+    assert_eq!(cancelled, ToolRun::Cancelled { entered: true });
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    http_srv.join().unwrap();
+    https_srv.join().unwrap();
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn web_search_supports_search_cli_jsonl_pure_rust_fallback_batch_and_limits() {
+    let ws = unique_test_dir("web-search");
+
+    // Mock SearXNG HTTP JSON endpoint accepting 3 queries (1 CLI + 2 batch fallback).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut sock);
+            let body = if req.request_line.contains("rust") {
+                json!({
+                    "results": [{
+                        "title": "Rust Lang",
+                        "url": "https://www.rust-lang.org/",
+                        "content": "Systems programming with fearless concurrency.",
+                        "engine": "searxng"
+                    }]
+                })
+                .to_string()
+            } else {
+                json!({
+                    "results": [{
+                        "title": "ToFu Migration",
+                        "url": "https://tofu.example/rust",
+                        "content": "Zero-GIL native Rust engine.",
+                        "engine": "searxng"
+                    }]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    // Mock `tofu-search-cli` speaking the `jsonl` subcommand protocol.
+    let fake_cli = ws.join("fake-tofu-search-cli.sh");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"query-plan"'*)
+      printf '{"id":%s,"ok":true,"result":{"queries":["rust"]}}\n' "$id"
+      ;;
+    *'"op":"parse-provider"'*)
+      printf '{"id":%s,"ok":true,"result":[{"title":"CLI Parsed Rust","url":"https://www.rust-lang.org/","snippet":"Parsed by tofu-search-cli","engine":"searxng"}]}\n' "$id"
+      ;;
+    *'"op":"fuse-rank"'*)
+      printf '{"id":%s,"ok":true,"result":{"results":[{"title":"CLI Ranked Rust","url":"https://www.rust-lang.org/","snippet":"Ranked by tofu-search-cli","engine":"searxng"}]}}\n' "$id"
+      ;;
+    *'"op":"format-results"'*)
+      printf '{"id":%s,"ok":true,"result":"[1] CLI Formatted Rust — https://www.rust-lang.org/\\nRanked by tofu-search-cli"}\n' "$id"
+      ;;
+    *)
+      printf '{"id":%s,"ok":false,"error":"unknown op"}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    fs::write(&fake_cli, script).unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let web_cfg = WebToolConfig {
+        search_cli_bin: Some(fake_cli.clone()),
+        search_endpoint: Some(format!("http://{addr}/search")),
+        search_provider: SearchProviderKind::Searxng,
+        allow_private_ips: true,
+        ..WebToolConfig::default()
+    };
+    let cli_client = SearchCliClient::new(fake_cli);
+
+    // 1. Single `web_search` routed through `tofu-search-cli jsonl`.
+    let port_cli = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-1", None, None)
+        .with_web(web_cfg.clone(), Some(Arc::clone(&cli_client)));
+    let cli_res = port_cli.run(
+        &ToolCall {
+            id: "ws1".into(),
+            name: "web_search".into(),
+            arguments: json!({"query": "rust"}).to_string(),
+        },
+        &CancelToken::new(),
+    );
+    match cli_res {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "CLI web_search failed: {output}");
+            assert!(output.contains("CLI Formatted Rust"), "{output}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    cli_client.close();
+
+    // 2. Concurrent batch `web_search(queries=[...])` via pure-Rust fallback (no CLI binary).
+    let port_fallback = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-2", None, None)
+        .with_web(web_cfg, None);
+    let batch_res = port_fallback.run(
+        &ToolCall {
+            id: "ws2".into(),
+            name: "web_search".into(),
+            arguments: json!({"queries": ["rust", "tofu"]}).to_string(),
+        },
+        &CancelToken::new(),
+    );
+    match batch_res {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "batch web_search failed: {output}");
+            assert!(output.contains("Rust Lang"), "{output}");
+            assert!(output.contains("ToFu Migration"), "{output}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 3. Over-length query (> 400 chars) refused cleanly.
+    let too_long = "q".repeat(WEB_SEARCH_MAX_QUERY_CHARS + 5);
+    let refused = port_fallback.run(
+        &ToolCall {
+            id: "ws3".into(),
+            name: "web_search".into(),
+            arguments: json!({"query": too_long}).to_string(),
+        },
+        &CancelToken::new(),
+    );
+    match refused {
+        ToolRun::Finished { output, is_error } => {
+            assert!(is_error);
+            assert!(output.contains("exceeds 400"), "{output}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&ws);
+}
+
+// ── 4. Storage-backed `memory`, `schedule`, `subagent` / `swarm` + artifacts ─
+
+#[test]
+fn storage_tools_enforce_effect_classes_and_fail_closed_owner_scoping() {
+    let dir = unique_test_dir("storage-scope");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client(); // scoped to OWNER_ID = 7
+
+    // Verify ReadOnly vs Mutating classification across all newly added tools.
+    let good_port = ProductionToolPort::new(dir.clone(), OWNER_ID, "t-good", None, None)
+        .with_storage(Arc::clone(&client), "conv-1");
+    for ro in [
+        "web_search",
+        "web_fetch",
+        "fetch_url",
+        "search_memories",
+        "recall_memory",
+        "schedule_list",
+        "get_agent_result",
+        "list_agents",
+        "subagent_status",
+        "read_artifact",
+        "list_artifacts",
+    ] {
+        assert_eq!(good_port.effect_class(ro), EffectClass::ReadOnly, "{ro}");
+    }
+    for mutating in [
+        "create_memory",
+        "save_memory",
+        "update_memory",
+        "delete_memory",
+        "merge_memories",
+        "schedule_create",
+        "schedule_manage",
+        "spawn_agents",
+        "spawn_subagent",
+        "manage_agents",
+        "terminate_subagent",
+        "store_artifact",
+    ] {
+        assert_eq!(
+            good_port.effect_class(mutating),
+            EffectClass::Mutating,
+            "{mutating}"
+        );
+    }
+
+    // Wrong owner_user_id (999 != client.owner_id() == 7) MUST refuse EVERY tool before storage!
+    let mismatched_port = ProductionToolPort::new(dir.clone(), 999, "t-bad", None, None)
+        .with_storage(Arc::clone(&client), "conv-1");
+    let cancel = CancelToken::new();
+    for (tool, args) in [
+        ("search_memories", json!({"query": "x"})),
+        ("create_memory", json!({"content": "x"})),
+        ("schedule_list", json!({})),
+        (
+            "schedule_create",
+            json!({"name": "n", "schedule": "0 * * * *", "command": "echo hi"}),
+        ),
+        (
+            "spawn_agents",
+            json!({"agents": [{"role": "r", "objective": "o"}]}),
+        ),
+        ("get_agent_result", json!({})),
+        ("store_artifact", json!({"key": "k", "content": "v"})),
+        ("read_artifact", json!({"key": "k"})),
+    ] {
+        let res = mismatched_port.run(
+            &ToolCall {
+                id: format!("c-{tool}"),
+                name: tool.into(),
+                arguments: args.to_string(),
+            },
+            &cancel,
+        );
+        match res {
+            ToolRun::RefusedBeforeEntry { reason } => {
+                assert!(
+                    reason.contains("owner_scope_mismatch"),
+                    "tool {tool} wrong reason: {reason}"
+                );
+            }
+            other => panic!("expected RefusedBeforeEntry for {tool}, got {other:?}"),
+        }
+    }
+
+    drop(mismatched_port);
+    drop(good_port);
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_tools_full_crud_merge_and_persistence_against_real_tofudb() {
+    let dir = unique_test_dir("mem-crud");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let port = ProductionToolPort::new(dir.clone(), OWNER_ID, "t-mem", None, None)
+        .with_storage(Arc::clone(&client), "conv-mem");
+    let cancel = CancelToken::new();
+
+    // 1. Create two memories.
+    let created1: Value = match port.run(
+        &ToolCall {
+            id: "m1".into(),
+            name: "create_memory".into(),
+            arguments: json!({
+                "content": "User prefers concise Rust implementations.",
+                "category": "preference",
+                "tags": ["rust", "style"]
+            })
+            .to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    let id1 = created1["memory_id"].as_str().unwrap().to_owned();
+
+    let created2: Value = match port.run(
+        &ToolCall {
+            id: "m2".into(),
+            name: "save_memory".into(),
+            arguments: json!({
+                "content": "User avoids concurrency pools and semaphores.",
+                "category": "preference",
+                "tags": ["architecture"]
+            })
+            .to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    let id2 = created2["memory_id"].as_str().unwrap().to_owned();
+
+    // 2. Search memories by keyword.
+    let found: Value = match port.run(
+        &ToolCall {
+            id: "m3".into(),
+            name: "search_memories".into(),
+            arguments: json!({"query": "concise Rust"}).to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(found["count"], 1);
+    assert_eq!(found["memories"][0]["id"], id1);
+
+    // 3. Update memory #1 via CAS.
+    let updated: Value = match port.run(
+        &ToolCall {
+            id: "m4".into(),
+            name: "update_memory".into(),
+            arguments: json!({
+                "memory_id": id1,
+                "content": "User strongly prefers native Rust without GIL.",
+                "tags": ["rust", "zero-gil"]
+            })
+            .to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(updated["ok"], true);
+    assert_eq!(updated["version"], 2);
+
+    // 4. Merge memories #1 and #2 into a consolidated memory.
+    let merged: Value = match port.run(
+        &ToolCall {
+            id: "m5".into(),
+            name: "merge_memories".into(),
+            arguments: json!({
+                "memory_ids": [id1, id2],
+                "content": "User prefers native Rust without GIL or pool caps."
+            })
+            .to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(merged["ok"], true);
+    let merged_id = merged["memory_id"].as_str().unwrap().to_owned();
+    assert_eq!(merged["merged_from"].as_array().unwrap().len(), 2);
+
+    // Verify directly in `tofu-db` `record.list` that only `merged_id` remains.
+    let listed = client
+        .query(
+            "record.list",
+            json!({"namespace": MEMORY_NAMESPACE, "include_value": true, "limit": 50}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let items = listed.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["key"], merged_id);
+    assert!(items[0]["value"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("without GIL or pool caps"));
+
+    // 5. Delete remaining memory.
+    let deleted: Value = match port.run(
+        &ToolCall {
+            id: "m6".into(),
+            name: "delete_memory".into(),
+            arguments: json!({"memory_id": merged_id}).to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(deleted["ok"], true);
+
+    let after = client
+        .query(
+            "record.list",
+            json!({"namespace": MEMORY_NAMESPACE, "include_value": false, "limit": 50}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(after.as_array().unwrap().len(), 0);
+    drop(port);
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schedule_tools_full_lifecycle_against_real_tofudb() {
+    let dir = unique_test_dir("sched-crud");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let port = ProductionToolPort::new(dir.clone(), OWNER_ID, "t-sched", None, None)
+        .with_storage(Arc::clone(&client), "conv-sched");
+    let cancel = CancelToken::new();
+
+    // 1. Create scheduled task.
+    let created: Value = match port.run(
+        &ToolCall {
+            id: "s1".into(),
+            name: "schedule_create".into(),
+            arguments: json!({
+                "name": "Nightly Health Check",
+                "schedule": "0 3 * * *",
+                "command": "echo healthy",
+                "task_type": "command",
+                "description": "Checks nightly health"
+            })
+            .to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    let sched_id = created["task_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["ok"], true);
+
+    // 2. List scheduled tasks.
+    let listed: Value = match port.run(
+        &ToolCall {
+            id: "s2".into(),
+            name: "schedule_list".into(),
+            arguments: json!({}).to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["tasks"][0]["id"], sched_id);
+
+    // 3. Disable -> Update -> Enable -> Get -> Log -> Delete via `schedule_manage`.
+    for (idx, args) in [
+        json!({"action": "disable", "task_id": sched_id}),
+        json!({"action": "update", "task_id": sched_id, "updates": {"name": "Hourly Health", "schedule": "0 * * * *"}}),
+        json!({"action": "enable", "task_id": sched_id}),
+        json!({"action": "get", "task_id": sched_id}),
+        json!({"action": "log", "task_id": sched_id}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let res = port.run(
+            &ToolCall {
+                id: format!("s-op-{idx}"),
+                name: "schedule_manage".into(),
+                arguments: args.to_string(),
+            },
+            &cancel,
+        );
+        match res {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "schedule_manage op {idx} failed: {output}");
+                if idx == 3 {
+                    let got: Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(got["name"], "Hourly Health");
+                    assert_eq!(got["schedule"], "0 * * * *");
+                    assert_eq!(got["enabled"], 1);
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    let deleted = port.run(
+        &ToolCall {
+            id: "s-del".into(),
+            name: "schedule_manage".into(),
+            arguments: json!({"action": "delete", "task_id": sched_id}).to_string(),
+        },
+        &cancel,
+    );
+    assert!(matches!(
+        deleted,
+        ToolRun::Finished {
+            is_error: false,
+            ..
+        }
+    ));
+
+    let listed_after: Value = match port.run(
+        &ToolCall {
+            id: "s-list-after".into(),
+            name: "schedule_list".into(),
+            arguments: json!({}).to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(listed_after["count"], 0);
+    drop(port);
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subagent_swarm_and_artifact_tools_full_lifecycle_against_real_tofudb() {
+    let dir = unique_test_dir("swarm-crud");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let port = ProductionToolPort::new(dir.clone(), OWNER_ID, "t-swarm", None, None)
+        .with_storage(Arc::clone(&client), "conv-swarm");
+    let cancel = CancelToken::new();
+
+    // 1. Spawn two durable subagents in `swarm.*`.
+    let spawned: Value = match port.run(
+        &ToolCall {
+            id: "a1".into(),
+            name: "spawn_agents".into(),
+            arguments: json!({
+                "agents": [
+                    {"agent_id": "researcher-1", "role": "researcher", "objective": "Survey Rust TLS"},
+                    {"agent_id": "tester-1", "role": "tester", "objective": "Write unit tests"}
+                ]
+            })
+            .to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(spawned["ok"], true);
+    assert_eq!(spawned["spawned"].as_array().unwrap().len(), 2);
+    let swarm_key = spawned["swarm_key"].as_str().unwrap().to_owned();
+
+    // 2. Complete one agent and inspect via `get_agent_result`.
+    let completed = port.run(
+        &ToolCall {
+            id: "a2".into(),
+            name: "manage_agents".into(),
+            arguments: json!({
+                "action": "complete",
+                "swarm_key": swarm_key,
+                "agent_id": "researcher-1",
+                "summary": "rustls + ring verified"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(matches!(
+        completed,
+        ToolRun::Finished {
+            is_error: false,
+            ..
+        }
+    ));
+
+    let got_one: Value = match port.run(
+        &ToolCall {
+            id: "a3".into(),
+            name: "get_agent_result".into(),
+            arguments: json!({"swarm_key": swarm_key, "agent_id": "researcher-1"}).to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(got_one["state"]["status"], "running");
+    assert_eq!(got_one["state"]["agent"]["status"], "completed");
+    assert_eq!(
+        got_one["agent"]["result"]["summary"],
+        "rustls + ring verified"
+    );
+
+    // 3. Store, read, and list shared subagent artifacts (`subagent_artifact_v1`).
+    let stored = port.run(
+        &ToolCall {
+            id: "art1".into(),
+            name: "store_artifact".into(),
+            arguments: json!({"key": "tls-report", "content": "# TLS Report\nAll checks passed."})
+                .to_string(),
+        },
+        &cancel,
+    );
+    assert!(matches!(
+        stored,
+        ToolRun::Finished {
+            is_error: false,
+            ..
+        }
+    ));
+
+    let read_art: Value = match port.run(
+        &ToolCall {
+            id: "art2".into(),
+            name: "read_artifact".into(),
+            arguments: json!({"key": "tls-report"}).to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(read_art["content"]
+        .as_str()
+        .unwrap()
+        .contains("All checks passed"));
+
+    let listed_art: Value = match port.run(
+        &ToolCall {
+            id: "art3".into(),
+            name: "list_artifacts".into(),
+            arguments: json!({}).to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(listed_art["count"], 1);
+    assert_eq!(listed_art["artifacts"][0]["key"], "tls-report");
+
+    // Cross-verify raw storage namespace directly in `tofu-db`.
+    let raw = client
+        .query(
+            "record.list",
+            json!({"namespace": ARTIFACT_NAMESPACE, "prefix": "conv-swarm:", "include_value": false, "limit": 20})
+                .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(raw.as_array().unwrap().len(), 1);
+
+    // 4. Terminate swarm via `terminate_subagent` alias.
+    let terminated = port.run(
+        &ToolCall {
+            id: "a4".into(),
+            name: "terminate_subagent".into(),
+            arguments: json!({"swarm_key": swarm_key}).to_string(),
+        },
+        &cancel,
+    );
+    assert!(matches!(
+        terminated,
+        ToolRun::Finished {
+            is_error: false,
+            ..
+        }
+    ));
+
+    let sess_after: Value = match port.run(
+        &ToolCall {
+            id: "a5".into(),
+            name: "subagent_status".into(),
+            arguments: json!({"swarm_key": swarm_key}).to_string(),
+        },
+        &cancel,
+    ) {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            serde_json::from_str(&output).unwrap()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(sess_after["status"], "terminated");
+    drop(port);
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 5. Full end-to-end multi-turn `tofu-engine serve` integration test ───────
+
+#[test]
+fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_end_to_end() {
+    let dir = unique_test_dir("e2e-serve");
+    let data_root = dir.join("data");
+    fs::create_dir_all(&data_root).unwrap();
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let storage_cfg = dir.join("storage.json");
+    let control_file = dir.join("control.json");
+    let stderr_path = dir.join("engine.stderr");
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+
+    // Local document server that `tofu-engine serve` fetches natively via `web_fetch`.
+    let doc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let doc_addr = doc_listener.local_addr().unwrap();
+    let doc_srv = thread::spawn(move || {
+        let (mut sock, _) = doc_listener.accept().unwrap();
+        let _ = read_http_request(&mut sock);
+        let body = "<html><title>Native Spec</title><body><p>ToFu runs natively in Rust.</p></body></html>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+    });
+
+    // Mock 2-round Anthropic Messages SSE provider server.
+    let llm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let round2_body_capture = Arc::new(Mutex::new(None::<Value>));
+    let round2_cap = Arc::clone(&round2_body_capture);
+    let doc_url = format!("http://{doc_addr}/spec");
+
+    let llm_srv = thread::spawn(move || {
+        // Round 1: stream thinking + 3 tool_use calls (`create_memory`, `schedule_create`, `web_fetch`).
+        {
+            let (mut sock, _) = llm_listener.accept().unwrap();
+            let req = read_http_request(&mut sock);
+            assert!(req.request_line.starts_with("POST /v1/messages "));
+            let mem_args =
+                json!({"content": "Rust engine handles tools natively", "category": "fact"})
+                    .to_string();
+            let sched_args =
+                json!({"name": "Sync", "schedule": "0 * * * *", "command": "echo sync"})
+                    .to_string();
+            let fetch_args = json!({"url": doc_url}).to_string();
+            let chunks = [
+                format!(
+                    "event: message_start\ndata: {}\n\n",
+                    json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":50}}})
+                ),
+                format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})
+                ),
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Saving memory, creating schedule, and fetching spec."}})
+                ),
+                format!(
+                    "event: content_block_stop\ndata: {}\n\n",
+                    json!({"type":"content_block_stop","index":0})
+                ),
+                format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_mem","name":"create_memory","input":{}}})
+                ),
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json": mem_args}})
+                ),
+                format!(
+                    "event: content_block_stop\ndata: {}\n\n",
+                    json!({"type":"content_block_stop","index":1})
+                ),
+                format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_sched","name":"schedule_create","input":{}}})
+                ),
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json": sched_args}})
+                ),
+                format!(
+                    "event: content_block_stop\ndata: {}\n\n",
+                    json!({"type":"content_block_stop","index":2})
+                ),
+                format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_web","name":"web_fetch","input":{}}})
+                ),
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json": fetch_args}})
+                ),
+                format!(
+                    "event: content_block_stop\ndata: {}\n\n",
+                    json!({"type":"content_block_stop","index":3})
+                ),
+                format!(
+                    "event: message_delta\ndata: {}\n\n",
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}})
+                ),
+                format!(
+                    "event: message_stop\ndata: {}\n\n",
+                    json!({"type":"message_stop"})
+                ),
+            ];
+            let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+            write_chunked_sse(&mut sock, &refs);
+        }
+
+        // Round 2: receive tool results from all 3 native tools, stream terminal thinking + final answer.
+        {
+            let (mut sock, _) = llm_listener.accept().unwrap();
+            let req = read_http_request(&mut sock);
+            let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+            *round2_cap.lock().unwrap() = Some(parsed);
+            let chunks = [
+                format!(
+                    "event: message_start\ndata: {}\n\n",
+                    json!({"type":"message_start","message":{"id":"m2","usage":{"input_tokens":120}}})
+                ),
+                format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})
+                ),
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Verified all 3 tool outputs cleanly."}})
+                ),
+                format!(
+                    "event: content_block_stop\ndata: {}\n\n",
+                    json!({"type":"content_block_stop","index":0})
+                ),
+                format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})
+                ),
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"All 3 native Rust tools completed cleanly."}})
+                ),
+                format!(
+                    "event: content_block_stop\ndata: {}\n\n",
+                    json!({"type":"content_block_stop","index":1})
+                ),
+                format!(
+                    "event: message_delta\ndata: {}\n\n",
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}})
+                ),
+                format!(
+                    "event: message_stop\ndata: {}\n\n",
+                    json!({"type":"message_stop"})
+                ),
+            ];
+            let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+            write_chunked_sse(&mut sock, &refs);
+        }
+    });
+
+    // Spawn real `tofu-engine serve`.
+    let stderr_file = File::create(&stderr_path).unwrap();
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
+        .args([
+            "serve",
+            "--storage-config",
+            storage_cfg.to_str().unwrap(),
+            "--data-root",
+            data_root.to_str().unwrap(),
+            "--control-file",
+            control_file.to_str().unwrap(),
+            "--provider-base-url",
+            &format!("http://{llm_addr}/v1"),
+            "--worker-id",
+            "w6b-e2e-worker",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let _ = tx.send(line);
+        }
+    });
+    let ready_line = rx.recv_timeout(WATCHDOG).unwrap_or_else(|_| {
+        let err = fs::read_to_string(&stderr_path).unwrap_or_default();
+        panic!("tofu-engine serve failed to emit execution.ready; stderr:\n{err}");
+    });
+    let readiness: Value = serde_json::from_str(&ready_line).unwrap();
+    assert_eq!(readiness["event"], "execution.ready");
+
+    // Enqueue a real turn configured for Anthropic protocol + loopback web_fetch.
+    let now = now_unix_ms();
+    let pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": "conv-e2e-w6b",
+                "user_id": OWNER_ID,
+                "command_id": "pair-e2e-w6b",
+                "input_projection": {"content": "Remember fact, schedule sync, and fetch spec."},
+                "config": {
+                    "model": "claude-sonnet-4",
+                    "protocol": "anthropic",
+                    "apiKey": "sk-e2e-ant",
+                    "allowPrivateWebIps": true,
+                },
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": "W6B E2E",
+                    "createdAt": now,
+                    "settings": {},
+                },
+            })
+            .as_object(),
+            Some("pair-e2e-w6b"),
+            None,
+        )
+        .unwrap();
+    let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let task_id = format!("conversation-attempt:{attempt_id}");
+    dispatch_attempt_worker(&client, OWNER_ID, &attempt_id, now, "dispatch-e2e-w6b").unwrap();
+
+    // Wait for turn to settle `completed`.
+    let deadline = Instant::now() + WATCHDOG;
+    let settled_turn = loop {
+        let rec = read_turn_record(&client, OWNER_ID, "conv-e2e-w6b", &turn_id).unwrap();
+        if rec["status"].as_str() == Some("completed") {
+            break rec;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "turn did not complete; last state={rec}, stderr:\n{}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(30));
+    };
+
+    // Assert terminal thinking & final content were both projected (Round 1 thinking
+    // was cleared by `delta_reset` at tool boundary per Python parity, while still
+    // durably logged in `read_all_task_events`!).
+    assert!(settled_turn["projection"]["thinking"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Verified all 3 tool outputs cleanly."));
+    assert_eq!(
+        settled_turn["projection"]["content"].as_str(),
+        Some("All 3 native Rust tools completed cleanly.")
+    );
+
+    // Assert Round 2 received real tool results from all 3 native tools.
+    let r2 = round2_body_capture
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("round 2 request captured");
+    let r2_text = r2.to_string();
+    assert!(
+        r2_text.contains("ToFu runs natively in Rust."),
+        "web_fetch output missing from round 2: {r2_text}"
+    );
+    assert!(
+        r2_text.contains("memory_id"),
+        "create_memory output missing from round 2: {r2_text}"
+    );
+    assert!(
+        r2_text.contains("task_id"),
+        "schedule_create output missing from round 2: {r2_text}"
+    );
+
+    // Assert Round 1 thinking delta was durably logged in the task event stream,
+    // AND durable `tool_effect` intent barriers were written for mutating tools ONLY
+    // (`create_memory` & `schedule_create`), and NOT for read-only `web_fetch`!
+    let events = read_all_task_events(&client, &task_id).unwrap();
+    assert!(
+        events.iter().any(|row| {
+            let ev = &row["event"];
+            ev["type"].as_str() == Some("delta")
+                && ev["thinking"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Saving memory, creating schedule, and fetching spec.")
+        }),
+        "Round 1 thinking delta missing from durable task events"
+    );
+    let effect_intent_tools: Vec<String> = events
+        .iter()
+        .map(|row| &row["event"])
+        .filter(|ev| {
+            ev["type"].as_str() == Some("tool_effect")
+                && ev["executionEffect"]["state"].as_str() == Some("entered")
+        })
+        .filter_map(|ev| ev["toolName"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        effect_intent_tools.iter().any(|t| t == "create_memory"),
+        "missing tool_effect intent for create_memory: {effect_intent_tools:?}"
+    );
+    assert!(
+        effect_intent_tools.iter().any(|t| t == "schedule_create"),
+        "missing tool_effect intent for schedule_create: {effect_intent_tools:?}"
+    );
+    assert!(
+        !effect_intent_tools.iter().any(|t| t == "web_fetch"),
+        "read-only web_fetch must not emit mutating tool_effect intent: {effect_intent_tools:?}"
+    );
+
+    // Assert durable memory & scheduled task records exist in `IsolatedTofuDb`!
+    let mems = client
+        .query(
+            "record.list",
+            json!({"namespace": MEMORY_NAMESPACE, "include_value": true, "limit": 20}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let mem_rows = mems.as_array().unwrap();
+    assert_eq!(mem_rows.len(), 1);
+    assert_eq!(
+        mem_rows[0]["value"]["body"],
+        "Rust engine handles tools natively"
+    );
+
+    let scheds = client
+        .query(
+            "scheduler.task.list",
+            json!({"user_id": OWNER_ID}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(scheds.as_array().unwrap().len(), 1);
+    assert_eq!(scheds[0]["name"], "Sync");
+
+    // Cleanly terminate `tofu-engine serve` with SIGTERM and verify exit code 0.
+    // SAFETY: sending SIGTERM to our owned child process.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "tofu-engine serve exited with {status}; stderr:\n{}",
+        fs::read_to_string(&stderr_path).unwrap_or_default()
+    );
+
+    doc_srv.join().unwrap();
+    llm_srv.join().unwrap();
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

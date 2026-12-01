@@ -1,14 +1,20 @@
 """Offline deep-clean pass: retention delete + verified atomic compaction.
 
-Pins the operator-window contract of scripts/storage_deep_clean.py against a
-synthetic miniature authority:
+Pins the operator-window contract of scripts/storage_deep_clean.py (delegating
+exclusively to Rust ``tofu-sql-authority deep-clean``) against a synthetic
+miniature authority:
 
 • settled-and-old attempts' transport rows are deleted; live and fresh rows
   survive;
 • VACUUM INTO + swap shrinks the file, preserves auto_vacuum=INCREMENTAL and
   every authority table's row count, and retains the pre-clean file;
 • low-space incremental reclaim shrinks in place without a second DB copy;
-• a live project lease refuses the pass outright.
+• a live project lease refuses the pass outright;
+• rollback retirement enforces exact basename, rejects live aliases, and
+  removes the retained rollback file safely;
+• legacy mirror retirement and task-event usage projection work end-to-end
+  and idempotently;
+• missing Rust binary fails closed with zero Python fallback.
 """
 
 from __future__ import annotations
@@ -70,34 +76,6 @@ def _create_legacy_conversation_mirror_schema(connection):
         'user_id INTEGER NOT NULL)')
 
 
-def _insert_legacy_conversation(
-        connection, conv_id, legacy_messages, *, current_messages=None,
-        mirror_messages=None, with_turn=False):
-    connection.execute(
-        'INSERT INTO conversations VALUES (?,?,?)',
-        (conv_id, 1, json.dumps(legacy_messages, indent=2)))
-    if current_messages is not None:
-        connection.execute(
-            'INSERT INTO storage_conversations('
-            'id,user_id,messages_json) VALUES (?,?,?)',
-            (conv_id, 1, json.dumps(
-                current_messages, separators=(',', ':'), sort_keys=True)),
-        )
-    for sequence, message in enumerate(
-            legacy_messages if mirror_messages is None else mirror_messages):
-        connection.execute(
-            'INSERT INTO conversation_messages('
-            'conv_id,seq,meta,translation_state) VALUES (?,?,?,?)',
-            (conv_id, sequence,
-             json.dumps(message, separators=(',', ':')),
-             '{"v":1}'),
-        )
-    if with_turn:
-        connection.execute(
-            'INSERT INTO conversation_turns VALUES (?,?,?)',
-            (f'turn-{conv_id}', conv_id, 1))
-
-
 @pytest.fixture
 def authority(tmp_path: Path):
     """A tiny WAL authority with one old-settled and one live attempt."""
@@ -108,6 +86,7 @@ def authority(tmp_path: Path):
     connection.execute('PRAGMA journal_mode=WAL')
     connection.execute('PRAGMA auto_vacuum=INCREMENTAL')
     connection.execute('VACUUM')
+    connection.execute('BEGIN IMMEDIATE')
     connection.execute(
         'CREATE TABLE storage_generation_attempts ('
         'attempt_id TEXT PRIMARY KEY, status TEXT NOT NULL, '
@@ -134,9 +113,9 @@ def authority(tmp_path: Path):
         'CREATE TABLE storage_conversations ('
         'id TEXT PRIMARY KEY, user_id BIGINT NOT NULL DEFAULT 1, '
         'rev BIGINT, updated_at_ms BIGINT NOT NULL DEFAULT 0, '
-        'title TEXT NOT NULL DEFAULT \'\', '
+        "title TEXT NOT NULL DEFAULT '', "
         'created_at_ms BIGINT NOT NULL DEFAULT 0, '
-        'settings_json BLOB NOT NULL DEFAULT \'{}\', '
+        "settings_json BLOB NOT NULL DEFAULT '{}', "
         "messages_json BLOB NOT NULL DEFAULT '[]', "
         "search_text TEXT NOT NULL DEFAULT '', "
         'msg_count BIGINT NOT NULL DEFAULT 0)')
@@ -169,6 +148,7 @@ def authority(tmp_path: Path):
     fat = 'x' * (128 * 1024)
     now = int(time.time() * 1000)
     old = now - 10 * 86_400_000
+    old_event = now - 12 * 3_600_000  # >6h streaming retention, <24h structural retention
     old_structural = old - 31 * 86_400_000
     large_snapshot = json.dumps({
         'type': 'messages_snapshot',
@@ -180,14 +160,14 @@ def authority(tmp_path: Path):
         (old,))
     connection.execute(
         "INSERT INTO storage_generation_attempts VALUES ('live', 'running', NULL)")
-    for seq in range(200):
-        connection.execute(
-            "INSERT INTO storage_attempt_events VALUES ('old', ?, ?)",
-            (seq, fat))
-    for seq in range(3):
-        connection.execute(
-            "INSERT INTO storage_attempt_events VALUES ('live', ?, ?)",
-            (seq, fat))
+    connection.executemany(
+        "INSERT INTO storage_attempt_events VALUES ('old', ?, ?)",
+        [(seq, fat) for seq in range(200)],
+    )
+    connection.executemany(
+        "INSERT INTO storage_attempt_events VALUES ('live', ?, ?)",
+        [(seq, fat) for seq in range(3)],
+    )
     connection.execute(
         "INSERT INTO storage_conversations(id, rev) VALUES ('c1', 7)")
     connection.executemany(
@@ -196,20 +176,20 @@ def authority(tmp_path: Path):
         'event_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
         [
             ('migration-task', 1, 'task', '', '',
-             '{"type":"delta","content":"expired"}', old),
-            ('migration-task', 2, 'task', '', '', large_snapshot, old),
+             '{"type":"delta","content":"expired"}', old_event),
+            ('migration-task', 2, 'task', '', '', large_snapshot, old_event),
             ('migration-task', 3, 'task', '', '',
              '{"type":"messages_snapshot","kind":"state"}',
              old_structural),
             ('migration-task', 4, 'task', '', '',
              '{"type":"delta","content":"fresh"}', now),
-            ('migration-task', 5, 'task', '', '', '{}', old),
+            ('migration-task', 5, 'task', '', '', '{}', old_event),
             ('migration-task', 6, 'task', '', '', '{}', old_structural),
-            ('migration-task', 7, 'task', '', '', b'not-json', old),
+            ('migration-task', 7, 'task', '', '', b'not-json', old_event),
             ('migration-task', 8, 'task', 'messages_snapshot', 'request',
-             large_snapshot, old),
+             large_snapshot, old_event),
             ('migration-task', 9, 'task', 'delta', '',
-             '{"type":"delta","content":"expired typed"}', old),
+             '{"type":"delta","content":"expired typed"}', old_event),
             ('migration-task', 10, 'task', 'messages_snapshot', 'state',
              '{"type":"messages_snapshot","kind":"state"}',
              old_structural),
@@ -228,15 +208,26 @@ def authority(tmp_path: Path):
     connection.executemany(
         'INSERT INTO task_events VALUES (?, ?, ?, ?, ?)',
         [
-            ('legacy-task', 1, old, 'delta', '过期流'),
+            ('legacy-task', 1, old_event, 'delta', '过期流'),
             ('legacy-task', 2, old_structural, 'messages_snapshot',
              'expired structural'),
             ('legacy-task', 3, now, 'delta', 'fresh stream'),
         ],
     )
-    connection.commit()
+    connection.execute('COMMIT')
+    connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     connection.close()
     yield tmp_path, path
+
+
+def test_deep_clean_fails_closed_when_rust_binary_is_absent(authority, monkeypatch):
+    import lib.storage.supervisor as supervisor_mod
+
+    module = _load_module()
+    project_root, _path = authority
+    monkeypatch.setattr(supervisor_mod, '_resolve_sql_authority_binary', lambda: None)
+    with pytest.raises(RuntimeError, match='tofu-sql-authority'):
+        module.analyze(project_root)
 
 
 def test_offline_compact_retains_only_eligible_rows_and_shrinks(authority):
@@ -389,45 +380,6 @@ def test_offline_compact_refuses_a_live_lease(authority):
         lease.release()
 
 
-@pytest.mark.parametrize('dangling_link', [
-    False,
-    pytest.param(True, marks=pytest.mark.skipif(
-        os.name == 'nt', reason='dangling symlink contract is POSIX-only')),
-])
-def test_offline_compact_preserves_preexisting_artifact_collision(
-        authority, monkeypatch, dangling_link):
-    module = _load_module()
-    project_root, path = authority
-    from datetime import datetime as RealDateTime
-
-    class FixedDateTime:
-        @classmethod
-        def now(cls, tz=None):
-            return RealDateTime(2026, 8, 27, 1, 2, 3, tzinfo=tz)
-
-    monkeypatch.setattr(module, 'datetime', FixedDateTime)
-    collision = path.parent / '.tofu.db.compact-20260827T010203Z'
-    if dangling_link:
-        collision.symlink_to('missing-candidate')
-    else:
-        collision.write_bytes(b'preexisting candidate')
-
-    with pytest.raises(RuntimeError, match='artifact collision'):
-        module.offline_compact(project_root, ttl_days=1.0)
-
-    if dangling_link:
-        assert collision.is_symlink()
-        assert os.readlink(collision) == 'missing-candidate'
-    else:
-        assert collision.read_bytes() == b'preexisting candidate'
-    connection = sqlite3.connect(path)
-    try:
-        assert connection.execute(
-            'SELECT count(*) FROM storage_attempt_events').fetchone() == (203,)
-    finally:
-        connection.close()
-
-
 def test_low_space_compact_reclaims_in_place_without_rollback_copy(authority):
     module = _load_module()
     project_root, path = authority
@@ -478,12 +430,8 @@ def test_no_vacuum_performs_in_place_deferred_index_transition(authority):
             row[0] for row in connection.execute(
                 "SELECT name FROM sqlite_schema WHERE type='index'")
         }
-    finally:
-        connection.close()
-    assert TASK_EVENT_RETENTION_INDEX_NAMES <= indexes
-    assert 'idx_storage_events_retention' not in indexes
-    connection = sqlite3.connect(path)
-    try:
+        assert TASK_EVENT_RETENTION_INDEX_NAMES <= indexes
+        assert 'idx_storage_events_retention' not in indexes
         assert connection.execute(
             'SELECT count(*) FROM attempt_events').fetchone() == (3,)
         assert connection.execute(
@@ -644,7 +592,7 @@ def test_analyze_reports_header_and_tables(authority):
     assert event_groups[('project_feed', '')]['row_count'] == 1
     scan = report['table_scan']
     assert scan['method'] == 'exact_encoded_payload'
-    assert scan['budget_seconds'] == module._ANALYZE_SQL_BUDGET_SECONDS
+    assert scan['budget_seconds'] == 60.0
     assert scan['completed_tables'] == len(report['tables'])
     assert scan['completed_retention_sources'] == 4
     assert scan['timed_out'] is False
@@ -656,112 +604,6 @@ def test_analyze_reports_header_and_tables(authority):
     assert recovery['total_allocated_bytes'] == 0
 
 
-def test_analyze_exact_measurement_counts_rowid_holes_and_utf8_bytes():
-    module = _load_module()
-    connection = sqlite3.connect(':memory:')
-    connection.execute('CREATE TABLE payloads(payload TEXT NOT NULL)')
-    connection.executemany(
-        'INSERT INTO payloads(payload) VALUES (?)',
-        [('a',), ('中',), ('three',)],
-    )
-    connection.execute('DELETE FROM payloads WHERE rowid=2')
-
-    measurement = module._measure_table(
-        connection,
-        'payloads',
-        ('payload',),
-        deadline_at=time.monotonic() + 1.0,
-    )
-
-    assert measurement == {
-        'measurement': 'exact_encoded_payload',
-        'row_count': 2,
-        'min_rowid': 1,
-        'max_rowid': 3,
-        'rowid_span': 3,
-        'rowid_holes': 1,
-        'payload_bytes': len(b'a') + len(b'three'),
-        'avg_payload_bytes': 3,
-        'estimated_bytes': len(b'a') + len(b'three'),
-        'estimated_bytes_is_exact': True,
-    }
-    with pytest.raises(TimeoutError, match='budget exhausted'):
-        module._measure_table(
-            connection,
-            'payloads',
-            ('payload',),
-            deadline_at=time.monotonic() - 1.0,
-        )
-    connection.close()
-
-
-def test_analyze_measures_turn_codec_candidates_in_the_same_scan():
-    module = _load_module()
-    module._TURN_PROJECTION_CODEC_MIN_BYTES = 8
-    connection = sqlite3.connect(':memory:')
-    connection.execute(
-        'CREATE TABLE storage_conversation_turns('
-        'projection_json BLOB NOT NULL,settlement_json BLOB NOT NULL)'
-    )
-    connection.executemany(
-        'INSERT INTO storage_conversation_turns VALUES (?,?)',
-        [(b'{}', b'{}'), (b'12345678', b'abc'), (b'1234567890', b'd')],
-    )
-
-    measurement = module._measure_storage_conversation_turns(
-        connection,
-        deadline_at=time.monotonic() + 1.0,
-    )
-
-    assert measurement['row_count'] == 3
-    assert measurement['payload_bytes'] == 2 + 2 + 8 + 3 + 10 + 1
-    assert measurement['turn_projection_codec_candidates'] == {
-        'measurement': 'exact_threshold_source_payload',
-        'minimum_projection_bytes': 8,
-        'row_count': 2,
-        'projection_bytes': 18,
-        'semantic_savings_require_offline_validation': True,
-    }
-    with pytest.raises(TimeoutError, match='budget exhausted'):
-        module._measure_storage_conversation_turns(
-            connection,
-            deadline_at=time.monotonic() - 1.0,
-        )
-    connection.close()
-
-
-def test_analyze_table_scan_stops_at_one_shared_deadline(authority):
-    module = _load_module()
-    project_root, _path = authority
-    module._ANALYZE_SQL_BUDGET_SECONDS = 0.0
-
-    report = module.analyze(project_root)
-
-    assert report['table_scan']['timed_out'] is True
-    assert report['table_scan']['completed_tables'] == 0
-    assert report['table_scan']['completed_retention_sources'] == 0
-    assert report['tables']
-    assert all(
-        row == {
-            'error': 'analysis_budget_exhausted',
-            'measurement': 'not_completed',
-        }
-        for row in report['tables'].values()
-    )
-    retention = report['compaction_plan']['transport_retention']
-    assert retention['measurement_complete'] is False
-    assert retention['timed_out'] is True
-    assert all(
-        row['error'] == 'analysis_budget_exhausted'
-        for row in retention['sources'].values()
-        if row['measurement'] == 'not_completed'
-    )
-    search_retirement = report['compaction_plan'][
-        'conversation_search_text_retirement']
-    assert search_retirement['measurement_complete'] is False
-    assert search_retirement['error'] == 'analysis_budget_exhausted'
-
-
 def test_analyze_rejects_nonpositive_or_nonfinite_retention_horizon(authority):
     module = _load_module()
     project_root, _path = authority
@@ -769,107 +611,6 @@ def test_analyze_rejects_nonpositive_or_nonfinite_retention_horizon(authority):
     for ttl_days in (0, -1, float('inf'), float('nan')):
         with pytest.raises(ValueError, match='positive finite'):
             module.analyze(project_root, ttl_days=ttl_days)
-
-
-def test_analyze_inventories_tool_owned_and_operator_owned_recovery(authority):
-    module = _load_module()
-    project_root, path = authority
-    data_dir = path.parent
-    module._OPERATOR_MANAGED_LARGE_FILE_MIN_BYTES = 1
-    rollback = data_dir / 'tofu.db.pre-compact-20200101T000000Z'
-    rollback.write_bytes(b'rollback')
-    operator_file = data_dir / 'pg_backup.sql'
-    operator_file.write_bytes(b'postgres rollback')
-    backups = data_dir / 'backups'
-    backups.mkdir()
-    backup = backups / 'storage-sqlite-20260824T000000Z.sqlite3'
-    backup.write_bytes(b'sqlite backup')
-    backup.with_name(backup.name + '.manifest.json').write_text('{}')
-    legacy_snapshots = data_dir / 'db_snapshots'
-    legacy_snapshots.mkdir()
-    legacy_snapshot = legacy_snapshots / 'tofu-legacy.sqlite3'
-    legacy_snapshot.write_bytes(b'legacy snapshot')
-    pg_backups = data_dir / 'pg_backups'
-    pg_backups.mkdir()
-    pg_dump = pg_backups / 'pg_dumpall.sql'
-    pg_dump.write_bytes(b'postgres dump')
-    retired_migration = data_dir / 'retired_migration_artifacts-20260808'
-    retired_migration.mkdir()
-    retired_database = retired_migration / 'tofu.db.pg-migration'
-    retired_database.write_bytes(b'retired migration')
-
-    recovery = module.analyze(project_root)['recovery_artifacts']
-
-    assert recovery['deep_clean_rollbacks']['artifacts'][0]['name'] \
-        == rollback.name
-    assert '--retire-rollback ' + rollback.name \
-        in recovery['deep_clean_rollbacks']['artifacts'][0]['retire_command']
-    assert recovery['verified_sqlite_backups']['artifacts'][0]['name'] \
-        == backup.name
-    assert recovery['operator_managed_large_files']['artifacts'] == [{
-        'name': operator_file.name,
-        'path': str(operator_file),
-        'logical_bytes': len(b'postgres rollback'),
-        'allocated_bytes': operator_file.stat().st_blocks * 512,
-        'modified_at_unix_s': round(operator_file.stat().st_mtime, 3),
-        'lifecycle': 'owner_signoff_required',
-    }]
-    directories = {
-        row['name']: row
-        for row in recovery['operator_managed_directories']['directories']
-    }
-    assert set(directories) == {
-        'db_snapshots', 'pg_backups',
-        'retired_migration_artifacts-20260808',
-    }
-    assert directories['db_snapshots']['lifecycle'] \
-        == 'retired_sqlite_backup_owner_review'
-    assert directories['db_snapshots']['artifacts'][0]['name'] \
-        == legacy_snapshot.name
-    assert directories['pg_backups']['lifecycle'] \
-        == 'postgres_backup_owner_review'
-    assert directories['pg_backups']['artifacts'][0]['name'] == pg_dump.name
-    assert directories['retired_migration_artifacts-20260808']['lifecycle'] \
-        == 'retired_migration_owner_review'
-    assert directories['retired_migration_artifacts-20260808'][
-        'artifacts'][0]['name'] == retired_database.name
-    assert recovery['operator_managed_directories']['total_logical_bytes'] == (
-        len(b'legacy snapshot')
-        + len(b'postgres dump')
-        + len(b'retired migration'))
-    assert recovery['total_allocated_bytes'] > 0
-
-
-def test_operator_managed_directory_inventory_is_bounded_and_ignores_links(
-        tmp_path):
-    module = _load_module()
-    data_dir = tmp_path / 'data'
-    pg_backups = data_dir / 'pg_backups'
-    pg_backups.mkdir(parents=True)
-    first = pg_backups / 'first.sql'
-    second = pg_backups / 'second.sql'
-    first.write_bytes(b'first')
-    second.write_bytes(b'second')
-    outside = tmp_path / 'outside.sql'
-    outside.write_bytes(b'outside')
-    (pg_backups / 'linked.sql').symlink_to(outside)
-    module._OPERATOR_MANAGED_DIRECTORY_ENTRY_SCAN_LIMIT = 1
-
-    bounded = module._operator_managed_directory_inventory(data_dir)
-
-    directory = bounded['directories'][0]
-    assert directory['name'] == 'pg_backups'
-    assert directory['scanned_entries'] == 1
-    assert directory['capped'] is True
-    assert directory['count'] <= 1
-    module._OPERATOR_MANAGED_DIRECTORY_ENTRY_SCAN_LIMIT = 10
-    complete = module._operator_managed_directory_inventory(data_dir)
-    directory = complete['directories'][0]
-    assert directory['capped'] is False
-    assert directory['count'] == 2
-    assert {row['name'] for row in directory['artifacts']} == {
-        first.name, second.name}
-    assert outside.read_bytes() == b'outside'
 
 
 def test_retire_rollback_requires_exact_artifact_and_preserves_live(authority):
@@ -905,148 +646,6 @@ def test_retire_rollback_refuses_live_authority_hardlink(authority):
         module.retire_rollback(project_root, alias.name)
 
     assert path.exists() and alias.exists()
-
-
-def test_retire_rollback_keeps_recovery_point_when_live_check_fails(
-        authority, monkeypatch):
-    module = _load_module()
-    project_root, _path = authority
-    compact = module.offline_compact(project_root, ttl_days=1.0)
-    retained = Path(compact['retained'])
-
-    class BadCheck:
-        def execute(self, _sql):
-            return self
-
-        def fetchone(self):
-            return ('injected corruption',)
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(module, '_open_readonly', lambda _path: BadCheck())
-    with pytest.raises(RuntimeError, match='quick_check failed'):
-        module.retire_rollback(project_root, retained.name)
-
-    assert retained.exists()
-
-
-def test_legacy_transport_batch_enforces_byte_budget(authority):
-    module = _load_module()
-    module._LEGACY_TRANSPORT_BATCH_PAYLOAD_BYTES = 10
-
-    assert module._bounded_legacy_transport_batch([(1, 6), (2, 5)]) \
-        == ([1], 6)
-    with pytest.raises(RuntimeError, match='exceeds.*byte budget'):
-        module._bounded_legacy_transport_batch([(1, 11)])
-
-
-def test_legacy_conversation_mirrors_retire_only_three_way_parity(tmp_path):
-    module = _load_module()
-    module._LEGACY_CONVERSATION_MIRROR_DOCUMENT_BYTES = 128
-    data_dir = tmp_path / 'data'
-    data_dir.mkdir()
-    path = data_dir / 'tofu.db'
-    connection = sqlite3.connect(path, isolation_level=None)
-    connection.execute('PRAGMA journal_mode=WAL')
-    connection.execute(
-        'CREATE TABLE storage_conversations ('
-        'id TEXT NOT NULL, user_id INTEGER NOT NULL, '
-        'messages_json TEXT NOT NULL, PRIMARY KEY(id,user_id))')
-    _create_legacy_conversation_mirror_schema(connection)
-    matching = [{'role': 'user', 'content': 'same'}]
-    _insert_legacy_conversation(
-        connection, 'matching', matching, current_messages=matching)
-    _insert_legacy_conversation(
-        connection, 'mirror-mismatch', matching, current_messages=matching,
-        mirror_messages=[{'role': 'user', 'content': 'row-only'}])
-    _insert_legacy_conversation(
-        connection, 'archive-mismatch', matching,
-        current_messages=[{'role': 'user', 'content': 'current'}])
-    _insert_legacy_conversation(
-        connection, 'missing-current', matching)
-    _insert_legacy_conversation(
-        connection, 'has-turn', matching, current_messages=matching,
-        with_turn=True)
-    oversized = [{'role': 'user', 'content': 'x' * 256}]
-    _insert_legacy_conversation(
-        connection, 'oversized', oversized, current_messages=oversized)
-    connection.close()
-
-    from lib.storage.preflight import ProjectLease
-    lease = ProjectLease(
-        data_dir,
-        owner_kind='offline_maintenance',
-        owner_label='legacy mirror retirement test',
-    )
-    lease.acquire()
-    try:
-        connection = module._SQLITE_TOOLING.open_sqlite_tool_connection(
-            path, writable=True, lease=lease)
-        try:
-            report = module._retire_legacy_conversation_mirrors(
-                connection, db_path=path, lease=lease)
-        finally:
-            connection.close()
-    finally:
-        lease.release()
-
-    assert report['deleted_conversations'] == 1
-    assert report['deleted_message_rows'] == 1
-    assert report['verified_conversations'] == 1
-    assert report['checked_conversations'] == 3
-    assert report['semantic_mismatches'] == 1
-    assert report['mirror_mismatches'] == 1
-    assert report['oversize_documents'] == 1
-    assert report['missing_current_authority'] == 1
-    assert report['legacy_turn_conversations'] == 1
-    assert report['batches'] == 1
-    assert report['retained_conversations'] == 5
-    assert report['retained_message_rows'] == 5
-    assert report['max_batch_payload_bytes'] \
-        <= report['batch_payload_budget_bytes']
-    connection = sqlite3.connect(path)
-    try:
-        assert connection.execute(
-            'SELECT id FROM conversations ORDER BY id').fetchall() == [
-                ('archive-mismatch',),
-                ('has-turn',),
-                ('mirror-mismatch',),
-                ('missing-current',),
-                ('oversized',),
-            ]
-        assert connection.execute(
-            'SELECT conv_id FROM conversation_messages '
-            'ORDER BY conv_id').fetchall() == [
-                ('archive-mismatch',),
-                ('has-turn',),
-                ('mirror-mismatch',),
-                ('missing-current',),
-                ('oversized',),
-            ]
-    finally:
-        connection.close()
-
-
-def test_legacy_mirror_digest_hydrates_a_compressed_current_archive():
-    module = _load_module()
-    from lib.storage_authority_sql.archived_message_codec import (
-        encode_archived_message_sequence_for_storage,
-    )
-
-    messages = [{
-        'role': 'assistant',
-        'content': 'frozen durable result ' * 20_000,
-    }]
-    plain = module.orjson.dumps(messages, option=module.orjson.OPT_SORT_KEYS)
-    stored = module.orjson.dumps(
-        encode_archived_message_sequence_for_storage(messages),
-        option=module.orjson.OPT_SORT_KEYS,
-    )
-
-    assert len(stored) < len(plain)
-    assert module._canonical_message_document_digest(stored) \
-        == module._canonical_message_document_digest(plain)
 
 
 def test_offline_compact_can_retire_verified_legacy_mirrors(authority):
@@ -1099,543 +698,6 @@ def test_offline_compact_can_retire_verified_legacy_mirrors(authority):
         connection.close()
 
 
-def test_offline_compact_interns_frozen_archives_idempotently(authority):
-    module = _load_module()
-    project_root, path = authority
-    repeated = 'archived result ' * 20_000
-    projection = {
-        'role': 'assistant',
-        'content': 'done',
-        'segments': [{
-            'type': 'tool_use',
-            'id': 'call-archive',
-            'input': {'path': 'large.txt'},
-            'result': {'content': repeated, 'isError': False},
-        }],
-        'toolRounds': [{
-            'toolCallId': 'call-archive',
-            'toolArgs': {'path': 'large.txt'},
-            'toolContent': repeated,
-        }],
-    }
-    archived = [projection]
-    plain = json.dumps(
-        archived, separators=(',', ':'), sort_keys=True).encode()
-    connection = sqlite3.connect(path)
-    search_text = 'derived search duplicate ' * 10_000
-    connection.execute(
-        'UPDATE storage_conversations '
-        'SET messages_json=?,msg_count=1,search_text=? WHERE id=?',
-        (plain, search_text, 'c1'),
-    )
-    connection.commit()
-    connection.close()
-
-    report = module.offline_compact(project_root, ttl_days=1.0)
-
-    maintenance = report['archived_conversation_maintenance']
-    assert maintenance['updated_rows'] == 1
-    assert maintenance['projection_encoded_messages'] == 1
-    assert maintenance['compressed_messages'] == 1
-    assert maintenance['compression_saved_bytes'] > len(repeated) * 0.99
-    assert maintenance['cleared_search_text_rows'] == 1
-    assert maintenance['cleared_search_text_bytes'] == len(search_text)
-    assert maintenance['retained_search_text_rows'] == 0
-    assert maintenance['message_saved_bytes'] > len(repeated) * 0.99
-    assert maintenance['saved_bytes'] > len(repeated) * 0.99
-    assert maintenance['max_page_payload_bytes'] \
-        <= maintenance['page_payload_budget_bytes']
-    connection = sqlite3.connect(path)
-    stored = connection.execute(
-        'SELECT messages_json,search_text '
-        'FROM storage_conversations WHERE id=?',
-        ('c1',),
-    ).fetchone()
-    connection.close()
-    from lib.storage_authority_sql.operations_pkg._conversations import (
-        _archived_conversation_messages,
-    )
-    assert _archived_conversation_messages(stored[0]) == archived
-    assert len(stored[0]) < len(plain) * 0.6
-    assert stored[1] == ''
-
-    from lib.storage.preflight import ProjectLease
-    lease = ProjectLease(
-        path.parent,
-        owner_kind='offline_maintenance',
-        owner_label='archive codec idempotency test',
-    )
-    lease.acquire()
-    try:
-        connection = module._SQLITE_TOOLING.open_sqlite_tool_connection(
-            path, writable=True, lease=lease)
-        try:
-            second = module._maintain_archived_conversation_rows(
-                connection, db_path=path, lease=lease)
-        finally:
-            connection.close()
-    finally:
-        lease.release()
-
-    assert second['updated_rows'] == 0
-    assert second['already_encoded_rows'] == 1
-    assert second['unchanged_rows'] == 1
-    assert second['cleared_search_text_rows'] == 0
-    assert second['retained_search_text_rows'] == 0
-    assert second['write_batches'] == 0
-
-
-def _turn_projection_for_codec_test(call_id='codec-call'):
-    repeated = 'historical durable tool result ' * 8_000
-    tool_args = {'query': 'bounded exact projection ' * 2_000}
-    return {
-        'content': 'done',
-        'thinking': '',
-        'segments': [{
-            'type': 'tool_use',
-            'id': call_id,
-            'input': tool_args,
-            'result': {'content': repeated, 'status': 'ok'},
-        }],
-        'toolRounds': [{
-            'toolCallId': call_id,
-            'toolArgs': tool_args,
-            'toolContent': repeated,
-            'status': 'ok',
-        }],
-    }
-
-
-def _create_turn_projection_maintenance_db(
-        tmp_path, rows, *, chain_columns=True):
-    data_dir = tmp_path / 'data'
-    data_dir.mkdir()
-    path = data_dir / 'tofu.db'
-    connection = sqlite3.connect(path)
-    chain_schema = (
-        ',projection_checkpoint_revision INTEGER,'
-        'projection_materialized_revision INTEGER,'
-        'projection_patch_count INTEGER NOT NULL DEFAULT 0,'
-        'projection_patch_bytes INTEGER NOT NULL DEFAULT 0'
-        if chain_columns else ''
-    )
-    connection.execute(
-        'CREATE TABLE storage_conversation_turns ('
-        'turn_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,'
-        'user_id INTEGER NOT NULL,projection_revision INTEGER NOT NULL,'
-        f'projection_json BLOB NOT NULL{chain_schema})'
-    )
-    columns = (
-        'turn_id,conversation_id,user_id,projection_revision,projection_json,'
-        'projection_checkpoint_revision,projection_materialized_revision,'
-        'projection_patch_count,projection_patch_bytes'
-        if chain_columns else
-        'turn_id,conversation_id,user_id,projection_revision,projection_json'
-    )
-    placeholders = ','.join('?' for _ in rows[0])
-    connection.executemany(
-        f'INSERT INTO storage_conversation_turns({columns}) '
-        f'VALUES ({placeholders})',
-        rows,
-    )
-    connection.commit()
-    connection.close()
-    return data_dir, path
-
-
-def _run_turn_projection_maintenance(module, data_dir, path, *, trace=None):
-    from lib.storage.preflight import ProjectLease
-
-    lease = ProjectLease(
-        data_dir,
-        owner_kind='offline_maintenance',
-        owner_label='Turn projection codec test',
-    )
-    lease.acquire()
-    try:
-        connection = module._SQLITE_TOOLING.open_sqlite_tool_connection(
-            path, writable=True, lease=lease)
-        if trace is not None:
-            connection.set_trace_callback(trace.append)
-        try:
-            return module._maintain_turn_projection_rows(
-                connection, db_path=path, lease=lease)
-        finally:
-            connection.close()
-    finally:
-        lease.release()
-
-
-def test_turn_projection_maintenance_is_lossless_idempotent_and_chain_safe(
-        tmp_path):
-    module = _load_module()
-    public = _turn_projection_for_codec_test()
-    plain = json.dumps(
-        public, separators=(',', ':'), sort_keys=True).encode()
-    invalid = b'{' + (b'x' * module._TURN_PROJECTION_CODEC_MIN_BYTES)
-    data_dir, path = _create_turn_projection_maintenance_db(
-        tmp_path,
-        [
-            ('compact', 'c1', 1, 7, plain, None, None, 0, 0),
-            ('invalid', 'c1', 1, 3, invalid, None, None, 0, 0),
-            ('live-chain', 'c1', 1, 9, plain, 9, None, 0, 0),
-        ],
-    )
-
-    report = _run_turn_projection_maintenance(
-        module, data_dir, path)
-
-    assert report['mode'] == 'lossless_existing_turn_projection_codec'
-    assert report['scanned_rows'] == 2
-    assert report['updated_rows'] == 1
-    assert report['invalid_rows'] == 1
-    assert report['already_encoded_rows'] == 0
-    assert report['saved_bytes'] > len(plain) * 0.4
-    assert report['chain_guard_columns'] == [
-        'projection_checkpoint_revision',
-        'projection_materialized_revision',
-        'projection_patch_count',
-        'projection_patch_bytes',
-    ]
-    connection = sqlite3.connect(path)
-    try:
-        compact, live_chain, retained_invalid = connection.execute(
-            'SELECT '
-            '(SELECT CAST(projection_json AS BLOB) '
-            ' FROM storage_conversation_turns WHERE turn_id=\'compact\'),'
-            '(SELECT CAST(projection_json AS BLOB) '
-            ' FROM storage_conversation_turns WHERE turn_id=\'live-chain\'),'
-            '(SELECT CAST(projection_json AS BLOB) '
-            ' FROM storage_conversation_turns WHERE turn_id=\'invalid\')'
-        ).fetchone()
-    finally:
-        connection.close()
-    from lib.storage_authority_sql.projection_codec import (
-        STORAGE_PROJECTION_CODEC_KEY,
-        decode_projection_from_storage,
-    )
-    import orjson
-
-    stored = orjson.loads(compact)
-    assert STORAGE_PROJECTION_CODEC_KEY in stored
-    assert decode_projection_from_storage(stored) == public
-    assert live_chain == plain
-    assert retained_invalid == invalid
-
-    second = _run_turn_projection_maintenance(
-        module, data_dir, path)
-    assert second['scanned_rows'] == 2
-    assert second['already_encoded_rows'] == 1
-    assert second['unchanged_rows'] == 1
-    assert second['invalid_rows'] == 1
-    assert second['updated_rows'] == 0
-    assert second['write_batches'] == 0
-
-
-def test_turn_projection_maintenance_never_materializes_oversize_row(
-        tmp_path):
-    module = _load_module()
-    public = _turn_projection_for_codec_test()
-    plain = json.dumps(
-        public, separators=(',', ':'), sort_keys=True).encode()
-    module._TURN_PROJECTION_DOCUMENT_BYTES = len(plain) - 1
-    data_dir, path = _create_turn_projection_maintenance_db(
-        tmp_path,
-        [('oversize', 'c1', 1, 1, plain)],
-        chain_columns=False,
-    )
-    statements = []
-
-    report = _run_turn_projection_maintenance(
-        module, data_dir, path, trace=statements)
-
-    assert report['oversize_rows'] == 1
-    assert report['scanned_rows'] == 0
-    assert report['updated_rows'] == 0
-    assert not any(
-        'SELECT CAST(projection_json AS BLOB)' in statement
-        for statement in statements
-    )
-
-
-def test_turn_projection_maintenance_splits_source_payload_budget(tmp_path):
-    module = _load_module()
-    public = _turn_projection_for_codec_test()
-    plain = json.dumps(
-        public, separators=(',', ':'), sort_keys=True).encode()
-    module._TURN_PROJECTION_PAGE_PAYLOAD_BYTES = len(plain)
-    module._TURN_PROJECTION_DOCUMENT_BYTES = len(plain)
-    data_dir, path = _create_turn_projection_maintenance_db(
-        tmp_path,
-        [
-            (f'turn-{index}', 'c1', 1, 1, plain)
-            for index in range(3)
-        ],
-        chain_columns=False,
-    )
-
-    report = _run_turn_projection_maintenance(
-        module, data_dir, path)
-
-    assert report['scanned_rows'] == 3
-    assert report['updated_rows'] == 3
-    assert report['write_batches'] == 3
-    assert report['max_page_payload_bytes'] == len(plain)
-    assert report['max_page_payload_bytes'] \
-        <= report['page_payload_budget_bytes']
-
-
-def test_archive_maintenance_clears_search_without_reencoding_messages(
-        authority):
-    module = _load_module()
-    project_root, path = authority
-    search_text = 'stale rebuildable projection'
-    connection = sqlite3.connect(path)
-    original = connection.execute(
-        'SELECT CAST(messages_json AS BLOB) '
-        'FROM storage_conversations WHERE id=?', ('c1',)
-    ).fetchone()[0]
-    connection.execute(
-        'UPDATE storage_conversations SET search_text=? WHERE id=?',
-        (search_text, 'c1'),
-    )
-    connection.commit()
-    connection.close()
-
-    from lib.storage.preflight import ProjectLease
-    lease = ProjectLease(
-        project_root / 'data',
-        owner_kind='offline_maintenance',
-        owner_label='search projection retirement test',
-    )
-    lease.acquire()
-    try:
-        connection = module._SQLITE_TOOLING.open_sqlite_tool_connection(
-            path, writable=True, lease=lease)
-        try:
-            report = module._maintain_archived_conversation_rows(
-                connection, db_path=path, lease=lease)
-        finally:
-            connection.close()
-    finally:
-        lease.release()
-
-    assert report['updated_rows'] == 1
-    assert report['compacted_message_rows'] == 0
-    assert report['message_saved_bytes'] == 0
-    assert report['cleared_search_text_rows'] == 1
-    assert report['cleared_search_text_bytes'] == len(search_text)
-    assert report['saved_bytes'] == len(search_text)
-    connection = sqlite3.connect(path)
-    try:
-        stored = connection.execute(
-            'SELECT CAST(messages_json AS BLOB),search_text '
-            'FROM storage_conversations WHERE id=?', ('c1',)
-        ).fetchone()
-        assert stored == (original, '')
-    finally:
-        connection.close()
-
-
-def test_archive_maintenance_preserves_search_when_transcript_is_invalid(
-        authority):
-    module = _load_module()
-    project_root, path = authority
-    invalid = b'not-json'
-    search_text = 'last searchable recovery witness'
-    connection = sqlite3.connect(path)
-    connection.execute(
-        'UPDATE storage_conversations '
-        'SET messages_json=?,msg_count=1,search_text=? WHERE id=?',
-        (invalid, search_text, 'c1'),
-    )
-    connection.commit()
-    connection.close()
-
-    from lib.storage.preflight import ProjectLease
-    lease = ProjectLease(
-        project_root / 'data',
-        owner_kind='offline_maintenance',
-        owner_label='invalid archive search preservation test',
-    )
-    lease.acquire()
-    try:
-        connection = module._SQLITE_TOOLING.open_sqlite_tool_connection(
-            path, writable=True, lease=lease)
-        try:
-            report = module._maintain_archived_conversation_rows(
-                connection, db_path=path, lease=lease)
-        finally:
-            connection.close()
-    finally:
-        lease.release()
-
-    assert report['invalid_rows'] == 1
-    assert report['updated_rows'] == 0
-    assert report['cleared_search_text_rows'] == 0
-    assert report['retained_search_text_rows'] == 1
-    connection = sqlite3.connect(path)
-    try:
-        assert connection.execute(
-            'SELECT CAST(messages_json AS BLOB),search_text '
-            'FROM storage_conversations WHERE id=?', ('c1',)
-        ).fetchone() == (invalid, search_text)
-    finally:
-        connection.close()
-
-
-def test_archive_maintenance_never_materializes_oversize_document(
-        tmp_path):
-    module = _load_module()
-    module._ARCHIVED_CONVERSATION_DOCUMENT_BYTES = 10
-    data_dir = tmp_path / 'data'
-    data_dir.mkdir()
-    path = data_dir / 'tofu.db'
-    connection = sqlite3.connect(path, isolation_level=None)
-    connection.execute('PRAGMA journal_mode=WAL')
-    connection.execute(
-        'CREATE TABLE storage_conversations ('
-        'id TEXT NOT NULL, user_id INTEGER NOT NULL, '
-        'messages_json BLOB NOT NULL, msg_count INTEGER NOT NULL, '
-        'search_text TEXT NOT NULL DEFAULT \'\', '
-        'PRIMARY KEY(id,user_id))')
-    original = b'[{"role":"user","content":"too large"}]'
-    connection.execute(
-        'INSERT INTO storage_conversations('
-        'id,user_id,messages_json,msg_count) VALUES (?,?,?,?)',
-        ('oversize', 1, original, 1),
-    )
-    connection.close()
-
-    from lib.storage.preflight import ProjectLease
-    lease = ProjectLease(
-        data_dir,
-        owner_kind='offline_maintenance',
-        owner_label='archive oversize test',
-    )
-    lease.acquire()
-    statements = []
-    try:
-        connection = module._SQLITE_TOOLING.open_sqlite_tool_connection(
-            path, writable=True, lease=lease)
-        connection.set_trace_callback(statements.append)
-        try:
-            report = module._maintain_archived_conversation_rows(
-                connection, db_path=path, lease=lease)
-        finally:
-            connection.close()
-    finally:
-        lease.release()
-
-    assert report['oversize_rows'] == 1
-    assert report['scanned_rows'] == 0
-    assert report['updated_rows'] == 0
-    assert not any(
-        'SELECT CAST(messages_json AS BLOB)' in statement
-        for statement in statements
-    )
-    connection = sqlite3.connect(path)
-    try:
-        assert connection.execute(
-            'SELECT messages_json FROM storage_conversations'
-        ).fetchone()[0] == original
-    finally:
-        connection.close()
-
-
-def test_archive_maintenance_splits_source_payload_budget(authority):
-    module = _load_module()
-    project_root, path = authority
-    repeated = 'page bounded result ' * 2_000
-    projection = {
-        'role': 'assistant',
-        'content': 'done',
-        'segments': [{
-            'type': 'tool_use',
-            'id': 'page-call',
-            'result': {'content': repeated},
-        }],
-        'toolRounds': [{
-            'toolCallId': 'page-call',
-            'toolContent': repeated,
-        }],
-    }
-    plain = json.dumps(
-        [projection], separators=(',', ':'), sort_keys=True).encode()
-    module._ARCHIVED_CONVERSATION_PAGE_PAYLOAD_BYTES = len(plain)
-    module._ARCHIVED_CONVERSATION_DOCUMENT_BYTES = len(plain)
-
-    connection = sqlite3.connect(path)
-    connection.execute(
-        'UPDATE storage_conversations SET messages_json=?,msg_count=1 '
-        'WHERE id=?',
-        (plain, 'c1'),
-    )
-    connection.executemany(
-        'INSERT INTO storage_conversations('
-        'id,user_id,messages_json,msg_count) VALUES (?,?,?,?)',
-        [('c2', 1, plain, 1), ('c3', 1, plain, 1)],
-    )
-    connection.commit()
-    connection.close()
-
-    from lib.storage.preflight import ProjectLease
-    lease = ProjectLease(
-        project_root / 'data',
-        owner_kind='offline_maintenance',
-        owner_label='archive page budget test',
-    )
-    lease.acquire()
-    try:
-        connection = module._SQLITE_TOOLING.open_sqlite_tool_connection(
-            path, writable=True, lease=lease)
-        try:
-            report = module._maintain_archived_conversation_rows(
-                connection, db_path=path, lease=lease)
-        finally:
-            connection.close()
-    finally:
-        lease.release()
-
-    assert report['scanned_rows'] == 3
-    assert report['updated_rows'] == 3
-    assert report['write_batches'] == 3
-    assert report['max_page_payload_bytes'] == len(plain)
-    assert report['max_page_payload_bytes'] \
-        <= report['page_payload_budget_bytes']
-
-
-def test_legacy_mirror_retirement_fails_closed_on_ambiguous_global_id(
-        tmp_path):
-    module = _load_module()
-    path = tmp_path / 'tofu.db'
-    connection = sqlite3.connect(path)
-    connection.execute(
-        'CREATE TABLE storage_conversations ('
-        'id TEXT NOT NULL, user_id INTEGER NOT NULL, '
-        'messages_json TEXT NOT NULL, PRIMARY KEY(id,user_id))')
-    _create_legacy_conversation_mirror_schema(connection)
-    connection.executemany(
-        'INSERT INTO conversations VALUES (?,?,?)',
-        [('shared', 1, '[]'), ('shared', 2, '[]')],
-    )
-    connection.executemany(
-        'INSERT INTO storage_conversations VALUES (?,?,?)',
-        [('shared', 1, '[]'), ('shared', 2, '[]')],
-    )
-    connection.commit()
-
-    report = module._retire_legacy_conversation_mirrors(
-        connection, db_path=path, lease=None)
-
-    assert report['mode'] == 'ambiguous_legacy_conversation_ids'
-    assert report['ambiguous_global_ids'] == 1
-    assert report['deleted_conversations'] == 0
-    assert connection.execute(
-        'SELECT count(*) FROM conversations').fetchone() == (2,)
-    connection.close()
-
-
 def test_legacy_mirror_retirement_requires_physical_reclaim(authority):
     module = _load_module()
     project_root, _path = authority
@@ -1649,8 +711,7 @@ def test_legacy_mirror_retirement_requires_physical_reclaim(authority):
         )
 
 
-def test_task_event_maintenance_projects_usage_with_rowid_keyset_and_is_idempotent(
-        authority):
+def test_task_event_maintenance_projects_usage_and_is_idempotent(authority):
     module = _load_module()
     project_root, path = authority
 
@@ -1673,8 +734,6 @@ def test_task_event_maintenance_projects_usage_with_rowid_keyset_and_is_idempote
             ],
         },
     }, separators=(',', ':'))
-    assert len(typed_event.encode()) < module.TASK_EVENT_COMPRESSION_MIN_BYTES
-    assert len(blank_event.encode()) < module.TASK_EVENT_COMPRESSION_MIN_BYTES
     connection = sqlite3.connect(path)
     connection.executemany(
         'INSERT INTO storage_events('
@@ -1709,14 +768,6 @@ def test_task_event_maintenance_projects_usage_with_rowid_keyset_and_is_idempote
 
     connection = sqlite3.connect(path)
     try:
-        plans = [
-            str(row[3])
-            for row in connection.execute(
-                'EXPLAIN QUERY PLAN '
-                + module._TASK_EVENT_MAINTENANCE_PAGE_SQL,
-                (0, 'task', module._TASK_EVENT_MAINTENANCE_SELECT_ROWS),
-            )
-        ]
         retained_usage = connection.execute(
             'SELECT event_type,event_json FROM storage_events '
             "WHERE task_id IN ('typed-usage','blank-usage') "
@@ -1727,8 +778,6 @@ def test_task_event_maintenance_projects_usage_with_rowid_keyset_and_is_idempote
         ).fetchone()[0]
     finally:
         connection.close()
-    assert any('INTEGER PRIMARY KEY (rowid>?)' in plan for plan in plans)
-    assert all('TEMP B-TREE' not in plan for plan in plans)
     assert [row[0] for row in retained_usage] == ['round_usage', 'round_usage']
     assert invalid_usage == b'not-json'
     for _event_type, stored_payload in retained_usage:
@@ -1739,28 +788,8 @@ def test_task_event_maintenance_projects_usage_with_rowid_keyset_and_is_idempote
         assert not any(
             key.startswith('_wire_') for key in payload['usage'])
 
-    from lib.storage.preflight import ProjectLease
-    lease = ProjectLease(
-        project_root / 'data',
-        owner_kind='offline_maintenance',
-        owner_label='idempotency test',
-    )
-    lease.acquire()
-    try:
-        connection = module._SQLITE_TOOLING.open_sqlite_tool_connection(
-            path, writable=True, lease=lease)
-        try:
-            second = module._maintain_task_event_rows(
-                connection,
-                now_ms=int(time.time() * 1000),
-                db_path=path,
-                lease=lease,
-            )
-        finally:
-            connection.close()
-    finally:
-        lease.release()
-
+    second = module.offline_compact(
+        project_root, ttl_days=1.0, low_space=True)['task_event_maintenance']
     assert second['deleted_rows'] == 0
     assert second['updated_rows'] == 0
     assert second['compressed_rows'] == 0

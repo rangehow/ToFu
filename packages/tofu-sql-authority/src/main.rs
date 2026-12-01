@@ -13,7 +13,11 @@
 //! - `tofu-sql-authority integrity-check [--root <project_root>] [--json]`
 //! - `tofu-sql-authority restore --backup <path> --confirm [--root <project_root>] [--json]`
 //! - `tofu-sql-authority retire-fastpath --confirm [--root <project_root>] [--json]`
+//! - `tofu-sql-authority cutover-check [--root <project_root>] [--json]`
+//! - `tofu-sql-authority handoff --target-host <host> [--force] [--reason <text>] [--root <project_root>] [--json]`
 //! - `tofu-sql-authority integration-status --root <path> --user-id <n> [--data-dir <path>] [--project-root <path>] [--json]`
+//! - `tofu-sql-authority inspect --conv-id <id> [--db <path> | --data-dir <path> | --root <path>] [--user-id <n>] [--json]`
+//! - `tofu-sql-authority deep-clean [--root <project_root>] (--analyze | --offline | --retire-rollback <basename>) [--ttl-days <f>] [--no-vacuum | --low-space] [--retire-legacy-conversation-mirrors] [--confirm] [--json]`
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -34,7 +38,7 @@ extern "C" fn request_stop(_signal: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Command {
     Serve {
         root: Option<PathBuf>,
@@ -76,6 +80,42 @@ enum Command {
         user_id: i64,
         json_output: bool,
     },
+    CutoverCheck {
+        root: Option<PathBuf>,
+        json_output: bool,
+    },
+    Handoff {
+        root: Option<PathBuf>,
+        target_host: String,
+        force: bool,
+        reason: String,
+        json_output: bool,
+    },
+    Inspect {
+        root: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+        db: Option<PathBuf>,
+        conv_id: String,
+        user_id: Option<i64>,
+        json_output: bool,
+    },
+    DeepClean {
+        root: Option<PathBuf>,
+        mode: DeepCleanMode,
+        ttl_days: f64,
+        no_vacuum: bool,
+        low_space: bool,
+        retire_legacy_conversation_mirrors: bool,
+        confirm: bool,
+        json_output: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeepCleanMode {
+    Analyze,
+    Offline,
+    RetireRollback(String),
 }
 
 fn parse_root_flag(items: &[String], index: &mut usize) -> Result<Option<PathBuf>, String> {
@@ -305,6 +345,243 @@ where
             };
             return Ok(Command::IntegrationStatus { root, data_dir, project_root, user_id, json_output });
         }
+        "cutover-check" => {
+            let (root, json_output) = parse_simple_maintenance_args(&items)?;
+            return Ok(Command::CutoverCheck { root, json_output });
+        }
+        "handoff" => {
+            let mut root = None;
+            let mut target_host: Option<String> = None;
+            let mut force = false;
+            let mut reason = String::new();
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
+                    root = Some(parsed_root);
+                    continue;
+                }
+                let arg = items[index].as_str();
+                if arg == "--target-host" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--target-host requires a value".into());
+                    };
+                    if value.trim().is_empty() {
+                        return Err("--target-host requires a non-empty value".into());
+                    }
+                    target_host = Some(value.clone());
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--target-host=") {
+                    if value.trim().is_empty() {
+                        return Err("--target-host requires a non-empty value".into());
+                    }
+                    target_host = Some(value.to_owned());
+                    index += 1;
+                } else if arg == "--reason" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--reason requires a value".into());
+                    };
+                    reason = value.clone();
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--reason=") {
+                    reason = value.to_owned();
+                    index += 1;
+                } else if arg == "--force" {
+                    force = true;
+                    index += 1;
+                } else if arg == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {arg:?}"));
+                }
+            }
+            let Some(target_host) = target_host else {
+                return Err("handoff requires --target-host HOST".into());
+            };
+            return Ok(Command::Handoff { root, target_host, force, reason, json_output });
+        }
+        "inspect" => {
+            let mut root = None;
+            let mut data_dir: Option<PathBuf> = None;
+            let mut db: Option<PathBuf> = None;
+            let mut conv_id: Option<String> = None;
+            let mut user_id: Option<i64> = None;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
+                    root = Some(parsed_root);
+                    continue;
+                }
+                let arg = items[index].as_str();
+                if arg == "--conv-id" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--conv-id requires a value".into());
+                    };
+                    if value.trim().is_empty() {
+                        return Err("--conv-id requires a non-empty value".into());
+                    }
+                    conv_id = Some(value.clone());
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--conv-id=") {
+                    if value.trim().is_empty() {
+                        return Err("--conv-id requires a non-empty value".into());
+                    }
+                    conv_id = Some(value.to_owned());
+                    index += 1;
+                } else if arg == "--db" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--db requires a path".into());
+                    };
+                    if value.trim().is_empty() {
+                        return Err("--db requires a non-empty path".into());
+                    }
+                    db = Some(PathBuf::from(value));
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--db=") {
+                    if value.trim().is_empty() {
+                        return Err("--db requires a non-empty path".into());
+                    }
+                    db = Some(PathBuf::from(value));
+                    index += 1;
+                } else if arg == "--data-dir" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--data-dir requires a path".into());
+                    };
+                    if value.trim().is_empty() {
+                        return Err("--data-dir requires a non-empty path".into());
+                    }
+                    data_dir = Some(PathBuf::from(value));
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--data-dir=") {
+                    if value.trim().is_empty() {
+                        return Err("--data-dir requires a non-empty path".into());
+                    }
+                    data_dir = Some(PathBuf::from(value));
+                    index += 1;
+                } else if arg == "--user-id" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--user-id requires an integer".into());
+                    };
+                    let parsed = value.trim().parse::<i64>().map_err(|_| "--user-id must be a positive integer")?;
+                    if parsed < 1 {
+                        return Err("--user-id must be a positive integer".into());
+                    }
+                    user_id = Some(parsed);
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--user-id=") {
+                    let parsed = value.trim().parse::<i64>().map_err(|_| "--user-id must be a positive integer")?;
+                    if parsed < 1 {
+                        return Err("--user-id must be a positive integer".into());
+                    }
+                    user_id = Some(parsed);
+                    index += 1;
+                } else if arg == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {arg:?}"));
+                }
+            }
+            let Some(conv_id) = conv_id else {
+                return Err("inspect requires --conv-id ID".into());
+            };
+            return Ok(Command::Inspect { root, data_dir, db, conv_id, user_id, json_output });
+        }
+        "deep-clean" => {
+            let mut root = None;
+            let mut mode: Option<DeepCleanMode> = None;
+            let mut ttl_days = 1.0f64;
+            let mut no_vacuum = false;
+            let mut low_space = false;
+            let mut retire_mirrors = false;
+            let mut confirm = false;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
+                    root = Some(parsed_root);
+                    continue;
+                }
+                let arg = items[index].as_str();
+                if arg == "--analyze" {
+                    if mode.is_some() {
+                        return Err("deep-clean accepts only one of --analyze, --offline, or --retire-rollback".into());
+                    }
+                    mode = Some(DeepCleanMode::Analyze);
+                    index += 1;
+                } else if arg == "--offline" {
+                    if mode.is_some() {
+                        return Err("deep-clean accepts only one of --analyze, --offline, or --retire-rollback".into());
+                    }
+                    mode = Some(DeepCleanMode::Offline);
+                    index += 1;
+                } else if arg == "--retire-rollback" {
+                    if mode.is_some() {
+                        return Err("deep-clean accepts only one of --analyze, --offline, or --retire-rollback".into());
+                    }
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--retire-rollback requires a basename".into());
+                    };
+                    mode = Some(DeepCleanMode::RetireRollback(value.clone()));
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--retire-rollback=") {
+                    if mode.is_some() {
+                        return Err("deep-clean accepts only one of --analyze, --offline, or --retire-rollback".into());
+                    }
+                    mode = Some(DeepCleanMode::RetireRollback(value.to_owned()));
+                    index += 1;
+                } else if arg == "--ttl-days" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--ttl-days requires a number".into());
+                    };
+                    ttl_days = value.trim().parse::<f64>().map_err(|_| "--ttl-days must be a number")?;
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--ttl-days=") {
+                    ttl_days = value.trim().parse::<f64>().map_err(|_| "--ttl-days must be a number")?;
+                    index += 1;
+                } else if arg == "--no-vacuum" {
+                    no_vacuum = true;
+                    index += 1;
+                } else if arg == "--low-space" {
+                    low_space = true;
+                    index += 1;
+                } else if arg == "--retire-legacy-conversation-mirrors" {
+                    retire_mirrors = true;
+                    index += 1;
+                } else if arg == "--confirm" {
+                    confirm = true;
+                    index += 1;
+                } else if arg == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {arg:?}"));
+                }
+            }
+            let Some(mode) = mode else {
+                return Err("deep-clean requires --analyze, --offline, or --retire-rollback BASENAME".into());
+            };
+            return Ok(Command::DeepClean {
+                root,
+                mode,
+                ttl_days,
+                no_vacuum,
+                low_space,
+                retire_legacy_conversation_mirrors: retire_mirrors,
+                confirm,
+                json_output,
+            });
+        }
         _ => {}
     }
 
@@ -315,7 +592,8 @@ where
         other => {
             return Err(format!(
                 "unknown command {other:?}; expected serve, unported, status, preflight, \
-                 backup, baseline, integrity-check, restore, retire-fastpath, or integration-status"
+                 backup, baseline, integrity-check, restore, retire-fastpath, cutover-check, \
+                 handoff, integration-status, inspect, or deep-clean"
             ));
         }
     }
@@ -517,7 +795,12 @@ fn emit_maintenance_result(outcome: Result<Value, StorageError>, _json_output: b
             0
         }
         Err(error) => {
-            let error_name = if error.code == "database_not_found" { "FileNotFoundError" } else { "RuntimeError" };
+            let error_name = match error.code.as_str() {
+                "database_not_found" => "FileNotFoundError",
+                "database_forbidden" => "SQLiteAuthorityDiscoveryError",
+                "database_invalid_payload" => "ValueError",
+                _ => "RuntimeError",
+            };
             let encoded = tofu_sql_authority::json::dumps_sorted(&json!({
                 "ok": false,
                 "error": error_name,
@@ -574,6 +857,75 @@ fn main() {
         Command::RetireFastpath { root, json_output } => {
             run_maintenance(root, json_output, |r| maintenance::retire_fastpath(r))
         }
+        Command::CutoverCheck { root, json_output } => {
+            run_maintenance(root, json_output, |r| maintenance::cutover_check(r))
+        }
+        Command::Handoff { root, target_host, force, reason, json_output } => {
+            run_maintenance(root, json_output, |r| maintenance::handoff(r, &target_host, force, &reason))
+        }
+        Command::Inspect { root, data_dir, db, conv_id, user_id, json_output } => {
+            let resolved_data_dir = match (&db, data_dir) {
+                (Some(_), _) => Ok(None),
+                (None, Some(dir)) => Ok(Some(dir)),
+                (None, None) => resolve_requested_root(root)
+                    .map(|r| Some(r.join("data")))
+                    .map_err(|diagnostic| StorageError::new("database_unavailable", diagnostic)),
+            };
+            let outcome = resolved_data_dir.and_then(|dir| {
+                maintenance::inspect_conversation(dir.as_deref(), db.as_deref(), &conv_id, user_id)
+            });
+            emit_maintenance_result(outcome, json_output)
+        }
+        Command::DeepClean {
+            root,
+            mode,
+            ttl_days,
+            no_vacuum,
+            low_space,
+            retire_legacy_conversation_mirrors,
+            confirm,
+            json_output,
+        } => run_maintenance(root, json_output, |r| match mode {
+            DeepCleanMode::Analyze => {
+                if retire_legacy_conversation_mirrors {
+                    return Err(StorageError::new(
+                        "database_protocol_error",
+                        "legacy mirror retirement is valid only with --offline",
+                    ));
+                }
+                maintenance::deep_clean_analyze(r, ttl_days)
+            }
+            DeepCleanMode::RetireRollback(ref basename) => {
+                if !confirm {
+                    return Err(StorageError::new("database_protocol_error", "--retire-rollback requires --confirm"));
+                }
+                if no_vacuum || low_space {
+                    return Err(StorageError::new(
+                        "database_protocol_error",
+                        "rollback retirement does not accept reclaim-mode flags",
+                    ));
+                }
+                if retire_legacy_conversation_mirrors {
+                    return Err(StorageError::new(
+                        "database_protocol_error",
+                        "rollback retirement does not accept legacy mirror flags",
+                    ));
+                }
+                maintenance::deep_clean_retire_rollback(r, basename)
+            }
+            DeepCleanMode::Offline => {
+                if !confirm {
+                    return Err(StorageError::new("database_protocol_error", "--offline requires --confirm"));
+                }
+                maintenance::deep_clean_offline(
+                    r,
+                    ttl_days,
+                    !no_vacuum,
+                    low_space,
+                    retire_legacy_conversation_mirrors,
+                )
+            }
+        }),
         Command::IntegrationStatus { root, data_dir, project_root, user_id, json_output } => {
             let resolved = match data_dir {
                 Some(data_dir) => {
@@ -680,6 +1032,79 @@ mod tests {
             })
         );
 
+        assert_eq!(
+            parse_args(["cutover-check", "--root", "/tmp/p", "--json"]),
+            Ok(Command::CutoverCheck { root: Some(PathBuf::from("/tmp/p")), json_output: true })
+        );
+        assert_eq!(
+            parse_args(["handoff", "--target-host", "host-b", "--force", "--reason", "drill", "--root", "/tmp/p", "--json"]),
+            Ok(Command::Handoff {
+                root: Some(PathBuf::from("/tmp/p")),
+                target_host: "host-b".into(),
+                force: true,
+                reason: "drill".into(),
+                json_output: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["inspect", "--conv-id", "c-1", "--db", "/tmp/p/data/tofu.db", "--user-id", "3", "--json"]),
+            Ok(Command::Inspect {
+                root: None,
+                data_dir: None,
+                db: Some(PathBuf::from("/tmp/p/data/tofu.db")),
+                conv_id: "c-1".into(),
+                user_id: Some(3),
+                json_output: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["deep-clean", "--analyze", "--ttl-days", "2.5", "--root", "/tmp/p", "--json"]),
+            Ok(Command::DeepClean {
+                root: Some(PathBuf::from("/tmp/p")),
+                mode: DeepCleanMode::Analyze,
+                ttl_days: 2.5,
+                no_vacuum: false,
+                low_space: false,
+                retire_legacy_conversation_mirrors: false,
+                confirm: false,
+                json_output: true,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "deep-clean",
+                "--offline",
+                "--low-space",
+                "--retire-legacy-conversation-mirrors",
+                "--confirm",
+                "--root=/tmp/p",
+                "--json"
+            ]),
+            Ok(Command::DeepClean {
+                root: Some(PathBuf::from("/tmp/p")),
+                mode: DeepCleanMode::Offline,
+                ttl_days: 1.0,
+                no_vacuum: false,
+                low_space: true,
+                retire_legacy_conversation_mirrors: true,
+                confirm: true,
+                json_output: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["deep-clean", "--retire-rollback", "tofu.db.pre-compact-1.bak", "--confirm", "--json"]),
+            Ok(Command::DeepClean {
+                root: None,
+                mode: DeepCleanMode::RetireRollback("tofu.db.pre-compact-1.bak".into()),
+                ttl_days: 1.0,
+                no_vacuum: false,
+                low_space: false,
+                retire_legacy_conversation_mirrors: false,
+                confirm: true,
+                json_output: true,
+            })
+        );
+
         assert!(parse_args(["--root"]).is_err());
         assert!(parse_args(["--root", ""]).is_err());
         assert!(parse_args(["unknown"]).is_err());
@@ -687,6 +1112,11 @@ mod tests {
         assert!(parse_args(["restore", "--backup", "/tmp/x"]).is_err());
         assert!(parse_args(["restore", "--confirm"]).is_err());
         assert!(parse_args(["retire-fastpath"]).is_err());
+        assert!(parse_args(["handoff"]).is_err());
+        assert!(parse_args(["inspect", "--root", "/tmp/p"]).is_err());
+        assert!(parse_args(["inspect", "--conv-id", "c-1", "--user-id", "0"]).is_err());
+        assert!(parse_args(["deep-clean", "--root", "/tmp/p"]).is_err());
+        assert!(parse_args(["deep-clean", "--analyze", "--offline"]).is_err());
         assert!(parse_args(["integration-status", "--root", "/tmp/p"]).is_err());
         assert!(parse_args(["integration-status", "--root", "/tmp/p", "--user-id", "0"]).is_err());
         assert!(parse_args(["integration-status", "--root", "/tmp/p", "--user-id", "abc"]).is_err());

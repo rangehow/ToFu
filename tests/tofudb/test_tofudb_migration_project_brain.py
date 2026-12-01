@@ -4,13 +4,13 @@ import sqlite3
 
 import pytest
 
-from lib.storage_authority_sql.migration.tofudb_migration_coverage import source_table_coverage
-from lib.storage_authority_sql.migration.tofudb_migration_project_brain import (
+from lib.storage.tofudb_migration.tofudb_migration_coverage import source_table_coverage
+from lib.storage.tofudb_migration.tofudb_migration_project_brain import (
     CONSUMED_TABLES,
     consumed_populated_tables,
     fold_legacy_projections,
 )
-from lib.storage_authority_sql.migration.tofudb_migration_source import SQLiteMigrationSource
+from lib.storage.tofudb_migration.tofudb_migration_source import SQLiteMigrationSource
 
 pytestmark = pytest.mark.unit
 

@@ -535,9 +535,9 @@ html[data-rail] .folder-quickadd{display:none}
    可渲染的字重;写 600 只会让浏览器合成假粗体,不同字号下粗细还不一致。 */
 .sidebar-header h1 .sidebar-brand,
 .welcome h2.tofu-brand{
-  font-family:'Pixelify Sans','Press Start 2P',cursive;
+  font-family:'Sora','Plus Jakarta Sans','Inter',var(--cjk-fallback),system-ui,sans-serif;
   font-weight:700;
-  letter-spacing:0.06em;
+  letter-spacing:-0.02em;
   text-transform:none
 }
 .sidebar-header h1 .sidebar-brand>span,

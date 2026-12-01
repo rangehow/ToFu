@@ -25,6 +25,7 @@
     { "path": "01-workspace-dock.css", "responsibility": "World workspace shell grid: the office scene with the conversation column docked beside it" },
     { "path": "38-devices-pill.css", "responsibility": "Sidebar Devices status pill and the Devices workspace shell rules" },
     { "path": "39-welcome-browser-install.css", "responsibility": "Welcome screen browser-extension install recommendation" },
+    { "path": "40-welcome-studio-launchpad.css", "responsibility": "Welcome screen Studio Launchpad 2x2 quick-start cards" },
     { "path": "01-message-surfaces.css", "responsibility": "Avatar letter gradients, reading measure, message media, live translation and search result cards" },
     { "path": "01-conversation-review.css", "responsibility": "Completed replies awaiting review in the conversation sidebar" },
 
@@ -577,6 +578,10 @@
     },
     {
       "path": "30-ui-kit.css"
+    },
+    {
+      "path": "39-shell-polish.css",
+      "responsibility": "Calm editorial shell chrome: topbar status popover, cohesive sidebar, focused welcome, idle composer collapse, and Paper button coherence"
     }
   ],
   "deferredSections": [

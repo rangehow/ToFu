@@ -440,11 +440,26 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
     }
 
     /// Resolve a Turn's model selection against the owner's `model_routing`
-    /// authority snapshot and decrypt the selected credential's secret envelope.
+    /// authority snapshot and decrypt the highest-ranked authorized credential.
     pub fn resolve(
         &self,
         lookup: &RouteLookup,
     ) -> Result<ResolvedProviderRoute, RouteResolveError> {
+        self.resolve_all(lookup)?.into_iter().next().ok_or_else(|| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::NoAuthorizedRoute,
+                "no candidate could be materialized",
+            )
+        })
+    }
+
+    /// Resolve ALL runnable authorized endpoints for a Turn's model selection
+    /// in deterministic rank order so callers can perform bounded failover on
+    /// transient 429/5xx upstream failures.
+    pub fn resolve_all(
+        &self,
+        lookup: &RouteLookup,
+    ) -> Result<Vec<ResolvedProviderRoute>, RouteResolveError> {
         if lookup.owner_user_id == 0 {
             return Err(RouteResolveError::new(
                 RouteResolveErrorKind::OwnerScopeMismatch,
@@ -861,10 +876,11 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
 
         candidates.sort_by(|a, b| a.rank.cmp(&b.rank));
 
-        // 3. Materialize the highest-ranked runnable candidate; fail closed if
+        // 3. Materialize runnable candidates in rank order; fail closed if
         //    no candidate has a valid endpoint and decryptable credential secret.
         let mut first_error: Option<RouteResolveError> = None;
         let mut cached_key: Option<Vec<u8>> = None;
+        let mut resolved: Vec<ResolvedProviderRoute> = Vec::new();
 
         for candidate in candidates {
             let base_url = candidate
@@ -987,7 +1003,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .and_then(Value::as_u64)
                 .filter(|&v| v > 0);
 
-            return Ok(ResolvedProviderRoute {
+            resolved.push(ResolvedProviderRoute {
                 provider_id: candidate.provider_id,
                 offering_id: candidate
                     .offering
@@ -1024,6 +1040,10 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 max_output_tokens,
                 revision: row_rev,
             });
+        }
+
+        if !resolved.is_empty() {
+            return Ok(resolved);
         }
 
         Err(first_error.unwrap_or_else(|| {

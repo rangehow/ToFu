@@ -112,52 +112,24 @@
 .stg-models-actions { display: flex; gap: 6px; align-items: center; }
 
 /* ══════════════════════════════════════
-   Auto Setup Modal
+   Auto Setup Modal — inherits theme-aware --s-* tokens from 00-design-tokens.css
    ══════════════════════════════════════ */
 .stg-modal-overlay {
-  /* ── Design tokens (duplicated from .settings-panel so the modal,
-       which is appended to <body>, inherits them correctly) ── */
-  --s-white:     #faf8f3;
-  --s-cream:     #f2ecda;
-  --s-skin:      #e4d6bf;
-  --s-board:     #35302a;
-  --s-board-lit: #443c32;
-  --s-gold:      #c9993f;
-  --s-gold-dim:  #a87d2e;
-  --s-gold-glow: rgba(201,153,63,0.18);
-  --s-ink:       #1a1814;
-  --s-ink-soft:  #3d362c;
-  --s-done:      #4ade80;
-  --s-blocked:   #f87171;
-  --s-accent:    #6366f1;
-  --s-danger:    #dc2626;
-  --s-line:        rgba(26, 24, 20, 0.08);
-  --s-line-strong: rgba(26, 24, 20, 0.15);
-  --s-shadow:    0 4px 10px rgba(26, 24, 20, 0.06), 0 18px 44px rgba(26, 24, 20, 0.14);
-  --s-shadow-md: 0 2px 4px rgba(26, 24, 20, 0.05), 0 8px 22px rgba(26, 24, 20, 0.10);
-  --s-shadow-sm: 0 1px 2px rgba(26, 24, 20, 0.04), 0 3px 8px rgba(26, 24, 20, 0.06);
-  --s-shadow-xs: 0 1px 2px rgba(26, 24, 20, 0.05);
-  --s-border:    1px solid var(--s-line-strong);
-  --s-border-sm: 1px solid var(--s-line);
-  --s-radius:    9px;
-  --s-radius-sm: 6px;
-  --s-radius-lg: 14px;
-
   position: fixed;
   top: 0; left: 0; right: 0; bottom: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--backdrop);
   z-index: 10000;
   display: flex;
   align-items: center;
   justify-content: center;
   animation: stgFadeIn 0.15s ease;
-  font-family: 'Inter', 'SF Pro', -apple-system, system-ui, sans-serif;
+  font-family: var(--font-ui);
 }
 @keyframes stgFadeIn { from { opacity: 0; } to { opacity: 1; } }
 .stg-modal {
   background: var(--s-white);
-  border: 1px solid rgba(26, 24, 20, 0.18);
-  box-shadow: 0 24px 70px rgba(26, 24, 20, 0.3), 0 6px 22px rgba(26, 24, 20, 0.14);
+  border: 1px solid var(--s-line-strong);
+  box-shadow: var(--shadow-modal, var(--s-shadow));
   border-radius: var(--s-radius-lg);
   color: var(--s-ink);
   width: 520px;
@@ -165,42 +137,50 @@
   max-height: 90vh;
   max-height: calc(var(--vh100,100vh)*0.9);
   overflow: auto;
-  animation: stgSlideUp 0.2s ease;
+  animation: stgSlideUp 0.18s var(--ease-standard);
 }
-@keyframes stgSlideUp { from { transform: translateY(20px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes stgSlideUp { from { transform: translateY(10px); opacity: 0; } to { transform: none; opacity: 1; } }
 .stg-modal-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--space-4) 18px var(--space-3);
+  padding: var(--space-4) var(--space-5);
   border-bottom: 1px solid var(--s-line);
+  background: var(--s-cream);
 }
 .stg-modal-title {
-  font-size: 15px;
-  font-weight: 900;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-xl);
+  font-weight: var(--weight-semibold);
   color: var(--s-ink);
 }
 .stg-modal-close {
-  background: none; border: none; cursor: pointer;
-  font-size: var(--font-size-2xl); color: var(--s-ink-soft);
-  padding: 0 var(--space-1); line-height: 1;
+  width: 28px; height: 28px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius-xs);
+  cursor: pointer; font-size: var(--font-size-lg); color: var(--s-ink-soft);
+  padding: 0; line-height: 1;
+  transition: background var(--motion-fast), color var(--motion-fast);
 }
-.stg-modal-close:hover { color: var(--s-blocked); }
+.stg-modal-close:hover { background: var(--bg-hover); color: var(--s-ink); }
 .stg-modal-body {
-  padding: 18px;
+  padding: var(--space-5);
 }
 .stg-modal-desc {
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-md);
   color: var(--s-ink-soft);
   line-height: 1.6;
-  margin-bottom: var(--space-4);
+  margin: 0 0 var(--space-4);
 }
 .stg-modal-footer {
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
-  padding: var(--space-3) 18px var(--space-4);
-  border-top: 1px solid var(--s-cream);
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--s-line);
+  background: var(--s-cream);
 }
 .stg-required { color: var(--s-blocked); font-weight: 900; }
 
@@ -235,159 +215,129 @@
 }
 
 /* ══════════════════════════════════════
-   Onboarding wizard (first-run)
-   ── The overlay element is .modal-overlay (the e2e dismiss contract —
-      tests/conftest.py strips `.open` from exactly that selector), NOT
-      .stg-modal-overlay, so the .stg-* design tokens are re-declared on
-      .ob-modal itself: var(--s-*) would otherwise resolve to nothing and
-      the reused .stg-modal shell would render unstyled. ──
+   Onboarding wizard (first-run) — inherits theme-aware --s-* tokens
    ══════════════════════════════════════ */
 .ob-modal {
-  --s-white:     #faf8f3;
-  --s-cream:     #f2ecda;
-  --s-skin:      #e4d6bf;
-  --s-board:     #35302a;
-  --s-board-lit: #443c32;
-  --s-gold:      #c9993f;
-  --s-gold-dim:  #a87d2e;
-  --s-gold-glow: rgba(201,153,63,0.18);
-  --s-ink:       #1a1814;
-  --s-ink-soft:  #3d362c;
-  --s-done:      #4ade80;
-  --s-blocked:   #f87171;
-  --s-accent:    #6366f1;
-  --s-danger:    #dc2626;
-  --s-line:        rgba(26, 24, 20, 0.08);
-  --s-line-strong: rgba(26, 24, 20, 0.15);
-  --s-shadow:    0 4px 10px rgba(26, 24, 20, 0.06), 0 18px 44px rgba(26, 24, 20, 0.14);
-  --s-shadow-md: 0 2px 4px rgba(26, 24, 20, 0.05), 0 8px 22px rgba(26, 24, 20, 0.10);
-  --s-shadow-sm: 0 1px 2px rgba(26, 24, 20, 0.04), 0 3px 8px rgba(26, 24, 20, 0.06);
-  --s-shadow-xs: 0 1px 2px rgba(26, 24, 20, 0.05);
-  --s-border:    1px solid var(--s-line-strong);
-  --s-border-sm: 1px solid var(--s-line);
-  --s-radius:    9px;
-  --s-radius-sm: 6px;
-  --s-radius-lg: 14px;
-  width: 560px;
-  font-family: 'Inter', 'SF Pro', -apple-system, system-ui, sans-serif;
+  width: 540px;
+  max-width: calc(100vw - var(--space-6));
+  height: auto;
+  align-self: center;
+  font-family: var(--font-ui);
 }
 .ob-step-line {
   display: block;
   font-size: var(--font-size-xs);
-  font-weight: 800;
+  font-weight: var(--weight-semibold);
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--s-gold-dim);
+  color: var(--accent);
   margin-bottom: var(--space-2);
 }
-.ob-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0 var(--space-1); }
+.ob-cards { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); margin: var(--space-3) 0 var(--space-1); }
 .ob-card {
-  border: var(--s-border-sm);
-  border-radius: var(--s-radius);
-  background: var(--s-white);
-  padding: 14px 14px var(--space-3);
+  border: 1px solid var(--s-line-strong);
+  border-radius: var(--radius);
+  background: var(--surface-control);
+  padding: var(--space-4);
   cursor: pointer;
-  transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+  transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
 }
 .ob-card:hover, .ob-card:focus-visible {
-  border-color: var(--s-gold);
+  border-color: var(--accent);
+  background: var(--surface-control-hover);
   box-shadow: var(--s-shadow-sm);
-  transform: translate(-2px, -2px);
   outline: none;
 }
-.ob-card-icon { color: var(--s-gold-dim); margin-bottom: var(--space-2); }
+.ob-card:focus-visible { box-shadow: var(--focus-ring); }
+.ob-card-icon { color: var(--accent); margin-bottom: var(--space-2); }
 .ob-card-icon > svg { display: block; }
-.ob-card-title { font-size: 13.5px; font-weight: 800; color: var(--s-ink); margin-bottom: var(--space-1); }
-.ob-card-desc { font-size: 11.5px; line-height: 1.55; color: var(--s-ink-soft); }
+.ob-card-title { font-size: var(--font-size-lg); font-weight: var(--weight-semibold); color: var(--s-ink); margin-bottom: var(--space-1); }
+.ob-card-desc { font-size: var(--font-size-sm); line-height: 1.55; color: var(--s-ink-soft); }
 .ob-note {
-  margin: 10px 0 0;
-  font-size: 11.5px;
+  margin: var(--space-3) 0 0;
+  font-size: var(--font-size-sm);
   line-height: 1.6;
-  color: var(--s-gold-dim);
+  color: var(--s-ink-soft);
 }
-.ob-done { text-align: center; padding: 18px 6px var(--space-2); }
+.ob-done { text-align: center; padding: var(--space-5) var(--space-2) var(--space-2); }
 .ob-done-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 52px; height: 52px;
-  border: var(--s-border);
+  border: 1px solid var(--success-border);
+  background: var(--success-bg);
   border-radius: 50%;
-  color: #16a34a;
+  color: var(--success-text);
   margin-bottom: var(--space-3);
 }
-.ob-done-title { font-size: var(--font-size-xl); font-weight: 900; color: var(--s-ink); margin-bottom: 6px; }
+.ob-done-title { font-size: var(--font-size-xl); font-weight: var(--weight-bold); color: var(--s-ink); margin-bottom: var(--space-2); }
 @media (max-width: 560px) {
   .ob-cards { grid-template-columns: 1fr; }
 }
 
-/* ── Icon / secondary / primary buttons ── */
+/* ── Icon / secondary / primary buttons — unified flat editorial grammar ── */
 .stg-btn-icon {
-  background: none;
-  border: 1.5px solid transparent;
+  background: transparent;
+  border: 1px solid transparent;
   color: var(--s-ink-soft);
   cursor: pointer;
   padding: var(--space-1);
-  border-radius: var(--s-radius);
+  border-radius: var(--radius-xs);
   font-size: var(--font-size-md);
-  transition: color 0.1s, background 0.1s, border-color 0.1s;
+  transition: color var(--motion-fast), background var(--motion-fast), border-color var(--motion-fast);
 }
 .stg-btn-icon:hover {
   color: var(--s-ink);
-  background: var(--s-cream);
-  border-color: var(--s-ink);
+  background: var(--bg-hover);
+  border-color: var(--s-line-strong);
 }
 .stg-btn-icon.danger:hover {
-  color: var(--s-blocked);
-  background: rgba(248, 113, 113, 0.1);
-  border-color: var(--s-blocked);
+  color: var(--error-text);
+  background: var(--error-bg);
+  border-color: var(--error-border);
 }
 .stg-btn-secondary {
-  background: linear-gradient(180deg, #ffffff 0%, #f6f1e3 100%);
+  background: var(--surface-control);
   border: 1px solid var(--s-line-strong);
   color: var(--s-ink);
-  font-size: var(--font-size-xs);
-  font-weight: 700;
-  padding: 5px var(--space-3);
-  border-radius: var(--s-radius);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-medium);
+  min-height: var(--control-h-md);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  box-shadow: inset 0 1px 0 #ffffff, 0 1px 2px rgba(26, 24, 20, 0.10), 0 3px 8px rgba(26, 24, 20, 0.06);
-  transition: transform 0.12s, box-shadow 0.12s, background 0.12s, border-color 0.12s;
+  box-shadow: var(--s-shadow-xs);
+  transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
 }
 .stg-btn-secondary:hover {
-  transform: translateY(-1px);
-  box-shadow: inset 0 1px 0 #ffffff, 0 2px 4px rgba(26, 24, 20, 0.12), 0 8px 18px rgba(26, 24, 20, 0.09);
-  background: linear-gradient(180deg, #ffffff 0%, #faf5e9 100%);
+  background: var(--surface-control-hover);
+  border-color: var(--border-light);
 }
 .stg-btn-secondary:active {
-  transform: translateY(1px);
-  background: linear-gradient(180deg, #f3eddd 0%, #efe8d6 100%);
-  box-shadow: inset 0 2px 4px rgba(26, 24, 20, 0.09), 0 1px 2px rgba(26, 24, 20, 0.08);
+  background: var(--bg-active);
 }
 .stg-btn-primary {
-  background: linear-gradient(180deg, #e3ba66 0%, #cfa14a 52%, #bd8f39 100%);
-  border: 1px solid #a87d2e;
-  color: var(--s-ink);
-  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.26);
-  font-size: var(--font-size-xs);
-  font-weight: 800;
-  padding: 5px 14px;
-  border-radius: var(--s-radius);
+  background: var(--accent);
+  border: 1px solid transparent;
+  color: var(--text-on-accent);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  min-height: var(--control-h-md);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38), inset 0 -1px 0 rgba(122, 84, 20, 0.20),
-    0 1px 2px rgba(26, 24, 20, 0.14), 0 4px 12px rgba(201, 153, 63, 0.26);
-  transition: transform 0.12s, box-shadow 0.12s, background 0.12s, border-color 0.12s;
+  box-shadow: var(--s-shadow-xs);
+  transition: background var(--motion-fast), box-shadow var(--motion-fast);
 }
 .stg-btn-primary:hover {
-  transform: translateY(-1px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.44), inset 0 -1px 0 rgba(122, 84, 20, 0.20),
-    0 2px 4px rgba(26, 24, 20, 0.15), 0 8px 20px rgba(201, 153, 63, 0.32);
-  background: linear-gradient(180deg, #ecc576 0%, #d8a951 52%, #c69840 100%);
+  background: var(--accent-hover);
+  box-shadow: var(--s-shadow-sm);
 }
 .stg-btn-primary:active {
-  transform: translateY(1px);
-  background: linear-gradient(180deg, #c89940 0%, #bd8f39 100%);
-  box-shadow: inset 0 2px 5px rgba(122, 84, 20, 0.32), 0 1px 2px rgba(26, 24, 20, 0.10);
+  background: var(--accent-hover);
 }
 
 .stg-empty, .stg-loading {
@@ -482,102 +432,94 @@
 
 .settings-footer-actions .btn { min-width: 88px; box-sizing: border-box; text-align: center; }
 
-/* ── Footer buttons — raised tactile blocks, effective in non-tofu themes.
-     In the tofu theme the global neo-brutalist `.btn-primary`/`.btn-secondary`
-     blocks in 12-tofu-theme-project-controls.css govern instead (2026-09-07
-     owner direction: same button language as the project modal's action row). ── */
+/* ── Footer buttons — unified editorial button grammar across all themes ── */
 .settings-footer .btn {
   flex: 1;
-  padding: 10px 22px;
-  font-size: var(--font-size-sm);
-  font-weight: 900;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  min-height: var(--control-h-md);
+  padding: 0 var(--space-5);
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  text-transform: none;
+  letter-spacing: 0;
   border: 1px solid var(--s-line-strong);
-  border-radius: var(--s-radius);
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  background: linear-gradient(180deg, #ffffff 0%, #f6f1e3 100%);
-  box-shadow: inset 0 1px 0 #ffffff, 0 1px 2px rgba(26, 24, 20, 0.10), 0 3px 8px rgba(26, 24, 20, 0.06);
-  transition: transform 0.12s, box-shadow 0.12s, background 0.12s, border-color 0.12s;
-  font-family: inherit;
+  background: var(--surface-control);
+  color: var(--s-ink);
+  box-shadow: var(--s-shadow-xs);
+  transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
+  font-family: var(--font-ui);
 }
 .settings-footer .btn:hover {
-  transform: translateY(-1px);
-  box-shadow: inset 0 1px 0 #ffffff, 0 2px 4px rgba(26, 24, 20, 0.12), 0 8px 18px rgba(26, 24, 20, 0.09);
+  background: var(--surface-control-hover);
+  border-color: var(--border-light);
 }
 .settings-footer .btn:active {
-  transform: translateY(1px);
-  box-shadow: inset 0 2px 4px rgba(26, 24, 20, 0.09), 0 1px 2px rgba(26, 24, 20, 0.08);
+  background: var(--bg-active);
 }
 .settings-footer .btn-secondary {
-  background: linear-gradient(180deg, #ffffff 0%, #f6f1e3 100%);
+  background: var(--surface-control);
   color: var(--s-ink);
 }
 .settings-footer .btn-primary {
-  background: linear-gradient(180deg, #e3ba66 0%, #cfa14a 52%, #bd8f39 100%);
-  border-color: #a87d2e;
-  color: var(--s-ink);
-  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.26);
-}
-.settings-footer .btn-primary:hover {
-  background: linear-gradient(180deg, #ecc576 0%, #d8a951 52%, #c69840 100%);
-}
-.settings-footer .btn:disabled {
-  opacity: 0.55;
-  cursor: wait;
-  transform: none;
-  box-shadow: none;
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--text-on-accent);
   text-shadow: none;
 }
+.settings-footer .btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: transparent;
+  color: var(--text-on-accent);
+}
+.settings-footer .btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+  box-shadow: none;
+}
 
-/* ── Override modal base styles inside settings panel: same soft shell as
-   06's .settings-panel (this selector only exists to beat the .modal base). ── */
 .settings-panel.modal {
   background: var(--s-white);
-  border: 1px solid rgba(26, 24, 20, 0.18);
+  border: 1px solid var(--s-line-strong);
   border-radius: var(--s-radius-lg);
-  box-shadow: 0 24px 70px rgba(26, 24, 20, 0.32), 0 6px 22px rgba(26, 24, 20, 0.14);
+  box-shadow: var(--shadow-modal, var(--s-shadow));
 }
 .settings-panel label {
-  font-size: 10px;
-  font-weight: 800;
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
   color: var(--s-ink-soft);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  text-transform: none;
+  letter-spacing: 0.01em;
 }
-/* One base select treatment for the whole settings shell: drop the OS
- * chrome and draw Tofu's warm amber chevron so every dropdown (provider
- * footer, MCP env, proxy fields, system prompt…) shares one design language.
- * Inline SVG data-URI keeps it theme-token free and retina-crisp. */
 .settings-panel input,
 .settings-panel select {
-  background: #fff;
-  border: 1px solid var(--s-line-strong, rgba(26, 24, 20, 0.18));
-  border-radius: 8px;
+  background: var(--surface-control);
+  border: 1px solid var(--s-line-strong);
+  border-radius: var(--radius-xs);
   color: var(--s-ink);
-  box-shadow: 0 1px 2px rgba(26, 24, 20, 0.05);
+  box-shadow: var(--s-shadow-xs);
   outline: none;
-  transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast), background var(--motion-fast);
 }
 .settings-panel select {
   -webkit-appearance: none;
   appearance: none;
   padding-right: 30px;
-  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'><path d='M2.6 4.2 6 7.6l3.4-3.4' stroke='%23a87d2e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'><path d='M2.6 4.2 6 7.6l3.4-3.4' stroke='%238c8270' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>");
   background-repeat: no-repeat;
   background-position: right 10px center;
   background-size: 12px;
   cursor: pointer;
 }
 .settings-panel select:hover {
-  border-color: var(--s-gold-dim, #a87d2e);
-  background-color: var(--s-white, #faf8f3);
+  border-color: var(--border-light);
+  background-color: var(--surface-control-hover);
 }
 .settings-panel input:focus,
 .settings-panel select:focus {
-  background-color: #fff;
-  border-color: var(--s-gold);
-  box-shadow: 0 0 0 3px var(--s-gold-glow);
+  background-color: var(--surface-elevated);
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
 }
 .settings-panel input[type="range"] {
   box-shadow: none;

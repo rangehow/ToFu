@@ -1,0 +1,70 @@
+/* Welcome screen 2x2 Studio Launchpad grid (docs/COMMERCIALIZATION.md).
+ * Consumes design tokens exclusively so Tofu, Light, and Dark themes adapt
+ * cleanly without theme-specific overrides. */
+.welcome-studio-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  width: 100%;
+  max-width: var(--conversation-reading-measure);
+  margin-top: var(--space-5);
+  text-align: left;
+}
+.welcome-studio-card {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+.welcome-studio-card:hover {
+  border-color: var(--accent);
+  background: var(--bg-primary);
+  transform: translateY(-1px);
+}
+.welcome-studio-card:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.welcome-studio-card__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--control-h-md);
+  height: var(--control-h-md);
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  color: var(--accent);
+}
+.welcome-studio-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.welcome-studio-card__title {
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+.welcome-studio-card__desc {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-tight);
+}
+@media (max-width: 640px) {
+  .welcome-studio-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

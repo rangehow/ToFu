@@ -141,8 +141,15 @@ fn compress_projected_message(message: Value) -> Result<Value, ()> {
     Ok(if encoded.len() < raw.len() { envelope } else { message })
 }
 
-/// `encode_archived_message_sequence_with_metrics(messages).stored_document`.
-pub fn encode_archived_sequence(messages: &Value) -> Result<Vec<u8>, ()> {
+pub struct ArchivedSequenceEncoding {
+    pub stored_document: Vec<u8>,
+    pub projection_encoded_messages: usize,
+    pub compressed_messages: usize,
+    pub projected_document_bytes: usize,
+}
+
+/// `encode_archived_message_sequence_with_metrics(messages)`.
+pub fn encode_archived_sequence_with_metrics(messages: &Value) -> Result<ArchivedSequenceEncoding, ()> {
     let Value::Array(messages) = messages else { return Err(()) };
     for message in messages {
         let Value::Object(message) = message else { return Err(()) };
@@ -150,16 +157,39 @@ pub fn encode_archived_sequence(messages: &Value) -> Result<Vec<u8>, ()> {
             return Err(());
         }
     }
+    let mut projected_list = Vec::with_capacity(messages.len());
     let mut stored = Vec::with_capacity(messages.len());
+    let mut projection_encoded_messages = 0usize;
+    let mut compressed_messages = 0usize;
     for message in messages {
         let projected = match codec::encode_projection(message) {
-            Ok(Some(encoded)) => encoded,
+            Ok(Some(encoded)) => {
+                projection_encoded_messages += 1;
+                encoded
+            }
             Ok(None) => message.clone(),
             Err(codec::ReservedCodecKey) => return Err(()),
         };
-        stored.push(compress_projected_message(projected)?);
+        projected_list.push(projected.clone());
+        let compressed = compress_projected_message(projected)?;
+        if compressed.get(ARCHIVED_MESSAGE_CODEC_KEY).is_some() {
+            compressed_messages += 1;
+        }
+        stored.push(compressed);
     }
-    Ok(json::dumps_sorted(&Value::Array(stored)))
+    let projected_document_bytes = json::dumps_sorted(&Value::Array(projected_list)).len();
+    let stored_document = json::dumps_sorted(&Value::Array(stored));
+    Ok(ArchivedSequenceEncoding {
+        stored_document,
+        projection_encoded_messages,
+        compressed_messages,
+        projected_document_bytes,
+    })
+}
+
+/// `encode_archived_message_sequence_with_metrics(messages).stored_document`.
+pub fn encode_archived_sequence(messages: &Value) -> Result<Vec<u8>, ()> {
+    Ok(encode_archived_sequence_with_metrics(messages)?.stored_document)
 }
 
 /// `_archived_conversation_messages(raw)`.

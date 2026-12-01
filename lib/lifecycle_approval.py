@@ -1521,8 +1521,10 @@ def begin_delegated_action(owner, requester: dict, *, scope: str, key: str, reas
                            trigger: dict, target: dict, trigger_source: str | None = None) -> tuple[dict, bool]:
     """Check the grant and record the accepted action in one transaction.
 
-    Returns ``(record, replayed)``; a replay of the same key returns the
-    original record and changes nothing, so retrying never acts twice.
+    Returns ``(record, replayed)``; a replay of the same key and target returns
+    the original record and changes nothing, so retrying never acts twice. The
+    same key naming a different target is refused (``owner_delegation_idempotency_conflict``)
+    before any effect: a key is bound to the action it authorized.
     ``trigger_source``: how the triggering input arrived (lead-audit only).
     """
     owner_key = _owner_key(owner)
@@ -1536,6 +1538,12 @@ def begin_delegated_action(owner, requester: dict, *, scope: str, key: str, reas
         actions = _actions(document)
         for record in actions:
             if record.get('id') == action_id:
+                if record.get('target') != target:
+                    outcome['refusal'] = DelegationRefused(
+                        'owner_delegation_idempotency_conflict',
+                        'This idempotency_key already authorized a different target; nothing ran. '
+                        'Retry the original target unchanged, or use a new idempotency_key.')
+                    return None
                 outcome.update(record=dict(record), replayed=True)
                 return None
         try:

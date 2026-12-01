@@ -1,28 +1,17 @@
-"""Native scheduler authority row/grant helpers match the Python oracles.
-
-``lib/scheduler/authority.py`` keeps its ``_python_*`` functions as the oracle
-and the fallback when the extension is absent; the public helpers prefer the
-``tofu_scheduler`` extension. Every case here runs both sides.
-"""
+"""Rust scheduler authority row/grant helpers (single-path via tofu-scheduler-cli)."""
 from __future__ import annotations
 
 import json
 
 import pytest
 
-from lib.scheduler import authority
+from lib.scheduler import _rust_bridge, authority
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(authority._native is None,
-                       reason='native scheduler extension absent'),
-]
+pytestmark = [pytest.mark.unit]
 
 PROJECT = '/work/project'
 OTHER_PROJECT = '/work/other'
 COORDINATOR = 'coordinator-project'
-NATIVE_HELPERS = ('row_scope', 'encode_grant', 'read_grant', 'attribution',
-                  'creator_fields', 'owner_paused')
 
 
 def _creator(role='worker', **overrides):
@@ -59,25 +48,6 @@ def _prompt_row(grant, *, text=False, task_type='prompt'):
             'tools_config': json.dumps(config) if text else config}
 
 
-def _outcome(function, *args):
-    try:
-        return function(*args), None
-    except Exception as error:  # noqa: BLE001 - differential: compare exception types
-        return None, error
-
-
-def _assert_same(name, *args):
-    expected, oracle_error = _outcome(getattr(authority, f'_python_{name}'), *args)
-    actual, native_error = _outcome(getattr(authority, name), *args)
-    if oracle_error is not None:
-        assert native_error is not None, (name, actual)
-        assert type(native_error) is type(oracle_error), (native_error, oracle_error)
-    else:
-        assert native_error is None, (name, native_error)
-        assert actual == expected, (name, actual, expected)
-    return expected
-
-
 def _malformed_grants():
     cases = []
     for overrides in (
@@ -106,7 +76,6 @@ def _malformed_grants():
 @pytest.mark.parametrize('row,expected', [
     (_wake_row(_grant()), 'project'),
     (_wake_row(_grant('coordinator')), 'project'),
-    # The scope comes from the row's type even when its grant is unreadable.
     ({'id': 'wake-bad', 'task_type': 'project_wake', 'command': 'not json'}, 'project'),
     ({'id': 'wake-empty', 'task_type': 'project_wake'}, 'project'),
     ({'id': 'review', 'task_type': 'router_watchdog_review'}, 'service'),
@@ -114,7 +83,6 @@ def _malformed_grants():
     (_prompt_row(_grant()), 'project'),
     (_prompt_row(_grant(), text=True, task_type='command'), 'project'),
     (_prompt_row(_grant(), task_type='python'), 'project'),
-    # `agent` is schedulable but not a role-creatable type.
     (_prompt_row(_grant(), task_type='agent'), 'owner'),
     ({'id': 'owner-prompt', 'task_type': 'prompt'}, 'owner'),
     ({'id': 'owner-agent', 'task_type': 'agent', 'command': 'do work'}, 'owner'),
@@ -130,16 +98,12 @@ def _malformed_grants():
     ({'id': 'text-grant', 'task_type': 'prompt',
       'tools_config': {'creatorGrant': 'nope'}}, 'owner'),
 ])
-def test_row_scope_matches_oracle(row, expected):
+def test_row_scope_rust_engine(row, expected):
     assert authority.row_scope(row) == expected
-    assert authority._python_row_scope(row) == expected
-    assert _assert_same('row_scope', row) == expected
 
 
 def test_unhashable_task_type_keeps_python_membership_error():
     row = {'task_type': ['prompt']}
-    with pytest.raises(TypeError):
-        authority._python_row_scope(row)
     with pytest.raises(TypeError):
         authority.row_scope(row)
 
@@ -154,16 +118,12 @@ def test_valid_grants_read_in_every_row_shape(grant):
                 _prompt_row(grant, task_type='command'),
                 _prompt_row(grant, task_type='python')):
         assert authority.read_grant(row) == grant
-        assert authority._python_read_grant(row) == grant
-        assert _assert_same('read_grant', row) == grant
 
 
 @pytest.mark.parametrize('grant', _malformed_grants())
 def test_malformed_grants_are_refused_in_every_row_shape(grant):
     for row in (_wake_row(grant), _prompt_row(grant), _prompt_row(grant, text=True)):
         assert authority.read_grant(row) is None
-        assert authority._python_read_grant(row) is None
-        assert _assert_same('read_grant', row) is None
 
 
 @pytest.mark.parametrize('row', [
@@ -190,7 +150,6 @@ def test_malformed_grants_are_refused_in_every_row_shape(grant):
     {'task_type': 'prompt', 'tools_config': {'creatorGrant': ['x']}},
     {'task_type': 'prompt', 'tools_config': ['creatorGrant']},
     {'task_type': 'prompt', 'tools_config': 7},
-    # `agent` is schedulable but a grant never lives on it.
     {'task_type': 'agent', 'tools_config': {'creatorGrant': _grant()}},
     {'task_type': 'router_watchdog_review', 'tools_config': {'creatorGrant': _grant()}},
     {'task_type': 'storage_backup', 'tools_config': {'creatorGrant': _grant()}},
@@ -198,27 +157,20 @@ def test_malformed_grants_are_refused_in_every_row_shape(grant):
 ])
 def test_read_grant_refuses_non_project_or_unreadable_rows(row):
     assert authority.read_grant(row) is None
-    assert authority._python_read_grant(row) is None
-    assert _assert_same('read_grant', row) is None
 
 
-def test_read_grant_accepts_the_same_lenient_python_json():
+def test_read_grant_accepts_bytes_and_rejects_nan():
     grant = _grant()
     bytes_row = {'task_type': 'project_wake', 'command': _canonical(grant).encode()}
     assert authority.read_grant(bytes_row) == grant
-    assert authority._python_read_grant(bytes_row) == grant
-    assert _assert_same('read_grant', bytes_row) == grant
 
     nan_row = {'task_type': 'project_wake', 'command': '{"version": NaN}'}
     assert authority.read_grant(nan_row) is None
-    assert authority._python_read_grant(nan_row) is None
 
 
 def test_unhashable_creator_role_keeps_python_membership_error():
     grant = _grant(creator=_creator(role=['worker']))
     for row in (_wake_row(grant), _prompt_row(grant)):
-        with pytest.raises(TypeError):
-            authority._python_read_grant(row)
         with pytest.raises(TypeError):
             authority.read_grant(row)
 
@@ -227,8 +179,6 @@ def test_unhashable_creator_role_keeps_python_membership_error():
                                   'owner_paused'))
 def test_non_mapping_row_keeps_python_lookup_error(name):
     with pytest.raises(AttributeError):
-        getattr(authority, f'_python_{name}')('not-a-row')
-    with pytest.raises(AttributeError):
         getattr(authority, name)('not-a-row')
 
 
@@ -236,25 +186,9 @@ def test_read_grant_returns_the_embedded_grant_object():
     grant = _grant()
     row = _prompt_row(grant)
     assert authority.read_grant(row) is grant
-    assert authority._python_read_grant(row) is grant
 
 
 # ── attribution and creator_fields ───────────────────────────────────────────
-
-@pytest.mark.parametrize('grant', [
-    _grant('worker'),
-    _grant('coordinator'),
-    _grant('router'),
-    _grant('worker', creator=_creator('worker', assignmentId=5)),
-    _grant('worker', creator=_creator('worker', assignmentId=0)),
-    _grant('worker', creator={'role': 'worker', 'assignmentId': 'assignment-a'}),
-    _grant('coordinator', creator={'role': 'coordinator'}),
-])
-def test_attribution_and_creator_fields_match_oracle(grant):
-    for row in (_wake_row(grant), _prompt_row(grant), _prompt_row(grant, text=True)):
-        assert _assert_same('attribution', row) == authority._python_attribution(row)
-        assert _assert_same('creator_fields', row) == authority._python_creator_fields(row)
-
 
 @pytest.mark.parametrize('row', [
     None,
@@ -266,8 +200,8 @@ def test_attribution_and_creator_fields_match_oracle(grant):
     {'task_type': 'prompt', 'tools_config': 'not json'},
 ])
 def test_attribution_and_creator_fields_refuse_unreadable_rows(row):
-    assert _assert_same('attribution', row) is None
-    assert _assert_same('creator_fields', row) == {}
+    assert authority.attribution(row) is None
+    assert authority.creator_fields(row) == {}
 
 
 def test_attribution_literals():
@@ -293,7 +227,6 @@ def test_attribution_literals():
     ({'tools_config': {'creatorGrant': _grant(), 'ownerPaused': True}}, True),
     ({'tools_config': json.dumps({'ownerPaused': True})}, True),
     ({'tools_config': '{"ownerPaused": true}'}, True),
-    # `is True`: truthy look-alikes are not an owner pause.
     ({'tools_config': {'ownerPaused': 1}}, False),
     ({'tools_config': {'ownerPaused': 'true'}}, False),
     ({'tools_config': {'ownerPaused': [True]}}, False),
@@ -305,10 +238,8 @@ def test_attribution_literals():
     ({'tools_config': ['ownerPaused']}, False),
     ({}, False),
 ])
-def test_owner_paused_matches_oracle(row, expected):
-    assert authority.owner_paused(row) == expected
-    assert authority._python_owner_paused(row) == expected
-    assert _assert_same('owner_paused', row) == expected
+def test_owner_paused_rust_engine(row, expected):
+    assert authority.owner_paused(row) is expected
 
 
 # ── encode_grant ─────────────────────────────────────────────────────────────
@@ -333,7 +264,6 @@ ENCODE_CASES = [
 @pytest.mark.parametrize('grant', ENCODE_CASES)
 def test_encode_grant_matches_python_json(grant):
     expected = json.dumps(grant, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-    assert authority._python_encode_grant(grant) == expected
     assert authority.encode_grant(grant) == expected
 
 
@@ -354,8 +284,6 @@ def test_encode_grant_keeps_python_number_literals(grant):
 ])
 def test_encode_grant_refuses_what_python_json_refuses(grant):
     with pytest.raises(TypeError):
-        authority._python_encode_grant(grant)
-    with pytest.raises(TypeError):
         authority.encode_grant(grant)
 
 
@@ -373,48 +301,19 @@ def test_encode_and_read_round_trip(grant):
 
     wake = {'id': 'wake-1', 'task_type': 'project_wake', 'command': encoded}
     assert authority.read_grant(wake) == grant
-    assert authority._python_read_grant(wake) == grant
     assert authority.row_scope(wake) == 'project'
 
     prompt = _prompt_row(grant)
     assert authority.read_grant(prompt) == grant
     assert authority.read_grant(_prompt_row(grant, text=True)) == grant
-    assert authority.attribution(prompt) == authority._python_attribution(prompt)
+    assert authority.attribution(prompt)['purpose'] == grant['reason']
 
 
-# ── the Python owner keeps the constants ─────────────────────────────────────
-
-def test_native_helpers_are_exported():
-    for name in NATIVE_HELPERS:
-        assert callable(getattr(authority._native, name))
-
-
-def test_native_constants_are_passed_from_the_python_owner():
+def test_rust_row_scope_respects_config_constants():
     row = {'task_type': 'custom_wake', 'command': _canonical(_grant())}
-    shared = (authority.SERVICE_TASK_TYPES, authority.SCHEDULABLE_TASK_TYPES,
-              authority.ROLE_CREATE_TASK_TYPES, authority.CREATOR_GRANT_KEY,
-              authority._GRANT_VERSION, authority._CREATOR_ROLES)
-    assert authority._native.row_scope(row, 'custom_wake', *shared) == 'project'
-    assert authority._native.row_scope(row, 'project_wake', *shared) == 'system'
-
-
-def test_public_helpers_prefer_the_native_extension(monkeypatch):
-    calls = []
-
-    class Recorder:
-        def __getattr__(self, name):
-            def call(*args):
-                calls.append((name, args))
-                return 'native'
-            return call
-
-    monkeypatch.setattr(authority, '_native', Recorder())
-    assert authority.row_scope({}) == 'native'
-    assert authority.encode_grant({}) == 'native'
-    assert authority.read_grant({}) == 'native'
-    assert authority.attribution({}) == 'native'
-    assert authority.creator_fields({}) == 'native'
-    assert authority.owner_paused({}) == 'native'
-    assert [name for name, _ in calls] == list(NATIVE_HELPERS)
-    assert calls[0][1][1] is authority.PROJECT_WAKE_TYPE
-    assert calls[0][1][2] is authority.SERVICE_TASK_TYPES
+    assert _rust_bridge.call('authority.row_scope', {
+        'row': row, 'project_wake_type': 'custom_wake',
+    }) == 'project'
+    assert _rust_bridge.call('authority.row_scope', {
+        'row': row, 'project_wake_type': 'project_wake',
+    }) == 'system'

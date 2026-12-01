@@ -1,25 +1,21 @@
-"""Native claimed-task execution helpers match manager semantics."""
+"""Rust claimed-task execution helpers via tofu-scheduler-cli."""
 from __future__ import annotations
 
 import pytest
 
-from lib.scheduler import manager
+from lib.scheduler import _rust_bridge
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(manager._native is None,
-                       reason='native scheduler extension absent'),
-]
+pytestmark = [pytest.mark.unit]
 
 
 @pytest.mark.parametrize('task_type', ['agent', 'command', 'prompt', 'python', ''])
 def test_run_claimed_kind(task_type):
     expected = 'proactive' if task_type == 'agent' else 'record'
-    assert manager._native.run_claimed_kind(task_type) == expected
+    assert _rust_bridge.call('manager.run_claimed_kind', {'task_type': task_type}) == expected
 
 
 def test_thread_name():
-    assert manager._native.thread_name('task-1') == 'tofu-scheduled-task-1'
+    assert _rust_bridge.call('manager.thread_name', {'task_id': 'task-1'}) == 'tofu-scheduled-task-1'
 
 
 @pytest.mark.parametrize('task,success,result,now', [
@@ -30,8 +26,9 @@ def test_thread_name():
     ({'id': 't', 'user_id': 1}, True, 'line\nnext', 'now'),
 ])
 def test_run_result_request(task, success, result, now):
-    operation, payload, command_id = manager._native.run_result_request(
-        task, success, result, now)
+    operation, payload, command_id = _rust_bridge.call('manager.run_result_request', {
+        'task': task, 'success': success, 'result': result, 'now_text': now,
+    })
     assert operation == 'scheduler.task.record_result'
     assert payload == {
         'task_id': str(task['id']),
@@ -46,8 +43,10 @@ def test_run_result_request(task, success, result, now):
 @pytest.mark.parametrize('result', ['', 'x', 'y' * 2500])
 def test_execution_log_entry(result):
     task = {'id': 't', 'user_id': 7, 'name': 'name'}
-    entry = manager._native.execution_log_entry(
-        task, True, result, '2026-11-30T09:00:00')
+    entry = _rust_bridge.call('manager.execution_log_entry', {
+        'task': task, 'success': True, 'result': result,
+        'now_text': '2026-11-30T09:00:00',
+    })
     assert entry == {
         'task_id': 't',
         'user_id': 7,

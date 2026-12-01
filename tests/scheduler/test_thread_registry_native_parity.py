@@ -1,16 +1,19 @@
-"""Native scheduler thread registry matches dict/thread semantics."""
+"""Optional PyO3 thread registry tests (gated on optional tofu_scheduler wheel)."""
 from __future__ import annotations
 
 import threading
 
 import pytest
 
-from lib.scheduler import manager
+try:
+    import tofu_scheduler as _pyo3_native
+except ImportError:
+    _pyo3_native = None
 
 pytestmark = [
     pytest.mark.unit,
-    pytest.mark.skipif(manager._native is None,
-                       reason='native scheduler extension absent'),
+    pytest.mark.skipif(_pyo3_native is None,
+                       reason='optional PyO3 extension absent'),
 ]
 
 
@@ -23,7 +26,7 @@ class FakeThread:
 
 
 def test_registry_mapping_semantics():
-    registry = manager._native.ThreadRegistry()
+    registry = _pyo3_native.ThreadRegistry()
     first, second = FakeThread(True), FakeThread(False)
     assert registry.get('a') is None
     assert registry.get('a', 'default') == 'default'
@@ -43,7 +46,7 @@ def test_registry_mapping_semantics():
 
 
 def test_registry_alive_and_remove_if():
-    registry = manager._native.ThreadRegistry()
+    registry = _pyo3_native.ThreadRegistry()
     alive, dead = FakeThread(True), FakeThread(False)
     registry['alive'] = alive
     registry['dead'] = dead
@@ -57,7 +60,7 @@ def test_registry_alive_and_remove_if():
 
 
 def test_real_thread_registry_alive():
-    registry = manager._native.ThreadRegistry()
+    registry = _pyo3_native.ThreadRegistry()
     thread = threading.Thread(target=lambda: None)
     registry['t'] = thread
     assert registry.alive('t') is False

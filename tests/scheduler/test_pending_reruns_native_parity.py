@@ -1,19 +1,22 @@
-"""Native pending-rerun queue matches dict semantics and single-flight behavior."""
+"""Optional PyO3 pending-rerun queue tests (gated on optional tofu_scheduler wheel)."""
 from __future__ import annotations
 
 import pytest
 
-from lib.scheduler import manager
+try:
+    import tofu_scheduler as _pyo3_native
+except ImportError:
+    _pyo3_native = None
 
 pytestmark = [
     pytest.mark.unit,
-    pytest.mark.skipif(manager._native is None,
-                       reason='native scheduler extension absent'),
+    pytest.mark.skipif(_pyo3_native is None,
+                       reason='optional PyO3 extension absent'),
 ]
 
 
 def test_pending_reruns_match_dict_semantics():
-    queue = manager._native.PendingReruns()
+    queue = _pyo3_native.PendingReruns()
     assert len(queue) == 0
     assert queue.take('a') is None
     assert queue.contains('a') is False
@@ -30,4 +33,3 @@ def test_pending_reruns_match_dict_semantics():
     queue.put('c', {'id': 'c'})
     queue.clear()
     assert len(queue) == 0
-

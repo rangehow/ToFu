@@ -1,70 +1,25 @@
-"""Native system-service dispatch matches the Python scheduler boundary."""
+"""System-service task dispatch tests + optional PyO3 dispatch_service_task."""
 from __future__ import annotations
 
 import pytest
 
-from lib.scheduler import manager
+from lib.scheduler import _rust_bridge, manager
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(manager._native is None,
-                       reason='native scheduler extension absent'),
-]
+try:
+    import tofu_scheduler as _pyo3_native
+except ImportError:
+    _pyo3_native = None
 
-
-def _dispatch(task, handlers, failures, log):
-    return manager._native.dispatch_service_task(
-        task, handlers, failures, log)
+pytestmark = [pytest.mark.unit]
 
 
-def test_native_dispatch_calls_the_registered_handler():
-    calls = []
-
-    def handler(task):
-        calls.append(task)
-        return True, 'ok'
-
-    task = {'task_type': 'x', 'id': 't'}
-    assert _dispatch(task, {'x': handler}, {'x': 'failed'},
-                     lambda *args: None) == (True, 'ok')
-    assert calls == [task]
+def test_service_task_metadata_comes_from_rust():
+    meta = _rust_bridge.call('manager.service_task_metadata', {})
+    assert set(meta['failures']) == set(manager._SERVICE_TASK_FAILURES)
+    assert set(meta['log_messages']) == set(manager._SERVICE_TASK_LOG_MESSAGES)
 
 
-def test_native_dispatch_unknown_type_is_reported():
-    assert _dispatch({'task_type': 'missing'}, {}, {},
-                     lambda *args: None) == (
-        False, 'Unknown task type: missing')
-
-
-def test_native_dispatch_catches_and_logs_handler_failure():
-    def handler(task):
-        raise ValueError('boom')
-
-    logs = []
-    result = _dispatch({'task_type': 'x'}, {'x': handler},
-                       {'x': 'x failed (see logs)'},
-                       lambda task_type, exc_info: logs.append(
-                           (task_type, exc_info)))
-    assert result == (False, 'x failed (see logs)')
-    assert logs[0][0] == 'x'
-    exc_type, exc_value, traceback = logs[0][1]
-    assert exc_type is ValueError
-    assert isinstance(exc_value, ValueError)
-    assert traceback is not None
-
-
-def test_native_dispatch_requires_a_task_type():
-    with pytest.raises(KeyError):
-        _dispatch({}, {}, {}, lambda *args: None)
-
-
-def test_native_dispatch_rejects_a_non_pair_result():
-    with pytest.raises(TypeError):
-        _dispatch({'task_type': 'x'}, {'x': lambda task: 'bad'}, {},
-                  lambda *args: None)
-
-
-def test_wrapper_matches_python_dispatcher(monkeypatch):
+def test_wrapper_dispatches_registered_handler(monkeypatch):
     calls = []
 
     def handler(task):
@@ -75,15 +30,11 @@ def test_wrapper_matches_python_dispatcher(monkeypatch):
     monkeypatch.setattr(manager, '_SERVICE_TASK_HANDLERS', {'x': handler})
     monkeypatch.setattr(manager, '_SERVICE_TASK_FAILURES', {'x': 'failed'})
     monkeypatch.setattr(manager, '_SERVICE_TASK_LOG_MESSAGES', {'x': 'log'})
-    native = manager._dispatch_service_task(task)
-    with monkeypatch.context() as patch:
-        patch.setattr(manager, '_native', None)
-        oracle = manager._dispatch_service_task(task)
-    assert native == oracle == (True, 'ok')
-    assert calls == [task, task]
+    assert manager._dispatch_service_task(task) == (True, 'ok')
+    assert calls == [task]
 
 
-def test_wrapper_failure_matches_python_dispatcher(monkeypatch):
+def test_wrapper_catches_handler_failure(monkeypatch):
     def handler(task):
         raise RuntimeError('boom')
 
@@ -92,6 +43,17 @@ def test_wrapper_failure_matches_python_dispatcher(monkeypatch):
     monkeypatch.setattr(manager, '_SERVICE_TASK_FAILURES', {'x': 'failed'})
     monkeypatch.setattr(manager, '_SERVICE_TASK_LOG_MESSAGES', {'x': 'log'})
     assert manager._dispatch_service_task(task) == (False, 'failed')
-    with monkeypatch.context() as patch:
-        patch.setattr(manager, '_native', None)
-        assert manager._dispatch_service_task(task) == (False, 'failed')
+
+
+def test_wrapper_unknown_type_is_reported():
+    assert manager._dispatch_service_task({'task_type': 'missing'}) == (
+        False, 'Unknown task type: missing')
+
+
+@pytest.mark.skipif(_pyo3_native is None, reason='optional PyO3 extension absent')
+def test_pyo3_dispatch_service_task_checks():
+    with pytest.raises(KeyError):
+        _pyo3_native.dispatch_service_task({}, {}, {}, lambda *args: None)
+    with pytest.raises(TypeError):
+        _pyo3_native.dispatch_service_task(
+            {'task_type': 'x'}, {'x': lambda task: 'bad'}, {}, lambda *args: None)

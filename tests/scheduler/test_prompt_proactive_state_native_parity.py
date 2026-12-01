@@ -1,29 +1,11 @@
-"""Native prompt and proactive poll-state helpers match manager semantics."""
+"""Rust proactive poll-state helpers via tofu-scheduler-cli."""
 from __future__ import annotations
 
 import pytest
 
-from lib.scheduler import manager
+from lib.scheduler import _rust_bridge
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(manager._native is None,
-                       reason='native scheduler extension absent'),
-]
-
-
-def test_run_prompt_task_calls_smart_chat_with_owner():
-    calls = []
-
-    def smart_chat(**kwargs):
-        calls.append(kwargs)
-        return 'answer', {'tokens': 1}
-
-    assert manager._native.run_prompt_task('question', 7, smart_chat) == 'answer'
-    assert calls == [{
-        'messages': [{'role': 'user', 'content': 'question'}],
-        'max_tokens': 4096, 'owner_user_id': 7, 'log_prefix': '[Scheduler]',
-    }]
+pytestmark = [pytest.mark.unit]
 
 
 @pytest.mark.parametrize('current,expected', [
@@ -31,8 +13,9 @@ def test_run_prompt_task_calls_smart_chat_with_owner():
     ({'poll_count': None}, 1), ({'poll_count': 0}, 1),
 ])
 def test_poll_update_fields(current, expected):
-    fields = manager._native.poll_update_fields(
-        'act', 'x' * 600, 'now', current)
+    fields = _rust_bridge.call('proactive.poll_update_fields', {
+        'decision': 'act', 'reason': 'x' * 600, 'now_text': 'now', 'current': current,
+    })
     assert fields == {
         'poll_count': expected, 'last_poll_at': 'now',
         'last_poll_decision': 'act', 'last_poll_reason': 'x' * 500,
@@ -45,8 +28,9 @@ def test_poll_update_fields(current, expected):
     ({'execution_count': None}, 1), ({'execution_count': 0}, 1),
 ])
 def test_execution_update_fields(current, expected):
-    assert manager._native.execution_update_fields(
-        'exec-task', 'now', current) == {
+    assert _rust_bridge.call('proactive.execution_update_fields', {
+        'execution_task_id': 'exec-task', 'now_text': 'now', 'current': current,
+    }) == {
         'last_execution_at': 'now',
         'last_execution_task_id': 'exec-task',
         'last_execution_status': 'running',

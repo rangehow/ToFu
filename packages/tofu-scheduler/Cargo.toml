@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Rust scheduler cron helpers for Tofu (Phase 5)"
+description = "Pure-Rust scheduler engine, CLI daemon, and optional PyO3 extension for Tofu (Phase 5)"
 publish = false
 
 [workspace]
@@ -13,7 +13,13 @@ publish = false
 name = "tofu_scheduler"
 crate-type = ["cdylib", "rlib"]
 
+# Standalone pure-Rust CLI / persistent JSON-lines daemon (zero libpython link).
+[[bin]]
+name = "tofu-scheduler-cli"
+path = "src/bin/tofu_scheduler_cli.rs"
+
 [features]
+default = []
 python = ["dep:pyo3"]
 
 [dependencies]

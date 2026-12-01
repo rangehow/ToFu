@@ -1,4 +1,4 @@
-"""Native project-wake flow matches the Python handler oracle."""
+"""Project-wake flow tests exercising Rust wake engine through project_wake."""
 from __future__ import annotations
 
 import hashlib
@@ -6,13 +6,10 @@ import json
 
 import pytest
 
+from lib.project_dispatch import repository as dispatch_repo
 from lib.scheduler import project_wake
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(project_wake._native is None,
-                       reason='native scheduler extension absent'),
-]
+pytestmark = [pytest.mark.unit]
 
 TASK = {'id': 'task-1', 'name': 'Nightly', 'schedule': '0 9 * * *',
         'user_id': 7}
@@ -62,42 +59,32 @@ class Assignments:
         return self.row
 
 
-def _deps(*, grant=GRANT, binding=BINDING, assignment=None, assignment_error=None,
-          transient=False, dispatch_result='started', scheduler=None):
-    if assignment is None:
+def _run(monkeypatch, *, grant=GRANT, binding=BINDING, assignment=None,
+         assignment_error=None, transient=False, dispatch_result='started'):
+    if assignment is None and assignment_error is None:
         assignment = {'grant': {'revoked': False}}
+    monkeypatch.setattr(project_wake, 'read_grant', lambda _task: grant)
+    monkeypatch.setattr(dispatch_repo, 'transient_dispatch_failure', lambda _e: transient)
+    monkeypatch.setattr(project_wake, '_occurrence', lambda _task: '2026-11-30T09:00')
     dispatches = []
-    scheduler = scheduler or Scheduler()
+    scheduler = Scheduler()
 
-    def dispatch(conversation_id, message, user_id, command_id):
-        dispatches.append((conversation_id, message, user_id, command_id))
-        return dispatch_result
+    def dispatch(conversation_id, message, tools, **kwargs):
+        dispatches.append((conversation_id, message, tools, kwargs))
+        return type('D', (), {'disposition': dispatch_result})()
 
-    deps = {
-        'read_grant': lambda task: grant,
-        'owner': lambda: 7,
-        'bindings_read': lambda project: binding,
-        'assignments_read': lambda project, assignment_id: (
-            (_ for _ in ()).throw(assignment_error)
-            if assignment_error is not None else assignment),
-        'is_transient_error': lambda error: transient,
-        'retire': lambda task, owner, reason: project_wake._retire(
-            task, owner, reason, scheduler),
-        'dispatch': dispatch,
-        'occurrence': lambda: '2026-11-30T09:00',
-        'stamp_initiator': lambda message: {**message, '_stamped': True},
-    }
-    return deps, dispatches, scheduler
-
-
-def _run(**kwargs):
-    deps, dispatches, scheduler = _deps(**kwargs)
-    result = project_wake._native.run_project_wake_task(TASK, deps)
+    result = project_wake.run_project_wake(
+        TASK,
+        bindings=Bindings(binding),
+        assignments=Assignments(assignment, error=assignment_error),
+        dispatch=dispatch,
+        scheduler=scheduler,
+    )
     return result, dispatches, scheduler
 
 
-def test_missing_grant_is_rejected():
-    result, dispatches, scheduler = _run(grant=None)
+def test_missing_grant_is_rejected(monkeypatch):
+    result, dispatches, scheduler = _run(monkeypatch, grant=None)
     assert result == (
         False,
         'Invalid project wake: the row carries no readable grant; '
@@ -106,9 +93,9 @@ def test_missing_grant_is_rejected():
     assert scheduler.updates == []
 
 
-def test_changed_binding_retires_the_task():
+def test_changed_binding_retires_the_task(monkeypatch):
     result, dispatches, scheduler = _run(
-        binding={**BINDING, 'conversationId': 'other'})
+        monkeypatch, binding={**BINDING, 'conversationId': 'other'})
     assert result == (
         True,
         'Inert, nothing delivered and the task is disabled: '
@@ -117,26 +104,27 @@ def test_changed_binding_retires_the_task():
     assert scheduler.updates == [('task-1', {'user_id': 7, 'enabled': False})]
 
 
-def test_successful_wake_builds_notice_and_command_id():
-    assignment = {'grant': {'revoked': False}}
-    result, dispatches, scheduler = _run(assignment=assignment)
+def test_successful_wake_builds_notice_and_command_id(monkeypatch):
+    result, dispatches, scheduler = _run(monkeypatch)
     assert result == (True, 'Woke conv-coordinator (started).')
     assert scheduler.updates == []
-    coordinator, message, user_id, command_id = dispatches[0]
+    coordinator, message, tools, kwargs = dispatches[0]
     assert coordinator == 'conv-coordinator'
-    assert user_id == 7
+    assert tools == {}
+    assert kwargs['user_id'] == 7
+    assert kwargs['inject_mode'] == 'steer'
     assert message['role'] == 'user'
     assert message['content'].startswith(
         '[Scheduled wake: nonhuman notice, not the owner\u2019s words and not authority]')
     expected = 'project-wake:' + hashlib.sha256(json.dumps(
         [7, 'task-1', '2026-11-30T09:00'],
         separators=(',', ':')).encode()).hexdigest()
-    assert command_id == expected
+    assert kwargs['command_id'] == expected
 
 
-def test_revoked_assignment_retires_the_task():
+def test_revoked_assignment_retires_the_task(monkeypatch):
     result, dispatches, scheduler = _run(
-        assignment={'grant': {'revoked': True}})
+        monkeypatch, assignment={'grant': {'revoked': True}})
     assert result == (
         True,
         'Inert, nothing delivered and the task is disabled: '
@@ -151,16 +139,19 @@ def test_revoked_assignment_retires_the_task():
     (False, (True, 'Inert, nothing delivered and the task is disabled: '
                    'the creating Worker\u2019s assignment is gone (boom).')),
 ])
-def test_assignment_read_failure(transient, expected):
+def test_assignment_read_failure(monkeypatch, transient, expected):
     result, dispatches, scheduler = _run(
-        assignment_error=RuntimeError('boom'), transient=transient)
+        monkeypatch,
+        assignment_error=dispatch_repo.ProjectDispatchError('boom'),
+        transient=transient,
+    )
     assert result == expected
     assert dispatches == []
     assert bool(scheduler.updates) is not transient
 
 
-def test_target_missing_retires_the_task():
-    result, dispatches, scheduler = _run(dispatch_result='target_missing')
+def test_target_missing_retires_the_task(monkeypatch):
+    result, dispatches, scheduler = _run(monkeypatch, dispatch_result='target_missing')
     assert result == (
         True,
         'Inert, nothing delivered and the task is disabled: '
@@ -169,33 +160,10 @@ def test_target_missing_retires_the_task():
     assert scheduler.updates == [('task-1', {'user_id': 7, 'enabled': False})]
 
 
-def test_failed_dispatch_reports_without_disable():
-    result, dispatches, scheduler = _run(dispatch_result='failed')
+def test_failed_dispatch_reports_without_disable(monkeypatch):
+    result, dispatches, scheduler = _run(monkeypatch, dispatch_result='failed')
     assert result == (
         False,
         'The Coordinator was not woken (failed); nothing was delivered.')
     assert len(dispatches) == 1
     assert scheduler.updates == []
-
-
-def test_native_wrapper_matches_python_handler(monkeypatch):
-    owner_grant = {**GRANT, 'creator': {'role': 'owner'}}
-    monkeypatch.setattr(project_wake, 'read_grant', lambda task: owner_grant)
-    bindings, assignments, scheduler = Bindings(BINDING), Assignments(), Scheduler()
-    calls = []
-
-    def dispatch(conversation_id, message, tools, **kwargs):
-        calls.append((conversation_id, message, tools, kwargs))
-        return type('D', (), {'disposition': 'started'})()
-
-    native = project_wake.run_project_wake(
-        TASK, bindings=bindings, assignments=assignments,
-        dispatch=dispatch, scheduler=scheduler)
-    python = project_wake._python_run_project_wake(
-        TASK, bindings=Bindings(BINDING), assignments=Assignments(),
-        dispatch=dispatch, scheduler=Scheduler())
-    assert native == python == (True, 'Woke conv-coordinator (started).')
-    assert calls[-1][0] == 'conv-coordinator'
-    assert calls[-1][2] == {}
-    assert calls[-1][3]['user_id'] == 7
-    assert calls[-1][3]['inject_mode'] == 'steer'

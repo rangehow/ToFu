@@ -295,16 +295,15 @@
       "area": "Restart",
       "behaviour": "One commit point (stopping the old worker); past it the manager always ends serving",
       "tests": [
-        {"path": "tests/server/test_restart_always_serves.py"}
+        {"path": "tests/server/rust_manager_parity/test_restart_faults_parity.py"}
       ]
     },
     {
       "area": "Restart",
       "behaviour": "A failed or slow engine build never blocks an application restart",
       "tests": [
-        {"path": "tests/server/test_execution_composition.py", "functions": [
-          "test_retained_storage_skips_preparation_and_pins_its_engine",
-          "test_engine_failure_retains_the_ready_storage_host_and_replaces_the_application"
+        {"path": "tests/server/rust_manager_parity/test_manager_policy_parity.py", "functions": [
+          "test_an_engine_failure_retains_the_ready_storage_host_and_replaces_the_application"
         ]},
         {"path": "tests/storage/test_native_storage_connection.py", "functions": ["test_application_attaches_to_a_retained_engine_without_admitting_the_checkout"]}
       ]

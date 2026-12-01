@@ -2362,21 +2362,6 @@
       "owner": "server_manager.py",
       "status": "documented"
     },
-    "TOFU_MANAGER_FAILURE_WINDOW_SECS": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_MANAGER_INTERVAL": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_MANAGER_MAX_FAILURES": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_MANUAL_RECONCILE_BUDGET_SEC": {
       "description": "",
       "owner": "",
@@ -3807,11 +3792,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_SUPERVISOR_PYTHON": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_SWARM_AUTOCONTINUE": {
       "description": "Existing swarm autocontinue environment override, read through the local configuration adapter in lib/swarm/integration/_config.py; defaults and validation remain owned there.",
       "owner": "lib/swarm/integration/_config.py",
@@ -4688,7 +4668,7 @@
       "status": "documented"
     }
   },
-  "legacy_count": 569,
+  "legacy_count": 565,
   "taskConfig": {
     "compaction.summaryBudgetSeconds": {
       "description": "Legacy values are ignored, including zero and positive values. Summary completion has no wall-clock deadline; cancellation and provider transport failures still apply. Elapsed duration is telemetry, never permission to adopt incomplete output or discard its source.",

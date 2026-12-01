@@ -117,10 +117,15 @@ def test_every_server_child_launcher_installs_allocator_budget(
     for launcher in launchers:
         source = launcher.read_text(encoding='utf-8')
         assert 'install_process_resource_defaults(' in source, launcher
-    # Supervisor-managed workers compose their environment through the one
-    # shared lifecycle helper, which must itself install the budget.
-    assert 'managed_worker_environment(' in (
-        root / 'supervisor.py').read_text(encoding='utf-8')
+    # The sole lifecycle manager is Rust tofu-manager (supervisor.py is a thin
+    # exec shim); verify both the Rust resource policy and the shared Python
+    # helper install the allocator budget.
+    supervisor_source = (root / 'supervisor.py').read_text(encoding='utf-8')
+    assert 'os.execv(' in supervisor_source and 'tofu-manager' in supervisor_source
+    rust_policy_source = (
+        root / 'packages' / 'tofu-manager' / 'src' / 'resource_policy.rs'
+    ).read_text(encoding='utf-8')
+    assert 'pub fn install_process_resource_defaults(' in rust_policy_source
     from server_manager import managed_worker_environment
     monkeypatch.delenv('MALLOC_ARENA_MAX', raising=False)
     monkeypatch.delenv('TOFU_MALLOC_ARENA_MAX', raising=False)

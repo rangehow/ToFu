@@ -64,7 +64,7 @@ FF_NATIVE_TESTS = (
     'tests/storage/test_project_dispatch_repository_segments.py',
     'tests/storage/test_project_dispatch_wake_contention.py', 'tests/storage/test_project_dispatch_segments.py',
     'tests/conversation/test_worker_exit_recovery.py', 'tests/project_mod/test_landing_verification.py',
-    'tests/channels', 'tests/server/test_server_shutdown_lifecycle.py', 'tests/server/test_execution_composition.py',
+    'tests/channels', 'tests/server/test_server_shutdown_lifecycle.py',
     'tests/server/test_native_storage_service.py', 'tests/server/test_application_restart_control.py',
     'tests/storage/test_native_storage_connection.py', 'tests/server/test_server_manager.py',
     'tests/scheduler/test_scheduler_storage_backup.py', 'tests/storage/test_native_fastpath_auto.py',

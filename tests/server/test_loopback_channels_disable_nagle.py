@@ -52,33 +52,3 @@ def test_browser_relay_accepted_sockets_disable_nagle(tmp_path, monkeypatch):
     finally:
         assert server.close(2.0)
     assert accepted == [1]
-
-
-def test_manager_control_handler_disables_nagle():
-    from http.server import ThreadingHTTPServer
-
-    import supervisor
-
-    accepted = []
-    ready = threading.Event()
-
-    class RecordingHandler(supervisor.SupervisorHandler):
-        def setup(self):
-            super().setup()
-            accepted.append(_nodelay(self.connection))
-            ready.set()
-
-        def handle(self):
-            """The specification needs only the accepted socket."""
-
-    server = ThreadingHTTPServer(('127.0.0.1', 0), RecordingHandler)
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
-    worker.start()
-    try:
-        with socket.create_connection(server.server_address, timeout=10):
-            assert ready.wait(10), 'the manager handler never accepted the connection'
-    finally:
-        server.shutdown()
-        server.server_close()
-        worker.join(10)
-    assert accepted == [1]

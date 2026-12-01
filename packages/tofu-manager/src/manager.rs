@@ -266,7 +266,8 @@ impl LifecycleManager {
             worker_log: project.join("logs/server-console.log"),
             front_door_log: project.join("logs/front-door.log"),
             storage: ResidentService::new(Kind::Storage, &project, python),
-            execution: ResidentService::new(Kind::Execution, &project, python),
+            execution: ResidentService::new(Kind::Execution, &project, python)
+                .with_source_root(source_root.clone()),
             python: python.to_owned(),
             source_root,
             server_env_keys: resource_policy::server_env_keys(),
@@ -3286,7 +3287,7 @@ impl LifecycleManager {
             "readinessState": probe.get("readinessState"), "storageState": probe.get("storageState"),
             "storageLease": if storage_lease.is_empty() { Value::Null } else { Value::Object(storage_lease) },
             "nativeStorageService": pick(&storage_record, &["state", "pid", "nativePid", "serviceId", "error"]),
-            "executionService": pick(&execution_record, &["state", "pid", "serviceId", "error"]),
+            "executionService": pick(&execution_record, &["state", "pid", "serviceId", "implementation", "error"]),
             "owner": "tofu-manager", "managerPid": std::process::id(),
             "managerImplementation": "rust",
             "resourceBudgetPolicyVersion": self.resource_budget_policy_version,

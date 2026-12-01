@@ -2,6 +2,7 @@
 //! The task catalog remains the authority; this only tests model visibility.
 
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use tofu_core_rs::wire::prepare_request_json;
 
 fn tool(name: &str) -> Value {
@@ -54,14 +55,28 @@ fn all_function_protocols_project_one_execute_at_the_first_legacy_position() {
                 &function["parameters"]
             };
             let properties = &parameters["properties"];
-            assert!(properties["calls"].is_object() && properties["execution"].is_object());
+            assert!(properties["calls"].is_object());
             assert_eq!(properties["input"]["type"], "string");
-            assert!(properties["execution"].get("default").is_none());
+            let keys: BTreeSet<&str> = properties
+                .as_object()
+                .expect("execute parameters expose one object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, BTreeSet::from(["calls", "input"]));
             assert!(properties.get("code").is_none());
             let description = function["description"].as_str().unwrap();
             assert_eq!(
-                description.contains("Async JS body"),
+                description.contains("JavaScript for data-dependent work"),
                 tier == "program",
+                "{protocol}/{tier}"
+            );
+            assert_eq!(
+                parameters["properties"]["input"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("JavaScript is disabled"),
+                tier == "batch",
                 "{protocol}/{tier}"
             );
         }

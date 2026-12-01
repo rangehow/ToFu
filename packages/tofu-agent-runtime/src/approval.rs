@@ -117,7 +117,7 @@ impl ApprovalEvent {
 #[derive(Clone, Debug)]
 pub enum ServerReply {
     Immediate(Value),
-    Approval(ApprovalSpec),
+    Approval(Box<ApprovalSpec>),
 }
 
 #[derive(Default)]

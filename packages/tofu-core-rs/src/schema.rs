@@ -1464,6 +1464,7 @@ pub fn sanitize_wire_tools_with(
         };
         let parameters = function.get("parameters");
         let mut keep = source.clone();
+        let mut rebuilt = false;
         let error = match source_wire_tool_schema_error(parameters, kimi) {
             Some(error) => Some(error),
             None => match normalize_parameters(parameters, kimi) {
@@ -1471,6 +1472,9 @@ pub fn sanitize_wire_tools_with(
                 Err(Fail::Schema(error)) => Some(error),
                 Ok(projected) => {
                     if let Some(projected) = projected {
+                        if Some(&projected) != parameters {
+                            rebuilt = true;
+                        }
                         keep["function"]
                             .as_object_mut()
                             .expect("function object")
@@ -1495,9 +1499,12 @@ pub fn sanitize_wire_tools_with(
         let repaired_type = keep.get("type").and_then(Value::as_str) != Some("function");
         if repaired_type {
             keep.insert("type".to_owned(), json!("function"));
+            rebuilt = true;
         }
         project_decoded_result_schema(&mut keep)?;
-        if canonicalize {
+        // Settled rows keep their producer's key order; a projection or repair
+        // is a plain rebuilt dict, which Python canonicalizes.
+        if canonicalize || rebuilt {
             keep = canonicalize_tool_definition(&keep);
         }
         out.push(Value::Object(keep));

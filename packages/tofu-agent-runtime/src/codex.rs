@@ -231,7 +231,7 @@ impl CodexRuntime {
             ]);
             match method {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                    Ok(ServerReply::Approval(
+                    Ok(ServerReply::Approval(Box::new(
                         ApprovalSpec::new(
                             method,
                             json!({"decision": "accept"}),
@@ -240,18 +240,20 @@ impl CodexRuntime {
                             json!({"decision": "cancel"}),
                         )
                         .with_summary(summary),
-                    ))
+                    )))
                 }
-                "execCommandApproval" | "applyPatchApproval" => Ok(ServerReply::Approval(
-                    ApprovalSpec::new(
-                        method,
-                        json!({"decision": "approved"}),
-                        json!({"decision": "approved_for_session"}),
-                        json!({"decision": "denied"}),
-                        json!({"decision": "abort"}),
-                    )
-                    .with_summary(summary),
-                )),
+                "execCommandApproval" | "applyPatchApproval" => {
+                    Ok(ServerReply::Approval(Box::new(
+                        ApprovalSpec::new(
+                            method,
+                            json!({"decision": "approved"}),
+                            json!({"decision": "approved_for_session"}),
+                            json!({"decision": "denied"}),
+                            json!({"decision": "abort"}),
+                        )
+                        .with_summary(summary),
+                    )))
+                }
                 // These requests need a permission-profile or tool-result
                 // bridge; keep the safe immediate denial until one exists.
                 "item/permissions/requestApproval" => {

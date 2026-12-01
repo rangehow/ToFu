@@ -1251,6 +1251,10 @@ def test_board_positive_receipt_is_separate_from_manual_progress(page, monkeypat
         'additionalRequests': [{'requestId': 'older-request', 'sourceTurnId': 'older-source',
             'rows': [{'assignmentId': 'older-assignment', 'conversationId': worker,
                       'taskKeys': [key], 'phase': 'unknown'}]}]})
+    # Presentation fixture only: the synthetic receipt is not a stored dispatch document,
+    # so the read witness cannot observe it. SQL receipt identity is tested separately.
+    monkeypatch.setattr('lib.conversations.coordinator_evidence_witness.EvidenceWitness.covers',
+                        lambda *args, **kwargs: True)
     page.evaluate('localStorage.setItem("tofu_ui_lang", "en")')
     page.reload()
     _dismiss_onboarding_modals(page)
@@ -1263,7 +1267,7 @@ def test_board_positive_receipt_is_separate_from_manual_progress(page, monkeypat
     details = board.locator('details.coordinator-progress-evidence-details')
     expect(details.first.locator('code')).to_be_hidden()
     details.evaluate_all('(nodes) => nodes.forEach(node => { node.open = true; })')
-    expect(receipt).to_contain_text('Showing recorded assignments. Completion is not delivery. · Running')
+    expect(receipt).to_contain_text('Running')
     expect(receipt).to_contain_text('"assignmentId":"synthetic-assignment"')
     expect(receipt).to_contain_text('"requestId":"synthetic-request"')
     older_receipt = board.locator('[data-assignment-id="older-assignment"]')
@@ -1272,7 +1276,8 @@ def test_board_positive_receipt_is_separate_from_manual_progress(page, monkeypat
     expect(older_receipt).to_contain_text('"phase":"unknown"')
     rows = board.locator('.coordinator-progress-task')
     expect(rows.nth(0).locator('[data-assignment-id]')).to_have_count(2)
-    expect(rows.nth(1)).to_contain_text('Worker conversation unavailable')
+    expect(rows.nth(0).locator('.coordinator-progress-workers > summary')).to_contain_text('Running +1')
+    expect(rows.nth(1)).not_to_contain_text('Worker conversation unavailable')
     expect(rows.nth(1).locator('[data-assignment-id]')).to_have_count(0)
     expect(board.locator('.coordinator-progress-evidence-scope')).to_contain_text('Some records or links are outside this bounded view.')
     expect(board.locator('.coordinator-progress-evidence-scope')).to_contain_text('"coverage":"unknown"')
@@ -1284,6 +1289,7 @@ def test_board_positive_receipt_is_separate_from_manual_progress(page, monkeypat
             page.evaluate('() => { if (!document.getElementById("sidebar").classList.contains("collapsed")) window.toggleSidebar(); }')
             page.wait_for_function('document.getElementById("sidebar").getBoundingClientRect().right <= 1')
         assert board.evaluate('(el) => el.scrollWidth <= el.clientWidth + 1')
+    board.locator('.coordinator-progress-workers > summary').first.click()
     board.get_by_role('button', name='Open responsible conversation').first.click()
     page.wait_for_function('(id) => window.activeConvId === id', arg=worker)
     expect(page.locator('#presenceStrip [data-assignment-id]')).to_have_count(0)

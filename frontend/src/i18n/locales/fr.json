@@ -3411,7 +3411,7 @@
   "projectCoordination.graph.edge.rework": "Reprise",
   "projectCoordination.graph.empty": "Indiquez au coordinateur ce que vous souhaitez accomplir. Les conversations des exécutants et leur progression s’affichent ici.",
   "projectCoordination.graph.hideHistory": "Masquer l’historique ({count})",
-  "projectCoordination.graph.missingConversation": "Conversation de l’exécutant indisponible",
+  "projectCoordination.graph.missingConversation": "Aucune conversation d’exécutant liée",
   "projectCoordination.graph.noActiveWork": "Vos exécutants ont terminé. Examinez leurs résultats ou indiquez au coordinateur la suite à donner.",
   "projectCoordination.graph.open": "Ouvrir",
   "projectCoordination.graph.openConversation": "Ouvrir la conversation : {task}",

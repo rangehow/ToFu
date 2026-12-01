@@ -3411,7 +3411,7 @@
   "projectCoordination.graph.edge.rework": "Nacharbeit",
   "projectCoordination.graph.empty": "Teilen Sie dem Koordinator mit, was Sie erreichen möchten. Worker-Unterhaltungen und ihr Fortschritt werden hier angezeigt.",
   "projectCoordination.graph.hideHistory": "Verlauf ausblenden ({count})",
-  "projectCoordination.graph.missingConversation": "Worker-Unterhaltung nicht verfügbar",
+  "projectCoordination.graph.missingConversation": "Keine Worker-Unterhaltung verknüpft",
   "projectCoordination.graph.noActiveWork": "Ihre Worker sind zurückgekehrt. Prüfen Sie die Ergebnisse oder teilen Sie dem Koordinator mit, wie es weitergehen soll.",
   "projectCoordination.graph.open": "Öffnen",
   "projectCoordination.graph.openConversation": "Unterhaltung öffnen: {task}",

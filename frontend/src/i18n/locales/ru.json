@@ -3411,7 +3411,7 @@
   "projectCoordination.graph.edge.rework": "Доработка",
   "projectCoordination.graph.empty": "Сообщите координатору, чего вы хотите добиться. Здесь появятся чаты исполнителей и ход их работы.",
   "projectCoordination.graph.hideHistory": "Скрыть историю ({count})",
-  "projectCoordination.graph.missingConversation": "Чат исполнителя недоступен",
+  "projectCoordination.graph.missingConversation": "Чат исполнителя не связан",
   "projectCoordination.graph.noActiveWork": "Исполнители вернули результаты. Просмотрите их или сообщите координатору, что делать дальше.",
   "projectCoordination.graph.open": "Открыть",
   "projectCoordination.graph.openConversation": "Открыть чат: {task}",

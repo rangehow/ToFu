@@ -26,6 +26,8 @@ router.watchdog (binding, signals).
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
+import json
 import time
 
 from lib.storage.errors import StorageError
@@ -429,5 +431,83 @@ def needs_review(snapshot: dict) -> dict:
     }
 
 
+def _evidence_text(value) -> str:
+    return '' if value is None else str(value)
+
+
+def _router_evidence(router: dict) -> dict:
+    """One router's review-relevant facts, without volatile activity stamps."""
+    entry = {
+        'id': _evidence_text(router.get('conversation_id') or router.get('project_path')),
+        'availability': _evidence_text(router.get('availability')),
+        'activity_error': _evidence_text(router.get('activity_error')),
+    }
+    if not router.get('stalled'):
+        return entry
+    board = router.get('board_progress') or {}
+    entry.update({
+        'stalled': True,
+        'stall_reason': _evidence_text(router.get('stall_reason')),
+        'lead_turn': router.get('lead_turn') or {},
+        'workers': sorted(
+            (_evidence_text(worker.get('assignment_id')), _evidence_text(worker.get('conversation_id')),
+             _evidence_text(worker.get('phase')), _evidence_text(worker.get('status')),
+             _evidence_text(worker.get('result_settled_at')))
+            for worker in router.get('workers') or []),
+        'board': {
+            'revision': board.get('revision'),
+            'stalled_in_progress': board.get('stalled_in_progress'),
+            'ready_to_dispatch_pending': board.get('ready_to_dispatch_pending'),
+            'newest_stall_at': board.get('newest_stall_at'),
+            'actionable': sorted(
+                (_evidence_text(task.get('task_key')), _evidence_text(task.get('phase')))
+                for task in board.get('actionable_tasks') or []),
+        },
+    })
+    return entry
+
+
+def _signal_evidence(signals) -> list:
+    return sorted(
+        (_evidence_text(signal.get('signalId')), _evidence_text(signal.get('source')),
+         _evidence_text(signal.get('state')), _evidence_text(signal.get('createdAt')))
+        for signal in signals)
+
+
+def review_fingerprint(owner: int, *, client=None) -> str:
+    """A stable digest of every fact a periodic review or re-check judges.
+
+    Volatile activity timestamps are excluded: two reads that differ only in
+    scheduling or last-activity time produce the same digest, so a re-check
+    armed against one of them has nothing new to show. Every project page and
+    every open signal page is covered, so a new signal cannot hide on a later
+    page.
+    """
+    routers, outbox, channels = [], [], []
+    cursor = None
+    while True:
+        page = health_snapshot(owner, after_id=cursor, client=client)
+        routers.extend(([page['global_router']] if page.get('global_router') else [])
+                       + list(page.get('projects') or []))
+        if cursor is None:
+            outbox, channels = list(page.get('outbox') or []), list(page.get('channels') or [])
+        cursor = page['next_cursor']
+        if cursor is None:
+            break
+    evidence = {
+        'routers': sorted((_router_evidence(router) for router in routers),
+                          key=lambda entry: (entry['id'], entry['availability'])),
+        'signals': _signal_evidence(FaultSignals(owner, client=client).iter_open()),
+        'outbox': sorted((_evidence_text(item.get('item_id')), _evidence_text(item.get('state')),
+                          _evidence_text(item.get('error')), _evidence_text(item.get('errorDetail')))
+                         for item in outbox),
+        'channels': sorted((_evidence_text(channel.get('channel')), _evidence_text(channel.get('state')),
+                            _evidence_text(channel.get('bridge')))
+                           for channel in channels if channel.get('enabled')),
+    }
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
 __all__ = ['CHANNEL_SUPERVISORS', 'channel_health', 'health_snapshot', 'lead_lane', 'lead_router_entry',
-           'needs_review']
+           'needs_review', 'review_fingerprint']

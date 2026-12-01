@@ -71,6 +71,23 @@ owner questions and actionable Worker states, and drops old tool receipts and
 polling snapshots. The working-set bound and the state-first summary are one
 policy.
 
+**Final-admission tier enforcement (2026-12-01).** The per-round gate runs
+before the round inbox, per-turn attachments and the final tool surface are
+injected (`_round_message_hygiene.py`), so the complete request can grow past
+the tier after that gate already admitted the working view. Measured evidence:
+a `gpt-6.1-terra` round with prompt 299,279, cached 3,012 (1.0%) and completion
+22,333 cost $0.7603 at the `>272K` 2x tier. `enforce_dispatch_prompt_limit` now
+re-checks the complete measurement: when it lies between a proven provider
+tier boundary and the physical window ceiling, the existing zero-LLM pressure
+L1 runs first, then the unchanged semantic L2 with the same 30% preservation
+ratio as the proactive tier trigger. The physical ceiling stays authoritative,
+so a failed or insufficient summary still admits a physically fitting prompt
+instead of refusing it, and the next round retries. Flat-rate models and tiers
+at or below `MICRO_HOT_TAIL_TOKENS` are unaffected; the compaction source plan,
+summary model, archive/receipt and summary quality are unchanged.
+`TOFU_PRICING_TIER_DISPATCH_GUARD=0` is the rollback switch (a kill switch, not
+a tunable target); unset keeps the guard enabled.
+
 **Continuity window cap (owner decision 2026-11-27).** A task's admission window
 never grows above the window recorded on its previous round. A fallback or a
 model switch to a larger route therefore keeps the working window the task

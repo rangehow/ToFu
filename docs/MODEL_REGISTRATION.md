@@ -2218,6 +2218,30 @@ grants/exclusions; a new ModelRef grant covers only successful names on already
 authorized connections. The existing cell/time/concurrency budgets also bound
 discovery.
 
+**API resource spellings.** Problem: Google's OpenAI-compatible listing names
+every model by its API resource path (`models/gemini-4-argon`), while the
+catalog names the creator's own id (`gemini-4-argon`). Exact-only matching left
+25 otherwise supported Gemini models unavailable, and name attribution could
+not research provider-specific ids (`antigravity-preview-…`,
+`deep-research-…`) because their words name no creator or name the wrong one.
+Decision: the `models/` collection is provider routing decoration, stripped by
+the shared identity normalizer while every date/preview suffix survives; a
+pending Offering binds to the unique catalog Model with that canonical id. No
+new fuzzy or suffix folding is introduced — dated and preview variants stay
+distinct. When an access's connection exactly
+matches a maintained **official** template base URL, that first-party endpoint
+owns its catalog, so its creator family supersedes a name-based guess for a new
+id. A research-proposed Model from that inference still needs one cited
+official page whose path names the exact id and a cited chat API face; a
+generic alias (`auto`, `latest`) or a managed-agent/media endpoint cannot
+borrow another model's facts. Reseller and local endpoints
+contribute no creator evidence. Alternatives rejected: trusting provider brand
+or display-name text (user-editable); treating a listing as a complete
+registration; matching by brand-word alone. Specifications:
+`tests/model_catalog/test_creator_identity.py`,
+`tests/model_routing/test_model_inheritance.py`, and
+`tests/model_routing/test_subscription_registration_research.py`.
+
 For managed Codex (`ProviderAccess.provider_id == 'oauth_codex'`), scheduled
 probes publish diagnostics and can confirm identity, but neither mint credential
 model grants nor lift wire exclusions. Even a successful probe proves

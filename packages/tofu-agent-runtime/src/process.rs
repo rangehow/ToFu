@@ -396,9 +396,12 @@ fn read_loop(stdout: std::process::ChildStdout, shared: Arc<ReaderShared>) {
                 };
                 let response = match result {
                     Ok(ServerReply::Immediate(value)) => Some(value),
-                    Ok(ServerReply::Approval(spec)) => {
-                        Some(forward_approval(messages, approvals, *approval_mode, &spec))
-                    }
+                    Ok(ServerReply::Approval(spec)) => Some(forward_approval(
+                        messages,
+                        approvals,
+                        *approval_mode,
+                        spec.as_ref(),
+                    )),
                     Err(_) => None,
                 };
                 let reply = match response {

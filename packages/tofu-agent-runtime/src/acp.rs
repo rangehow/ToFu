@@ -315,7 +315,7 @@ impl AcpRuntime {
                     }
                 }
             }
-            Ok(ServerReply::Approval(
+            Ok(ServerReply::Approval(Box::new(
                 ApprovalSpec::new(
                     method,
                     allow,
@@ -325,7 +325,7 @@ impl AcpRuntime {
                 )
                 .with_summary(summary)
                 .with_options(descriptors, responses),
-            ))
+            )))
         });
         let arguments = self.launch_arguments();
         let process = JsonLineProcess::spawn(

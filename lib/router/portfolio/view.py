@@ -119,40 +119,105 @@ def _at(milliseconds: int) -> str:
     return datetime.fromtimestamp(milliseconds / 1000).strftime('%m-%d %H:%M')
 
 
-def _why(opportunity: dict) -> str:
+def _why(opportunity: dict, copy: dict[str, str]) -> str:
     admission = opportunity['initiative']['admission']
     authority = admission['authority']
-    basis = (f'rank {admission["rank"]}/{admission["ranked"]} by expected value per unit cost'
-             + (f' (score {admission["score"]:.3g})' if admission['score'] is not None else ' (no measured cost)'))
-    authorized = (f'your standing instruction {authority["id"]}' if authority['kind'] == 'instruction'
-                  else f'your approval (Turn {authority["id"]})')
+    score = (f'{copy["portfolio_score"]} {admission["score"]:.3g}'
+             if admission['score'] is not None else copy['portfolio_unmeasured'])
+    basis = f'{copy["portfolio_rank"]} {admission["rank"]}/{admission["ranked"]} ({score})'
+    authority_label = (copy['portfolio_instruction'] if authority['kind'] == 'instruction'
+                       else copy['portfolio_owner_approval'])
     resources = admission['resources']
-    measured = f'{resources["model"]} route available' + (
-        f', {resources["gpuQueue"]} had the GPUs' if resources.get('gpuQueue') else '')
-    return f'{basis}; authorized by {authorized}; {measured}'
+    measured = f'{copy["portfolio_route"]}: {resources["model"]}'
+    if resources.get('gpuQueue'):
+        measured += f', {copy["portfolio_gpu"]}: {resources["gpuQueue"]}'
+    return f'{basis}; {copy["portfolio_authorized"]}: {authority_label} {authority["id"]}; {measured}'
 
 
-def _cost(usage: dict | None, opportunity: dict) -> str:
+def _cost(usage: dict | None, opportunity: dict, copy: dict[str, str]) -> str:
     estimate = opportunity['validation']['cost']
-    estimated = (f'estimated ¥{estimate["modelCny"]:g} model, {estimate["gpuHours"]:g} GPU h, '
-                 f'{estimate["wallHours"]:g} h')
+    estimated = (f'{copy["portfolio_estimate"]}: ¥{estimate["modelCny"]:g} {copy["portfolio_model_cost"]}, '
+                 f'{estimate["gpuHours"]:g} GPU h, {estimate["wallHours"]:g} h')
     if usage is None:
-        if opportunity['initiative']['disposition'] == 'queued':
-            return f'queued behind the Project Router\u2019s current request, no usage yet ({estimated})'
-        return f'usage not recorded yet ({estimated})'
-    spent = f'{usage["tokens"]:,} tokens over {usage["modelRequests"]} model requests'
+        label = (copy['portfolio_queued'] if opportunity['initiative']['disposition'] == 'queued'
+                 else copy['portfolio_usage_missing'])
+        return f'{label} ({estimated})'
+    spent = f'{usage["tokens"]:,} tokens / {usage["modelRequests"]} {copy["portfolio_requests"]}'
     if not usage['usageComplete']:
-        spent += ' (at least; a receipt is still open)'
+        spent += f' ({copy["portfolio_incomplete"]})'
     return f'{spent} ({estimated})'
 
 
+def _deferral_detail(deferral: dict, opportunity: dict, copy: dict[str, str]) -> str:
+    """Localize verified producer templates while preserving opaque text.
+
+    Deferral detail is an open string in the durable contract. Recognize only
+    known capacity/forwarding formats with matching structured fields. The GPU
+    read-error template has an open exception suffix: keep that suffix exactly.
+    Return unfamiliar, inconsistent or truncated values unchanged.
+    """
+    reason, detail = deferral['reason'], deferral['detail']
+    observed = deferral.get('observed')
+    if not isinstance(detail, str) or not isinstance(observed, dict) or len(detail) >= 2000:
+        return detail
+    if reason == 'model_route_unavailable':
+        model = observed.get('model')
+        if isinstance(model, str) and observed.get('holds') == []:
+            expected = f'No admissible route serves {model} (missing route, billing stop or exclusion).'
+            if detail == expected:
+                return copy['portfolio_detail_model'].format(model=model)
+    if reason == 'provider_rate_limited':
+        model, holds = observed.get('model'), observed.get('holds')
+        if (isinstance(model, str) and isinstance(holds, list) and holds
+                and all(isinstance(h, dict) and isinstance(h.get('reason'), str)
+                        and isinstance(h.get('providerNamed'), bool) for h in holds)):
+            causes = sorted({h['reason'] for h in holds})
+            named = all(h['providerNamed'] for h in holds)
+            suffix = (' The provider named its reset.' if named else
+                      ' No provider reset was named; the next review checks again.')
+            expected = f'Every route of {model} is held by its provider ({", ".join(causes)}).' + suffix
+            if detail == expected:
+                translated = ', '.join(copy.get('portfolio_cause_' + cause, cause) for cause in causes)
+                ending = copy['portfolio_detail_named' if named else 'portfolio_detail_unnamed']
+                return copy['portfolio_detail_provider'].format(model=model, causes=translated) + ' ' + ending
+    queue = (opportunity.get('validation') or {}).get('gpuQueue')
+    if reason in ('gpu_queue_full', 'gpu_queue_unreadable') and isinstance(queue, dict):
+        name, connection = queue.get('queue'), queue.get('connection')
+        if isinstance(name, str) and observed.get('queue') == name:
+            if reason == 'gpu_queue_full':
+                count, gpu_type = queue.get('gpuCount'), queue.get('gpuType') or 'GPU'
+                expected = f'{name} has fewer than {count} available {gpu_type}(s) now.'
+                if type(count) is int and observed.get('gpuCount') == count and detail == expected:
+                    return copy['portfolio_detail_gpu_full'].format(queue=name, count=count, gpu_type=gpu_type)
+            elif isinstance(connection, str):
+                prefix = f'{name} via {connection}: '
+                if detail.startswith(prefix):
+                    error = detail[len(prefix):]
+                    error_type, separator, _ = error.partition(': ')
+                    if separator and error_type.isascii() and error_type.isidentifier():
+                        return copy['portfolio_detail_gpu_unreadable'].format(
+                            queue=name, connection=connection, error=error)
+    if reason == 'start_failed':
+        disposition = observed.get('disposition')
+        if disposition in ('busy', 'target_missing', 'start_failed'):
+            expected = ('The Project Router did not accept the forwarded request '
+                        f'({disposition}); retry with the same arguments')
+            if detail == expected:
+                label = copy['portfolio_disposition_' + disposition]
+                return copy['portfolio_detail_start_failed'].format(disposition=label)
+    return detail
+
+
 def portfolio_digest(owner: int, *, client=None, since: str | None = None,
-                     usage=initiative_usage) -> tuple[str | None, dict]:
+                     usage=initiative_usage, language=None) -> tuple[str | None, dict]:
     """One digest section: owner decisions, starts with why and cost, value, deferrals.
 
     ``since`` is the previous digest run (ISO), so a start or a closed
     initiative is reported once. Nothing is sent when there is nothing to say.
     """
+    from lib.router.proactive.digest_messages import messages
+
+    copy = messages(language)
     cutoff = 0
     if since:
         try:
@@ -163,45 +228,48 @@ def portfolio_digest(owner: int, *, client=None, since: str | None = None,
     lines = []
     awaiting = [row for row in view['open'] if 'owner_approval' in row['startBlockers']]
     if awaiting:
-        lines.append(f'{len(awaiting)} opportunity(ies) waiting for your approval:')
+        lines.append(f'{copy["portfolio_approval"]}: {len(awaiting)}')
         for row in awaiting:
             opportunity = row['opportunity']
             value = opportunity['value']
-            lines.append(f'- {opportunity["title"]} — expected {value["amount"] * value["probability"]:g} '
-                         f'{value["unit"]}; validation {opportunity["validation"]["cost"]["modelCny"]:g} CNY model, '
+            lines.append(f'- {opportunity["title"]} — {copy["portfolio_expected"]} '
+                         f'{value["amount"] * value["probability"]:g} {value["unit"]}; '
+                         f'{copy["portfolio_validation"]}: {opportunity["validation"]["cost"]["modelCny"]:g} CNY {copy["portfolio_model_cost"]}, '
                          f'{opportunity["validation"]["cost"]["gpuHours"]:g} GPU h, '
                          f'{opportunity["validation"]["cost"]["wallHours"]:g} h')
-            lines.append(f'  Why you: {opportunity["approval"]["reason"]}')
+            lines.append(f'  {copy["portfolio_why_owner"]}: {opportunity["approval"]["reason"]}')
     closed = [value for value in view['closed'] if value['outcome'] is not None
               and value['outcome']['closedAt'] >= cutoff]
     delivered = [value for value in closed if value['state'] == 'delivered']
     negative = [value for value in closed if value['state'] == 'negative']
     started = [value for value in view['running'] if value['initiative']['startedAt'] >= cutoff]
     if started:
-        lines.append('Initiatives started:')
+        lines.append(f'{copy["portfolio_started"]}:')
         for value in started:
             promise = value['initiative']['promise']
             lines.append(f'- {value["title"]} ({value["projectPath"]})')
-            lines.append(f'  Expected: {promise["amount"]:g} {promise["unit"]} (p={promise["probability"]:g}), '
-                         f'measured by {_at(promise["dueAt"])}')
-            lines.append(f'  Why: {_why(value)}')
-            lines.append(f'  Cost so far: {_cost(usage(owner, value), value)}')
+            lines.append(f'  {copy["portfolio_promise"]}: {promise["amount"]:g} {promise["unit"]} '
+                         f'(p={promise["probability"]:g}), {copy["portfolio_measured_by"]} {_at(promise["dueAt"])}')
+            lines.append(f'  {copy["portfolio_why"]}: {_why(value, copy)}')
+            lines.append(f'  {copy["portfolio_cost_so_far"]}: {_cost(usage(owner, value), value, copy)}')
     if delivered or negative:
-        lines.append('Value delivered:')
+        lines.append(f'{copy["portfolio_value"]}:')
         for value in delivered:
             promise = value['initiative']['promise']
-            lines.append(f'- {value["title"]}: measured {value["outcome"]["amount"]:g} {promise["unit"]} '
-                         f'(promised {promise["amount"]:g})')
+            lines.append(f'- {value["title"]}: {copy["portfolio_measured"]} {value["outcome"]["amount"]:g} '
+                         f'{promise["unit"]} ({copy["portfolio_promised"]} {promise["amount"]:g})')
         for value in negative:
-            lines.append(f'- Negative result (closed): {value["title"]} — {value["outcome"]["reason"]}')
+            lines.append(f'- {copy["portfolio_negative"]}: {value["title"]} — {value["outcome"]["reason"]}')
     deferred = [row for row in view['open'] if row['deferral'] is not None
                 and row['deferral']['observedAt'] >= cutoff]
     if deferred:
-        lines.append('Authorized but not started (measured):')
+        lines.append(f'{copy["portfolio_deferred"]}:')
         for row in deferred:
             deferral = row['deferral']
-            retry = f'; the provider named {_at(deferral["retryAt"])}' if deferral['retryAt'] else ''
-            lines.append(f'- {row["opportunity"]["title"]}: {deferral["reason"]} — {deferral["detail"]}{retry}')
+            retry = f'; {copy["portfolio_retry"]}: {_at(deferral["retryAt"])}' if deferral['retryAt'] else ''
+            reason = copy.get('portfolio_reason_' + deferral['reason'], deferral['reason'])
+            detail = _deferral_detail(deferral, row['opportunity'], copy)
+            lines.append(f'- {row["opportunity"]["title"]}: {reason} — {detail}{retry}')
     if not lines:
         return None, {}
     return '\n'.join(lines), {'awaiting_owner': len(awaiting), 'started': len(started),

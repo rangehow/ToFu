@@ -55,7 +55,7 @@ from lib.billing.users import (
 )
 from lib.error_envelope import BadRequest
 from lib.log import audit_log, get_logger
-from lib.openapi import api_meta
+from lib.openapi import _default_responses, api_meta
 from lib.request_parser import (
     optional_list, optional_str, parse_body, require_str,
 )
@@ -64,6 +64,7 @@ from .auth import (
     SESSION_COOKIE, SESSION_COOKIE_MAX_AGE, current_auth, request_principal,
     require_scope,
 )
+from routes.common import _db_safe
 
 logger = get_logger(__name__)
 
@@ -391,6 +392,108 @@ def mint_user_key_route(user_id):
         account_user_id=user.id,
         metadata={'origin': 'admin_mint', 'email': user.email})
     return api_created(key=row, token=token)
+
+
+# The browser owns the choice; this authenticated mirror is only for work
+# without a browser request. Keep its route independent of conversations.
+_UI_LANGUAGE_PROPERTIES = {
+    'expectedOwnerId': {'type': 'integer', 'minimum': 1},
+    'language': {'type': 'string'},
+    'expectedRevision': {'type': 'integer', 'minimum': 0},
+}
+_UI_LANGUAGE_DATA = {
+    'type': 'object', 'additionalProperties': False,
+    'required': ['ok', 'ownerId', 'language', 'revision'],
+    'properties': {
+        'ok': {'type': 'boolean', 'const': True},
+        'ownerId': {'type': 'integer', 'minimum': 1},
+        'language': {'oneOf': [{'type': 'string'}, {'type': 'null'}]},
+        'revision': {'type': 'integer', 'minimum': 0},
+    },
+}
+
+
+def _ui_language_responses():
+    responses = _default_responses()
+    responses['200'] = {'description': 'OK', 'content': {
+        'application/json': {'schema': _UI_LANGUAGE_DATA}}}
+    responses['409'] = {'description': 'Conflict', 'content': {
+        'application/json': {'schema': {'$ref': '#/components/schemas/ErrorEnvelope'}}}}
+    responses['503'] = {'description': 'Service Unavailable', 'content': {
+        'application/json': {'schema': {'$ref': '#/components/schemas/ErrorEnvelope'}}}}
+    return responses
+
+
+def _ui_language_body(*fields):
+    return {'required': True, 'content': {'application/json': {'schema': {
+        'type': 'object', 'additionalProperties': False, 'required': list(fields),
+        'properties': {name: _UI_LANGUAGE_PROPERTIES[name] for name in fields},
+    }}}}
+
+
+def _ui_language_request(*, revision):
+    from lib.http_transport.ui_languages import UI_LANGUAGES
+
+    fields = ('expectedOwnerId', 'language', 'expectedRevision') if revision else (
+        'expectedOwnerId', 'language')
+    body = parse_body(exact=fields)
+    owner = request_principal().require_owner(context='ui language')
+    expected_owner = body.get('expectedOwnerId')
+    if type(expected_owner) is not int or expected_owner < 1:
+        return None, api_bad_request('expectedOwnerId must be a positive integer', field='expectedOwnerId')
+    if expected_owner != owner:
+        return None, api_forbidden('Authenticated owner changed')
+    language = body.get('language')
+    if not isinstance(language, str) or language not in UI_LANGUAGES:
+        return None, api_bad_request('Unsupported UI language', field='language')
+    expected_revision = body.get('expectedRevision')
+    if revision and (type(expected_revision) is not int or expected_revision < 0):
+        return None, api_bad_request('expectedRevision must be a nonnegative integer', field='expectedRevision')
+    return (owner, language, expected_revision), None
+
+
+@api_v1_users_bp.route('/api/v1/users/me/ui-language', methods=['GET'])
+@require_scope('conversations')
+@_db_safe
+@api_meta(summary='Read current owner UI language mirror',
+          description='Return the confirmed language mirror and its revision for the authenticated owner.',
+          tags=['users'], scope='conversations', responses=_ui_language_responses())
+def read_ui_language():
+    from lib.ui_language_settings import read_ui_language as read_mirror
+    owner = request_principal().require_owner(context='ui language')
+    return api_ok(read_mirror(owner))
+
+
+@api_v1_users_bp.route('/api/v1/users/me/ui-language', methods=['POST'])
+@require_scope('conversations')
+@_db_safe
+@api_meta(summary='Initialize owner UI language mirror',
+          description='Initialize the authenticated owner mirror only when absent; return the winning value.',
+          tags=['users'], scope='conversations', responses=_ui_language_responses(),
+          request_body=_ui_language_body('expectedOwnerId', 'language'))
+def initialize_ui_language():
+    from lib.ui_language_settings import initialize_ui_language as initialize_mirror
+    values, error = _ui_language_request(revision=False)
+    if error is not None:
+        return error
+    owner, language, _ = values
+    return api_ok(initialize_mirror(owner, language))
+
+
+@api_v1_users_bp.route('/api/v1/users/me/ui-language', methods=['PUT'])
+@require_scope('conversations')
+@_db_safe
+@api_meta(summary='Set owner UI language mirror',
+          description='Compare-and-swap the authenticated owner mirror for an explicit UI selection.',
+          tags=['users'], scope='conversations', responses=_ui_language_responses(),
+          request_body=_ui_language_body('expectedOwnerId', 'language', 'expectedRevision'))
+def set_ui_language():
+    from lib.ui_language_settings import set_ui_language as set_mirror
+    values, error = _ui_language_request(revision=True)
+    if error is not None:
+        return error
+    owner, language, expected_revision = values
+    return api_ok(set_mirror(owner, language, expected_revision))
 
 
 __all__ = ['api_v1_users_bp']

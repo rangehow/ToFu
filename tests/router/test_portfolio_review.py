@@ -376,18 +376,20 @@ def test_the_digest_lists_each_start_with_its_reason_cost_and_expected_outcome(w
     def request_usage(owner, opportunity):
         seen.append(opportunity['initiative']['request'])
         return usage
-    text, counts = view.portfolio_digest(OWNER, client=world.records, usage=request_usage)
+    text, counts = view.portfolio_digest(OWNER, client=world.records, usage=request_usage,
+                                         language='en')
     assert counts['started'] == 1 and counts['deferred'] == 1
-    assert started['title'] in text and 'Expected: 30 cny_per_day (p=0.5)' in text
-    assert 'Why: rank 1/2 by expected value per unit cost' in text
-    assert 'authorized by your standing instruction ' + started['instructionId'] in text
-    assert 'Cost so far: 123,456 tokens over 7 model requests' in text
-    assert 'estimated ¥10 model, 0 GPU h, 1 h' in text
+    assert started['title'] in text and 'promised: 30 cny_per_day (p=0.5)' in text
+    assert 'Why: rank by expected value per unit cost 1/2' in text
+    assert 'authorized by: your standing instruction ' + started['instructionId'] in text
+    assert 'Cost so far: 123,456 tokens / 7 model requests' in text
+    assert 'estimated: ¥10 model, 0 GPU h, 1 h' in text
     assert seen == [{'conversationId': 'coordinator:' + str(world.tmp / 'alpha'), 'bindingRevision': 1,
                      'inputTurnId': 'input-1'}]
     assert 'Authorized but not started (measured):' in text
     assert '**' not in text
-    assert deferred['title'] + ': gpu_queue_full' in text
+    assert deferred['title'] + ': Insufficient GPU queue resources' in text
     # Reported once: a later digest (since this one) repeats neither.
     later = (MORNING + timedelta(hours=1)).isoformat()
-    assert view.portfolio_digest(OWNER, client=world.records, since=later, usage=request_usage) == (None, {})
+    assert view.portfolio_digest(OWNER, client=world.records, since=later, usage=request_usage,
+                                 language='en') == (None, {})

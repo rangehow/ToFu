@@ -12491,6 +12491,60 @@
       "handler": "me_route"
     },
     {
+      "method": "GET",
+      "path": "/api/v4/users/me/ui-language",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read current owner UI language mirror",
+      "tags": [
+        "users"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/users.py",
+      "handler": "read_ui_language"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/users/me/ui-language",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Initialize owner UI language mirror",
+      "tags": [
+        "users"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/users.py",
+      "handler": "initialize_ui_language"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/users/me/ui-language",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set owner UI language mirror",
+      "tags": [
+        "users"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/users.py",
+      "handler": "set_ui_language"
+    },
+    {
       "method": "POST",
       "path": "/api/v4/users/signup",
       "transport": "http",

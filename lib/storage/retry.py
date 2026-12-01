@@ -27,10 +27,10 @@ from collections.abc import Callable
 from typing import TypeVar
 
 from lib.log import get_logger
-from lib.agent_core.storage_errors import (
+from lib.storage_contracts.errors import (
     TRANSIENT_STORAGE_CODES, is_transient_storage_error,
 )
-from lib.agent_core.storage_waits import (
+from lib.storage_contracts.waits import (
     decline_storage_wait, observe_storage_wait, storage_wait_owner,
 )
 

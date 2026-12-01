@@ -383,6 +383,14 @@ fn task_event_delivery_outputs(root: &Path) -> Result<Vec<Output>, String> {
     )?)?;
     Ok(vec![
         Output::borrowed(
+            storage_and_replay::DELIVERY_NEUTRAL_PROFILE_OUTPUT,
+            del.neutral_profile,
+        ),
+        Output::borrowed(
+            storage_and_replay::DELIVERY_NEUTRAL_CONTRACT_OUTPUT,
+            del.neutral_contract,
+        ),
+        Output::borrowed(
             storage_and_replay::DELIVERY_STORAGE_PROFILE_OUTPUT,
             del.storage_profile,
         ),

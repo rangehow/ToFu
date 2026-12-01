@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import orjson
 import pytest
 
-from lib.agent_core import storage_json
+from lib.storage_contracts import json as storage_json
 from lib.storage.errors import StorageError
 from lib.storage.protocol import FrozenPayload
 from lib.storage.v2_semantics import request_payload

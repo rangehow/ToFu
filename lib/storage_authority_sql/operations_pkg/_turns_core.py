@@ -11,6 +11,11 @@ from lib.storage_authority_sql.operations_pkg._common import (
     _load,
     _required_text,
 )
+from lib.storage_authority_sql.operations_pkg._turn_search_outbox import (
+    _TURN_SEARCH_PROJECTION_NAME,
+    _mark_conversation_search_projection_dirty,
+    _mark_turn_search_projection_dirty,
+)
 from lib.storage_authority_sql.turn_projection_head import projection_from_turn_row
 from lib.turn_projection_patch import build_projection_patch
 from collections import defaultdict
@@ -19,7 +24,7 @@ from lib.turn_verdict import normalize_turn_settlement
 from lib.storage.generated_worker_job_contract import WORKER_TERMINAL_STATES
 import threading
 import time
-import uuid
+import uuid as uuid  # Preserve the historical module-level reference.
 
 
 logger = get_logger(__name__)
@@ -860,65 +865,6 @@ _TURN_SEARCH_UNSET = object()
 
 
 _TURN_SEARCH_TEXT_MAX_BYTES = 10_000
-
-
-_TURN_SEARCH_PROJECTION_NAME = "turn_search.v1"
-
-
-def _mark_turn_search_projection_dirty(
-    session: Session,
-    *,
-    entity_kind: str,
-    user_id: int,
-    entity_key: str,
-) -> str:
-    """Publish one idempotent dirty-set marker in the authority transaction.
-
-    ``version_token`` is deliberately per-entity rather than a global
-    sequence. A projection worker acknowledges only the token it read; if a
-    newer mutation replaces the marker while materialization is in flight,
-    the stale acknowledgement becomes a no-op and the entity is replayed.
-    That gives SQLite and PostgreSQL the same crash/race semantics without a
-    cross-tenant sequence hot spot.
-    """
-    if entity_kind not in {"turn", "conversation", "rebuild"}:
-        raise StorageError(
-            "database_internal", "Invalid turn-search projection entity"
-        )
-    key = str(entity_key or "")
-    if not key or len(key) > 256:
-        raise StorageError(
-            "database_internal", "Invalid turn-search projection key"
-        )
-    token = uuid.uuid4().hex
-    session.execute(
-        "INSERT INTO storage_projection_outbox("
-        "projection_name,entity_kind,user_id,entity_key,version_token,"
-        "enqueued_at_ms) VALUES (?,?,?,?,?,?) "
-        "ON CONFLICT(projection_name,entity_kind,user_id,entity_key) "
-        "DO UPDATE SET version_token=excluded.version_token,"
-        "enqueued_at_ms=excluded.enqueued_at_ms",
-        (
-            _TURN_SEARCH_PROJECTION_NAME,
-            entity_kind,
-            int(user_id),
-            key,
-            token,
-            int(time.time() * 1000),
-        ),
-    )
-    return token
-
-
-def _mark_conversation_search_projection_dirty(
-    session: Session, conversation_id: str, user_id: int,
-) -> str:
-    return _mark_turn_search_projection_dirty(
-        session,
-        entity_kind="conversation",
-        user_id=int(user_id),
-        entity_key=str(conversation_id),
-    )
 
 
 def _bounded_turn_search_text(value: str) -> str:

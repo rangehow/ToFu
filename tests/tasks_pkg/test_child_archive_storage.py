@@ -176,7 +176,7 @@ def test_sqlite_registration_and_archive_write_rollback(tmp_path, monkeypatch):
     from lib.storage_authority_sql.operations_pkg._invocations import register_child, resolve_child
     from lib.storage_authority_sql.operations_pkg._archives import _archive_create, _archive_list
     from lib.storage_authority_sql.operations_pkg._records import _record_put
-    from lib.storage_authority_sql.operations_pkg import _turns_core
+    from lib.storage_authority_sql.operations_pkg import _turn_search_outbox
     connection = sqlite3.connect(tmp_path / 'rollback.sqlite')
     connection.row_factory = sqlite3.Row
     session = SQLiteSession(connection)
@@ -202,7 +202,7 @@ def test_sqlite_registration_and_archive_write_rollback(tmp_path, monkeypatch):
         def fail_after_insert(*args):
             raise RuntimeError('after archive insert')
         with monkeypatch.context() as patch:
-            patch.setattr(_turns_core, '_mark_conversation_search_projection_dirty', fail_after_insert)
+            patch.setattr(_turn_search_outbox, '_mark_conversation_search_projection_dirty', fail_after_insert)
             with pytest.raises(RuntimeError, match='after archive insert'):
                 with connection:
                     _archive_create(session, archive)

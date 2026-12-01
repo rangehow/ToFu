@@ -308,6 +308,45 @@ function progressStatus(
   return 'running';
 }
 
+const TERMINAL_TOOL_STATUSES = new Set([
+  'done', 'failed', 'rejected', 'cancelled', 'cancelled-partial',
+  'aborted', 'skipped', 'interrupted',
+]);
+
+/** Fold the batch counter declared by ``tool_progress`` onto the fields the
+ *  retained renderer reads (``_batchTotal/_batchDone/_batchFailed``).
+ *
+ *  ``batchDone`` is the per-call completion ordinal (1..N). It advances the
+ *  visible counter monotonically, while failed ordinals are retained in a
+ *  bounded list so a late or replayed failure still marks the row without
+ *  double-counting it. A frame without ``batchOk`` (older producer) advances
+ *  the counter but leaves the failure count unknown; it never claims that the
+ *  item succeeded. A terminal round is authoritative and ignores late frames. */
+function applyBatchProgress(
+  round: UnknownRecord,
+  inner: UnknownRecord,
+): void {
+  if (TERMINAL_TOOL_STATUSES.has(text(round.status))) return;
+  const total = number(inner.batchTotal);
+  const done = number(inner.batchDone);
+  if (total == null || total <= 0 || done == null || done < 0) return;
+  const currentTotal = number(round._batchTotal);
+  if (currentTotal != null && currentTotal !== total) return;
+  const currentDone = number(round._batchDone) ?? 0;
+  round._batchTotal = total;
+  round._batchDone = Math.max(currentDone, Math.min(done, total));
+  if (inner.batchOk !== false) return;
+  const failedDone = Array.isArray(round._batchFailedDone)
+    ? round._batchFailedDone.filter((item): item is number => (
+      typeof item === 'number' && Number.isFinite(item)
+    ))
+    : [];
+  if (failedDone.includes(done)) return;
+  failedDone.push(done);
+  round._batchFailedDone = failedDone.slice(-total);
+  round._batchFailed = (number(round._batchFailed) ?? 0) + 1;
+}
+
 /** Apply one ``tool_progress`` frame to its round with per-call seq
  *  dedupe/out-of-order rejection and a bounded reconnect-safe buffer.
  *
@@ -316,11 +355,30 @@ function progressStatus(
  *  high-water mark is a duplicate or out-of-order replay and is dropped. A
  *  legacy frame without seq is applied unconditionally (defensive parity with
  *  the retained report stream). The final tool result remains authoritative;
- *  these fields only describe the presentation side-channel. */
+ *  these fields only describe the presentation side-channel.
+ *
+ *  Batch frames carry their own monotonic ``batchDone`` instead of a stream
+ *  seq; they must not touch the terminal-output buffer (``chunk`` is reserved
+ *  for run_command) and must not be dropped by an unrelated stream seq. */
 function applyToolProgress(
   round: UnknownRecord,
   inner: UnknownRecord,
 ): UnknownRecord {
+  const batchTotal = number(inner.batchTotal);
+  const batchDone = number(inner.batchDone);
+  const isBatch = batchTotal != null && batchDone != null;
+  if (isBatch) applyBatchProgress(round, inner);
+  const hasOutputProgress = text(inner.chunk) !== ''
+    || inner.stream != null
+    || inner.spooling === true
+    || inner.truncated === true
+    || text(inner.terminalReason) !== '';
+  if (isBatch && !hasOutputProgress) {
+    if (text(inner.status) && round.status === 'queued') {
+      round.status = text(inner.status);
+    }
+    return round;
+  }
   const seq = number(inner.seq);
   const lastSeq = number(round._partialOutputSeq) ?? 0;
   if (seq != null && seq <= lastSeq) return round;

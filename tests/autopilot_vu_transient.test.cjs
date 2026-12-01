@@ -50,6 +50,64 @@ test('live tool frames preserve canonical timing and round identities', () => {
   assert.equal(turn.projection.segments[0]._round.tEnd, 1250);
 });
 
+test('batch item progress reaches the live VU tool row and closes on result', () => {
+  const { createAutopilotVuTransientTurn, reduceAutopilotVuTransientTurn } = transientModule();
+  let turn = createAutopilotVuTransientTurn({ conversationId: 'conv-1', vuMsgId: 'vu-1' });
+  turn = reduceAutopilotVuTransientTurn(turn, frame('tool_start', {
+    roundNum: 1, toolCallId: 'call-batch', toolName: 'web_search',
+    query: 'three searches',
+  }));
+  // Batch frames are ordered by batchDone, not by the stream seq; a stale
+  // stream seq must not drop one.
+  turn = reduceAutopilotVuTransientTurn(turn, frame('tool_progress', {
+    roundNum: 1, toolCallId: 'call-batch', toolName: 'web_search', seq: 1,
+    batchDone: 1, batchTotal: 3, batchOk: true,
+  }));
+  let round = turn.projection.toolRounds[0];
+  assert.equal(round._batchTotal, 3);
+  assert.equal(round._batchDone, 1);
+  assert.equal(round._batchFailed, undefined);
+
+  turn = reduceAutopilotVuTransientTurn(turn, frame('tool_progress', {
+    roundNum: 1, toolCallId: 'call-batch', toolName: 'web_search', seq: 1,
+    batchDone: 2, batchTotal: 3, batchOk: false,
+  }));
+  // Replaying the same failed ordinal must not count it twice.
+  turn = reduceAutopilotVuTransientTurn(turn, frame('tool_progress', {
+    roundNum: 1, toolCallId: 'call-batch', toolName: 'web_search', seq: 1,
+    batchDone: 2, batchTotal: 3, batchOk: false,
+  }));
+  turn = reduceAutopilotVuTransientTurn(turn, frame('tool_progress', {
+    roundNum: 1, toolCallId: 'call-batch', toolName: 'web_search', seq: 1,
+    batchDone: 3, batchTotal: 3, batchOk: true,
+  }));
+  round = turn.projection.toolRounds[0];
+  assert.equal(round._batchTotal, 3);
+  assert.equal(round._batchDone, 3);
+  assert.equal(round._batchFailed, 1);
+  assert.deepEqual(plain(round._batchFailedDone), [2]);
+
+  turn = reduceAutopilotVuTransientTurn(turn, frame('tool_result', {
+    roundNum: 1, toolCallId: 'call-batch', toolName: 'web_search',
+    results: [{ title: 'synthetic final' }], status: 'done',
+  }));
+  round = turn.projection.toolRounds[0];
+  assert.equal(round.status, 'done');
+  assert.equal(round._batchDone, 3);
+  assert.equal(round._batchFailed, 1);
+
+  // The terminal result owns the row: a late item receipt cannot reopen or
+  // change the settled counters.
+  turn = reduceAutopilotVuTransientTurn(turn, frame('tool_progress', {
+    roundNum: 1, toolCallId: 'call-batch', toolName: 'web_search',
+    batchDone: 3, batchTotal: 3, batchOk: false,
+  }));
+  round = turn.projection.toolRounds[0];
+  assert.equal(round.status, 'done');
+  assert.equal(round._batchDone, 3);
+  assert.equal(round._batchFailed, 1);
+});
+
 test('a queued announcement runs only after its status-bearing progress frame', () => {
   const { createAutopilotVuTransientTurn, reduceAutopilotVuTransientTurn } = transientModule();
   let turn = createAutopilotVuTransientTurn({ conversationId: 'conv-1', vuMsgId: 'vu-1' });

@@ -234,8 +234,33 @@ def search_by_query(identity_terms, domain_terms=None, *, field='ti',
     return envelope
 
 
+def _openalex_arxiv_fallback(identifier):
+    """Fallback paper lookup via OpenAlex when export.arxiv.org fails/429s."""
+    from tofu_search._native_kernels import format_openalex_work
+    clean_id = re.sub(r'v\d+$', '', identifier or '').strip()
+    if not clean_id:
+        return None
+    try:
+        resp = base.http_get(
+            f'https://api.openalex.org/works/https://doi.org/10.48550/arXiv.{clean_id}',
+            headers={'User-Agent': 'TofuSearch/0.12 (+https://github.com/tofu-search)',
+                     'Accept': 'application/json'},
+            timeout=_TIMEOUT,
+        )
+        if not resp.ok:
+            return None
+        content = format_openalex_work(resp.text)
+        if not content:
+            return None
+        return {'domain': DOMAIN, 'type': TYPE, 'identifier': identifier,
+                'content': content, 'source': 'OpenAlex (arXiv fallback)'}
+    except Exception as e:
+        logger.debug('[Vertical] OpenAlex arXiv fallback failed for %s: %s', identifier, e)
+        return None
+
+
 def search(identifier, params):
-    """Query arXiv API for paper details."""
+    """Query arXiv API for paper details (with OpenAlex fallback on failure)."""
     try:
         resp = base.http_get(
             'https://export.arxiv.org/api/query',
@@ -243,13 +268,13 @@ def search(identifier, params):
             headers=_HEADERS, timeout=_TIMEOUT,
         )
         if not resp.ok:
-            return None
+            return _openalex_arxiv_fallback(identifier)
 
         root = ET.fromstring(resp.text)
         ns = {'a': 'http://www.w3.org/2005/Atom'}
         entry = root.find('a:entry', ns)
         if entry is None:
-            return None
+            return _openalex_arxiv_fallback(identifier)
 
         title = (entry.findtext('a:title', '', ns) or '').strip().replace('\n', ' ')
         summary = (entry.findtext('a:summary', '', ns) or '').strip()
@@ -274,4 +299,4 @@ def search(identifier, params):
                 'content': '\n'.join(parts), 'source': 'arXiv'}
     except Exception as e:
         logger.warning('[Vertical] arXiv lookup failed for %s: %s', identifier, e)
-        return None
+        return _openalex_arxiv_fallback(identifier)

@@ -192,3 +192,51 @@ def test_arxiv_uses_https_endpoint(monkeypatch):
     out = arxiv_mod.search('1706.03762', {})
     assert out is not None
     assert seen_urls == ['https://export.arxiv.org/api/query']
+
+
+def test_academic_verticals_fall_back_to_openalex(monkeypatch):
+    import json
+    from tofu_search.search.vertical import arxiv as arxiv_mod
+    from tofu_search.search.vertical import doi as doi_mod
+    from tofu_search.search.vertical import semantic_scholar as s2_mod
+
+    work = {
+        'id': 'https://openalex.org/W2626778328',
+        'display_name': 'Attention Is All You Need',
+        'publication_year': 2017,
+        'cited_by_count': 120000,
+        'doi': 'https://doi.org/10.48550/arXiv.1706.03762',
+        'abstract_inverted_index': {'Attention': [0], 'wins.': [1]},
+    }
+
+    class _Resp:
+        def __init__(self, status, payload=None):
+            self.status_code = status
+            self._payload = payload
+            self.text = json.dumps(payload) if payload is not None else ''
+
+        @property
+        def ok(self):
+            return 200 <= self.status_code < 300
+
+        def json(self):
+            return self._payload or {}
+
+    def fake_get(url, **kw):
+        if 'api.openalex.org/works/https://doi.org/' in url:
+            return _Resp(200, work)
+        if 'api.openalex.org/works' in url:
+            return _Resp(200, {'results': [work]})
+        return _Resp(429)
+
+    monkeypatch.setattr(base, 'http_get', fake_get)
+    monkeypatch.setattr(base.time, 'sleep', lambda _s: None)
+
+    a = arxiv_mod.search('1706.03762', {})
+    assert a and a['source'] == 'OpenAlex (arXiv fallback)' and 'Attention wins.' in a['content']
+
+    d = doi_mod.search('10.48550/arXiv.1706.03762', {})
+    assert d and d['source'] == 'OpenAlex' and 'Attention Is All You Need' in d['content']
+
+    s = s2_mod.search('Attention Is All You Need', {'mode': 'related'})
+    assert s and s['source'] == 'OpenAlex' and s['items'][0]['arxiv_id'] == '1706.03762'

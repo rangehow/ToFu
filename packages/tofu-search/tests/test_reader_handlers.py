@@ -21,10 +21,14 @@ from tofu_search.fetch import core, readers
 
 
 class FakeResp:
-    def __init__(self, status_code=200, json_data=None, raise_json=False):
+    def __init__(self, status_code=200, json_data=None, raise_json=False, text=None):
+        import json as _json
         self.status_code = status_code
         self._json = json_data
         self._raise_json = raise_json
+        self.text = text if text is not None else (
+            _json.dumps(json_data) if json_data is not None else ''
+        )
 
     @property
     def ok(self):
@@ -313,3 +317,109 @@ def test_ban_refuses_a_connected_auth_source(monkeypatch):
     assert core.fetch_page_content('https://x.com/someprofile', diag=diag) is None
     assert diag['reason'] == 'skip_domain'
     assert calls == {}
+
+
+# ── New keyless official API readers (Wikipedia, StackExchange, HN, GitHub, OpenAlex) ──
+
+def test_wikipedia_reader_matches_articles_and_skips_special_namespaces(monkeypatch):
+    reader = readers.get_reader('https://en.wikipedia.org/wiki/Python_(programming_language)')
+    assert isinstance(reader, readers.WikipediaReader)
+    assert readers.get_reader('https://zh.m.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD') is reader
+    assert readers.get_reader('https://en.wikipedia.org/wiki/Special:Search') is None
+
+    captured = {}
+
+    def fake_get(url, **kw):
+        captured['url'] = url
+        captured['params'] = kw.get('params')
+        captured['headers'] = kw.get('headers')
+        return FakeResp(200, {
+            'query': {'pages': {'1': {'title': 'Python', 'extract': 'Python is a language.'}}},
+        })
+
+    monkeypatch.setattr(readers, 'http_get', fake_get)
+    out = reader.read('https://en.wikipedia.org/wiki/Python_(programming_language)')
+    assert out and '# Python' in out and 'Python is a language.' in out
+    assert captured['url'] == 'https://en.wikipedia.org/w/api.php'
+    assert 'TofuSearch' in captured['headers']['User-Agent']
+
+
+def test_stackexchange_reader_fetches_question_and_answers(monkeypatch):
+    reader = readers.get_reader('https://stackoverflow.com/questions/231767/what-does-yield-do')
+    assert isinstance(reader, readers.StackExchangeReader)
+    assert isinstance(readers.get_reader('https://unix.stackexchange.com/questions/999/test'),
+                      readers.StackExchangeReader)
+
+    def fake_get(url, **kw):
+        if url.endswith('/answers'):
+            return FakeResp(200, {'items': [
+                {'score': 100, 'is_accepted': True, 'body': '<p>Yield creates a generator.</p>'},
+            ]})
+        return FakeResp(200, {'items': [
+            {'title': 'What does yield do?', 'score': 12000, 'tags': ['python'],
+             'body': '<p>Explain yield.</p>'},
+        ]})
+
+    monkeypatch.setattr(readers, 'http_get', fake_get)
+    out = reader.read('https://stackoverflow.com/questions/231767/what-does-yield-do')
+    assert out and 'What does yield do?' in out and '[Accepted]' in out
+    assert 'Yield creates a generator.' in out
+
+
+def test_hackernews_reader_reads_algolia_and_falls_back_to_firebase(monkeypatch):
+    reader = readers.get_reader('https://news.ycombinator.com/item?id=42000001')
+    assert isinstance(reader, readers.HackerNewsReader)
+    assert readers.get_reader('https://news.ycombinator.com/newest') is None
+
+    def fake_get(url, **kw):
+        if 'algolia' in url:
+            return FakeResp(503)
+        return FakeResp(200, {'id': 42000001, 'title': 'Show HN: Tofu', 'by': 'alice',
+                              'score': 250, 'url': 'https://example.org'})
+
+    monkeypatch.setattr(readers, 'http_get', fake_get)
+    out = reader.read('https://news.ycombinator.com/item?id=42000001')
+    assert out and 'Show HN: Tofu' in out and 'Points: 250' in out
+
+
+def test_github_api_reader_handles_issues_pulls_and_releases(monkeypatch):
+    reader = readers.get_reader('https://github.com/python/cpython/issues/12345')
+    assert isinstance(reader, readers.GitHubApiReader)
+    assert isinstance(readers.get_reader('https://github.com/python/cpython/pull/42'),
+                      readers.GitHubApiReader)
+    assert isinstance(readers.get_reader('https://github.com/python/cpython/releases/tag/v3.13.0'),
+                      readers.GitHubApiReader)
+    assert readers.get_reader('https://github.com/python/cpython/blob/main/README.rst') is None
+
+    def fake_get(url, **kw):
+        if url.endswith('/comments'):
+            return FakeResp(200, [{'user': {'login': 'core'}, 'created_at': '2026-12-01T00:00:00Z',
+                                   'body': 'Fixed in main.'}])
+        return FakeResp(200, {'title': 'Crash in parser', 'state': 'closed',
+                              'user': {'login': 'rep'}, 'created_at': '2026-11-30T00:00:00Z',
+                              'body': 'Repro here.'})
+
+    monkeypatch.setattr(readers, 'http_get', fake_get)
+    out = reader.read('https://github.com/python/cpython/issues/12345')
+    assert out and '[Issue] Crash in parser' in out and 'Fixed in main.' in out
+
+
+def test_openalex_paper_reader_reads_doi_and_openalex_urls(monkeypatch):
+    reader = readers.get_reader('https://doi.org/10.48550/arXiv.1706.03762')
+    assert isinstance(reader, readers.OpenAlexPaperReader)
+    assert isinstance(readers.get_reader('https://openalex.org/W2626778328'),
+                      readers.OpenAlexPaperReader)
+
+    def fake_get(url, **kw):
+        return FakeResp(200, {
+            'id': 'https://openalex.org/W2626778328',
+            'display_name': 'Attention Is All You Need',
+            'publication_year': 2017,
+            'cited_by_count': 120000,
+            'doi': 'https://doi.org/10.48550/arXiv.1706.03762',
+            'abstract_inverted_index': {'Transformer': [0], 'architecture.': [1]},
+        })
+
+    monkeypatch.setattr(readers, 'http_get', fake_get)
+    out = reader.read('https://doi.org/10.48550/arXiv.1706.03762')
+    assert out and 'Attention Is All You Need' in out and 'Transformer architecture.' in out

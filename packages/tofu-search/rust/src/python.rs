@@ -116,5 +116,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(full_text_shingles, module)?)?;
     crate::python_layers::register(module)?;
     crate::python_rerank::register(module)?;
+    crate::python_structured::register(module)?;
     Ok(())
 }

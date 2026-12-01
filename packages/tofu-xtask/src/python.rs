@@ -460,6 +460,12 @@ pub fn python_json_pretty_sorted(value: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(&sorted).map_err(|error| format!("json encode: {error}"))
 }
 
+/// Exact mirror of Python `json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))`.
+pub fn python_json_compact_sorted(value: &Value) -> Result<String, String> {
+    let sorted = sort_json_keys(value);
+    serde_json::to_string(&sorted).map_err(|error| format!("json encode: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

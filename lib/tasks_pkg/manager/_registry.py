@@ -331,6 +331,7 @@ def _create_chat_task(
             _validated_ext = validate_external_runtime_task(
                 config,
                 principal=principal,
+                conv_id=conv_id,
                 model_routing_repository=model_routing_repository,
                 is_child=bool(config.get('_parentTaskId') or task.get('_parentTaskId')),
                 transient=bool(transient),

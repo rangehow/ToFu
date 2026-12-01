@@ -294,3 +294,175 @@ def test_run_external_runtime_turn_end_to_end_via_rust_binary(monkeypatch, tmp_p
     assert 'earlier context' in first_prompt_text
     assert 'new prompt 1' in first_prompt_text
     assert second_prompt_text == 'turn 2 prompt'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Antigravity local CLI requires POSIX host')
+@pytest.mark.parametrize('auth_mode', ['open', 'private'])
+def test_durable_attempt_roundtrip_admits_admin_and_refuses_non_admin_and_copies(
+    monkeypatch, auth_mode,
+):
+    """Regression test for the durable-worker turn-start failure.
+
+    ``capture_execution_identity`` strips request API scopes to ``[]`` when
+    persisting an accepted attempt. Antigravity interactive turns must succeed
+    when an admin request minted the attempt-bound capability, while non-admin
+    callers, forged envelopes, copied bindings, and multi-user mode fail closed.
+    """
+    from lib.conversation_sync.execution_identity import (
+        EXECUTION_IDENTITY_CONFIG_KEY as KEY,
+        bind_accepted_capabilities,
+        capture_execution_identity,
+        restore_execution_identity,
+    )
+
+    monkeypatch.setenv('TOFU_AUTH_MODE', auth_mode)
+    repo = InMemoryModelRoutingRepository()
+    _bind_verified_antigravity(repo)
+
+    base_cfg = {
+        'model': 'claude-opus-5-5-high',
+        'externalRuntime': {'runtime': 'acp', 'subscription': 'antigravity'},
+    }
+    conv_id, turn_id, attempt_id = 'conv-ag-1', 'turn-ag-1', 'attempt-ag-1'
+
+    # 1. Admin HTTP caller mints the bound capability; restored principal has empty scopes
+    #    yet validate_external_runtime_task admits the exact bound attempt.
+    admin = _personal_principal()
+    accepted = capture_execution_identity(base_cfg, PERSONAL_USER_ID, admin, issue_capabilities=True)
+    assert 'external_runtime.local_cli.antigravity' in accepted[KEY]['capabilities']
+    bound = bind_accepted_capabilities(accepted, conv_id, turn_id, attempt_id)
+    bound.update(_turnOwnerUserId=PERSONAL_USER_ID, _turnId=turn_id, _attemptId=attempt_id)
+
+    restored, attended = restore_execution_identity(json.loads(json.dumps(bound)))
+    assert attended is True
+    assert restored.scopes == frozenset()
+
+    validated = validate_external_runtime_task(
+        bound,
+        principal=restored,
+        conv_id=conv_id,
+        model_routing_repository=repo,
+    )
+    assert validated == {
+        'runtime': 'acp',
+        'subscription': 'antigravity',
+        'model': 'claude-opus-5-5-high',
+    }
+
+    # 1b. Full task-registration boundary (`create_task`) threads `conv_id` and
+    #     populates `task['_externalRuntime']` without requesting an HTTP route.
+    from lib.tasks_pkg.manager import create_task, discard_task
+    task = create_task(
+        conv_id,
+        [{'role': 'user', 'content': 'hello'}],
+        bound,
+        user_id=PERSONAL_USER_ID,
+        principal=restored,
+        supersede=False,
+        model_routing_repository=repo,
+    )
+    try:
+        assert task['_externalRuntime'] == validated
+        assert task['model'] == 'claude-opus-5-5-high'
+        assert '_model_routing_group' not in task
+    finally:
+        discard_task(task['id'])
+
+    # 2. Unbound issuance marker (before Turn acceptance) is rejected.
+    unbound = dict(accepted, _turnOwnerUserId=PERSONAL_USER_ID, _turnId=turn_id, _attemptId=attempt_id)
+    with pytest.raises(ExternalRuntimeError) as exc_unbound:
+        validate_external_runtime_task(
+            unbound, principal=restored, conv_id=conv_id, model_routing_repository=repo,
+        )
+    assert exc_unbound.value.kind == 'external_runtime_unsupported'
+
+    # 3. Copied capability binding for another conv/turn/attempt is rejected.
+    for mutated_conv, mutated_cfg in (
+        ('conv-other', bound),
+        (conv_id, {**bound, '_turnId': 'turn-other'}),
+        (conv_id, {**bound, '_attemptId': 'attempt-other'}),
+    ):
+        with pytest.raises(ExternalRuntimeError) as exc_copied:
+            validate_external_runtime_task(
+                mutated_cfg,
+                principal=restored,
+                conv_id=mutated_conv,
+                model_routing_repository=repo,
+            )
+        assert exc_copied.value.kind == 'external_runtime_unsupported'
+
+    # 4. Non-admin API key (even with forged envelope in input) never gets the capability.
+    chat_only = PrincipalContext.user(
+        subject_id='key:chat-only',
+        owner_user_id=PERSONAL_USER_ID,
+        scopes=('chat',),
+    )
+    forged_input = {
+        **base_cfg,
+        KEY: {
+            'version': 1,
+            'principal': restored.to_payload(),
+            'attended': True,
+            'capabilities': ['external_runtime.local_cli.antigravity'],
+            'capabilityBinding': {
+                'conversationId': conv_id, 'turnId': turn_id, 'attemptId': attempt_id,
+            },
+        },
+    }
+    non_admin_accepted = capture_execution_identity(
+        forged_input, PERSONAL_USER_ID, chat_only, issue_capabilities=True,
+    )
+    assert 'capabilities' not in non_admin_accepted[KEY]
+    non_admin_bound = bind_accepted_capabilities(non_admin_accepted, conv_id, turn_id, attempt_id)
+    non_admin_bound.update(_turnOwnerUserId=PERSONAL_USER_ID, _turnId=turn_id, _attemptId=attempt_id)
+    non_admin_restored, _ = restore_execution_identity(non_admin_bound)
+    with pytest.raises(ExternalRuntimeError) as exc_non_admin:
+        validate_external_runtime_task(
+            non_admin_bound,
+            principal=non_admin_restored,
+            conv_id=conv_id,
+            model_routing_repository=repo,
+        )
+    assert exc_non_admin.value.kind == 'external_runtime_unsupported'
+
+    # 5. Ordinary non-Antigravity admin turn does not receive the local-CLI capability.
+    ordinary = capture_execution_identity(
+        {'model': 'gpt-5'}, PERSONAL_USER_ID, admin, issue_capabilities=True,
+    )
+    assert 'external_runtime.local_cli.antigravity' not in ordinary[KEY].get('capabilities', [])
+
+    # 6. Switching host to multi-user mode fails closed even for a bound attempt.
+    monkeypatch.setenv('TOFU_AUTH_MODE', 'multi-user')
+    with pytest.raises(ExternalRuntimeError) as exc_multi:
+        validate_external_runtime_task(
+            bound, principal=restored, conv_id=conv_id, model_routing_repository=repo,
+        )
+    assert exc_multi.value.kind == 'external_runtime_unsupported'
+
+
+def test_external_runtime_error_envelopes_use_registered_kinds(caplog):
+    from lib.error_envelope._constants import KINDS
+    from lib.tasks_pkg.external_runtime_bridge import _ENVELOPE_KIND_MAP
+
+    caplog.set_level('WARNING', logger='lib.error_envelope._build')
+    for ext_kind in _ENVELOPE_KIND_MAP:
+        env = ExternalRuntimeError(ext_kind, 'detail text', hint='fix hint').to_envelope(
+            model='claude-opus-5-5-high', context='turn-start',
+        )
+        assert env['kind'] in KINDS
+        assert env['kind'] != 'generic'
+        assert env['externalRuntimeErrorKind'] == ext_kind
+        assert env['hint'] == 'fix hint'
+    assert not any('Unknown kind' in rec.getMessage() for rec in caplog.records)
+
+    login_env = ExternalRuntimeError('antigravity_login_required', 'expired').to_envelope()
+    assert login_env['kind'] == 'oauth_reauth'
+    assert login_env['retryable'] is False
+
+    unavail_env = ExternalRuntimeError('external_runtime_unavailable', 'eof').to_envelope()
+    assert unavail_env['kind'] == 'upstream_error'
+    assert unavail_env['retryable'] is True
+
+    unsup_env = ExternalRuntimeError('external_runtime_unsupported', 'denied').to_envelope()
+    assert unsup_env['kind'] == 'task_start_failed'
+    assert unsup_env['retryable'] is False

@@ -303,10 +303,21 @@ async def prompt_antigravity(agy: Path, prompt: str) -> str:
     return outcome.text
 
 
-def antigravity_owner_supported(principal: PrincipalContext) -> bool:
+def antigravity_host_owner_supported(principal: PrincipalContext) -> bool:
+    """True iff principal is the personal host owner in open/private POSIX mode.
+
+    HTTP boundaries MUST call :func:`antigravity_owner_supported` (which also
+    requires ``admin`` scope). Durable task workers whose request API scopes
+    were stripped at command acceptance MUST pair this check with a bound
+    execution capability minted when the admin request was accepted.
+    """
     return (principal.kind == 'user' and principal.owner_user_id == PERSONAL_USER_ID
-            and principal.tenant_id is None and principal.has_scope('admin')
+            and principal.tenant_id is None
             and os.name == 'posix' and get_state(refresh=True).mode in (MODE_OPEN, MODE_PRIVATE))
+
+
+def antigravity_owner_supported(principal: PrincipalContext) -> bool:
+    return antigravity_host_owner_supported(principal) and principal.has_scope('admin')
 
 
 def _find_cli() -> Path | None:
@@ -424,9 +435,16 @@ def load_cached_antigravity_models(owner_user_id: int) -> list[dict[str, str]]:
     return _normalize_models(raw.get('models'))
 
 
-def has_verified_antigravity_binding(principal: PrincipalContext, *, repository=None) -> bool:
+def has_verified_antigravity_binding(
+    principal: PrincipalContext, *, repository=None, require_admin_scope: bool = True,
+) -> bool:
     """Return True iff the personal owner has a verified local_cli Antigravity binding."""
-    if not antigravity_owner_supported(principal):
+    supported = (
+        antigravity_owner_supported(principal)
+        if require_admin_scope
+        else antigravity_host_owner_supported(principal)
+    )
+    if not supported:
         return False
     from lib.model_routing import ModelRoutingRepository, OwnerBoundary
     from lib.model_routing.subscription_accounts import ACCOUNT_FIELD

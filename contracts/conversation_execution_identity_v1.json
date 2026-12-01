@@ -12,6 +12,7 @@
   "capabilityBindingFields": ["conversationId", "turnId", "attemptId"],
   "capabilityBindingPolicy": "A null binding is an internal issuance marker consumed by Turn acceptance, never a grant. A durable grant must name the original conversation, Turn and Attempt and retain the envelope principal. Older unbound capabilities are denied.",
   "capabilityGrants": {
+    "external_runtime.local_cli.antigravity": "admin",
     "schedule_manage.run.provider_probe_daily": "agents:scheduler"
   },
   "legacyPolicy": "Only absent envelopes retain the existing explicit-owner user path; present malformed or nonhuman envelopes never fall back.",

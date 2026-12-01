@@ -34,6 +34,7 @@ _CAPABILITY_GRANTS = _CONTRACT['capabilityGrants']
 _BINDING_FIELD = _CONTRACT['capabilityBindingField']
 _BINDING_FIELDS = tuple(_CONTRACT['capabilityBindingFields'])
 _MANUAL_DETECT = 'schedule_manage.run.provider_probe_daily'
+_ANTIGRAVITY_EXTERNAL_RUNTIME = 'external_runtime.local_cli.antigravity'
 _PRINCIPAL_FIELDS = frozenset(_CONTRACT['principalFields'])
 _SUPPORTED_KINDS = frozenset(_CONTRACT['supportedPrincipalKinds'])
 
@@ -59,6 +60,16 @@ class ManualDetectAdmission:
 def _python_public_execution_fields(value: Mapping[str, Any]) -> dict[str, Any]:
     """Drop private execution authority without inspecting untrusted values."""
     return {key: item for key, item in value.items() if key not in RESERVED_EXECUTION_FIELDS}
+
+
+def _capability_applicable(action: str, config: Mapping[str, Any]) -> bool:
+    """Only issue request-conditioned execution grants when the attempt selects them."""
+    if action == _ANTIGRAVITY_EXTERNAL_RUNTIME:
+        raw = config.get('externalRuntime')
+        return (isinstance(raw, Mapping)
+                and str(raw.get('runtime') or '').strip() == 'acp'
+                and str(raw.get('subscription') or '').strip() == 'antigravity')
+    return True
 
 
 def capture_execution_identity(
@@ -89,8 +100,11 @@ def capture_execution_identity(
     accepted[EXECUTION_IDENTITY_CONFIG_KEY] = {
         'version': _CONTRACT['version'], 'principal': frozen.to_payload(), 'attended': True,
     }
-    capabilities = sorted(action for action, scope in _CAPABILITY_GRANTS.items()
-                          if issue_capabilities and principal.has_scope(scope))
+    capabilities = sorted(
+        action for action, scope in _CAPABILITY_GRANTS.items()
+        if issue_capabilities and principal.has_scope(scope)
+        and _capability_applicable(action, accepted)
+    )
     if capabilities:
         accepted[EXECUTION_IDENTITY_CONFIG_KEY].update({
             _CAPABILITY_FIELD: capabilities, _BINDING_FIELD: None,
@@ -207,7 +221,7 @@ def read_durable_detect(owner, conversation_id, turn_id, attempt_id, *, running_
     envelope = config.get(EXECUTION_IDENTITY_CONFIG_KEY)
     if ('_projectDispatchAdmission' in config or not isinstance(envelope, Mapping)
             or envelope.get(_BINDING_FIELD) != identity
-            or envelope.get(_CAPABILITY_FIELD) != [_MANUAL_DETECT]):
+            or _MANUAL_DETECT not in (envelope.get(_CAPABILITY_FIELD) or ())):
         raise PermissionError('Detect capability was not issued for this attempt')
     restored, attended = restore_execution_identity({
         **config, '_turnOwnerUserId': owner, '_turnId': turn_id, '_attemptId': attempt_id,
@@ -262,6 +276,40 @@ def restore_manual_detect_admission(
     turn_id, attempt_id = binding['turnId'], binding['attemptId']
     verify_durable_detect(principal, conversation_id, turn_id, attempt_id)
     return conversation_id, turn_id, attempt_id
+
+
+def has_external_runtime_antigravity_admission(
+    config: Mapping[str, Any],
+    principal: PrincipalContext,
+    conversation_id: str = '',
+) -> bool:
+    """Return True iff this accepted attempt carries a bound Antigravity CLI grant."""
+    if '_projectDispatchAdmission' in config:
+        return False
+    envelope = config.get(EXECUTION_IDENTITY_CONFIG_KEY)
+    if not isinstance(envelope, Mapping):
+        return False
+    capabilities = envelope.get(_CAPABILITY_FIELD)
+    if not isinstance(capabilities, list) or _ANTIGRAVITY_EXTERNAL_RUNTIME not in capabilities:
+        return False
+    binding = envelope.get(_BINDING_FIELD)
+    if not isinstance(binding, Mapping) or set(binding) != set(_BINDING_FIELDS):
+        return False
+    turn_id = config.get('_turnId')
+    attempt_id = config.get('_attemptId')
+    if not (isinstance(conversation_id, str) and conversation_id
+            and isinstance(turn_id, str) and turn_id
+            and isinstance(attempt_id, str) and attempt_id):
+        return False
+    if (binding.get('conversationId') != conversation_id
+            or binding.get('turnId') != turn_id
+            or binding.get('attemptId') != attempt_id):
+        return False
+    try:
+        restored, attended = restore_execution_identity(config)
+    except (PermissionError, ValueError):
+        return False
+    return attended is True and restored == principal
 
 def public_execution_fields(value: Mapping[str, Any]) -> dict[str, Any]:
     """Drop private execution authority without inspecting untrusted values."""

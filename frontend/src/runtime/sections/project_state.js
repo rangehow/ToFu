@@ -139,6 +139,14 @@ function _enrichConvProjectContext(conv, eligible) {
   const id = conv && conv.id;
   if (!id || activeConvId !== id || !conversations.some(x => x && x.id === id)
       || (eligible && !eligible())) return;
+  const primaryPath = typeof _getConvProjectPath === 'function' ? _getConvProjectPath(conv) : (conv.projectPath || '');
+  const extraPaths = typeof _getConvExtraProjectPaths === 'function' ? _getConvExtraProjectPaths(conv) : (conv.extraProjectPaths || []);
+  const pathsKey = JSON.stringify([primaryPath, extraPaths]);
+  const last = _enrichConvProjectContext._last;
+  if (eligible && last && last.eligible === eligible && last.id === id && last.pathsKey === pathsKey) {
+    return;
+  }
+  _enrichConvProjectContext._last = { eligible, id, pathsKey };
   const current = _conversationProjectController.beginEnrichment();
   const stillCurrent = () => current() && activeConvId === id
     && conversations.some(x => x && x.id === id)

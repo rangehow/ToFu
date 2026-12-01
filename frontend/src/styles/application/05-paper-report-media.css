@@ -745,8 +745,8 @@
 @keyframes pmEq{0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)}}
 .pm-clap{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:10px;color:#fff;background:linear-gradient(135deg,#0ea5e9,#6366f1);box-shadow:0 8px 18px -8px rgba(14,165,233,.7)}
 .pm-renderbar{position:relative;height:4px;border-radius:2px;background:var(--bg-tertiary);overflow:hidden}
-.pm-renderbar::after{content:'';position:absolute;top:0;bottom:0;left:-40%;width:40%;border-radius:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:pmScan 1.7s ease-in-out infinite}
-@keyframes pmScan{0%{left:-40%}100%{left:100%}}
+.pm-renderbar::after{content:'';position:absolute;top:0;bottom:0;left:0;width:40%;border-radius:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:pmScan 1.7s ease-in-out infinite}
+@keyframes pmScan{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}
 .paper-podcast-progress{display:flex;align-items:center;gap:10px;padding:2px;font-size:var(--font-size-md);color:var(--text-secondary);min-height:20px}
 .paper-podcast-spinner{width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:paperPodcastSpin 1s linear infinite;flex-shrink:0}
 @keyframes paperPodcastSpin{to{transform:rotate(360deg)}}

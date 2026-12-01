@@ -65,14 +65,16 @@ export function createTurnRenderObservations(
     isRendered(conversationId, identity) {
       const turn = renderedTurns.get(identity.turnId);
       const current = authority.readState(conversationId)?.turnsById[identity.turnId];
+      // Evaluate O(1) identity/state checks before isTurnMounted(), which
+      // invokes checkVisibility() and forces synchronous style/layout.
       return renderedConversationId === conversationId
         && authority.isActive(conversationId)
-        && Boolean(options.isTurnMounted?.(conversationId, identity.turnId))
         && renderedHealthSignature === healthSignature(conversationId)
         && turn?.attemptId === identity.attemptId
         && turn?.projectionRevision === identity.projectionRevision
         && current?.currentAttemptId === identity.attemptId
-        && Number(current?.projectionRevision) === identity.projectionRevision;
+        && Number(current?.projectionRevision) === identity.projectionRevision
+        && Boolean(options.isTurnMounted?.(conversationId, identity.turnId));
     },
   });
 

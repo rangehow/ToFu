@@ -375,3 +375,24 @@ it("aligns an ask_human target's own block, opens its folded disclosure and high
   expect(f.port.scrollToTurn?.(f.root, 'newer', undefined, { guidanceId: 'missing' })).toBe(true);
   expect(f.viewport.scrollTop).toBe(600);
 });
+
+it('uses native instant scrollTo without mutating viewport inline style when available', () => {
+  const f = fixture();
+  const scrollCalls: Array<ScrollToOptions> = [];
+  let styleWrites = 0;
+  f.viewport.scrollTo = ((options: ScrollToOptions) => {
+    scrollCalls.push(options);
+    if (typeof options.top === 'number') f.viewport.scrollTop = options.top;
+  }) as unknown as typeof f.viewport.scrollTo;
+  const origSetProp = f.viewport.style.setProperty.bind(f.viewport.style);
+  f.viewport.style.setProperty = (...args: Parameters<CSSStyleDeclaration['setProperty']>) => {
+    styleWrites += 1;
+    return origSetProp(...args);
+  };
+  f.grow();
+  f.port.followLatest?.(f.root, { force: true });
+  f.flush();
+  expect(scrollCalls).toEqual([{ top: 1200, behavior: 'instant' }]);
+  expect(styleWrites).toBe(0);
+  expect(f.viewport.scrollTop).toBe(1000);
+});

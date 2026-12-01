@@ -66,7 +66,15 @@ class McpSettingsReads {
     return this.session.isCurrent() && !this.scope.signal.aborted
       && document.getElementById('mcpCatalogGrid') === this.grid;
   }
-  private visible(): boolean { return this.isCurrent() && !!this.grid?.isConnected && this.grid.offsetParent !== null; }
+  private visible(): boolean {
+    if (!this.isCurrent() || !this.grid?.isConnected || this.grid.hidden) return false;
+    const panel = this.grid.closest<HTMLElement>('.settings-tab-panel');
+    const modal = this.grid.closest<HTMLElement>('#settingsModal');
+    if (panel && modal) {
+      return modal.classList.contains('open') && panel.classList.contains('active');
+    }
+    return this.grid.offsetParent !== null;
+  }
 
   private read(
     key: string, load: (options: ReadOptions) => Promise<ReadResponse | null>,

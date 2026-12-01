@@ -623,6 +623,7 @@ async function _stageModelRoutingProviderBundle(bundle, apiKey, listing) {
   });
   if (card) {
     card.open = true;
+    _hydrateModelRoutingProviderCard(card);
     card.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
   return true;
@@ -733,143 +734,55 @@ function _modelRoutingProviderName(context) {
   return providerIdentityLabel(_modelRoutingProviderIdentity(context), t);
 }
 
-function _renderModelRoutingProvidersTab(list) {
-  if (_providerCredentialReveals) _providerCredentialReveals.dispose();
-  if (_providerKeyEditor) _providerKeyEditor.dispose();
-  if (!_stgModelRouting) {
-    list.innerHTML = '<p class="stg-empty">' + escapeHtml(
-      _stgModelRoutingLoadError
-        ? '加载模型路由失败：' + _stgModelRoutingLoadError
-        : '正在加载服务商接入配置…') + '</p>';
-    return;
-  }
-  var document = _stgModelRouting;
-  var providers = document.providers || [];
-  if (!providers.length) {
-    list.innerHTML = '<p class="stg-empty">尚未配置服务商。</p>';
-    return;
-  }
+function _modelRoutingPrimaryConnection(context) {
+  return context.connections.find(function(item) {
+    return item.row.enabled !== false && item.row.base_url;
+  }) || context.connections.find(function(item) { return item.row.base_url; });
+}
 
-  // Refreshed in place so polling never disturbs an open card.
-  var expandedIds = new Set();
-  if (typeof list.querySelectorAll === 'function') {
-    list.querySelectorAll('details.stg-provider-card-v2[open]').forEach(function(card) {
-      expandedIds.add(String(card.getAttribute('data-provider-id') || ''));
-    });
-  }
-  var projection = createProviderSettingsProjection(document);
-  var counts = { all: 0, standalone: 0, subscription_primary: 0, subscription_api_credit: 0 };
-  var entries = [];
-  providers.forEach(function(provider) {
-    var context = projection.context(provider.provider_id);
-    if (!context) return;
-    var source = _providerSourceInfo(provider.provider_id);
-    counts.all += 1;
-    counts[source.role] = (counts[source.role] || 0) + 1;
-    entries.push({ provider: provider, context: context, source: source });
-  });
-  var showFilterBar = counts.subscription_primary > 0 || counts.subscription_api_credit > 0;
-  if (!showFilterBar || (_stgProviderSourceFilter !== 'all' && !counts[_stgProviderSourceFilter])) {
-    _stgProviderSourceFilter = 'all';
-  }
-  var html = '';
-  if (showFilterBar) {
-    var filterDefs = [
-      { key: 'all', label: t('settings.providerFilterAll'), count: counts.all },
-      { key: 'standalone', label: t('settings.providerFilterApi'), count: counts.standalone },
-      { key: 'subscription_primary', label: t('settings.providerFilterSubscription'), count: counts.subscription_primary },
-      { key: 'subscription_api_credit', label: t('settings.providerFilterApiCredit'), count: counts.subscription_api_credit },
-    ];
-    html += '<div class="stg-provider-filter-bar" role="group">';
-    filterDefs.forEach(function(item) {
-      if (item.key !== 'all' && !item.count) return;
-      var active = _stgProviderSourceFilter === item.key;
-      html += '<button type="button" class="stg-v2-filter-chip' + (active ? ' active' : '') +
-        '" aria-pressed="' + (active ? 'true' : 'false') +
-        '" data-tofu-action="_setProviderSourceFilter(\'' + item.key + '\')">' +
-        escapeHtml(item.label) + '<em>' + item.count + '</em></button>';
-    });
-    html += '</div>';
-  }
-  entries.forEach(function(entry) {
-    var provider = entry.provider;
-    var context = entry.context;
-    var source = entry.source;
-    if (_stgProviderSourceFilter !== 'all' && source.role !== _stgProviderSourceFilter) return;
-    var access = context.access;
-    var modelCount = new Set(context.offerings.filter(function(item) {
-      return item.row.identity_state === 'confirmed' && !!item.row.model;
-    }).map(function(item) {
-      var row = item.row;
-      return row.model.creator_id + '::' + row.model.model_id;
-    })).size;
-    var providerBrand = _modelRoutingProviderBrand(context);
-    var primaryConnection = context.connections.find(function(item) {
-      return item.row.enabled !== false && item.row.base_url;
-    }) || context.connections.find(function(item) { return item.row.base_url; });
-    var headSubtitle = primaryConnection ? primaryConnection.row.base_url : provider.provider_id;
-    var sourceBadge = source.role === 'subscription_api_credit'
-      ? '<span class="stg-badge stg-badge-credit">' + escapeHtml(t('settings.providerBadgeApiCredit')) + '</span>'
-      : source.role === 'subscription_primary'
-        ? '<span class="stg-badge stg-badge-sub">' + escapeHtml(t('settings.providerBadgeSubscription')) + '</span>'
-        : '';
-    var subJumpBar = source.subscriptionId
-      ? '<div class="stg-provider-sub-bar">' +
-          '<button type="button" class="stg-provider-sub-link" data-subscription-id="' +
-          escapeHtml(source.subscriptionId) + '" data-tofu-action="_jumpToSubscription(this.dataset.subscriptionId)">' +
-          escapeHtml(source.role === 'subscription_api_credit'
-            ? t('settings.providerManageApiCredit')
-            : t('settings.providerManageSubscription')) + ' →</button>' +
-        '</div>'
-      : '';
-    html += '<details class="stg-provider-card stg-provider-card-v2" data-provider-id="' +
-      escapeHtml(provider.provider_id) + '" data-provider-role="' + escapeHtml(source.role) + '"' +
-      (expandedIds.has(String(provider.provider_id)) ? ' open' : '') + '>' +
-      '<summary class="stg-provider-head stg-provider-head-v2 ui-disclosure">' +
-        '<div class="stg-provider-icon">' + _brandSvg(providerBrand, 22) + '</div>' +
-        '<div class="stg-provider-info"><div class="stg-provider-name">' +
-          escapeHtml(_modelRoutingProviderName(context)) + '</div>' +
-          '<div class="stg-provider-url">' + escapeHtml(headSubtitle) + '</div></div>' +
-        '<div class="stg-provider-badges">' +
-          sourceBadge +
-          '<span class="stg-badge">' + context.credentials.length + ' 个凭证</span>' +
-          '<span class="stg-badge stg-badge-models">' + modelCount + ' 个模型</span>' +
-          (access.enabled ? '' : '<span class="stg-badge off">已停用</span>') + '</div>' +
-      '</summary>' +
-      '<div class="stg-provider-body">' +
-        subJumpBar +
-        '<div class="stg-field-grid">' +
-          '<div class="stg-field"><label>显示名称</label>' +
-            '<input type="text" value="' + escapeHtml(access.display_name || provider.name || '') + '" ' +
-            'data-tofu-action-change="_setModelRoutingCollectionField(\'provider_accesses\',' +
-            context.accessIndex + ',\'display_name\',this.value,\'string\')"></div>' +
-          (primaryConnection ? '<div class="stg-field"><label>API 地址 (Base URL)</label>' +
-            '<input type="text" value="' + escapeHtml(primaryConnection.row.base_url) + '" ' +
-            'data-tofu-action-change="_setModelRoutingCollectionField(\'connections\',' +
-            primaryConnection.index + ',\'base_url\',this.value,\'string\')"></div>' : '') +
-        '</div>' +
-      _renderV2KeysSection(provider, context) +
-      (primaryConnection ? _renderV2HeadersSection(primaryConnection) : '') +
-      '<div class="stg-provider-foot">' +
-      (primaryConnection ? _renderV2ThinkingFormatField(primaryConnection) : '') +
-      '<div class="stg-provider-foot-actions">' +
-        '<div class="stg-toggle-row"><span>启用</span>' +
-          '<label class="stg-toggle"><input type="checkbox"' + (access.enabled ? ' checked' : '') +
-          ' data-tofu-action-change="_setModelRoutingCollectionField(\'provider_accesses\',' +
-          context.accessIndex + ',\'enabled\',this.checked,\'boolean\')">' +
-          '<span class="stg-toggle-track"><span class="stg-toggle-thumb"></span></span></label>' +
-        '</div>' +
-        '<button type="button" class="stg-btn-danger" data-provider-id="' +
-          escapeHtml(provider.provider_id) + '" ' +
-          'data-tofu-action="_deleteModelRoutingProvider(this.dataset.providerId)">删除服务商</button>' +
-      '</div></div>' +
-      '<div class="stg-models-section">' + _renderAccessMatrix(provider.provider_id, context) + '</div>' +
+function _renderModelRoutingProviderBodyHtml(provider, context, source, primaryConnection) {
+  var access = context.access;
+  var subJumpBar = source.subscriptionId
+    ? '<div class="stg-provider-sub-bar">' +
+        '<button type="button" class="stg-provider-sub-link" data-subscription-id="' +
+        escapeHtml(source.subscriptionId) + '" data-tofu-action="_jumpToSubscription(this.dataset.subscriptionId)">' +
+        escapeHtml(source.role === 'subscription_api_credit'
+          ? t('settings.providerManageApiCredit')
+          : t('settings.providerManageSubscription')) + ' →</button>' +
+      '</div>'
+    : '';
+  return subJumpBar +
+    '<div class="stg-field-grid">' +
+      '<div class="stg-field"><label>显示名称</label>' +
+        '<input type="text" value="' + escapeHtml(access.display_name || provider.name || '') + '" ' +
+        'data-tofu-action-change="_setModelRoutingCollectionField(\'provider_accesses\',' +
+        context.accessIndex + ',\'display_name\',this.value,\'string\')"></div>' +
+      (primaryConnection ? '<div class="stg-field"><label>API 地址 (Base URL)</label>' +
+        '<input type="text" value="' + escapeHtml(primaryConnection.row.base_url) + '" ' +
+        'data-tofu-action-change="_setModelRoutingCollectionField(\'connections\',' +
+        primaryConnection.index + ',\'base_url\',this.value,\'string\')"></div>' : '') +
+    '</div>' +
+    _renderV2KeysSection(provider, context) +
+    (primaryConnection ? _renderV2HeadersSection(primaryConnection) : '') +
+    '<div class="stg-provider-foot">' +
+    (primaryConnection ? _renderV2ThinkingFormatField(primaryConnection) : '') +
+    '<div class="stg-provider-foot-actions">' +
+      '<div class="stg-toggle-row"><span>启用</span>' +
+        '<label class="stg-toggle"><input type="checkbox"' + (access.enabled ? ' checked' : '') +
+        ' data-tofu-action-change="_setModelRoutingCollectionField(\'provider_accesses\',' +
+        context.accessIndex + ',\'enabled\',this.checked,\'boolean\')">' +
+        '<span class="stg-toggle-track"><span class="stg-toggle-thumb"></span></span></label>' +
       '</div>' +
-      '</details>';
-  });
-  list.innerHTML = html;
-  runtimeScope.mountProviderReasoningEditors?.(list, () => _stgModelRouting);
-  runtimeScope.mountRequestNameEditors?.(list, {
+      '<button type="button" class="stg-btn-danger" data-provider-id="' +
+        escapeHtml(provider.provider_id) + '" ' +
+        'data-tofu-action="_deleteModelRoutingProvider(this.dataset.providerId)">删除服务商</button>' +
+    '</div></div>' +
+    '<div class="stg-models-section">' + _renderAccessMatrix(provider.provider_id, context) + '</div>';
+}
+
+function _mountProviderCardEditors(container) {
+  runtimeScope.mountProviderReasoningEditors?.(container, () => _stgModelRouting);
+  runtimeScope.mountRequestNameEditors?.(container, {
     document: () => _stgModelRouting,
     // The panel (name + per-request-name headers), not a prompt: a request
     // name may need its own selector header to reach its serving provider.
@@ -912,7 +825,143 @@ function _renderModelRoutingProvidersTab(list) {
   /* Enhance the footer 思维参数格式 select into the unified tofu dropdown so
    * its popup matches the composer popovers. The select stays the change
    * authority; only the popup is rendered as DOM. */
-  if (runtimeScope.TofuDropdown) runtimeScope.TofuDropdown.enhance(list);
+  if (runtimeScope.TofuDropdown) runtimeScope.TofuDropdown.enhance(container);
+}
+
+function _hydrateModelRoutingProviderCard(card) {
+  if (!card || !card.open || !_stgModelRouting) return;
+  var body = typeof card.querySelector === 'function'
+    ? card.querySelector('.stg-provider-body[data-lazy-body="1"]')
+    : null;
+  if (!body) return;
+  var providerId = String(card.getAttribute('data-provider-id') || '');
+  var context = _modelRoutingProviderContext(providerId);
+  if (!context) return;
+  body.removeAttribute('data-lazy-body');
+  var source = _providerSourceInfo(providerId);
+  var primaryConnection = _modelRoutingPrimaryConnection(context);
+  body.innerHTML = _renderModelRoutingProviderBodyHtml(
+    context.provider, context, source, primaryConnection);
+  _mountProviderCardEditors(card);
+  if (typeof _fitMatrixPanelWidth === 'function') _fitMatrixPanelWidth();
+}
+
+function _renderModelRoutingProvidersTab(list) {
+  if (_providerCredentialReveals) _providerCredentialReveals.dispose();
+  if (_providerKeyEditor) _providerKeyEditor.dispose();
+  if (!_stgModelRouting) {
+    list.innerHTML = '<p class="stg-empty">' + escapeHtml(
+      _stgModelRoutingLoadError
+        ? '加载模型路由失败：' + _stgModelRoutingLoadError
+        : '正在加载服务商接入配置…') + '</p>';
+    return;
+  }
+  var document = _stgModelRouting;
+  var providers = document.providers || [];
+  if (!providers.length) {
+    list.innerHTML = '<p class="stg-empty">尚未配置服务商。</p>';
+    return;
+  }
+
+  // Refreshed in place so polling never disturbs an open card.
+  var expandedIds = new Set();
+  if (typeof list.querySelectorAll === 'function') {
+    list.querySelectorAll('details.stg-provider-card-v2[open]').forEach(function(card) {
+      expandedIds.add(String(card.getAttribute('data-provider-id') || ''));
+    });
+  }
+  // In the live Settings modal, mount collapsed <details> bodies lazily on
+  // toggle so opening Settings or viewing the Providers list does not create
+  // tens of thousands of hidden matrix DOM nodes upfront.
+  var lazyBodies = !!(typeof list.closest === 'function' && list.closest('#settingsTab_api'));
+  var projection = createProviderSettingsProjection(document);
+  var counts = { all: 0, standalone: 0, subscription_primary: 0, subscription_api_credit: 0 };
+  var entries = [];
+  providers.forEach(function(provider) {
+    var context = projection.context(provider.provider_id);
+    if (!context) return;
+    var source = _providerSourceInfo(provider.provider_id);
+    counts.all += 1;
+    counts[source.role] = (counts[source.role] || 0) + 1;
+    entries.push({ provider: provider, context: context, source: source });
+  });
+  var showFilterBar = counts.subscription_primary > 0 || counts.subscription_api_credit > 0;
+  if (!showFilterBar || (_stgProviderSourceFilter !== 'all' && !counts[_stgProviderSourceFilter])) {
+    _stgProviderSourceFilter = 'all';
+  }
+  var html = '';
+  if (showFilterBar) {
+    var filterDefs = [
+      { key: 'all', label: t('settings.providerFilterAll'), count: counts.all },
+      { key: 'standalone', label: t('settings.providerFilterApi'), count: counts.standalone },
+      { key: 'subscription_primary', label: t('settings.providerFilterSubscription'), count: counts.subscription_primary },
+      { key: 'subscription_api_credit', label: t('settings.providerFilterApiCredit'), count: counts.subscription_api_credit },
+    ];
+    html += '<div class="stg-provider-filter-bar" role="group">';
+    filterDefs.forEach(function(item) {
+      if (item.key !== 'all' && !item.count) return;
+      var active = _stgProviderSourceFilter === item.key;
+      html += '<button type="button" class="stg-v2-filter-chip' + (active ? ' active' : '') +
+        '" aria-pressed="' + (active ? 'true' : 'false') +
+        '" data-tofu-action="_setProviderSourceFilter(\'' + item.key + '\')">' +
+        escapeHtml(item.label) + '<em>' + item.count + '</em></button>';
+    });
+    html += '</div>';
+  }
+  entries.forEach(function(entry) {
+    var provider = entry.provider;
+    var context = entry.context;
+    var source = entry.source;
+    if (_stgProviderSourceFilter !== 'all' && source.role !== _stgProviderSourceFilter) return;
+    var access = context.access;
+    var isExpanded = expandedIds.has(String(provider.provider_id));
+    var modelCount = new Set(context.offerings.filter(function(item) {
+      return item.row.identity_state === 'confirmed' && !!item.row.model;
+    }).map(function(item) {
+      var row = item.row;
+      return row.model.creator_id + '::' + row.model.model_id;
+    })).size;
+    var providerBrand = _modelRoutingProviderBrand(context);
+    var primaryConnection = _modelRoutingPrimaryConnection(context);
+    var headSubtitle = primaryConnection ? primaryConnection.row.base_url : provider.provider_id;
+    var sourceBadge = source.role === 'subscription_api_credit'
+      ? '<span class="stg-badge stg-badge-credit">' + escapeHtml(t('settings.providerBadgeApiCredit')) + '</span>'
+      : source.role === 'subscription_primary'
+        ? '<span class="stg-badge stg-badge-sub">' + escapeHtml(t('settings.providerBadgeSubscription')) + '</span>'
+        : '';
+    var renderBodyNow = !lazyBodies || isExpanded;
+    html += '<details class="stg-provider-card stg-provider-card-v2" data-provider-id="' +
+      escapeHtml(provider.provider_id) + '" data-provider-role="' + escapeHtml(source.role) + '"' +
+      (isExpanded ? ' open' : '') + '>' +
+      '<summary class="stg-provider-head stg-provider-head-v2 ui-disclosure">' +
+        '<div class="stg-provider-icon">' + _brandSvg(providerBrand, 22) + '</div>' +
+        '<div class="stg-provider-info"><div class="stg-provider-name">' +
+          escapeHtml(_modelRoutingProviderName(context)) + '</div>' +
+          '<div class="stg-provider-url">' + escapeHtml(headSubtitle) + '</div></div>' +
+        '<div class="stg-provider-badges">' +
+          sourceBadge +
+          '<span class="stg-badge">' + context.credentials.length + ' 个凭证</span>' +
+          '<span class="stg-badge stg-badge-models">' + modelCount + ' 个模型</span>' +
+          (access.enabled ? '' : '<span class="stg-badge off">已停用</span>') + '</div>' +
+      '</summary>' +
+      (renderBodyNow
+        ? '<div class="stg-provider-body">' +
+            _renderModelRoutingProviderBodyHtml(provider, context, source, primaryConnection) +
+          '</div>'
+        : '<div class="stg-provider-body" data-lazy-body="1"></div>') +
+      '</details>';
+  });
+  list.innerHTML = html;
+  if (lazyBodies && !list.__tofuLazyProviderBound && typeof list.addEventListener === 'function') {
+    list.__tofuLazyProviderBound = true;
+    list.addEventListener('toggle', function(ev) {
+      var target = ev && ev.target;
+      if (target && target.classList && target.classList.contains('stg-provider-card-v2') && target.open) {
+        _hydrateModelRoutingProviderCard(target);
+      }
+    }, true);
+  }
+  _mountProviderCardEditors(list);
   _loadV2KeyStats();
 }
 
@@ -5811,7 +5860,10 @@ function _renderMcpCatalog() {
     var toolsOpen = connected && !pending && !!_mcpToolsOpen[e.id];
     if (toolsOpen) stateClass += ' tools-open';
     html += '<div class="mcp-app-card' + stateClass + '">';
-    html += '<div class="mcp-app-icon">' + (e.icon || Icon('plug', 26)) + '</div>';
+    var iconHtml = e.icon
+      ? String(e.icon).replace(/<img\s/gi, '<img loading="lazy" decoding="async" ')
+      : Icon('plug', 26);
+    html += '<div class="mcp-app-icon">' + iconHtml + '</div>';
     html += '<div class="mcp-app-name"><span class="mcp-app-name-text">' + escapeHtml(e.name) + '</span>';
     if (pending) {
       html += '<span class="mcp-app-status pending">' + escapeHtml(

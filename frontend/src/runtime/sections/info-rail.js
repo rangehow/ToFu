@@ -353,60 +353,80 @@
   }
 
   /* Writes only track lengths, the pane height and paint state, none of
-   * which resizes an observed box, so it is safe inside a resize callback. */
+   * which resizes an observed box, so it is safe inside a resize callback.
+   * Strict two-phase read-then-write: reading offsetParent / rects / computed
+   * style after setting --tctx-pane-h or rail.style.height forces a full-tree
+   * style recalc + layout on every container and rail. */
   function _measureRailTracks() {
-    for (const cont of document.querySelectorAll('.chat-container')) {
-      const paneHeight = cont.clientHeight + 'px';
-      if (cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight) {
-        cont.style.setProperty('--tctx-pane-h', paneHeight);
-      }
+    const containers = document.querySelectorAll('.chat-container');
+    if (!containers.length) return;
+    const plan = [];
+    for (const cont of containers) {
+      const paneClientH = cont.clientHeight;
+      const paneHeight = paneClientH + 'px';
+      const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
+      const hidden = [];
       const live = [];
       for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.offsetParent === null || rail.hidden) {
-          /* Fold mode / empty rail: drop its track so a re-granted rail
-           * never resurrects a stale length. toggle(false) leaves an absent
-           * class untouched; remove() rewrites the class attribute. */
-          _setRailTrack(rail, null);
-          rail.classList.toggle('tctx-no-space', false);
-          continue;
-        }
-        live.push(rail);
+        if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
+        else live.push(rail);
       }
-      const transcript = cont.querySelector('.chat-inner');
-      if (!live.length || !transcript) continue;
-      const contR = cont.getBoundingClientRect();
-      /* The last track ends with the transcript's in-flow content, or at the
-       * pane's bottom while the transcript is shorter than the pane. Never
-       * the scroll height, which a track's own extent could feed. */
-      const end = Math.max(transcript.getBoundingClientRect().bottom,
-        contR.top + cont.clientTop + cont.clientHeight - cont.scrollTop);
-      const railedHosts = new Set(live.map((rail) => rail.parentElement));
-      const tracks = live.map((rail) => {
-        const host = rail.parentElement;
-        let nextTop = end;
-        /* The next visible card, a new round's or a railed assistant's,
-         * ends this one. Sibling hosts keep independent lanes from
-         * constraining each other. Hidden/empty rails never reserve a
-         * boundary. */
-        for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
-          if (railedHosts.has(el)) {
-            nextTop = el.getBoundingClientRect().top;
-            break;
+      const transcript = live.length ? cont.querySelector('.chat-inner') : null;
+      let tracks = null;
+      if (live.length && transcript) {
+        const contR = cont.getBoundingClientRect();
+        /* The last track ends with the transcript's in-flow content, or at the
+         * pane's bottom while the transcript is shorter than the pane. Never
+         * the scroll height, which a track's own extent could feed. */
+        const end = Math.max(transcript.getBoundingClientRect().bottom,
+          contR.top + cont.clientTop + paneClientH - cont.scrollTop);
+        const railedHosts = new Set(live.map((rail) => rail.parentElement));
+        /* Every .tctx-card inside one container shares the same padding/border
+         * tokens, so read computed insets once per container instead of per rail. */
+        let sharedInsets = null;
+        tracks = live.map((rail) => {
+          const host = rail.parentElement;
+          let nextTop = end;
+          /* The next visible card, a new round's or a railed assistant's,
+           * ends this one. Sibling hosts keep independent lanes from
+           * constraining each other. Hidden/empty rails never reserve a
+           * boundary. */
+          for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
+            if (railedHosts.has(el)) {
+              nextTop = el.getBoundingClientRect().top;
+              break;
+            }
           }
-        }
-        const card = rail.querySelector(':scope > .tctx-card');
-        const style = card ? getComputedStyle(card) : null;
-        const insets = style
-          ? parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
-            + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth)
-          : 0;
-        /* From the track's own top: its grid placement inside the host may
-         * start below the host's border edge, and its top never depends on
-         * the length written below. */
-        return { rail, insets,
-          length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
-      });
-      for (const { rail, length, insets } of tracks) {
+          const card = rail.querySelector(':scope > .tctx-card');
+          let insets = 0;
+          if (card) {
+            if (sharedInsets === null) {
+              const style = getComputedStyle(card);
+              sharedInsets = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
+                + (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+            }
+            insets = sharedInsets;
+          }
+          /* From the track's own top: its grid placement inside the host may
+           * start below the host's border edge, and its top never depends on
+           * the length written below. */
+          return { rail, insets,
+            length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
+        });
+      }
+      plan.push({ cont, paneHeight, writePaneH, hidden, tracks });
+    }
+    for (const item of plan) {
+      if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
+      for (const rail of item.hidden) {
+        /* Fold mode / empty rail: drop its track so a re-granted rail
+         * never resurrects a stale length. toggle(false) leaves an absent
+         * class untouched; remove() rewrites the class attribute. */
+        _setRailTrack(rail, null);
+        rail.classList.toggle('tctx-no-space', false);
+      }
+      if (!item.tracks) continue;
+      for (const { rail, length, insets } of item.tracks) {
         _setRailTrack(rail, length);
         /* A card cannot shrink below its padding, so a shorter track would
          * paint a sliver of it over the next card. Suppress it without

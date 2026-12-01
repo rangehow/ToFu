@@ -301,6 +301,13 @@
   --signal-latency-gap:6px;
   --signal-latency-inline-pad:10px;
   --signal-latency-bar-gap:2px;
+
+  /* ── Toast notifications (14-toasts.css) ── */
+  --toast-accent-info:#60a5fa;
+  --toast-accent-success:#34d399;
+  --toast-accent-error:#f87171;
+  --toast-accent-warning:#fbbf24;
+  --toast-shadow:0 10px 30px -8px rgba(0,0,0,0.45),0 2px 8px rgba(0,0,0,0.18),inset 0 1px 0 rgba(255,255,255,0.05);
 }
 
 /* Swarm inbox receipts (08-injection-receipts.css): peer-bubble ink, update

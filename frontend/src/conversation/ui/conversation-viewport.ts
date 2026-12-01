@@ -10,12 +10,20 @@ import type {
 } from './surface-contracts';
 import { positiveInteger } from './surface-windowing';
 
-/** All geometry corrections must finish synchronously, including under themes. */
-function writeInstantly(viewport: HTMLElement, write: () => void): void {
+/** All geometry corrections must finish synchronously, including under themes.
+ * Prefer native `scrollTo({ behavior: 'instant' })` when available and no inline
+ * smooth override is present so jumping/following never mutates `#chatContainer`
+ * inline styles or invalidates styles across the entire transcript subtree.
+ * Always compute `top` BEFORE calling this helper (read-before-write). */
+function writeTopInstantly(viewport: HTMLElement, top: number): void {
   const value = viewport.style.getPropertyValue('scroll-behavior');
+  if (value !== 'smooth' && typeof viewport.scrollTo === 'function') {
+    viewport.scrollTo({ top, behavior: 'instant' as ScrollBehavior });
+    return;
+  }
   const priority = viewport.style.getPropertyPriority('scroll-behavior');
   viewport.style.setProperty('scroll-behavior', 'auto', 'important');
-  try { write(); }
+  try { viewport.scrollTop = top; }
   finally {
     if (value) viewport.style.setProperty('scroll-behavior', value, priority);
     else viewport.style.removeProperty('scroll-behavior');
@@ -112,7 +120,13 @@ export function createConversationViewportPort(
 
   const writeBottom = (): void => {
     if (disposed || !following) return;
-    writeInstantly(viewport, () => { viewport.scrollTop = viewport.scrollHeight; });
+    const target = viewport.scrollHeight;
+    const maxTop = Math.max(0, target - viewport.clientHeight);
+    if (Math.abs(viewport.scrollTop - maxTop) <= 0.5) {
+      lastScrollTop = viewport.scrollTop;
+      return;
+    }
+    writeTopInstantly(viewport, target);
     lastScrollTop = viewport.scrollTop;
   };
   /* Chrome around the pane (a composer notice rendered after the commit, the
@@ -122,9 +136,11 @@ export function createConversationViewportPort(
    * correction painted one frame with the tail clipped. Pinning here also
    * records the offset a growing pane clamps, which is not reader intent. */
   const Resize = viewport.ownerDocument.defaultView?.ResizeObserver;
-  const paneResize = Resize ? new Resize(() => {
-    lastClientHeight = viewport.clientHeight;
-    if (options.canFollowLatest?.() ?? true) writeBottom();
+  const paneResize = Resize ? new Resize((entries) => {
+    const observed = entries?.[0]?.contentRect?.height;
+    lastClientHeight = typeof observed === 'number' && Number.isFinite(observed) && observed > 0
+      ? observed : viewport.clientHeight;
+    if (following && (options.canFollowLatest?.() ?? true)) writeBottom();
   }) : null;
   paneResize?.observe(viewport);
   const followLatest = (force = true): void => {
@@ -190,10 +206,9 @@ export function createConversationViewportPort(
         if (!target || !viewport.contains(root)) return;
         // Exact navigation must not race instant anchor corrections with a
         // native smooth animator. Only this viewport moves, never the page.
-        writeInstantly(viewport, () => {
-          viewport.scrollTop += target.getBoundingClientRect().top
-            - viewport.getBoundingClientRect().top - viewport.clientTop;
-        });
+        const nextTop = viewport.scrollTop + target.getBoundingClientRect().top
+          - viewport.getBoundingClientRect().top - viewport.clientTop;
+        writeTopInstantly(viewport, nextTop);
         lastScrollTop = viewport.scrollTop;
         onScroll?.();
       };
@@ -289,9 +304,9 @@ export function createConversationViewportPort(
       // browser could not anchor: scroll offset 0, opted out or unsupported.
       const nativelyAnchored = Math.abs(viewport.scrollTop - snapshot.scrollTop) > 0.5;
       const tolerance = nativelyAnchored ? viewport.clientHeight / 2 : 0.5;
-      if (Math.abs(correction) > tolerance) writeInstantly(viewport, () => {
-        viewport.scrollTop += correction;
-      });
+      if (Math.abs(correction) > tolerance) {
+        writeTopInstantly(viewport, viewport.scrollTop + correction);
+      }
       lastScrollTop = viewport.scrollTop;
     },
     suspendFollow,

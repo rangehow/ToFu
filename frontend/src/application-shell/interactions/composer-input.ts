@@ -34,13 +34,34 @@ export function installComposerInput(scope: LifecycleScope, input: HTMLTextAreaE
       }
     });
   }
+  let lastValueLength = input.value.length;
+  let lastWrittenHeight = input.style.height || '';
   scope.listen(input, 'input', () => {
     revision++;
     if (!frame) frame = scope.frame(() => {
       frame = 0;
-      // Avoid the shrink round-trip while overflowing: it can clamp chat scroll.
-      if (input.scrollHeight <= input.clientHeight) input.style.height = 'auto';
-      input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
+      const nextLength = input.value.length;
+      const sh = input.scrollHeight;
+      const ch = input.clientHeight;
+      let targetHeight: number;
+      if (sh <= ch) {
+        // Only run the 'auto' shrink probe when text actually got shorter (or
+        // was cleared/replaced to a shorter string) while grown above a line.
+        if (nextLength < lastValueLength && lastWrittenHeight && lastWrittenHeight !== 'auto') {
+          input.style.height = 'auto';
+          targetHeight = Math.min(input.scrollHeight, 200);
+        } else {
+          targetHeight = Math.min(sh, 200);
+        }
+      } else {
+        targetHeight = Math.min(sh, 200);
+      }
+      lastValueLength = nextLength;
+      const nextHeight = `${targetHeight}px`;
+      if (lastWrittenHeight !== nextHeight) {
+        lastWrittenHeight = nextHeight;
+        input.style.height = nextHeight;
+      }
     });
     const original = ports.pendingCleanOriginalText();
     if (original && !input.value.includes(original)) ports.hideLogClean();

@@ -246,6 +246,8 @@ function _scheduleReflow() {
  *   3. Set --toolbar-w to that measured value (clamped to viewport - padding).
  *   4. (Removed) --chat-w is no longer synced — chat area is decoupled.
  */
+let _lastToolbarReflowSig = '';
+
 function _reflowToolbar() {
   const inputBox = document.querySelector('.input-box');
   const isIgMode = inputBox && inputBox.classList.contains('ig-active');
@@ -261,6 +263,21 @@ function _reflowToolbar() {
    * persists after returning to chat. Skip entirely; exitPaperMode()
    * re-runs the reflow once the area is visible again. */
   if (inputInner.offsetParent === null) return;
+
+  /* Skip the 9999px blow-out + forced synchronous layout when neither the
+   * toolbar's visible child structure/labels nor viewport/theme/font status
+   * changed since the last settled measurement. */
+  const vw = document.documentElement.clientWidth;
+  const theme = document.documentElement.getAttribute('data-theme') || '';
+  const fontStatus = (document.fonts && document.fonts.status) || '';
+  let sig = (isIgMode ? '1' : '0') + '|' + vw + '|' + theme + '|' + fontStatus;
+  for (const ch of bar.children) {
+    if (ch.classList.contains('ig-flex')) continue;
+    sig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
+      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+  }
+  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w');
+  if (existingToolbarW && sig === _lastToolbarReflowSig) return;
 
   /* 1. Blow out max-width so toolbar lays out naturally */
   inputInner.style.transition = 'none';
@@ -310,7 +327,6 @@ function _reflowToolbar() {
    *    browser's gap/margin computation that getBoundingClientRect
    *    might not perfectly capture. */
   w = Math.ceil(w) + 1;
-  const vw = document.documentElement.clientWidth;
   const maxW = vw - 48; /* 24px padding each side */
   /* Floor the composer to the chat reading column so the input box lines up
    * with the Turns above it, instead of collapsing to the (now much
@@ -344,6 +360,7 @@ function _reflowToolbar() {
     : 3;
   w += boxBorder;
 
+  _lastToolbarReflowSig = sig;
   inputInner.style.setProperty('--toolbar-w', w + 'px');
 
   /* Re-enable transition after a frame so the initial set is instant */

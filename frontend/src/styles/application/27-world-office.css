@@ -84,12 +84,13 @@
 .w-loader i::before {
   content: '';
   position: absolute;
-  inset: 0 auto 0 0;
-  width: calc(var(--done, 0) * 100%);
+  inset: 0;
   border-radius: inherit;
   background: linear-gradient(90deg, var(--studio-brass), var(--studio-brass-bright));
   box-shadow: 0 0 0.6em var(--studio-brass);
-  transition: width 0.3s ease;
+  transform-origin: left center;
+  transform: scaleX(var(--done, 0));
+  transition: transform 0.3s ease;
 }
 .w-loader span { color: var(--studio-cream-muted); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
 @keyframes w-loader-in { from { opacity: 0; transform: translate(-50%, 0.6em); } to { opacity: 1; transform: translateX(-50%); } }

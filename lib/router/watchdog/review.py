@@ -11,7 +11,9 @@ the periodic review on at the contract cadence for an owner who never chose
 (owner decision 2026-11-17); once installed, the row is the owner's choice
 (off, another cadence) and only ``configure_review`` changes it. Execution
 builds the deterministic health snapshot and wakes the Watchdog with the
-``proactive`` initiator and a command id per task and minute only on a fault: a
+``proactive`` initiator and a command id per task and scheduler occurrence only
+on a fault: a retry of the same occurrence reuses that command id, so the
+conversation's idempotent replay absorbs it instead of opening another Turn. A
 periodic review whose snapshot holds no stalled lead, open signal, outbox item,
 unhealthy channel or unreadable router ends without a model turn (Workers making
 progress are not a fault). A re-check wakes only when the review-relevant
@@ -146,6 +148,21 @@ def _task_evidence(task: dict) -> dict:
 
 def _is_periodic(task: dict) -> bool:
     return task.get('system_key') == REVIEW_SYSTEM_KEY
+
+
+def _review_occurrence(task: dict) -> str:
+    """The scheduler occurrence this review run belongs to.
+
+    The scheduler attaches ``_occurrence`` to every claimed task. Legacy or
+    direct calls derive the same value from the schedule and the current clock;
+    either way a retry of one occurrence names one slot, while the next cron
+    point names another.
+    """
+    attached = str(task.get('_occurrence') or '')
+    if attached:
+        return attached
+    from lib.scheduler.cron import scheduled_occurrence
+    return scheduled_occurrence(task.get('schedule'), datetime.now())
 
 
 def _current_fingerprint(owner: int) -> str:
@@ -344,8 +361,8 @@ def _scheduled_review_dependencies(task):
             command_id=command_id, initiator=INITIATOR_PROACTIVE,
             origin={'scheduledTaskId': str(task.get('id') or '')})
 
-    def now_minute():
-        return datetime.now().strftime('%Y-%m-%dT%H:%M')
+    def occurrence():
+        return _review_occurrence(task)
 
     return {
         'owner': owner,
@@ -355,7 +372,7 @@ def _scheduled_review_dependencies(task):
         'read_page': read_page,
         'record_review': record,
         'wake': wake,
-        'now_minute': now_minute,
+        'occurrence': occurrence,
         'owner_wide_counts': _OWNER_WIDE_COUNTS,
         'review_system_key': REVIEW_SYSTEM_KEY,
         'default_schedule': DEFAULT_REVIEW_SCHEDULE,
@@ -411,13 +428,14 @@ def _python_run_scheduled_review(task: dict) -> tuple[bool, str]:
         # Written last: the review ran and read storage (the out-of-band dead-man signal).
         record_review(owner, str(task.get('schedule') or DEFAULT_REVIEW_SCHEDULE))
         return True, 'Nothing to review: no stalled lead, open signal, outbox item or channel fault.'
-    minute = datetime.now().strftime('%Y-%m-%dT%H:%M')
+    occurrence = _review_occurrence(task)
     if _native is not None:
         command_id = _native.watchdog_review_command_id(
-            int(owner), str(task.get('id') or ''), minute)
+            int(owner), str(task.get('id') or ''), occurrence)
     else:
         command_id = 'router-watchdog-review:' + hashlib.sha256(json.dumps(
-            [owner, str(task.get('id') or ''), minute], separators=(',', ':')).encode()).hexdigest()
+            [owner, str(task.get('id') or ''), occurrence],
+            separators=(',', ':')).encode()).hexdigest()
     disposition = wake_watchdog(owner, watchdog, content=_review_notice('review' if periodic else 're-check',
                                                                         task, counts),
                                 command_id=command_id, initiator=INITIATOR_PROACTIVE,

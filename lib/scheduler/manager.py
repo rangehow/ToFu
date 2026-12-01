@@ -18,7 +18,12 @@ from lib.conversation_sync.execution_identity import ManualDetectAdmission
 from lib.identity import PrincipalContext, require_user_id
 from lib.log import audit_log, get_logger, task_log_tag
 from lib.scheduler.contract import DUE_CLAIM_INTERVAL_SECONDS
-from lib.scheduler.cron import cron_matches, describe_cron, next_cron_run
+from lib.scheduler.cron import (
+    cron_matches,
+    describe_cron,
+    next_cron_run,
+    scheduled_occurrence,
+)
 from lib.scheduler.process_runner import run_bounded_process
 
 try:
@@ -1168,6 +1173,9 @@ class ScheduledTaskManager:
                 return None, "Task not found"
 
         logger.info('▶️ Running task "%s" (manual trigger)', task["name"])
+        # One owner-triggered run is its own occurrence: a second click must
+        # execute again even inside the cron slot a scheduled run used.
+        task['_occurrence'] = 'manual:' + datetime.now().isoformat()
         if detect:
             if detect_cancel_event is not None and detect_cancel_event.is_set():
                 return None, 'Task not found'
@@ -1353,6 +1361,8 @@ class ScheduledTaskManager:
                     claimed = self._claim_due_task(task, now)
                     self._complete_startup_task(str(task['id']))
                     if claimed:
+                        task['_occurrence'] = scheduled_occurrence(
+                            task["schedule"], now)
                         self._dispatch_claimed_task(task)
                     continue
                 schedule = task["schedule"]
@@ -1380,6 +1390,8 @@ class ScheduledTaskManager:
                             continue
                         if not self._claim_due_task(task, now):
                             continue
+                        task['_occurrence'] = scheduled_occurrence(
+                            task["schedule"], now)
                         self._dispatch_claimed_task(task)
                         # Auto-disable after one-time run
                         self.toggle_task(
@@ -1402,6 +1414,7 @@ class ScheduledTaskManager:
                 if not self._claim_due_task(task, now):
                     continue
 
+                task['_occurrence'] = scheduled_occurrence(schedule, now)
                 self._dispatch_claimed_task(task)
             except Exception as error:
                 from lib.storage import StorageError

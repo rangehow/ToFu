@@ -159,67 +159,14 @@ def proc_sample(pid: int) -> dict:
         return {}
 
 
-def shard_pids(primary: int) -> list[int]:
-    try:
-        from serverctl_pkg.execution_shards import live_shard_pids
-    except ImportError:
-        return []  # A tree measured before execution shards existed.
-    return live_shard_pids(primary)
-
-
-def shard_parent_pids(primary: int) -> list[int]:
-    """Processes whose reaped children are shards: the primary and its fork server."""
-    try:
-        from serverctl_pkg.execution_shards import fork_server_pids
-    except ImportError:
-        return [primary]  # Shards were the primary's own children.
-    return [primary, *fork_server_pids(primary)]
-
-
-def reaped_children_cpu(pid: int) -> float:
-    try:
-        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        return (int(fields[13]) + int(fields[14])) / os.sysconf('SC_CLK_TCK')
-    except (OSError, IndexError, ValueError):
-        return 0.0
-
-
 class ResourceWindow:
-    """CPU cores and RSS of named processes over one window, sampled every 0.25 s.
-
-    ``execution_shards`` sums the execution host's on-demand shard processes
-    and their fork server: live processes' own CPU plus what reaped shards
-    left in their parents' children CPU; RSS is the sum over live shards per
-    sample (the fork server's preloaded image is shared copy-on-write).
-    """
+    """CPU cores and RSS of named processes over one window, sampled every 0.25 s."""
 
     def __init__(self, pids: dict[str, int]):
         self.pids = pids
         self.stop = threading.Event()
         self.rss = collections.defaultdict(list)
-        self.shard_cpu: dict[int, float] = {}
-        self.shard_peak = 0
         self.thread = threading.Thread(target=self._run, daemon=True, name='harness-perf-rss')
-
-    def _sample_shards(self):
-        primary = self.pids.get('execution_host')
-        if not primary:
-            return
-        total_rss = 0
-        live = shard_pids(primary)
-        for server in shard_parent_pids(primary)[1:]:
-            sample = proc_sample(server)
-            if sample:
-                # Its own CPU plus the shards it has reaped.
-                self.shard_cpu[server] = (sample['cpu_s'] + reaped_children_cpu(server)
-                                          - self.shard_start.get(server, 0.0))
-        for pid in live:
-            sample = proc_sample(pid)
-            if sample:
-                self.shard_cpu[pid] = sample['cpu_s'] - self.shard_start.get(pid, 0.0)
-                total_rss += sample['rss_bytes']
-        self.shard_peak = max(self.shard_peak, len(live))
-        self.rss['execution_shards'].append(total_rss)
 
     def _run(self):
         while not self.stop.wait(0.25):
@@ -227,23 +174,16 @@ class ResourceWindow:
                 sample = proc_sample(pid)
                 if sample:
                     self.rss[name].append(sample['rss_bytes'])
-            self._sample_shards()
 
     def __enter__(self):
         self.started = time.monotonic()
         self.before = {name: proc_sample(pid) for name, pid in self.pids.items()}
-        primary = self.pids.get('execution_host')
-        self.shard_start = {pid: proc_sample(pid).get('cpu_s', 0.0) for pid in shard_pids(primary)} if primary else {}
-        for server in (shard_parent_pids(primary)[1:] if primary else ()):
-            self.shard_start[server] = proc_sample(server).get('cpu_s', 0.0) + reaped_children_cpu(server)
-        self.reaped_before = reaped_children_cpu(primary) if primary else 0.0
         self.thread.start()
         return self
 
     def __exit__(self, *exc):
         self.stop.set()
         self.thread.join()
-        self._sample_shards()
         elapsed = time.monotonic() - self.started
         after = {name: proc_sample(pid) for name, pid in self.pids.items()}
         self.result = {'elapsed_s': round(elapsed, 2), 'processes': {}}
@@ -254,14 +194,6 @@ class ResourceWindow:
                 'cpu_cores': round(cpu / elapsed, 3) if elapsed else None,
                 'rss_mb_mean': round(statistics.fmean(rss) / 2**20, 1), 'rss_mb_max': round(max(rss) / 2**20, 1),
                 'threads': after[name].get('threads')}
-        primary = self.pids.get('execution_host')
-        if primary:
-            cpu = sum(self.shard_cpu.values()) + reaped_children_cpu(primary) - self.reaped_before
-            rss = self.rss.get('execution_shards') or [0]
-            self.result['processes']['execution_shards'] = {
-                'cpu_cores': round(cpu / elapsed, 3) if elapsed else None,
-                'rss_mb_mean': round(statistics.fmean(rss) / 2**20, 1), 'rss_mb_max': round(max(rss) / 2**20, 1),
-                'threads': None, 'peak_processes': self.shard_peak}
 
 
 def attribute_profile(folded: str) -> dict:

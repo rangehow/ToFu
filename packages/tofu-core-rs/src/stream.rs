@@ -147,6 +147,7 @@ pub fn parse(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncrementalDelta {
     Text(String),
+    Thinking(String),
     ToolCall {
         id: String,
         name: String,
@@ -166,14 +167,16 @@ pub enum FeedResult {
 }
 
 /// Incremental SSE parser wrapping [`framer::IncrementalFramer`] and the P4
-/// [`Accumulator`], emitting text and completed tool-call deltas as chunks arrive
-/// while producing the exact same finalized [`StreamOutcome`] as [`parse_request`].
+/// [`Accumulator`], emitting text, thinking/reasoning, and completed tool-call
+/// deltas as chunks arrive while producing the exact same finalized
+/// [`StreamOutcome`] as [`parse_request`].
 pub struct StreamParser {
     framer: framer::IncrementalFramer,
     accumulator: Accumulator,
     stopped: bool,
     raised: Option<Raised>,
     emitted_content_len: usize,
+    emitted_thinking_len: usize,
     emitted_tool_slots: BTreeSet<usize>,
 }
 
@@ -192,6 +195,7 @@ impl StreamParser {
             stopped: false,
             raised: None,
             emitted_content_len: 0,
+            emitted_thinking_len: 0,
             emitted_tool_slots: BTreeSet::new(),
         }
     }
@@ -199,6 +203,11 @@ impl StreamParser {
     /// Accumulated assistant text decoded so far (useful on mid-stream cancel or drop).
     pub fn partial_text(&self) -> &str {
         &self.accumulator.content
+    }
+
+    /// Accumulated reasoning/thinking text decoded so far.
+    pub fn partial_thinking(&self) -> &str {
+        &self.accumulator.thinking
     }
 
     /// Feed a newly arrived byte slice, emitting ready deltas immediately.
@@ -263,6 +272,18 @@ impl StreamParser {
         match self.accumulator.finalize() {
             Ok(finished) => {
                 if finished.state == "provider_finished" && !finished.is_model_refusal() {
+                    if let Some(thinking) = finished
+                        .message
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                    {
+                        if thinking.len() > self.emitted_thinking_len {
+                            on_delta(IncrementalDelta::Thinking(
+                                thinking[self.emitted_thinking_len..].to_owned(),
+                            ));
+                            self.emitted_thinking_len = thinking.len();
+                        }
+                    }
                     if let Some(content) = finished.message.get("content").and_then(Value::as_str) {
                         if content.len() > self.emitted_content_len {
                             on_delta(IncrementalDelta::Text(
@@ -332,6 +353,11 @@ impl StreamParser {
     }
 
     fn emit_ready_deltas(&mut self, on_delta: &mut dyn FnMut(IncrementalDelta)) {
+        if self.accumulator.thinking.len() > self.emitted_thinking_len {
+            let delta = self.accumulator.thinking[self.emitted_thinking_len..].to_owned();
+            self.emitted_thinking_len = self.accumulator.thinking.len();
+            on_delta(IncrementalDelta::Thinking(delta));
+        }
         if self.accumulator.content.len() > self.emitted_content_len {
             let delta = self.accumulator.content[self.emitted_content_len..].to_owned();
             self.emitted_content_len = self.accumulator.content.len();
@@ -356,7 +382,9 @@ impl StreamParser {
                     return None;
                 }
                 let raw_args = slot_str(slot, "arguments");
-                let closed_by_next_or_finish = max_slot.is_some_and(|max| max > idx) || saw_finish;
+                let closed_by_translator = self.accumulator.is_tool_slot_closed(idx);
+                let closed_by_next_or_finish =
+                    closed_by_translator || max_slot.is_some_and(|max| max > idx) || saw_finish;
                 let complete_json_object = !raw_args.is_empty()
                     && serde_json::from_str::<Value>(raw_args).is_ok_and(|value| value.is_object());
                 if !closed_by_next_or_finish && !complete_json_object {
@@ -953,6 +981,22 @@ impl Accumulator {
             || !self.signature.is_empty()
             || !self.tool_calls.is_empty()
             || !self.mm_buf.is_empty()
+    }
+
+    fn is_tool_slot_closed(&self, idx: usize) -> bool {
+        let upstream_idx = self
+            .tc_index_map
+            .iter()
+            .find_map(|(&u, &mapped)| (mapped == idx).then_some(u))
+            .unwrap_or(idx);
+        let Ok(slot_i64) = i64::try_from(upstream_idx) else {
+            return false;
+        };
+        match &self.translator {
+            Translator::Chat => false,
+            Translator::Anthropic(translator) => translator.is_block_stopped(slot_i64),
+            Translator::Responses(translator) => translator.is_slot_completed(slot_i64),
+        }
     }
 
     /// `_tc_is_name_fragment` with no offered toolset.

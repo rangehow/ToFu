@@ -23,9 +23,11 @@
 //! Raised has no partial text in the parser API; its bytes, not an invented
 //! partial projection, are retained.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
@@ -146,6 +148,7 @@ pub struct ProviderReport {
 fn map_parsed_outcome(
     parsed: &canonical::Result<StreamOutcome>,
     partial_text: String,
+    allow_thinking_projection: bool,
 ) -> ProviderOutcome {
     match parsed {
         Err(error) => ProviderOutcome::Internal {
@@ -211,12 +214,18 @@ fn map_parsed_outcome(
                         .to_owned(),
                 })
                 .collect();
-            // Engine Message cannot replay provider-private reasoning or tool metadata.
+            // Buffered `decode` rejects provider-private reasoning metadata because
+            // engine `Message` does not replay it; incremental `stream_decode`
+            // projects thinking live through `StreamItem::Thinking` so reasoning
+            // models (Anthropic thinking, OpenAI Responses reasoning, Chat reasoning)
+            // complete cleanly.
+            let key_allowed = |key: &str| {
+                matches!(key, "role" | "content" | "tool_calls")
+                    || (allow_thinking_projection
+                        && matches!(key, "reasoning_content" | "thinking_signature"))
+            };
             if !matches!(done.finish_reason(), "stop" | "tool_calls" | "length")
-                || done
-                    .message
-                    .keys()
-                    .any(|key| !["role", "content", "tool_calls"].contains(&key.as_str()))
+                || done.message.keys().any(|key| !key_allowed(key.as_str()))
                 || calls.into_iter().flatten().any(|call| {
                     call.as_object().is_some_and(|map| {
                         map.keys()
@@ -281,9 +290,11 @@ pub fn decode(
             None => ProviderOutcome::Internal {
                 detail: "transport returned neither status nor failure".into(),
             },
-            Some(_) => {
-                map_parsed_outcome(parsed.as_ref().expect("200 response parsed"), partial_text)
-            }
+            Some(_) => map_parsed_outcome(
+                parsed.as_ref().expect("200 response parsed"),
+                partial_text,
+                false,
+            ),
         },
     };
     ProviderReport {
@@ -390,6 +401,7 @@ pub struct Http1ResponseHead {
     pub status: u16,
     pub chunked: bool,
     pub content_length: Option<u64>,
+    pub retry_after_secs: Option<u64>,
 }
 
 /// Read an HTTP/1.1 response status line and headers (skipping any `100 Continue`
@@ -424,6 +436,7 @@ pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHe
             })?;
         let mut chunked = false;
         let mut content_length: Option<u64> = None;
+        let mut retry_after_secs: Option<u64> = None;
         loop {
             let mut line = String::new();
             let n = reader.read_line(&mut line)?;
@@ -463,6 +476,10 @@ pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHe
                         }
                     }
                     content_length = Some(parsed);
+                } else if name.eq_ignore_ascii_case("retry-after") {
+                    if let Ok(secs) = value.parse::<u64>() {
+                        retry_after_secs = Some(secs);
+                    }
                 }
             }
         }
@@ -473,6 +490,7 @@ pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHe
             status,
             chunked,
             content_length: if chunked { None } else { content_length },
+            retry_after_secs,
         });
     }
 }
@@ -643,6 +661,7 @@ impl<R: BufRead> Read for Http1BodyReader<R> {
 /// An opened streaming HTTP response body ready for incremental reads.
 pub struct StreamingHttpBody {
     pub status: u16,
+    pub retry_after_secs: Option<u64>,
     pub reader: Box<dyn Read + Send>,
 }
 
@@ -743,6 +762,7 @@ fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
     let body_reader = Http1BodyReader::new(reader, &head);
     Ok(StreamingHttpBody {
         status: head.status,
+        retry_after_secs: head.retry_after_secs,
         reader: Box::new(GuardedReader {
             inner: body_reader,
             _guard: guard,
@@ -1170,6 +1190,11 @@ fn dispatch_delta(
                 on_item(StreamItem::Text(text));
             }
         }
+        IncrementalDelta::Thinking(thinking) => {
+            if !thinking.is_empty() {
+                on_item(StreamItem::Thinking(thinking));
+            }
+        }
         IncrementalDelta::ToolCall {
             id,
             name,
@@ -1374,7 +1399,7 @@ pub fn stream_decode(
     let outcome = if cancel.is_cancelled() {
         ProviderOutcome::Cancelled { partial_text }
     } else {
-        map_parsed_outcome(&parsed, partial_text)
+        map_parsed_outcome(&parsed, partial_text, true)
     };
     ProviderReport {
         outcome,
@@ -1475,5 +1500,348 @@ impl<T: StreamingTransportPort> ProviderPort for StreamingWireProvider<'_, T> {
                 detail: error.to_string(),
             },
         }
+    }
+}
+
+impl<T: StreamingTransportPort + ?Sized> StreamingTransportPort for Arc<T> {
+    fn open_stream(
+        &self,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<StreamingHttpBody, TransportFailure> {
+        (**self).open_stream(request, trace_id, cancel)
+    }
+}
+
+// ── Bounded transient HTTP 429/5xx retry & multi-endpoint failover ──────────
+
+/// HTTP status codes considered transiently retryable when ZERO output has been
+/// emitted to the caller (`408`, `429`, `500`, `502`, `503`, `504`, `529`).
+pub fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// Bounded retry and exponential backoff budget for transient upstream errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryBackoffConfig {
+    /// Additional retry passes after the initial attempt across ranked endpoints.
+    pub max_retries_per_endpoint: u32,
+    /// Hard ceiling across all endpoints and retries for a single provider request.
+    pub max_total_attempts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for RetryBackoffConfig {
+    fn default() -> Self {
+        Self {
+            max_retries_per_endpoint: 2,
+            max_total_attempts: 6,
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(8),
+        }
+    }
+}
+
+impl RetryBackoffConfig {
+    pub fn backoff_for_retry(&self, retry_index: u32, retry_after_secs: Option<u64>) -> Duration {
+        let shift = retry_index.min(16);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let exp = self
+            .initial_backoff
+            .saturating_mul(factor)
+            .min(self.max_backoff);
+        match retry_after_secs {
+            Some(secs) => exp.max(Duration::from_secs(secs)).min(self.max_backoff),
+            None => exp,
+        }
+    }
+}
+
+/// One resolved, authorized upstream provider endpoint for a logical model.
+#[derive(Clone)]
+pub struct WireEndpointTarget {
+    pub wire_model_id: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub protocol: Protocol,
+    pub extra_headers: Vec<(String, String)>,
+    pub inference_profile: Option<Value>,
+    pub max_tokens: u64,
+}
+
+impl std::fmt::Debug for WireEndpointTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireEndpointTarget")
+            .field("wire_model_id", &self.wire_model_id)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[redacted]")
+            .field("protocol", &self.protocol)
+            .field("max_tokens", &self.max_tokens)
+            .finish()
+    }
+}
+
+/// Merge route/deployment/credential headers into a sealed request without
+/// clobbering transport framing headers (`host`, `content-length`, `connection`,
+/// `content-type`).
+pub fn merge_extra_headers(sealed: &mut SealedRequest, extra_headers: &[(String, String)]) {
+    for (name, value) in extra_headers {
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("content-type")
+        {
+            continue;
+        }
+        if let Some(slot) = sealed
+            .headers
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            slot.1 = value.clone();
+        } else {
+            sealed.headers.push((name.clone(), value.clone()));
+        }
+    }
+}
+
+/// Sleep for `duration`, waking immediately if `cancel` is triggered.
+/// Returns `true` if the full sleep elapsed, `false` if cancelled.
+pub fn interruptible_sleep(duration: Duration, cancel: &CancelToken) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    if duration.is_zero() {
+        return true;
+    }
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let wake_state = Arc::clone(&state);
+    let _guard = cancel.on_cancel(move || {
+        let (lock, cv) = &*wake_state;
+        let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *cancelled = true;
+        cv.notify_all();
+    });
+    let (lock, cv) = &*state;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard || cancel.is_cancelled() {
+        return false;
+    }
+    let (guard, _) = cv
+        .wait_timeout(guard, duration)
+        .unwrap_or_else(|e| e.into_inner());
+    !(*guard || cancel.is_cancelled())
+}
+
+type SleepHook = Arc<dyn Fn(Duration, &CancelToken) -> bool + Send + Sync>;
+
+/// Multi-endpoint streaming provider adapter with bounded transient HTTP
+/// 429/5xx retry and failover across ranked endpoints.
+///
+/// Safety invariants:
+/// - Never resends or fails over after ANY text, thinking, or tool-call delta
+///   has been delivered to `on_item` (zero duplicate streaming).
+/// - Fails fast on non-retryable HTTP status codes (`400`, `401`, `403`, `404`,
+///   `422`, `450`), content filter refusals, and cancellation.
+/// - Respects `Retry-After` headers (clamped to `retry.max_backoff`) and wakes
+///   immediately when `cancel` fires during backoff.
+pub struct ResilientStreamingProvider<T> {
+    pub routes: HashMap<String, Vec<WireEndpointTarget>>,
+    pub transport: T,
+    pub retry: RetryBackoffConfig,
+    pub temperature: Option<f64>,
+    pub tools: Option<Vec<Value>>,
+    pub reasoning: Option<Value>,
+    pub lineage: String,
+    pub working_dir: String,
+    pub trace_id: String,
+    pub sleep_fn: Option<SleepHook>,
+}
+
+impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
+    fn sleep(&self, duration: Duration, cancel: &CancelToken) -> bool {
+        match &self.sleep_fn {
+            Some(hook) => hook(duration, cancel),
+            None => interruptible_sleep(duration, cancel),
+        }
+    }
+
+    fn prepare_for_target(
+        &self,
+        request: &ProviderRequest,
+        target: &WireEndpointTarget,
+    ) -> Result<PreparedRequest, String> {
+        let wire_request = ProviderRequest {
+            model: target.wire_model_id.clone(),
+            messages: request.messages.clone(),
+            round: request.round,
+        };
+        let route = RouteSpec {
+            base_url: &target.base_url,
+            api_key: &target.api_key,
+            gateway_profiles: &[],
+            inference_profile: target.inference_profile.as_ref(),
+            extended_cache_ttl: false,
+            lineage: &self.lineage,
+            working_dir: &self.working_dir,
+        };
+        let options = RequestOptions {
+            protocol: target.protocol,
+            route,
+            max_tokens: target.max_tokens,
+            temperature: self.temperature,
+            tools: self.tools.as_deref(),
+            reasoning: self.reasoning.as_ref(),
+        };
+        let mut prepared = prepare(&wire_request, &options).map_err(|err| err.to_string())?;
+        merge_extra_headers(&mut prepared.sealed, &target.extra_headers);
+        Ok(prepared)
+    }
+
+    /// Execute one request across ranked endpoints with bounded transient retry
+    /// and failover, returning the final `ProviderReport` and attempt count.
+    pub fn stream_with_stats(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> (ProviderOutcome, u32) {
+        let Some(targets) = self.routes.get(&request.model).filter(|v| !v.is_empty()) else {
+            return (
+                ProviderOutcome::Internal {
+                    detail: format!(
+                        "undeclared model {:?} refused by resident provider route",
+                        request.model
+                    ),
+                },
+                0,
+            );
+        };
+        let max_total = self.retry.max_total_attempts.max(1);
+        let max_passes = self.retry.max_retries_per_endpoint;
+        let mut total_attempts: u32 = 0;
+        let mut last_outcome: Option<ProviderOutcome> = None;
+
+        for pass in 0..=max_passes {
+            let mut pass_retry_after: Option<u64> = None;
+            let mut had_transient = false;
+
+            for target in targets {
+                if cancel.is_cancelled() {
+                    return (
+                        ProviderOutcome::Cancelled {
+                            partial_text: String::new(),
+                        },
+                        total_attempts,
+                    );
+                }
+                if total_attempts >= max_total {
+                    break;
+                }
+                total_attempts += 1;
+
+                let prepared = match self.prepare_for_target(request, target) {
+                    Ok(p) => p,
+                    Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
+                };
+
+                let attempt_trace = if total_attempts == 1 {
+                    self.trace_id.clone()
+                } else {
+                    format!("{}-a{total_attempts}", self.trace_id)
+                };
+
+                match self
+                    .transport
+                    .open_stream(&prepared.sealed, &attempt_trace, cancel)
+                {
+                    Err(TransportFailure::Cancelled) => {
+                        return (
+                            ProviderOutcome::Cancelled {
+                                partial_text: String::new(),
+                            },
+                            total_attempts,
+                        );
+                    }
+                    Err(TransportFailure::Internal(detail)) => {
+                        return (ProviderOutcome::Internal { detail }, total_attempts);
+                    }
+                    Err(TransportFailure::Dropped(detail)) => {
+                        // Zero response headers arrived and zero deltas emitted:
+                        // safe to fail over / retry within bounded budget.
+                        had_transient = true;
+                        last_outcome = Some(ProviderOutcome::Dropped {
+                            partial_text: String::new(),
+                            detail,
+                        });
+                    }
+                    Ok(stream) => {
+                        let header_retry_after = stream.retry_after_secs;
+                        let mut emitted_any = false;
+                        let report = stream_decode(
+                            &prepared,
+                            stream,
+                            &attempt_trace,
+                            &mut |item| {
+                                emitted_any = true;
+                                on_item(item);
+                            },
+                            cancel,
+                        );
+                        match &report.outcome {
+                            ProviderOutcome::HttpError {
+                                status,
+                                partial_text,
+                                ..
+                            } if !emitted_any
+                                && partial_text.is_empty()
+                                && is_transient_http_status(*status) =>
+                            {
+                                had_transient = true;
+                                if let Some(secs) = header_retry_after {
+                                    pass_retry_after =
+                                        Some(pass_retry_after.map_or(secs, |prev| prev.max(secs)));
+                                }
+                                last_outcome = Some(report.outcome);
+                            }
+                            _ => return (report.outcome, total_attempts),
+                        }
+                    }
+                }
+            }
+
+            if !had_transient || pass >= max_passes || total_attempts >= max_total {
+                break;
+            }
+            let backoff = self.retry.backoff_for_retry(pass, pass_retry_after);
+            if !self.sleep(backoff, cancel) {
+                return (
+                    ProviderOutcome::Cancelled {
+                        partial_text: String::new(),
+                    },
+                    total_attempts,
+                );
+            }
+        }
+
+        (
+            last_outcome.unwrap_or_else(|| ProviderOutcome::Internal {
+                detail: "provider retry budget exhausted without outcome".into(),
+            }),
+            total_attempts,
+        )
+    }
+}
+
+impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        self.stream_with_stats(request, on_item, cancel).0
     }
 }

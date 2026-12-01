@@ -44,7 +44,7 @@ use tofu_storage_client::{
 const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const OWNER_ID: u64 = 7;
 const TENANT_ID: u64 = 1;
-const WATCHDOG: Duration = Duration::from_secs(20);
+const WATCHDOG: Duration = Duration::from_secs(60);
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()

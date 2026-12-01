@@ -23,6 +23,8 @@ pub struct ProviderRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamItem {
     Text(String),
+    /// Incremental thinking / reasoning delta emitted live.
+    Thinking(String),
     /// A tool call whose arguments finished streaming (announced live).
     ToolCall(super::types::ToolCall),
 }

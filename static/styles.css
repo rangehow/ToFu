@@ -30628,7 +30628,7 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
 }
 
 /* ── 4. Clean Composer & Auto-Collapsing Empty Status Strip ────────────── */
-.conv-status-strip:has(#projectBar[data-active="false"]):has(#turnNav[data-empty="true"]):not(:has(.bg-activity-chip)) {
+.conv-status-strip:has(#projectBar[data-active="false"]):has(#turnNav[data-empty="true"]):not(:has(.bg-activity-chip:not([style*="none"]):not([hidden]))) {
   display: none;
 }
 .input-area .input-box {

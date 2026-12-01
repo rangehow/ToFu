@@ -7177,5 +7177,18 @@
   "devicesPage.fabric.sshSaved": "SSHホスト{name}を保存しました。",
   "coordinatorProgress.sidebar.stalled": "{count}件停滞中",
   "coordinatorProgress.status.stalled": "停滞中",
-  "projectCoordination.graph.status.ended": "終了"
+  "projectCoordination.graph.status.ended": "終了",
+  "world.empty.activateOffice": "AIオフィスを起動",
+  "world.empty.activating": "起動中…",
+  "world.empty.openPaper": "論文・研究スタジオ",
+  "world.empty.connectSubs": "AIサブスクリプションを接続",
+  "welcome.studio.officeTitle": "AIバーチャルオフィス",
+  "welcome.studio.officeDesc": "AIチームの協働を可視化し、WeChatやFeishuから遠隔指示",
+  "welcome.studio.paperTitle": "論文・研究スタジオ",
+  "welcome.studio.paperDesc": "検証済み査読、引用監査、対訳PDF、ポッドキャスト、解説動画",
+  "welcome.studio.deliverableTitle": "検証済み成果物スタジオ",
+  "welcome.studio.deliverableDesc": "トップ会議論文の推敲、Morph PPTX、アニメーション解説動画を開始",
+  "welcome.studio.deliverablePrompt": "検証済み成果物を作成してください（論文査読・引用監査 / Morph PPTX / 解説動画 / リサーチレポート）：\nテーマと目標：",
+  "welcome.studio.subsTitle": "サブスクリプションと端末",
+  "welcome.studio.subsDesc": "ChatGPT・Claude・Gemini・Kimiの枠と複数端末を統合"
 }

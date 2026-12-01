@@ -7174,6 +7174,19 @@
     "devicesPage.fabric.sshSaved": "7ad46d7e509e2ff8",
     "coordinatorProgress.sidebar.stalled": "79cb8492ebc8fa29",
     "coordinatorProgress.status.stalled": "179f3597e809534c",
-    "projectCoordination.graph.status.ended": "8bcaf5d9c9d1892b"
+    "projectCoordination.graph.status.ended": "8bcaf5d9c9d1892b",
+    "world.empty.activateOffice": "cb1925b1707a7391",
+    "world.empty.activating": "12ed21a4b8e1da54",
+    "world.empty.openPaper": "3ec0c78a383b54df",
+    "world.empty.connectSubs": "5fdb79b1839578d7",
+    "welcome.studio.officeTitle": "3a36fee80f3897e4",
+    "welcome.studio.officeDesc": "e2888fbb820c39c4",
+    "welcome.studio.paperTitle": "3ec0c78a383b54df",
+    "welcome.studio.paperDesc": "f3d74d5da14599ca",
+    "welcome.studio.deliverableTitle": "d9a31dd64946304c",
+    "welcome.studio.deliverableDesc": "2e5f94c244de35f9",
+    "welcome.studio.deliverablePrompt": "5f86baf12f8e42e2",
+    "welcome.studio.subsTitle": "41e9e054c2862ff4",
+    "welcome.studio.subsDesc": "41f903092332fb90"
   }
 }

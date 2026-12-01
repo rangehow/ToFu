@@ -256,6 +256,12 @@ try {
 /* Page-jump links (`[label](page:<key>)` in assistant markdown) resolve
  * through the eager registry; every target entry point lazy-loads itself. */
 registerAction('jumpToPage', jumpToPage);
+/* Classic welcome Studio Launchpad cards lazy-load their owner on first click or new-chat mount. */
+const loadStudio = () => import('./application-shell/studio-launchpad');
+registerAction('launchStudioCard', (cardId: unknown) => { void loadStudio().then(m => m.launchStudioCard(cardId)); });
+setRuntimeService('mountStudioLaunchpad', (host: HTMLElement | null) => {
+  if (host) void loadStudio().then(m => { if (host.isConnected) host.innerHTML = m.renderStudioLaunchpadHtml(t); });
+});
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 

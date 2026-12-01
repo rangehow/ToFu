@@ -7177,5 +7177,18 @@
   "devicesPage.fabric.sshSaved": "SSH 호스트 {name}을(를) 저장했습니다.",
   "coordinatorProgress.sidebar.stalled": "{count}건 정체됨",
   "coordinatorProgress.status.stalled": "정체됨",
-  "projectCoordination.graph.status.ended": "종료됨"
+  "projectCoordination.graph.status.ended": "종료됨",
+  "world.empty.activateOffice": "AI 오피스 시작",
+  "world.empty.activating": "시작하는 중…",
+  "world.empty.openPaper": "논문·연구 스튜디오",
+  "world.empty.connectSubs": "AI 구독 연결",
+  "welcome.studio.officeTitle": "AI 가상 오피스",
+  "welcome.studio.officeDesc": "AI 팀의 협업을 실시간으로 보고 WeChat 또는 Feishu로 지시",
+  "welcome.studio.paperTitle": "논문·연구 스튜디오",
+  "welcome.studio.paperDesc": "검증된 심사, 인용 감사, 이중언어 PDF, 팟캐스트 및 발표 영상",
+  "welcome.studio.deliverableTitle": "검증된 산출물 워크플로",
+  "welcome.studio.deliverableDesc": "최상위 학회 논문 다듬기, Morph PPTX 또는 설명 영상 시작",
+  "welcome.studio.deliverablePrompt": "검증된 산출물을 시작해 주세요(논문 심사·인용 감사 / Morph PPTX / 설명 영상 / 리서치 리포트):\n주제와 목표:",
+  "welcome.studio.subsTitle": "구독 및 다중 기기",
+  "welcome.studio.subsDesc": "ChatGPT, Claude, Gemini, Kimi 한도와 여러 컴퓨터를 통합"
 }

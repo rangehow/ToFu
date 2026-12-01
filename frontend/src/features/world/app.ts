@@ -42,6 +42,10 @@ export interface WorldShell {
   confirmDefault(conversationId: string, guidanceId: string): Promise<void>;
   dock(mode: ConversationDock): void;
   classic(): void;
+  /** Optional first-run Studio Launchpad actions rendered on a clean empty office floor. */
+  activateOffice?(): Promise<void> | void;
+  openPaper?(): void;
+  openSubscriptions?(): void;
   push: PushPort | null;
 }
 export interface WorldOptions {
@@ -117,7 +121,49 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     onClick: () => live.retryDiscovery() });
   emptyRetry.hidden = true;
   emptyRetry.dataset.officeDiscoveryRetry = '';
-  empty.append(emptyText, emptyRetry);
+  const emptyActions = document.createElement('div');
+  emptyActions.className = 'w-empty-actions';
+  emptyActions.hidden = true;
+  if (shell.activateOffice) {
+    const activate = createButton({
+      label: t('world.empty.activateOffice'),
+      size: 'sm',
+      variant: 'primary',
+      onClick: async () => {
+        activate.disabled = true;
+        activate.textContent = t('world.empty.activating');
+        try {
+          await shell.activateOffice?.();
+        } finally {
+          activate.disabled = false;
+          activate.textContent = t('world.empty.activateOffice');
+        }
+      },
+    });
+    activate.dataset.officeActivate = '';
+    emptyActions.append(activate);
+  }
+  if (shell.openPaper) {
+    const paper = createButton({
+      label: t('world.empty.openPaper'),
+      size: 'sm',
+      variant: 'secondary',
+      onClick: () => shell.openPaper?.(),
+    });
+    paper.dataset.officeOpenPaper = '';
+    emptyActions.append(paper);
+  }
+  if (shell.openSubscriptions) {
+    const subs = createButton({
+      label: t('world.empty.connectSubs'),
+      size: 'sm',
+      variant: 'secondary',
+      onClick: () => shell.openSubscriptions?.(),
+    });
+    subs.dataset.officeConnectSubs = '';
+    emptyActions.append(subs);
+  }
+  empty.append(emptyText, emptyRetry, emptyActions);
   // The office's loading card: what share of its first reads has answered, over the already painted floor.
   const loader = document.createElement('div');
   loader.className = 'w-loader';
@@ -385,6 +431,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     const loadFailed = live.state.error === 'load-failed';
     emptyText.textContent = t(loadFailed ? 'leadOffice.readFailed' : 'world.empty');
     emptyRetry.hidden = !loadFailed;
+    emptyActions.hidden = loadFailed || emptyActions.childElementCount === 0;
   }
 
   // The floor plan follows the stage, which spans the workspace under the HUD: a docked panel is an inset over

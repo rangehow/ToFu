@@ -7177,5 +7177,18 @@
   "devicesPage.fabric.sshSaved": "Hôte SSH {name} enregistré.",
   "coordinatorProgress.sidebar.stalled": "{count} à l’arrêt",
   "coordinatorProgress.status.stalled": "À l’arrêt",
-  "projectCoordination.graph.status.ended": "Terminé"
+  "projectCoordination.graph.status.ended": "Terminé",
+  "world.empty.activateOffice": "Activer le bureau IA",
+  "world.empty.activating": "Démarrage…",
+  "world.empty.openPaper": "Studio Articles & Recherche",
+  "world.empty.connectSubs": "Connecter les abonnements IA",
+  "welcome.studio.officeTitle": "Bureau virtuel IA",
+  "welcome.studio.officeDesc": "Suivez votre équipe IA et pilotez-la depuis WeChat ou Feishu",
+  "welcome.studio.paperTitle": "Studio Articles & Recherche",
+  "welcome.studio.paperDesc": "Relecture vérifiée, audit de citations, PDF bilingue, podcast et vidéo",
+  "welcome.studio.deliverableTitle": "Livrables vérifiés",
+  "welcome.studio.deliverableDesc": "Lancez la révision d'article, un PPTX Morph ou une vidéo explicative",
+  "welcome.studio.deliverablePrompt": "Démarrez un livrable vérifié (relecture et audit de citations / Morph PPTX / vidéo explicative / rapport de recherche) :\nSujet et objectif :",
+  "welcome.studio.subsTitle": "Abonnements et appareils",
+  "welcome.studio.subsDesc": "Unifiez vos crédits ChatGPT, Claude, Gemini et Kimi sur tous vos appareils"
 }

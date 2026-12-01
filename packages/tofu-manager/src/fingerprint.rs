@@ -2,8 +2,8 @@
 //!
 //! `serverctl.py` refreshes a manager whose `sourceFingerprint` differs from
 //! `supervisor_source_fingerprint(project)`. The Rust manager's behaviour
-//! still depends on that Python closure (bridge, preparation children, host
-//! programs), so it reports the same digest; its own binary identity is
+//! still depends on that Python closure (preparation children and resident
+//! host programs), so it reports the same digest; its own binary identity is
 //! reported separately as `binarySha256`.
 
 use sha2::{Digest, Sha256};

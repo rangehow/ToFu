@@ -58,6 +58,22 @@ fn usage() -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("probe-library") {
+        let Some(path) = args.get(2) else {
+            eprintln!("usage: tofu-manager probe-library PATH");
+            std::process::exit(2);
+        };
+        match tofu_manager::native_engine::probe_library_attestation(std::path::Path::new(path)) {
+            Ok(text) => {
+                println!("{text}");
+                return;
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.get(1).map(String::as_str) != Some("manager") {
         usage();
     }

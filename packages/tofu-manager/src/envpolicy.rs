@@ -1,11 +1,14 @@
 //! Launch-environment admission shared with `server_manager`.
 //!
-//! `.env` parsing follows `tofu_dotenv.parse_dotenv`; the production guard
-//! follows `production_server_environment_error`. The allow-list of
-//! forwardable keys (`SERVER_ENV_KEYS`) is read from the Python owner through
-//! the bridge, so both managers admit exactly the same names.
+//! `.env` parsing and atomic updates follow `tofu_dotenv`; the production guard
+//! follows `production_server_environment_error`. The allow-list of forwardable
+//! keys (`SERVER_ENV_KEYS`) is defined alongside the resource contract in
+//! [`crate::resource_policy`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 pub type Env = BTreeMap<String, String>;
@@ -59,6 +62,100 @@ pub fn read_dotenv(path: &Path) -> Result<Env, String> {
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{}: .env must be valid UTF-8", path.display()))?;
     Ok(parse_dotenv(&text))
+}
+
+fn has_forbidden_dotenv_char(value: &str) -> bool {
+    value.chars().any(|ch| {
+        matches!(
+            ch,
+            '\0' | '\r'
+                | '\n'
+                | '\u{0b}'
+                | '\u{0c}'
+                | '\u{1c}'
+                | '\u{1d}'
+                | '\u{1e}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+    })
+}
+
+/// Exact port of `tofu_dotenv.update_dotenv_file`.
+pub fn update_dotenv_file(path: &Path, updates: &Env, remove: &[&str]) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refusing to rewrite a symlinked .env".into());
+    }
+    for (name, value) in updates {
+        if !valid_name(name)
+            || has_forbidden_dotenv_char(value)
+            || parse_dotenv(&format!("{name}={value}")).get(name) != Some(value)
+        {
+            return Err("Configuration value cannot round-trip through dotenv".into());
+        }
+    }
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err.to_string()),
+    };
+    if raw.len() as u64 > MAX_DOTENV_BYTES {
+        return Err(".env exceeds its size budget".into());
+    }
+    let existing = String::from_utf8(raw.clone())
+        .map_err(|_| format!("{}: .env must be valid UTF-8", path.display()))?;
+    let mut keys: BTreeSet<&str> = updates.keys().map(String::as_str).collect();
+    for key in remove {
+        keys.insert(*key);
+    }
+    let mut text = String::new();
+    for line in existing.split_inclusive('\n') {
+        let parsed = parse_dotenv(line);
+        if parsed.keys().any(|k| keys.contains(k.as_str())) {
+            continue;
+        }
+        text.push_str(line);
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for (name, value) in updates {
+        text.push_str(name);
+        text.push('=');
+        text.push_str(value);
+        text.push('\n');
+    }
+    let encoded = text.into_bytes();
+    if encoded.len() as u64 > MAX_DOTENV_BYTES {
+        return Err(".env exceeds its size budget".into());
+    }
+    if encoded == raw && path.exists() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let temporary = parent.join(format!(
+        ".env-{}-{}.tmp",
+        std::process::id(),
+        (crate::timing::now() * 1e6) as u64
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&encoded)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_res.map_err(|e| e.to_string())
 }
 
 fn lexical_absolute(project: &Path, raw: &str) -> PathBuf {

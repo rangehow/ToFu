@@ -10,15 +10,17 @@
 //! The state file `data/server-manager-state.json` keeps the Python schema
 //! (version 1) so either manager can take over the other's record.
 
-use crate::bridge::{Bridge, Composition};
+use crate::bytecode_cache;
 use crate::datapaths;
 use crate::envpolicy::{self, Env};
 use crate::json::{self, read_object, Object, ObjectExt};
 use crate::lockstatus::{self, port_accepts};
+use crate::native_engine;
 use crate::preparation::{self, Parts};
 use crate::probe;
 use crate::procfs::{self, hostname};
 use crate::resident::{self, Kind, ResidentService, ServiceError, NATIVE_SERVICE_STOP_SECONDS};
+use crate::resource_policy::{self, Composition};
 use crate::timing::{now, sleep, Deadline};
 use crate::{certification, mlog};
 use serde_json::{json, Value};
@@ -26,7 +28,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const STATE_VERSION: i64 = 1;
@@ -204,7 +206,7 @@ pub struct Inner {
     head_reflog: Option<PathBuf>,
     head_reflog_seen: Option<(u64, i64)>,
     /// Replica generation and bytecode namespace leases of the current worker.
-    worker_leases: Vec<std::os::fd::OwnedFd>,
+    worker_leases: Vec<crate::runtime::FlockLease>,
     /// `(root, pythons)` to build once the worker is ready.
     pending_runtime_build: Option<(String, Vec<String>)>,
     last_bytecode_sweep_request: Option<Instant>,
@@ -213,11 +215,11 @@ pub struct Inner {
 pub struct LifecycleManager {
     pub project: PathBuf,
     pub python: String,
+    pub source_root: PathBuf,
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub state_path: PathBuf,
     pub worker_log: PathBuf,
-    pub bridge: Arc<Bridge>,
     pub storage: ResidentService,
     pub execution: ResidentService,
     server_env_keys: BTreeSet<String>,
@@ -230,28 +232,19 @@ pub struct LifecycleManager {
     pub max_failures: i64,
     inner: Mutex<Inner>,
     closed: AtomicBool,
+    /// `(closed, monitor_running)` synchronized with `close()` so the monitor
+    /// thread wakes immediately and finishes any in-flight subprocess (`ss`)
+    /// before the manager exits (matching Python `server_manager.LifecycleManager.close`).
+    monitor_sync: (Mutex<(bool, bool)>, Condvar),
     precertifying: Arc<AtomicBool>,
 }
 
 impl LifecycleManager {
-    pub fn new(project: &Path, python: &str, bridge: Arc<Bridge>) -> Result<Arc<Self>, String> {
+    pub fn new(project: &Path, python: &str, source_root: PathBuf) -> Result<Arc<Self>, String> {
         let project =
             std::fs::canonicalize(project).map_err(|e| format!("{}: {e}", project.display()))?;
         let python = crate::runtime::authoritative_interpreter(python);
         let python = python.as_str();
-        let described = bridge.call(json!({"operation": "describe"}))?;
-        let keys = |name: &str| -> BTreeSet<String> {
-            described
-                .get(name)
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
         let monitor_interval = env_float("TOFU_MANAGER_INTERVAL")
             .unwrap_or(DEFAULT_MONITOR_INTERVAL)
             .max(0.2);
@@ -271,17 +264,13 @@ impl LifecycleManager {
             storage: ResidentService::new(Kind::Storage, &project, python),
             execution: ResidentService::new(Kind::Execution, &project, python),
             python: python.to_owned(),
-            bridge,
-            server_env_keys: keys("serverEnvKeys"),
-            resource_budget_keys: keys("resourceBudgetKeys"),
-            resource_budget_policy_version: described
-                .str_of("resourceBudgetPolicyVersion")
+            source_root,
+            server_env_keys: resource_policy::server_env_keys(),
+            resource_budget_keys: resource_policy::resource_budget_keys(),
+            resource_budget_policy_version: resource_policy::RESOURCE_BUDGET_POLICY_VERSION
                 .to_owned(),
-            bytecode_sweep_interval: described
-                .get("bytecodeSweepIntervalSeconds")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            bytecode_sweep_marker: described.str_of("bytecodeSweepMarkerName").to_owned(),
+            bytecode_sweep_interval: bytecode_cache::SWEEP_INTERVAL_SECONDS,
+            bytecode_sweep_marker: bytecode_cache::SWEEP_MARKER_NAME.to_owned(),
             monitor_interval,
             failure_window,
             max_failures,
@@ -303,6 +292,7 @@ impl LifecycleManager {
                 last_bytecode_sweep_request: None,
             }),
             closed: AtomicBool::new(false),
+            monitor_sync: (Mutex::new((false, false)), Condvar::new()),
             precertifying: Arc::new(AtomicBool::new(false)),
             project,
         };
@@ -543,8 +533,11 @@ impl LifecycleManager {
     }
 
     fn composition(&self, server_env: &Env, port: u16) -> Result<Composition, String> {
-        self.bridge
-            .compose(&self.project, server_env, &self.manager_values(port))
+        Ok(resource_policy::compose(
+            &self.project,
+            server_env,
+            &self.manager_values(port),
+        ))
     }
 
     /// `_worker_environment`: the same launch environment for preparation and spawning.
@@ -1699,10 +1692,7 @@ impl LifecycleManager {
     }
 
     fn retained_engine_refusal(&self, plan: &Value) -> String {
-        match self.bridge.retention_refusal(&self.project, plan) {
-            Ok(refusal) => refusal,
-            Err(error) => format!("the storage contract of this source could not be read: {error}"),
-        }
+        native_engine::retention_refusal(&self.project, plan)
     }
 
     /// Prepare every generation before replacing any serving process.
@@ -3082,29 +3072,17 @@ impl LifecycleManager {
         }
         let cache = s.state.obj_of("workerBytecodeCache");
         if cache.truthy("managed") {
-            let valid = self
-                .bridge
-                .call(json!({"operation": "validate-bytecode-namespace",
-                             "project": self.project.to_string_lossy(), "python": self.python,
-                             "cacheRoot": cache.str_of("cacheRoot"), "namespace": cache.str_of("namespace")}))
-                .map(|reply| reply.truthy("valid"));
-            match valid.as_ref().map(|valid| {
-                *valid
-                    && crate::runtime::lease_bytecode_namespace(
-                        cache.str_of("cacheRoot"),
-                        cache.str_of("namespace"),
-                    )
-                    .map(|lease| s.worker_leases.push(lease))
-                    .is_some()
-            }) {
-                Ok(true) => {}
-                Ok(false) => mlog!(
+            match bytecode_cache::reacquire_server_python_cache_lease(
+                &self.project,
+                &self.python,
+                cache.str_of("cacheRoot"),
+                cache.str_of("namespace"),
+                None,
+            ) {
+                Some(lease) => s.worker_leases.push(lease),
+                None => mlog!(
                     Warning,
                     "server bytecode cache lease restore could not validate namespace"
-                ),
-                Err(error) => mlog!(
-                    Warning,
-                    "server bytecode cache lease restore skipped: {error}"
                 ),
             }
         }
@@ -3136,93 +3114,41 @@ impl LifecycleManager {
             .obj_of("runtimeSuspect")
             .str_of("generationPath")
             .to_owned();
-        let reply = self.bridge.call(json!({
-            "operation": "prepare-worker-runtime", "project": self.project.to_string_lossy(),
-            "python": self.python, "environment": env, "avoid": suspect,
-        }));
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) => {
-                mlog!(Warning, "worker runtime replica selection skipped: {error}");
-                s.state.insert(
-                    "workerRuntime".into(),
-                    json!({"replica": false, "reason": "runtime-helper-unavailable", "python": self.python}),
-                );
-                s.state.insert(
-                    "workerBytecodeCache".into(),
-                    json!({"selected": false, "managed": false, "reason": "cache-helper-unavailable"}),
-                );
-                return self.python.clone();
-            }
+        let runtime = crate::runtime::select_worker_runtime(&self.python, env, &suspect);
+        let worker_python = if runtime.python.is_empty() {
+            self.python.clone()
+        } else {
+            runtime.python.clone()
         };
-        let mut runtime = reply.obj_of("runtime");
-        let mut worker_python = reply.str_of("workerPython").to_owned();
-        if let Some(error) = runtime.remove("error") {
-            mlog!(Warning, "{}", value_text(&error));
-        }
-        let builds: Vec<String> = reply
-            .get("buildPythons")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().map(value_text).collect())
-            .unwrap_or_default();
-        s.pending_runtime_build =
-            (!builds.is_empty()).then(|| (reply.str_of("buildRoot").to_owned(), builds));
-        if runtime.truthy("replica") {
-            let generations: Vec<String> = runtime
-                .get("generationPaths")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().map(value_text).collect())
-                .unwrap_or_default();
-            let leases: Option<Vec<_>> = generations
-                .iter()
-                .map(|generation| crate::runtime::lease_generation(Path::new(generation)))
-                .collect();
-            match leases {
-                Some(leases) if !leases.is_empty() => {
-                    s.worker_leases.extend(leases);
-                    if !suspect.is_empty() {
-                        // A newer generation superseded the suspect one.
-                        s.state.insert("runtimeSuspect".into(), json!({}));
-                    }
-                }
-                _ => {
-                    worker_python = self.python.clone();
-                    runtime.insert("replica".into(), json!(false));
-                    runtime.insert("reason".into(), json!("replica-lease-unavailable"));
-                    runtime.insert("python".into(), json!(self.python));
-                    runtime.insert("generationPaths".into(), json!([]));
-                }
-            }
-        }
-        if worker_python.is_empty() {
-            worker_python = self.python.clone();
-        }
-        s.state
-            .insert("workerRuntime".into(), Value::Object(runtime));
-        let mut bytecode = reply.obj_of("bytecode");
-        if let Some(error) = bytecode.remove("error") {
-            mlog!(Warning, "{}", value_text(&error));
-        }
-        if bytecode.truthy("managed") {
-            match crate::runtime::lease_bytecode_namespace(
-                bytecode.str_of("cacheRoot"),
-                bytecode.str_of("namespace"),
-            ) {
-                Some(lease) => {
-                    s.worker_leases.push(lease);
-                    env.insert(
-                        "PYTHONPYCACHEPREFIX".into(),
-                        reply.str_of("pycachePrefix").to_owned(),
-                    );
-                }
-                None => {
-                    bytecode.insert("managed".into(), json!(false));
-                    bytecode.insert("reason".into(), json!("namespace-busy"));
-                }
+        let runtime_status = runtime.status_object();
+        s.pending_runtime_build = (!runtime.build_pythons.is_empty())
+            .then(|| (runtime.build_root.clone(), runtime.build_pythons.clone()));
+        if runtime.replica {
+            s.worker_leases.extend(runtime.lease_fds);
+            if !suspect.is_empty() {
+                // A newer generation superseded the suspect one.
+                s.state.insert("runtimeSuspect".into(), json!({}));
             }
         }
         s.state
-            .insert("workerBytecodeCache".into(), Value::Object(bytecode));
+            .insert("workerRuntime".into(), Value::Object(runtime_status));
+
+        let activation = bytecode_cache::prepare_server_python_cache(
+            &self.project,
+            &self.python,
+            env,
+            None,
+            None,
+        );
+        let bytecode_status = activation.as_status();
+        if activation.managed {
+            if let Some(lease) = activation.lock_fd {
+                s.worker_leases.push(lease);
+            }
+            env.insert("PYTHONPYCACHEPREFIX".into(), activation.pycache_prefix);
+        }
+        s.state
+            .insert("workerBytecodeCache".into(), Value::Object(bytecode_status));
         worker_python
     }
 
@@ -3262,11 +3188,11 @@ impl LifecycleManager {
             return;
         }
         s.state.insert("runtimeSuspect".into(), json!({}));
-        match self.bridge.call(json!({"operation": "reject-runtime-generation",
-                                      "generation": generation, "reason": suspect.str_of("reason")})) {
-            Ok(_) => mlog!(Warning, "worker runtime replica {generation} rejected: it failed before readiness and the source interpreter did not"),
-            Err(error) => mlog!(Warning, "worker runtime replica rejection failed: {error}"),
-        }
+        crate::runtime::reject_generation(Path::new(&generation), suspect.str_of("reason"));
+        mlog!(
+            Warning,
+            "worker runtime replica {generation} rejected: it failed before readiness and the source interpreter did not"
+        );
     }
 
     /// `_request_pending_runtime_build`: copy replicas once the worker no longer needs the volume.
@@ -3274,21 +3200,17 @@ impl LifecycleManager {
         let Some((root, pythons)) = s.pending_runtime_build.take() else {
             return;
         };
-        match self
-            .bridge
-            .call(json!({"operation": "request-runtime-build", "root": root,
-                                      "pythons": pythons, "python": self.python}))
-        {
-            Ok(reply) if reply.truthy("started") => mlog!(
+        if crate::runtime::request_build(
+            &pythons,
+            Path::new(&root),
+            &self.python,
+            &self.source_root,
+        ) {
+            mlog!(
                 Info,
                 "worker runtime replica build started for {} in {root}",
                 pythons.join(", ")
-            ),
-            Ok(_) => {}
-            Err(error) => mlog!(
-                Warning,
-                "worker runtime replica build request failed: {error}"
-            ),
+            );
         }
     }
 
@@ -3314,31 +3236,29 @@ impl LifecycleManager {
             }
         }
         s.last_bytecode_sweep_request = Some(Instant::now());
-        match self.bridge.call(json!({"operation": "request-bytecode-sweep",
-                                      "cacheRoot": cache.str_of("cacheRoot"),
-                                      "namespace": cache.str_of("namespace"), "python": self.python})) {
-            Ok(reply) if reply.truthy("started") => mlog!(
+        if bytecode_cache::request_bytecode_sweep(
+            cache.str_of("cacheRoot"),
+            cache.str_of("namespace"),
+            self.bytecode_sweep_interval,
+            &self.python,
+            &self.source_root,
+        ) {
+            mlog!(
                 Info,
                 "server bytecode sweep started for {}",
                 cache.str_of("namespace")
-            ),
-            Ok(_) => {}
-            Err(error) => mlog!(Warning, "server bytecode sweep request failed: {error}"),
+            );
         }
     }
 
     // ── recovery ───────────────────────────────────────────────────────
 
     fn remember_known_good(&self, s: &mut Inner) {
-        match self.bridge.call(
-            json!({"operation": "retain-known-good", "project": self.project.to_string_lossy()}),
-        ) {
-            Ok(reply) => {
-                if let Some(Value::Object(mut known)) = reply.get("knownGood").cloned() {
-                    if !known.is_empty() {
-                        known.insert("at".into(), json!(now()));
-                        s.state.insert("knownGood".into(), Value::Object(known));
-                    }
+        match native_engine::retain_known_good(&self.project, &self.storage.record()) {
+            Ok(mut known) => {
+                if !known.is_empty() {
+                    known.insert("at".into(), json!(now()));
+                    s.state.insert("knownGood".into(), Value::Object(known));
                 }
             }
             Err(error) => mlog!(
@@ -3410,8 +3330,8 @@ impl LifecycleManager {
         }
         let at = now();
         let known = s.state.obj_of("knownGood");
-        let action = match self.bridge.call(json!({"operation": "restore-known-good", "project": self.project.to_string_lossy(), "knownGood": known})) {
-            Ok(reply) => reply.str_of("action").to_owned(),
+        let action = match native_engine::restore_known_good(&self.project, &record, &known) {
+            Ok(action) => action,
             Err(error) => {
                 let engine: String = known.str_of("binarySha256").chars().take(12).collect();
                 mlog!(
@@ -4122,22 +4042,19 @@ impl LifecycleManager {
         let _ = reflog;
         self.precertifying.store(true, Ordering::SeqCst);
         let flag = self.precertifying.clone();
-        let bridge = self.bridge.clone();
         let (project, python) = (self.project.clone(), self.python.clone());
         std::thread::Builder::new()
             .name("tofu-engine-precertify".into())
             .spawn(move || {
-                if let Ok(reply) = bridge.call(json!({"operation": "precertify", "project": project.to_string_lossy(), "python": python})) {
-                    let result = reply.obj_of("result");
-                    if result.truthy("started") {
-                        mlog!(
-                            Info,
-                            "background storage engine certification started pid={}: {}; log {}",
-                            value_text(result.get("pid").unwrap_or(&Value::Null)),
-                            value_text(result.get("reason").unwrap_or(&Value::Null)),
-                            value_text(result.get("log").unwrap_or(&Value::Null))
-                        );
-                    }
+                let result = native_engine::start_background_precertify(&project, &python);
+                if result.truthy("started") {
+                    mlog!(
+                        Info,
+                        "background storage engine certification started pid={}: {}; log {}",
+                        value_text(result.get("pid").unwrap_or(&Value::Null)),
+                        value_text(result.get("reason").unwrap_or(&Value::Null)),
+                        value_text(result.get("log").unwrap_or(&Value::Null))
+                    );
                 }
                 flag.store(false, Ordering::SeqCst);
             })
@@ -4146,12 +4063,40 @@ impl LifecycleManager {
 
     /// One monitor thread per project; it reconciles every interval.
     pub fn monitor_loop(self: Arc<Self>) {
+        struct RunningGuard<'a>(&'a LifecycleManager);
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, cv) = &self.0.monitor_sync;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.1 = false;
+                cv.notify_all();
+            }
+        }
+        {
+            let (lock, _) = &self.monitor_sync;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.0 {
+                return;
+            }
+            state.1 = true;
+        }
+        let _guard = RunningGuard(&self);
         {
             let mut s = self.lock();
             self.maintain_process_logs(&mut s, true);
         }
+        let interval = Duration::from_secs_f64(self.monitor_interval);
         while !self.closed.load(Ordering::SeqCst) {
-            sleep(self.monitor_interval);
+            {
+                let (lock, cv) = &self.monitor_sync;
+                let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (state, _) = cv
+                    .wait_timeout_while(state, interval, |st| !st.0)
+                    .unwrap_or_else(|e| e.into_inner());
+                if state.0 {
+                    break;
+                }
+            }
             if self.closed.load(Ordering::SeqCst) {
                 break;
             }
@@ -4201,6 +4146,24 @@ impl LifecycleManager {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        let (lock, cv) = &self.monitor_sync;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = true;
+        cv.notify_all();
+        let timeout = Duration::from_secs_f64((self.monitor_interval + 1.0).max(1.0));
+        let deadline = Instant::now() + timeout;
+        while state.1 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, result) = cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if result.timed_out() {
+                break;
+            }
+        }
     }
 
     /// Writer descriptors of this manager's hosts that must survive `/reload`.

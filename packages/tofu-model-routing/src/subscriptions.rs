@@ -1,16 +1,22 @@
-//! Unified subscription, access-channel, companion API-credit, and routing semantics.
+//! Unified subscription, access-channel, companion API-credit, routing, and
+//! account/tier normalization semantics.
 //!
 //! Single Rust authority for:
 //! - Canonical subscription identity & alias convergence (`kimi_code` -> `kimi`,
 //!   `oauth_codex` -> `codex`, `sub_credit_<id>` -> `<id>`).
-//! - Companion API credit (API 增金) presets for every subscription, with optional
-//!   custom Base URL overrides for regional/international endpoints.
-//! - Unified provider role classification and consumption-priority ranking:
-//!   subscription primary quota (tier 0) -> companion API credit overflow (tier 1)
-//!   -> standalone pay-as-you-go providers (tier 2), while respecting explicit owner
-//!   priority and live health/quota gates.
+//! - Companion API credit presets for every subscription, with optional custom
+//!   Base URL overrides for regional/international endpoints.
+//! - Unified provider role classification and consumption-priority ranking.
+//! - Private `subscription_accounts` and `subscription_tiers` aggregate normalization.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::json_util::{as_finite_f64, as_plain_object, py_is_printable};
+use crate::rpc::RoutingError;
 
 /// Deterministic prefix for a subscription's linked companion API credit provider.
 pub const COMPANION_CREDIT_PREFIX: &str = "sub_credit_";
@@ -23,6 +29,30 @@ pub const OAUTH_SUBSCRIPTIONS: &[&str] = &["codex", "claude", "kimi", "antigravi
 
 /// Supported `subscription_accounts[].method` values.
 pub const ACCOUNT_METHODS: &[&str] = &["browser", "device", "api_key", "local_cli", "api_credit"];
+
+pub const ACCOUNT_FIELD: &str = "subscription_accounts";
+pub const TIER_FIELD: &str = "subscription_tiers";
+pub const MAX_EXPIRY_TIMESTAMP: f64 = 32_503_680_000.0;
+
+/// Known built-in coding-plan subscription ids (non-OAuth presets + `kimi_code`).
+pub const KNOWN_PLAN_SUBSCRIPTION_IDS: &[&str] = &[
+    "ark_coding_plan",
+    "bailian_coding_plan",
+    "bailian_token_plan",
+    "tencent_coding_plan",
+    "minimax_mplan",
+    "opencode_go",
+    "command_code",
+    "opendesign",
+    "kimi_code",
+];
+
+pub fn known_plan_subscription_ids() -> BTreeSet<String> {
+    KNOWN_PLAN_SUBSCRIPTION_IDS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
 
 /// Provider role in the unified subscription + provider model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,24 +82,29 @@ pub struct CompanionApiPreset {
     pub provider_id: String,
     pub label: String,
     pub default_base_url: String,
-    /// Model-routing v2 wire protocol (`openai_chat`, `anthropic_messages`, ...).
     pub protocol: String,
-    /// Discovery client protocol (`openai`, `anthropic`).
     pub discovery_protocol: String,
-    /// Optional provider template key used to hydrate official model capability facts.
     pub template_key: String,
     pub key_console_url: String,
     pub requires_custom_base_url: bool,
 }
 
-/// Canonical subscription id for an account namespace, template alias, or provider id.
-///
-/// Unifies duplicate product identities without breaking legacy callers:
-/// - `oauth_codex` -> `codex`
-/// - `oauth_claude` -> `claude`
-/// - `oauth_kimi` -> `kimi`
-/// - `kimi_code` -> `kimi`
-/// - `sub_credit_<id>` -> `<id>`
+impl CompanionApiPreset {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "subscription_id": self.subscription_id,
+            "provider_id": self.provider_id,
+            "label": self.label,
+            "default_base_url": self.default_base_url,
+            "protocol": self.protocol,
+            "discovery_protocol": self.discovery_protocol,
+            "template_key": self.template_key,
+            "key_console_url": self.key_console_url,
+            "requires_custom_base_url": self.requires_custom_base_url,
+        })
+    }
+}
+
 pub fn canonical_subscription_id(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -86,12 +121,10 @@ pub fn canonical_subscription_id(value: &str) -> String {
     }
 }
 
-/// True when `template_key` is a plan-key template folded into an account subscription.
 pub fn is_folded_plan_template(template_key: &str) -> bool {
     template_key.trim() == "kimi_code"
 }
 
-/// Deterministic model-routing v2 provider id for a subscription's companion API credit.
 pub fn companion_credit_provider_id(subscription_id: &str) -> String {
     let canonical = canonical_subscription_id(subscription_id);
     if canonical.is_empty() {
@@ -100,7 +133,6 @@ pub fn companion_credit_provider_id(subscription_id: &str) -> String {
     format!("{COMPANION_CREDIT_PREFIX}{canonical}")
 }
 
-/// Extract the owning canonical subscription id if `provider_id` is a companion API credit provider.
 pub fn subscription_id_from_credit_provider(provider_id: &str) -> Option<String> {
     let rest = provider_id.trim().strip_prefix(COMPANION_CREDIT_PREFIX)?;
     let canonical = canonical_subscription_id(rest);
@@ -111,7 +143,6 @@ pub fn subscription_id_from_credit_provider(provider_id: &str) -> Option<String>
     }
 }
 
-/// Primary model-routing v2 provider id for a subscription when one exists.
 pub fn primary_provider_id_for_subscription(subscription_id: &str) -> Option<String> {
     match canonical_subscription_id(subscription_id).as_str() {
         "" | "antigravity" => None,
@@ -122,7 +153,6 @@ pub fn primary_provider_id_for_subscription(subscription_id: &str) -> Option<Str
     }
 }
 
-/// Classify any model-routing v2 `provider_id` into `(role, owning_subscription_id)`.
 pub fn classify_provider(
     provider_id: &str,
     plan_subscription_ids: &BTreeSet<String>,
@@ -149,11 +179,6 @@ pub fn classify_provider(
     (ProviderRole::Standalone, None)
 }
 
-/// Return the official companion API credit preset for any subscription.
-///
-/// Every subscription supports attaching a companion API credit; subscriptions with
-/// known official API endpoints pre-fill the Base URL, protocol, and model-hydration
-/// template key, while unknown/custom subscriptions accept an explicit custom Base URL.
 pub fn companion_api_preset(subscription_id: &str) -> CompanionApiPreset {
     let canonical = canonical_subscription_id(subscription_id);
     let provider_id = companion_credit_provider_id(&canonical);
@@ -263,9 +288,6 @@ pub fn companion_api_preset(subscription_id: &str) -> CompanionApiPreset {
     }
 }
 
-/// Resolve and syntactically validate the companion API base URL (preset or owner override).
-///
-/// Network/DNS SSRF checks remain enforced by the shared use-time egress guard.
 pub fn resolve_companion_base_url(
     subscription_id: &str,
     custom_base_url: Option<&str>,
@@ -296,9 +318,6 @@ pub fn resolve_companion_base_url(
     Ok(candidate.trim_end_matches('/').to_owned())
 }
 
-/// Account default-selection channel scope: primary accounts and companion API credit
-/// accounts maintain independent defaults so enabling an API credit never unsets the
-/// default OAuth or plan-key account.
 pub fn account_default_scope(method: &str) -> &'static str {
     if method.trim() == "api_credit" {
         "api_credit"
@@ -307,17 +326,10 @@ pub fn account_default_scope(method: &str) -> &'static str {
     }
 }
 
-/// True when `method` is a valid persisted `subscription_accounts` method.
 pub fn is_valid_account_method(method: &str) -> bool {
     ACCOUNT_METHODS.contains(&method.trim())
 }
 
-/// Routing preference rank given an optional preferred provider id.
-///
-/// - `0`: unpinned, or exact match with `preferred_provider_id`
-/// - `1`: companion API credit belonging to the pinned subscription (overflow stays
-///   within that subscription before spilling to unrelated providers)
-/// - `2`: any other provider
 pub fn preferred_provider_rank(
     provider_id: &str,
     preferred_provider_id: &str,
@@ -339,21 +351,219 @@ pub fn preferred_provider_rank(
     2
 }
 
-/// Channel consumption tier for automatic routing when offering priority & health tie.
-///
-/// - `0`: Primary subscription quota (`oauth_*` or coding-plan key)
-/// - `1`: Companion API credit attached to a subscription (`sub_credit_*`)
-/// - `2`: Standalone pay-as-you-go provider
-///
-/// Explicit owner `offering.priority` and live `health_penalty` remain ahead of this
-/// tie-breaker, so degraded or exhausted subscription primary routes automatically spill
-/// over to companion API credits before paid standalone providers.
 pub fn channel_tier(provider_id: &str, plan_subscription_ids: &BTreeSet<String>) -> u8 {
     match classify_provider(provider_id, plan_subscription_ids).0 {
         ProviderRole::SubscriptionPrimary => 0,
         ProviderRole::SubscriptionApiCredit => 1,
         ProviderRole::Standalone => 2,
     }
+}
+
+fn provider_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").unwrap())
+}
+
+fn account_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^oa_[0-9a-f]{32}$").unwrap())
+}
+
+fn subject_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").unwrap())
+}
+
+fn secret_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^oauth_[0-9a-f]{32}$").unwrap())
+}
+
+const ACCOUNT_FIELDS: &[&str] = &[
+    "account_id",
+    "alias",
+    "credential_id",
+    "expires_at",
+    "is_default",
+    "method",
+    "provider",
+    "secret_reference",
+    "subject_fingerprint",
+];
+
+/// Validate and sort `subscription_accounts` rows (exact parity with `subscription_accounts.py`).
+pub fn normalize_accounts(rows: &Value) -> Result<Vec<Value>, RoutingError> {
+    let invalid =
+        || RoutingError::routing("Invalid subscription account metadata").with_field(ACCOUNT_FIELD);
+    let Some(list) = rows.as_array() else {
+        return Err(invalid());
+    };
+    let mut accounts: BTreeSet<String> = BTreeSet::new();
+    let mut subjects: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut references: BTreeSet<String> = BTreeSet::new();
+    let mut credentials: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut defaults: BTreeSet<(String, &'static str)> = BTreeSet::new();
+    let mut normalized: Vec<(String, String, Value)> = Vec::with_capacity(list.len());
+
+    for raw in list {
+        let Some(obj) = as_plain_object(raw) else {
+            return Err(invalid());
+        };
+        let mut row = obj.clone();
+        row.entry("method".to_owned())
+            .or_insert_with(|| Value::String("browser".to_owned()));
+        row.entry("credential_id".to_owned())
+            .or_insert_with(|| Value::String(String::new()));
+        if row.len() != ACCOUNT_FIELDS.len() || !ACCOUNT_FIELDS.iter().all(|k| row.contains_key(*k))
+        {
+            return Err(invalid());
+        }
+        let Some(provider) = row.get("provider").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        let Some(account) = row.get("account_id").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        let Some(subject) = row.get("subject_fingerprint").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        let Some(reference) = row.get("secret_reference").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        let Some(alias) = row.get("alias").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        let Some(method) = row.get("method").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        let Some(credential) = row.get("credential_id").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        let Some(is_default) = row.get("is_default").and_then(Value::as_bool) else {
+            return Err(invalid());
+        };
+        let Some(expiry) = row.get("expires_at").and_then(as_finite_f64) else {
+            return Err(invalid());
+        };
+        if !provider_re().is_match(provider)
+            || !account_re().is_match(account)
+            || !subject_re().is_match(subject)
+            || !ACCOUNT_METHODS.contains(&method)
+            || credential.chars().count() > 256
+            || credential.chars().any(|c| (c as u32) < 32)
+            || alias.chars().count() > 128
+            || (!alias.is_empty() && !py_is_printable(alias))
+            || !(0.0..=MAX_EXPIRY_TIMESTAMP).contains(&expiry)
+        {
+            return Err(invalid());
+        }
+        if matches!(method, "api_key" | "api_credit") {
+            if !reference.is_empty() || credential.is_empty() {
+                return Err(invalid());
+            }
+        } else if method == "local_cli" {
+            if !reference.is_empty() || !credential.is_empty() {
+                return Err(invalid());
+            }
+        } else if !reference.is_empty() && !secret_re().is_match(reference) {
+            return Err(invalid());
+        }
+        if accounts.contains(account)
+            || subjects.contains(&(provider.to_owned(), subject.to_owned()))
+        {
+            return Err(invalid());
+        }
+        if !reference.is_empty() && references.contains(reference) {
+            return Err(invalid());
+        }
+        if !credential.is_empty()
+            && credentials.contains(&(provider.to_owned(), credential.to_owned()))
+        {
+            return Err(invalid());
+        }
+        accounts.insert(account.to_owned());
+        subjects.insert((provider.to_owned(), subject.to_owned()));
+        if !reference.is_empty() {
+            references.insert(reference.to_owned());
+        }
+        if !credential.is_empty() {
+            credentials.insert((provider.to_owned(), credential.to_owned()));
+        }
+        if is_default {
+            let default_key = (provider.to_owned(), account_default_scope(method));
+            if !defaults.insert(default_key) {
+                return Err(invalid());
+            }
+        }
+        normalized.push((provider.to_owned(), account.to_owned(), Value::Object(row)));
+    }
+    normalized.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    Ok(normalized.into_iter().map(|(_, _, row)| row).collect())
+}
+
+/// Preserve private account metadata on generic aggregate writes.
+pub fn retain_private_accounts(
+    candidate: &Value,
+    current: &Value,
+    account_mutation: bool,
+) -> Result<Value, RoutingError> {
+    if account_mutation {
+        return Ok(candidate.clone());
+    }
+    let Some(cand_obj) = as_plain_object(candidate) else {
+        return Ok(candidate.clone());
+    };
+    let cur_obj = as_plain_object(current);
+    let default_empty = Value::Array(Vec::new());
+    let current_accounts = cur_obj
+        .and_then(|c| c.get(ACCOUNT_FIELD))
+        .unwrap_or(&default_empty);
+    if let Some(cand_accounts) = cand_obj.get(ACCOUNT_FIELD) {
+        if cand_accounts != current_accounts {
+            return Err(RoutingError::routing(
+                "Subscription accounts require their lifecycle service",
+            )
+            .with_kind("subscription_account_lifecycle_required"));
+        }
+    }
+    if let Some(cur_accounts) = cur_obj.and_then(|c| c.get(ACCOUNT_FIELD)) {
+        let mut merged = cand_obj.clone();
+        merged.insert(ACCOUNT_FIELD.to_owned(), cur_accounts.clone());
+        return Ok(Value::Object(merged));
+    }
+    Ok(candidate.clone())
+}
+
+/// Validate the private `subscription_tiers` map (`provider -> tier | None`).
+pub fn normalize_subscription_tiers(value: &Value) -> Result<Map<String, Value>, RoutingError> {
+    let invalid =
+        || RoutingError::routing("Invalid subscription tier selection").with_field(TIER_FIELD);
+    let Some(obj) = as_plain_object(value) else {
+        return Err(invalid());
+    };
+    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(obj.len());
+    for (provider, tier) in obj {
+        if !provider_re().is_match(provider) {
+            return Err(invalid());
+        }
+        if tier.is_null() {
+            pairs.push((provider.clone(), Value::Null));
+            continue;
+        }
+        let Some(t) = tier.as_str() else {
+            return Err(invalid());
+        };
+        if t.is_empty() || t.chars().count() > 128 || !py_is_printable(t) {
+            return Err(invalid());
+        }
+        pairs.push((provider.clone(), Value::String(t.to_owned())));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Map::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        out.insert(k, v);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

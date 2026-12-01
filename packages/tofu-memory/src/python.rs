@@ -70,10 +70,7 @@ fn body_field(dict: &Bound<'_, PyDict>, include_body: bool) -> PyResult<Option<O
     Ok(Some(None))
 }
 
-fn memory_fields(
-    memory: &Bound<'_, PyAny>,
-    include_body: bool,
-) -> PyResult<Option<MemoryFields>> {
+fn memory_fields(memory: &Bound<'_, PyAny>, include_body: bool) -> PyResult<Option<MemoryFields>> {
     let Some(dict) = memory.cast::<PyDict>().ok() else {
         return Ok(None);
     };

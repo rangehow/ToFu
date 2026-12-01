@@ -26,10 +26,17 @@ def wake_notice_subject(text: str) -> str | None:
 
 
 def _occurrence(task: dict) -> str:
-    return str(_rust_call('wake.occurrence', {
-        'schedule': str(task.get('schedule') or ''),
-        'now_minute': datetime.now().strftime('%Y-%m-%dT%H:%M'),
-    }))
+    """The scheduler occurrence this wake belongs to.
+
+    The scheduler attaches ``_occurrence`` to every claimed task: the latest
+    cron slot, a ``once:`` schedule, or a manual trigger. Legacy or direct
+    calls derive the same value via the Rust ``scheduled_occurrence`` engine.
+    """
+    attached = str(task.get('_occurrence') or '')
+    if attached:
+        return attached
+    from lib.scheduler.cron import scheduled_occurrence
+    return scheduled_occurrence(task.get('schedule'), datetime.now())
 
 
 def _retire(task: dict, owner: int, reason: str, scheduler) -> tuple[bool, str]:

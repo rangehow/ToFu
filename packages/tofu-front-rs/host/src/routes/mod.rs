@@ -22,16 +22,25 @@
 //! - Non-blocking async boundary: synchronous `StorageV2Client` RPCs run via
 //!   `tokio::task::spawn_blocking`.
 
+pub mod artifacts;
+pub mod automations;
 pub mod billing;
+pub mod channels;
 pub mod conversations;
 pub mod credentials;
+pub mod daily_report;
 pub mod devices;
 pub mod folders;
 pub mod knowledge;
 pub mod memory;
 pub mod meta;
 pub mod model_routing;
+pub mod myday;
+pub mod optimizer;
+pub mod orchestrations;
+pub mod paper;
 pub mod projects;
+pub mod router;
 pub mod scheduler;
 pub mod swarm;
 pub mod tasks;
@@ -39,6 +48,7 @@ pub mod users;
 
 use crate::auth::AuthContext;
 use crate::auth_mode::{AuthMode, AuthModeState};
+use crate::conversation_sse::ConversationWakeBroker;
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
 use http::header::{
@@ -48,12 +58,13 @@ use http::header::{
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_front_push::hub::PushHub;
 use tofu_storage_client::{StorageError, StorageV2Client};
 
 const VERSION_FILE: &str = include_str!("../../../../../VERSION");
@@ -186,6 +197,8 @@ pub struct NativeRoutes {
     logs_dir_override: Option<PathBuf>,
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
+    push_hub: Option<Arc<PushHub>>,
+    wake_broker: Option<Arc<ConversationWakeBroker>>,
 }
 
 impl NativeRoutes {
@@ -208,7 +221,27 @@ impl NativeRoutes {
             logs_dir_override: None,
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
+            push_hub: None,
+            wake_broker: None,
         })
+    }
+
+    /// Attach the native `/api/push` hub so native write mutations broadcast
+    /// `conv_changed` / `folders_changed` wake hints to live push sockets.
+    pub fn with_push_hub(mut self: Arc<Self>, hub: Arc<PushHub>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("push hub attaches before NativeRoutes is shared")
+            .push_hub = Some(hub);
+        self
+    }
+
+    /// Attach the native conversation SSE wake broker so native conversation
+    /// mutations immediately wake active `/api/v4/conversation-events` streams.
+    pub fn with_wake_broker(mut self: Arc<Self>, broker: Arc<ConversationWakeBroker>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("wake broker attaches before NativeRoutes is shared")
+            .wake_broker = Some(broker);
+        self
     }
 
     /// Override the auth-mode state provider (used by deterministic tests).
@@ -302,6 +335,77 @@ impl NativeRoutes {
         now.saturating_sub(last) <= DESKTOP_POLL_LIVENESS_WINDOW_MS
     }
 
+    /// Best-effort push wake + SSE wake after a committed conversation mutation
+    /// (mirrors `lib/conversations/change_notifications.py:notify_conv_changed`).
+    pub(crate) fn notify_conv_changed(
+        &self,
+        owner_user_id: i64,
+        conv_id: &str,
+        rev: Option<i64>,
+        deleted: bool,
+    ) {
+        if let Some(broker) = &self.wake_broker {
+            broker.wake(owner_user_id, conv_id, None);
+        }
+        if let Some(hub) = &self.push_hub {
+            let kind = if deleted {
+                "conv_deleted"
+            } else {
+                "conv_changed"
+            };
+            if let (Ok(kind_json), Ok(conv_json)) =
+                (serde_json::to_string(kind), serde_json::to_string(conv_id))
+            {
+                let text = match rev {
+                    Some(r) => format!(
+                        "{{\"type\":{kind_json},\"convId\":{conv_json},\"userId\":{owner_user_id},\"rev\":{r},\"channel\":\"notify\",\"taskId\":{conv_json}}}"
+                    ),
+                    None => format!(
+                        "{{\"type\":{kind_json},\"convId\":{conv_json},\"userId\":{owner_user_id},\"channel\":\"notify\",\"taskId\":{conv_json}}}"
+                    ),
+                };
+                hub.deliver(
+                    "notify",
+                    conv_id,
+                    &owner_user_id.to_string(),
+                    None,
+                    Arc::from(text),
+                );
+            }
+        }
+    }
+
+    /// Best-effort push wake after a committed folder mutation
+    /// (mirrors `routes/api_v1/folders.py:_notify_folders_changed`).
+    pub(crate) fn notify_folders_changed(
+        &self,
+        owner_user_id: i64,
+        deleted_folder_id: Option<&str>,
+    ) {
+        if let Some(hub) = &self.push_hub {
+            let text = match deleted_folder_id {
+                Some(fid) => {
+                    let Ok(fid_json) = serde_json::to_string(fid) else {
+                        return;
+                    };
+                    format!(
+                        "{{\"type\":\"folders_changed\",\"userId\":{owner_user_id},\"deletedFolderId\":{fid_json},\"channel\":\"notify\",\"taskId\":\"__folders__\"}}"
+                    )
+                }
+                None => format!(
+                    "{{\"type\":\"folders_changed\",\"userId\":{owner_user_id},\"channel\":\"notify\",\"taskId\":\"__folders__\"}}"
+                ),
+            };
+            hub.deliver(
+                "notify",
+                "__folders__",
+                &owner_user_id.to_string(),
+                None,
+                Arc::from(text),
+            );
+        }
+    }
+
     pub(crate) async fn query(
         &self,
         operation: &'static str,
@@ -351,7 +455,16 @@ impl NativeRoutes {
     pub fn claims_mutation(&self, method: &Method, path: &str) -> bool {
         users::claims_mutation(method, path)
             || credentials::claims_mutation(method, path)
+            || folders::claims_mutation(method, path)
+            || memory::claims_mutation(method, path)
             || scheduler::claims_mutation(method, path)
+            || conversations::claims_mutation(method, path)
+            || channels::claims_mutation(method, path)
+            || orchestrations::claims_mutation(method, path)
+            || router::claims_mutation(method, path)
+            || artifacts::claims_mutation(method, path)
+            || paper::claims_mutation(method, path)
+            || myday::claims_mutation(method, path)
     }
 
     /// Dispatch a request to the first matching native domain module.
@@ -386,12 +499,14 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            folders::handle(self, method, path, headers, principal, request_id).await
+            folders::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
-        if let Some(response) =
-            memory::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = memory::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -405,8 +520,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            conversations::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = conversations::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -437,6 +554,59 @@ impl NativeRoutes {
         }
         if let Some(response) =
             devices::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = channels::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            automations::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            orchestrations::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = router::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = artifacts::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = paper::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            myday::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            optimizer::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            daily_report::handle(self, method, path, headers, principal, request_id).await
         {
             return Some(response);
         }
@@ -501,6 +671,214 @@ pub(crate) fn query_param(query: Option<&str>, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub(crate) fn parse_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+    let Some(query) = query else {
+        return Vec::new();
+    };
+    if query.is_empty() {
+        return Vec::new();
+    }
+    url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+pub(crate) fn is_strict_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(num) => num.as_i64(),
+        _ => None,
+    }
+}
+
+/// Mirror `lib/conversations/project_identity.py:normalize_project_path`:
+/// strip trailing `/` and `\`.
+pub(crate) fn normalize_project_path(path: &str) -> String {
+    path.trim_end_matches(['/', '\\']).to_owned()
+}
+
+/// Resolve symlinks on the longest existing ancestor and append remaining
+/// components lexically, matching Python `os.path.realpath` even when leaf
+/// directories do not exist yet.
+pub(crate) fn resolve_realpath_lexical(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut result = canon_parent;
+            for part in tail.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        cursor = parent;
+    }
+    normalized
+}
+
+/// Percent-decode a multi-segment path capture (e.g. Flask `<path:thread_key>`),
+/// allowing `/` while rejecting empty strings, NUL bytes, and invalid UTF-8.
+pub(crate) fn percent_decode_path(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[index + 1])?;
+            let lo = hex_nibble(bytes[index + 2])?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Derive a deterministic per-request command id matching
+/// `routes/conversations.py:_idempotency_key`.
+pub(crate) fn http_idempotency_command_id(
+    operation: &str,
+    owner_user_id: i64,
+    resource_id: &str,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> String {
+    let supplied = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| (!request_id.is_empty()).then_some(request_id))
+        .map(str::to_owned)
+        .unwrap_or_else(|| random_hex(16).unwrap_or_else(|_| format!("{}", now_millis())));
+    let material = format!("{operation}\0{owner_user_id}\0{resource_id}\0{supplied}");
+    format!("http:{}", sha256_hex(material.as_bytes()))
+}
+
+fn file_mutex_for(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = resolve_realpath_lexical(path);
+    let mut guard = table.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+#[derive(Debug)]
+pub(crate) enum JsonFileError<E> {
+    Io(String),
+    Corrupt(String),
+    Mutator(E),
+}
+
+/// Atomically read-modify-write a JSON file serialized per canonical path,
+/// writing via a unique sibling temp file (`0o600` on Unix) + `sync_all` +
+/// atomic `rename`. Mirrors `lib/json_store.py:update_json_atomic`.
+pub(crate) fn update_json_file_atomic<F, T, E>(
+    path: &Path,
+    default: Value,
+    strict: bool,
+    mutator: F,
+) -> Result<T, JsonFileError<E>>
+where
+    F: FnOnce(Value) -> Result<(Option<Value>, T), E>,
+{
+    let lock = file_mutex_for(path);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    let current = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(val) => val,
+            Err(err) if strict => {
+                return Err(JsonFileError::Corrupt(format!("corrupt JSON file: {err}")));
+            }
+            Err(_) => default,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => default,
+        Err(err) => return Err(JsonFileError::Io(err.to_string())),
+    };
+
+    let (next_opt, output) = mutator(current).map_err(JsonFileError::Mutator)?;
+    let Some(next) = next_opt else {
+        return Ok(output);
+    };
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| JsonFileError::Io(e.to_string()))?;
+    }
+    let encoded = serde_json::to_vec_pretty(&next)
+        .map_err(|e| JsonFileError::Io(format!("JSON encode failed: {e}")))?;
+    let suffix = random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("store.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(JsonFileError::Io(err.to_string()));
+    }
+    Ok(output)
 }
 
 pub(crate) fn v4_envelope_json(data_json: &str, request_id: &str, server_time_ms: i64) -> String {
@@ -578,10 +956,21 @@ pub(crate) fn v4_json_response(
     data: &Value,
     request_id: &str,
 ) -> Response<BoxBody> {
+    v4_json_response_with_headers(method, status, data, request_id, None, &[])
+}
+
+pub(crate) fn v4_json_response_with_headers(
+    method: &Method,
+    status: StatusCode,
+    data: &Value,
+    request_id: &str,
+    cache_control: Option<&str>,
+    extra_headers: &[(HeaderName, HeaderValue)],
+) -> Response<BoxBody> {
     let sorted_data = sort_json_value(data);
     let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
     let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
-    json_bytes_response(method, status, body, None, &[])
+    json_bytes_response(method, status, body, cache_control, extra_headers)
 }
 
 /// Escape every non-ASCII code point in a JSON string using lowercase `\uXXXX`
@@ -789,6 +1178,58 @@ pub(crate) fn v4_problem_with_code(
         instance,
         request_id,
     )
+}
+
+pub(crate) fn v4_conflict(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::CONFLICT,
+        "conflict",
+        "Conflict",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_internal_error(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "Internal server error",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn v4_problem_with_headers(
+    method: &Method,
+    status: StatusCode,
+    code: &str,
+    title: &str,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+    extra_headers: &[(HeaderName, HeaderValue)],
+) -> Response<BoxBody> {
+    let mut response = v4_problem(method, status, code, title, detail, instance, request_id);
+    for (name, value) in extra_headers {
+        response.headers_mut().insert(name.clone(), value.clone());
+    }
+    response
 }
 
 /// Map a [`RouteStorageError`] to an RFC 7807 response on projected v4 routes

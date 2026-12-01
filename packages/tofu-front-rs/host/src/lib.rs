@@ -204,6 +204,11 @@ impl FrontHost {
         self
     }
 
+    /// Access the native `/api/push` hub when `TOFU_PUSH_SECRET` is configured.
+    pub fn push_hub(&self) -> Option<Arc<tofu_front_push::hub::PushHub>> {
+        self.push.as_ref().map(|door| Arc::clone(door.hub()))
+    }
+
     pub async fn handle(
         self: Arc<Self>,
         request: Request<Incoming>,
@@ -339,7 +344,7 @@ impl FrontHost {
                         &path,
                         query.as_deref(),
                         &parts.headers,
-                        body_bytes,
+                        body_bytes.clone(),
                         principal.as_ref(),
                         &request_id,
                     )
@@ -347,17 +352,12 @@ impl FrontHost {
                 {
                     return Ok(with_request_id(response, &request_id));
                 }
-                return Ok(with_request_id(
-                    v4_problem_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        "Internal server error",
-                        "Internal server error",
-                        &path,
-                        &request_id,
-                    ),
-                    &request_id,
-                ));
+                // Dynamic mutation fallthrough (e.g. live running task, project
+                // router provisioning, or external witness verification): forward
+                // the collected request body untouched to the retained Python host.
+                return Ok(self
+                    .proxy_parts(parts, full_body(body_bytes), peer, principal.as_ref(), None)
+                    .await);
             }
         }
         if matches!(request.method(), &Method::GET | &Method::HEAD) {
@@ -671,6 +671,20 @@ impl FrontHost {
         let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut request));
 
         let (parts, body) = request.into_parts();
+        let boxed = body.map_err(BoxError::from).boxed();
+        self.proxy_parts(parts, boxed, peer, principal, client_upgrade)
+            .await
+    }
+
+    async fn proxy_parts(
+        &self,
+        parts: http::request::Parts,
+        body: BoxBody,
+        peer: SocketAddr,
+        principal: Option<&AuthContext>,
+        client_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    ) -> Response<BoxBody> {
+        let is_upgrade = client_upgrade.is_some();
         let path_and_query = parts
             .uri
             .path_and_query()
@@ -714,7 +728,6 @@ impl FrontHost {
                 }
             }
         }
-        let body = body.map_err(BoxError::from).boxed();
         let upstream = match upstream.body(body) {
             Ok(request) => request,
             Err(error) => {

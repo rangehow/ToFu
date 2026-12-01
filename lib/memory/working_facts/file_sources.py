@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from lib.artifacts.file_snapshot import read_project_snapshot
 from lib.error_envelope import BadRequest
+from lib.memory import _rust_bridge as _rb
 from .repository import digest
 
 
@@ -28,10 +29,13 @@ def source_key(source):
 
 
 def prune_file_seals(document):
-    retained = {source_key(source) for fact in document['facts'].values()
-                for source in fact['sources'] if source['kind'] == 'file'}
-    seals = document.get('_fileSources', {})
-    document['_fileSources'] = {key: value for key, value in seals.items() if key in retained}
+    updated = _rb.call('working-facts', {
+        'action': 'prune_seals',
+        'document': document,
+        'source_kind': 'file',
+        'seal_field': '_fileSources',
+    })
+    document['_fileSources'] = updated.get('_fileSources', {})
 
 
 class FileSources:

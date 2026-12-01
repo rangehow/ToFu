@@ -1,0 +1,1071 @@
+//! Native Rust handlers for API v4 orchestration definition & durable-run routes
+//! (mirrors `routes/api_v1/orchestration_definition_routes.py`,
+//! `orchestration_task_routes.py`, and `orchestration_mutation_routes.py`):
+//! - `GET` / `HEAD` `/api/v4/orchestrations`
+//! - `GET` / `HEAD` `/api/v4/orchestrations/{orch_id}` (emits strong
+//!   `ETag: "<updatedAt>"` without conditional 304 when `updatedAt` is a safe int)
+//! - `DELETE` `/api/v4/orchestrations/{orch_id}` (enforces `If-Match`)
+//! - `GET` / `HEAD` `/api/v4/orchestrations/tasks`
+//! - `GET` / `HEAD` `/api/v4/orchestrations/tasks/{run_id}`
+//! - `GET` / `HEAD` `/api/v4/orchestrations/tasks/{run_id}/events`
+//! - `DELETE` `/api/v4/orchestrations/tasks/{run_id}`
+//!
+//! Dynamic fallthroughs to Python:
+//! - Any durable run in `status == "paused"` (runs `expire_wait` continuation
+//!   expiration CAS in Python).
+//! - Any run whose embedded `definition.nodes` lack `pos.{x,y}` (runs Sugiyama
+//!   layout repair in Python).
+//!
+//! Intentionally kept proxied to Python:
+//! - Authoring/validation/layout/compose/plan/run/abort/human-approve/human-input
+//!   and `POST`/`PUT` definitions (in-process flow runner & graph validator).
+
+use crate::auth::AuthContext;
+use crate::routes::{
+    is_strict_int, json_bytes_response, percent_decode_segment, query_param, random_hex,
+    require_owner_id, sort_json_value, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_conflict, v4_internal_error, v4_json_response, v4_json_response_with_headers, v4_not_found,
+    v4_unauthorized, NativeRoutes,
+};
+use crate::BoxBody;
+use http::header::{HeaderValue, ETAG, IF_MATCH};
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use std::cmp::Reverse;
+
+const MAX_DEFINITION_VERSION: i64 = 9_007_199_254_740_991;
+const MAX_RUN_LIST_LIMIT: i64 = 150;
+const DEFAULT_RUN_LIST_LIMIT: i64 = 50;
+
+const RESERVED_ORCH_SINGLE_SEGMENTS: [&str; 8] = [
+    "tasks",
+    "authoring-contract",
+    "validate",
+    "compose",
+    "layout",
+    "plan",
+    "run",
+    "builtin",
+];
+
+const VALID_RUN_STATUSES: [&str; 6] = ["pending", "running", "paused", "done", "error", "aborted"];
+const TERMINAL_RUN_STATUSES: [&str; 3] = ["done", "error", "aborted"];
+const INCOMPLETE_STOP_REASONS: [&str; 11] = [
+    "max_iterations",
+    "max_replans",
+    "replan_exhausted",
+    "stuck",
+    "budget_exhausted",
+    "no_progress",
+    "stalled",
+    "vu_blocked",
+    "yielded_to_human",
+    "aborted_mid_vu",
+    "superseded",
+];
+
+enum OrchRoute {
+    ListDefs,
+    GetOrDeleteDef(String),
+    ListTasks,
+    GetOrDeleteTask(String),
+    TaskEvents(String),
+}
+
+fn match_route(path: &str) -> Option<OrchRoute> {
+    if path == "/api/v4/orchestrations" {
+        return Some(OrchRoute::ListDefs);
+    }
+    let rest = path.strip_prefix("/api/v4/orchestrations/")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        ["tasks"] => Some(OrchRoute::ListTasks),
+        ["tasks", raw_run_id] => Some(OrchRoute::GetOrDeleteTask(percent_decode_segment(
+            raw_run_id,
+        )?)),
+        ["tasks", raw_run_id, "events"] => {
+            Some(OrchRoute::TaskEvents(percent_decode_segment(raw_run_id)?))
+        }
+        [raw_id] => {
+            if RESERVED_ORCH_SINGLE_SEGMENTS.contains(raw_id) {
+                return None;
+            }
+            Some(OrchRoute::GetOrDeleteDef(percent_decode_segment(raw_id)?))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    if method != Method::DELETE {
+        return false;
+    }
+    matches!(
+        match_route(path),
+        Some(OrchRoute::GetOrDeleteDef(_) | OrchRoute::GetOrDeleteTask(_))
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    match match_route(path)? {
+        OrchRoute::ListDefs => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(handle_list_defs(routes, method, path, headers, principal, request_id).await)
+        }
+        OrchRoute::GetOrDeleteDef(orch_id) => match *method {
+            Method::GET | Method::HEAD => Some(
+                handle_get_def(
+                    routes, &orch_id, method, path, headers, principal, request_id,
+                )
+                .await,
+            ),
+            Method::DELETE => Some(
+                handle_delete_def(
+                    routes, &orch_id, method, path, headers, principal, request_id,
+                )
+                .await,
+            ),
+            _ => None,
+        },
+        OrchRoute::ListTasks => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_list_tasks(routes, method, path, query, headers, principal, request_id).await
+        }
+        OrchRoute::GetOrDeleteTask(run_id) => match *method {
+            Method::GET | Method::HEAD => {
+                handle_get_task(
+                    routes, &run_id, method, path, headers, principal, request_id,
+                )
+                .await
+            }
+            Method::DELETE => {
+                handle_delete_task(routes, &run_id, method, path, principal, request_id).await
+            }
+            _ => None,
+        },
+        OrchRoute::TaskEvents(run_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_task_events(
+                routes, &run_id, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
+    }
+}
+
+fn boundary_payload(owner_id: i64, tenant_id: &str) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
+    payload
+}
+
+fn safe_version_int(value: Option<&Value>) -> Option<i64> {
+    value
+        .and_then(is_strict_int)
+        .filter(|v| (0..=MAX_DEFINITION_VERSION).contains(v))
+}
+
+fn raw_json_response(method: &Method, status: StatusCode, value: &Value) -> Response<BoxBody> {
+    let sorted = sort_json_value(value);
+    let mut bytes = serde_json::to_vec(&sorted).unwrap_or_else(|_| b"{}".to_vec());
+    bytes.push(b'\n');
+    json_bytes_response(method, status, bytes, None, &[])
+}
+
+// ── Definition list, get, delete ──────────────────────────────────────
+
+async fn handle_list_defs(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let tenant = tenant_id_str(principal);
+    let rows = match routes
+        .query(
+            "orchestration.definition.list",
+            boundary_payload(owner_id, &tenant),
+        )
+        .await
+    {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => Vec::new(),
+        Err(_) => return v4_internal_error(method, "DefinitionServiceError", path, request_id),
+    };
+    let mut summaries: Vec<(Reverse<i64>, Reverse<i64>, String, Value)> = Vec::new();
+    for row in &rows {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let def_obj = obj.get("definition").and_then(Value::as_object);
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| def_obj.and_then(|d| d.get("name")).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        let node_count = def_obj
+            .and_then(|d| d.get("nodes"))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let created_at = safe_version_int(obj.get("createdAt"));
+        let updated_at = safe_version_int(obj.get("updatedAt"));
+        summaries.push((
+            Reverse(updated_at.unwrap_or(-1)),
+            Reverse(created_at.unwrap_or(-1)),
+            id.to_owned(),
+            json!({
+                "id": id,
+                "name": name,
+                "nodeCount": node_count,
+                "createdAt": created_at,
+                "updatedAt": updated_at,
+            }),
+        ));
+    }
+    summaries.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let items: Vec<Value> = summaries.into_iter().map(|(_, _, _, v)| v).collect();
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "format": "tofu.orchestration.definition-list/v1",
+            "items": items,
+        }),
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_get_def(
+    routes: &NativeRoutes,
+    orch_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if orch_id.is_empty() {
+        return v4_not_found(method, "Orchestration not found", path, request_id);
+    }
+    let tenant = tenant_id_str(principal);
+    let mut payload = boundary_payload(owner_id, &tenant);
+    payload.insert(
+        "orchestration_id".to_owned(),
+        Value::String(orch_id.to_owned()),
+    );
+    let entry = match routes.query("orchestration.definition.get", payload).await {
+        Ok(Value::Null) => {
+            return v4_not_found(method, "Orchestration not found", path, request_id);
+        }
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => return v4_not_found(method, "Orchestration not found", path, request_id),
+        Err(_) => return v4_internal_error(method, "DefinitionServiceError", path, request_id),
+    };
+    let updated_at = safe_version_int(entry.get("updatedAt"));
+    let mut projected = entry;
+    projected.insert(
+        "format".to_owned(),
+        Value::String("tofu.orchestration.definition-entry/v1".to_owned()),
+    );
+    let data = Value::Object(projected);
+    if let Some(version) = updated_at {
+        // Strong ETag `"<updatedAt>"` bypasses weak-ETag/Cache-Control/304 in
+        // Python's `translate_v4_envelope`.
+        if let Ok(etag_val) = HeaderValue::from_str(&format!("\"{version}\"")) {
+            return v4_json_response_with_headers(
+                method,
+                StatusCode::OK,
+                &data,
+                request_id,
+                None,
+                &[(ETAG, etag_val)],
+            );
+        }
+    }
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+fn parse_if_match(headers: &HeaderMap) -> Result<i64, &'static str> {
+    let Some(raw_header) = headers.get(IF_MATCH) else {
+        return Err("If-Match is required");
+    };
+    let raw = raw_header
+        .to_str()
+        .map_err(|_| "If-Match must be a quoted updatedAt integer")?;
+    let mut token = raw.trim();
+    if let Some(rest) = token.strip_prefix("W/") {
+        token = rest.trim();
+    }
+    if token.len() >= 2 && token.starts_with('"') && token.ends_with('"') {
+        token = &token[1..token.len() - 1];
+    }
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("If-Match must be a quoted updatedAt integer");
+    }
+    let version = token
+        .parse::<i64>()
+        .map_err(|_| "If-Match version exceeds the safe integer range")?;
+    if !(0..=MAX_DEFINITION_VERSION).contains(&version) {
+        return Err("If-Match version exceeds the safe integer range");
+    }
+    Ok(version)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_delete_def(
+    routes: &NativeRoutes,
+    orch_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let expected_updated_at = match parse_if_match(headers) {
+        Ok(v) => v,
+        Err(detail) => return v4_bad_request(method, detail, path, request_id),
+    };
+    let tenant = tenant_id_str(principal);
+    let mut payload = boundary_payload(owner_id, &tenant);
+    payload.insert(
+        "orchestration_id".to_owned(),
+        Value::String(orch_id.to_owned()),
+    );
+    payload.insert(
+        "expected_updated_at".to_owned(),
+        Value::from(expected_updated_at),
+    );
+    let suffix = match random_hex(16) {
+        Ok(h) => h,
+        Err(_) => return v4_internal_error(method, "DefinitionServiceError", path, request_id),
+    };
+    let result = match routes
+        .command(
+            "orchestration.definition.delete",
+            payload,
+            Some(format!(
+                "orchestration.definition.delete:{orch_id}:{suffix}"
+            )),
+        )
+        .await
+    {
+        Ok(Value::Object(obj)) => obj,
+        _ => return v4_internal_error(method, "DefinitionServiceError", path, request_id),
+    };
+    if result.get("conflict").and_then(Value::as_bool) == Some(true) {
+        return v4_conflict(
+            method,
+            "Orchestration changed since the client read it",
+            path,
+            request_id,
+        );
+    }
+    if result.get("deleted").and_then(Value::as_bool) != Some(true) {
+        return v4_not_found(method, "Orchestration not found", path, request_id);
+    }
+    v4_json_response(method, StatusCode::OK, &json!({}), request_id)
+}
+
+// ── Durable run helpers (layout guard + outcome projection) ───────────
+
+fn has_definition_layout(definition: &Map<String, Value>) -> bool {
+    let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
+        return true;
+    };
+    for node in nodes {
+        let Some(nobj) = node.as_object() else {
+            return false;
+        };
+        let Some(pos) = nobj.get("pos").and_then(Value::as_object) else {
+            return false;
+        };
+        let valid_x = pos
+            .get("x")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite);
+        let valid_y = pos
+            .get("y")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite);
+        if !valid_x || !valid_y {
+            return false;
+        }
+    }
+    true
+}
+
+fn run_needs_python_fallthrough(run: &Map<String, Value>) -> bool {
+    if run.get("status").and_then(Value::as_str) == Some("paused") {
+        return true;
+    }
+    if let Some(def) = run.get("definition").and_then(Value::as_object) {
+        if !has_definition_layout(def) {
+            return true;
+        }
+    }
+    false
+}
+
+fn error_message(err: Option<&Value>) -> String {
+    match err {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(obj)) => {
+            for key in ["message", "detail", "error"] {
+                if let Some(val) = obj.get(key) {
+                    match val {
+                        Value::String(s) if !s.is_empty() => return s.clone(),
+                        Value::Number(n) => return n.to_string(),
+                        _ => {}
+                    }
+                }
+            }
+            String::new()
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+fn project_outcome_from_embedded(embedded: &Map<String, Value>, fallback_err: &str) -> Value {
+    let category = embedded
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("failure");
+    let (default_engine, default_life, default_chat, default_ok, default_stop, default_finish) =
+        match category {
+            "success" => ("completed", "done", "done", true, "completed", "stop"),
+            "aborted" => ("aborted", "aborted", "aborted", false, "aborted", "aborted"),
+            "incomplete" => (
+                "completed",
+                "error",
+                "done",
+                false,
+                "incomplete",
+                "incomplete",
+            ),
+            _ => ("failed", "error", "error", false, "failed", "error"),
+        };
+    let stop_reason = embedded
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_stop);
+    let err_text = embedded
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if category == "failure" {
+            fallback_err
+        } else {
+            ""
+        });
+    json!({
+        "format": "tofu.orchestration.outcome/v1",
+        "category": category,
+        "engine_status": embedded.get("engine_status").and_then(Value::as_str).unwrap_or(default_engine),
+        "lifecycle_status": embedded.get("lifecycle_status").and_then(Value::as_str).unwrap_or(default_life),
+        "chat_status": embedded.get("chat_status").and_then(Value::as_str).unwrap_or(default_chat),
+        "ok": embedded.get("ok").and_then(Value::as_bool).unwrap_or(default_ok),
+        "stop_reason": stop_reason,
+        "finish_reason": embedded.get("finish_reason").and_then(Value::as_str).unwrap_or(default_finish),
+        "error": err_text,
+    })
+}
+
+fn project_run_outcome(run: &mut Map<String, Value>) {
+    let status = run
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let is_terminal = run.get("terminal").and_then(Value::as_bool) == Some(true)
+        || TERMINAL_RUN_STATUSES.contains(&status.as_str());
+    if !is_terminal {
+        return;
+    }
+    let detail = error_message(run.get("error"));
+    let outcome = if let Some(embedded) = run
+        .get("error")
+        .and_then(Value::as_object)
+        .and_then(|e| e.get("outcome"))
+        .and_then(Value::as_object)
+    {
+        project_outcome_from_embedded(embedded, &detail)
+    } else if status == "done" {
+        json!({
+            "format": "tofu.orchestration.outcome/v1",
+            "category": "success",
+            "engine_status": "completed",
+            "lifecycle_status": "done",
+            "chat_status": "done",
+            "ok": true,
+            "stop_reason": "completed",
+            "finish_reason": "stop",
+            "error": "",
+        })
+    } else if status == "aborted" {
+        json!({
+            "format": "tofu.orchestration.outcome/v1",
+            "category": "aborted",
+            "engine_status": "aborted",
+            "lifecycle_status": "aborted",
+            "chat_status": "aborted",
+            "ok": false,
+            "stop_reason": "aborted",
+            "finish_reason": "aborted",
+            "error": "",
+        })
+    } else if INCOMPLETE_STOP_REASONS.contains(&detail.as_str()) {
+        json!({
+            "format": "tofu.orchestration.outcome/v1",
+            "category": "incomplete",
+            "engine_status": "completed",
+            "lifecycle_status": "error",
+            "chat_status": "done",
+            "ok": false,
+            "stop_reason": detail,
+            "finish_reason": "incomplete",
+            "error": "",
+        })
+    } else {
+        json!({
+            "format": "tofu.orchestration.outcome/v1",
+            "category": "failure",
+            "engine_status": "failed",
+            "lifecycle_status": "error",
+            "chat_status": "error",
+            "ok": false,
+            "stop_reason": "failed",
+            "finish_reason": "error",
+            "error": detail,
+        })
+    };
+    run.insert("outcome".to_owned(), outcome);
+}
+
+// ── Durable task list, detail, events, delete ─────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_list_tasks(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let status_filter = query_param(query, "status")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if !status_filter.is_empty() && !VALID_RUN_STATUSES.contains(&status_filter.as_str()) {
+        return Some(v4_bad_request(
+            method,
+            "Invalid orchestration run status",
+            path,
+            request_id,
+        ));
+    }
+    let orch_id_filter = query_param(query, "orch_id")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let limit = match query_param(query, "limit") {
+        None => DEFAULT_RUN_LIST_LIMIT,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                DEFAULT_RUN_LIST_LIMIT
+            } else {
+                trimmed.parse::<i64>().unwrap_or(0)
+            }
+        }
+    };
+    if !(1..=MAX_RUN_LIST_LIMIT).contains(&limit) {
+        return Some(v4_bad_request(
+            method,
+            "Invalid orchestration run list limit",
+            path,
+            request_id,
+        ));
+    }
+
+    let tenant = tenant_id_str(principal);
+    let mut payload = boundary_payload(owner_id, &tenant);
+    payload.insert("status".to_owned(), Value::String(status_filter));
+    payload.insert("orch_id".to_owned(), Value::String(orch_id_filter));
+    payload.insert("limit".to_owned(), Value::from(limit + 1));
+    let rows = match routes.query("orchestration.run.list", payload).await {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => Vec::new(),
+        Err(_) => {
+            return Some(v4_internal_error(
+                method,
+                "RunServiceError",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let mut runs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(mut obj) = row.as_object().cloned() else {
+            continue;
+        };
+        if run_needs_python_fallthrough(&obj) {
+            return None;
+        }
+        project_run_outcome(&mut obj);
+        runs.push(Value::Object(obj));
+    }
+    let limit_usize = limit as usize;
+    let has_more = runs.len() > limit_usize;
+    let visible: Vec<Value> = runs.into_iter().take(limit_usize).collect();
+    let next_limit = if has_more && limit < MAX_RUN_LIST_LIMIT {
+        Some((limit + 50).min(MAX_RUN_LIST_LIMIT))
+    } else {
+        None
+    };
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "runs": visible,
+            "page": {
+                "limit": limit,
+                "has_more": has_more,
+                "next_limit": next_limit,
+            },
+        }),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_get_task(
+    routes: &NativeRoutes,
+    run_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tenant = tenant_id_str(principal);
+    let mut payload = boundary_payload(owner_id, &tenant);
+    payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    let mut run = match routes.query("orchestration.run.get", payload).await {
+        Ok(Value::Null) => return Some(v4_not_found(method, "Run not found", path, request_id)),
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => return Some(v4_not_found(method, "Run not found", path, request_id)),
+        Err(_) => {
+            return Some(v4_internal_error(
+                method,
+                "RunServiceError",
+                path,
+                request_id,
+            ));
+        }
+    };
+    if run_needs_python_fallthrough(&run) {
+        return None;
+    }
+    project_run_outcome(&mut run);
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({"run": Value::Object(run)}),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_task_events(
+    routes: &NativeRoutes,
+    run_id: &str,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let cursor = query_param(query, "cursor")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|n| *n >= 0)
+        .unwrap_or(0);
+    let tenant = tenant_id_str(principal);
+
+    let mut get_payload = boundary_payload(owner_id, &tenant);
+    get_payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    let run_opt = match routes.query("orchestration.run.get", get_payload).await {
+        Ok(Value::Null) => None,
+        Ok(Value::Object(obj)) => Some(obj),
+        Ok(_) => None,
+        Err(_) => {
+            return Some(v4_internal_error(
+                method,
+                "RunServiceError",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let Some(mut run) = run_opt else {
+        // Mirrors `api_payload(body, 404)` -> raw application/json (NOT RFC 7807).
+        let mut body = Map::new();
+        body.insert(
+            "format".to_owned(),
+            Value::String("tofu.task-replay/v1".to_owned()),
+        );
+        body.insert("ok".to_owned(), Value::Bool(false));
+        body.insert("events".to_owned(), Value::Array(Vec::new()));
+        body.insert("next_cursor".to_owned(), Value::from(cursor));
+        body.insert("status".to_owned(), Value::String(String::new()));
+        body.insert("done".to_owned(), Value::Bool(true));
+        body.insert(
+            "cursor".to_owned(),
+            json!({"requested": cursor, "next": cursor, "reset": false}),
+        );
+        body.insert("error".to_owned(), Value::String("not_found".to_owned()));
+        body.insert(
+            "message".to_owned(),
+            Value::String("Run not found".to_owned()),
+        );
+        if !request_id.is_empty() {
+            body.insert(
+                "request_id".to_owned(),
+                Value::String(request_id.to_owned()),
+            );
+        }
+        return Some(raw_json_response(
+            method,
+            StatusCode::NOT_FOUND,
+            &Value::Object(body),
+        ));
+    };
+
+    if run_needs_python_fallthrough(&run) {
+        return None;
+    }
+    project_run_outcome(&mut run);
+
+    let mut ev_payload = boundary_payload(owner_id, &tenant);
+    ev_payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    ev_payload.insert("cursor".to_owned(), Value::from(cursor));
+    let page = match routes.query("orchestration.event.page", ev_payload).await {
+        Ok(Value::Object(obj)) => obj,
+        _ => {
+            return Some(v4_internal_error(
+                method,
+                "RunServiceError",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let status = run
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pending")
+        .to_owned();
+    let done = run.get("terminal").and_then(Value::as_bool) == Some(true)
+        || TERMINAL_RUN_STATUSES.contains(&status.as_str());
+    let events = page
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let next_cursor = page
+        .get("next_cursor")
+        .and_then(Value::as_i64)
+        .unwrap_or(cursor);
+    let cursor_reset = page
+        .get("cursor_reset")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let caught_up = page
+        .get("caught_up")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut data = Map::new();
+    data.insert(
+        "format".to_owned(),
+        Value::String("tofu.task-replay/v1".to_owned()),
+    );
+    data.insert("events".to_owned(), Value::Array(events));
+    data.insert("next_cursor".to_owned(), Value::from(next_cursor));
+    data.insert("status".to_owned(), Value::String(status));
+    data.insert("done".to_owned(), Value::Bool(done));
+    data.insert("caught_up".to_owned(), Value::Bool(caught_up));
+    data.insert(
+        "cursor".to_owned(),
+        json!({"requested": cursor, "next": next_cursor, "reset": cursor_reset}),
+    );
+    if done && caught_up {
+        data.insert("run".to_owned(), Value::Object(run));
+    }
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &Value::Object(data),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delete_run_mutation_envelope(
+    ok: bool,
+    reason: &str,
+    run_id: &str,
+    resource_status: &str,
+    resource_terminal: Option<bool>,
+    target_exists: Option<bool>,
+    retryable: bool,
+    reconcile_required: bool,
+) -> Value {
+    json!({
+        "format": "tofu.orchestration.mutation/v1",
+        "ok": ok,
+        "action": "delete_run",
+        "reason": reason,
+        "target_id": run_id,
+        "resource_status": resource_status,
+        "resource_terminal": resource_terminal,
+        "target_exists": target_exists,
+        "retryable": retryable,
+        "reconcile_required": reconcile_required,
+    })
+}
+
+fn raw_mutation_error(
+    method: &Method,
+    status: StatusCode,
+    error: &str,
+    mutation: Value,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let mut body = Map::new();
+    body.insert("ok".to_owned(), Value::Bool(false));
+    body.insert("error".to_owned(), Value::String(error.to_owned()));
+    body.insert("mutation".to_owned(), mutation);
+    if !request_id.is_empty() {
+        body.insert(
+            "request_id".to_owned(),
+            Value::String(request_id.to_owned()),
+        );
+    }
+    raw_json_response(method, status, &Value::Object(body))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_delete_task(
+    routes: &NativeRoutes,
+    run_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tenant = tenant_id_str(principal);
+    let mut get_payload = boundary_payload(owner_id, &tenant);
+    get_payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    let run_opt = match routes.query("orchestration.run.get", get_payload).await {
+        Ok(Value::Null) => None,
+        Ok(Value::Object(obj)) => Some(obj),
+        Ok(_) => None,
+        Err(_) => {
+            return Some(v4_internal_error(
+                method,
+                "RunServiceError",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let Some(run) = run_opt else {
+        let mutation = delete_run_mutation_envelope(
+            false,
+            "not_found",
+            run_id,
+            "",
+            None,
+            Some(false),
+            false,
+            true,
+        );
+        return Some(raw_mutation_error(
+            method,
+            StatusCode::NOT_FOUND,
+            "Run not found",
+            mutation,
+            request_id,
+        ));
+    };
+
+    if run.get("status").and_then(Value::as_str) == Some("paused") {
+        return None;
+    }
+
+    let status = run
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let is_terminal = run.get("terminal").and_then(Value::as_bool) == Some(true)
+        || TERMINAL_RUN_STATUSES.contains(&status.as_str());
+    if !is_terminal {
+        let mutation = delete_run_mutation_envelope(
+            false,
+            "active",
+            run_id,
+            &status,
+            Some(false),
+            Some(true),
+            false,
+            true,
+        );
+        return Some(raw_mutation_error(
+            method,
+            StatusCode::CONFLICT,
+            "Active run must be aborted before deletion",
+            mutation,
+            request_id,
+        ));
+    }
+
+    let mut del_payload = boundary_payload(owner_id, &tenant);
+    del_payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    let cmd_id = random_hex(16)
+        .ok()
+        .map(|h| format!("orchestration.run.delete:{h}"));
+    let deleted = match routes
+        .command("orchestration.run.delete", del_payload, cmd_id)
+        .await
+    {
+        Ok(Value::Object(obj)) => obj.get("deleted").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    };
+    if deleted {
+        let mutation = delete_run_mutation_envelope(
+            true,
+            "accepted",
+            run_id,
+            &status,
+            Some(true),
+            Some(false),
+            false,
+            false,
+        );
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"mutation": mutation}),
+            request_id,
+        ));
+    }
+
+    let mutation = delete_run_mutation_envelope(
+        false,
+        "persistence_failed",
+        run_id,
+        &status,
+        Some(true),
+        None,
+        true,
+        true,
+    );
+    Some(raw_mutation_error(
+        method,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Failed to delete orchestration run",
+        mutation,
+        request_id,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn if_match_parser_matches_python_precondition_rules() {
+        let mut h = HeaderMap::new();
+        assert_eq!(parse_if_match(&h), Err("If-Match is required"));
+
+        h.insert(IF_MATCH, HeaderValue::from_static("\"1733097600000\""));
+        assert_eq!(parse_if_match(&h), Ok(1_733_097_600_000));
+
+        h.insert(IF_MATCH, HeaderValue::from_static("W/\"42\""));
+        assert_eq!(parse_if_match(&h), Ok(42));
+
+        h.insert(IF_MATCH, HeaderValue::from_static("\"abc\""));
+        assert_eq!(
+            parse_if_match(&h),
+            Err("If-Match must be a quoted updatedAt integer")
+        );
+
+        h.insert(IF_MATCH, HeaderValue::from_static("\"9007199254740992\""));
+        assert_eq!(
+            parse_if_match(&h),
+            Err("If-Match version exceeds the safe integer range")
+        );
+    }
+}

@@ -1,95 +1,54 @@
-"""High-confidence local memory prefetch.
-
-Automatic surfacing is intentionally cheaper and stricter than explicit
-``search_memories``: metadata-only BM25, then deterministic confidence gates.
-Bodies remain searchable on demand and are never allowed to trigger themselves.
-"""
+"""High-confidence local memory prefetch (Rust-backed confidence & identifier gates)."""
 
 from __future__ import annotations
 
-import re
 import time
 
 from lib.log import audit_log, get_logger
-from lib.observability import measure_task_startup
+from lib.memory import _rust_bridge as _rb
 from lib.memory.prefetch._config import (
-    PREFETCH_BM25_TOP_N,
-    PREFETCH_ENABLED,
-    PREFETCH_MAX_BYTES,
-    PREFETCH_MAX_INJECTED,
+    PREFETCH_BM25_TOP_N, PREFETCH_ENABLED, PREFETCH_MAX_BYTES, PREFETCH_MAX_INJECTED,
 )
 from lib.memory.prefetch._listing import list_prefetch_corpus
 from lib.memory.prefetch._query import (
-    _extract_current_user_request,
-    _last_authored_provenance_blanked,
+    _extract_current_user_request, _last_authored_provenance_blanked,
 )
 from lib.memory.prefetch._shortlist import _bm25_top_n
-from lib.memory.relevance import _tokenize
+from lib.observability import measure_task_startup
 
 logger = get_logger(__name__)
 
-_SPECIFIC_RE = re.compile(
-    r'(?:[\w.-]+/)+[\w.-]+|'
-    r'\b[\w-]+\.(?:py|js|ts|tsx|jsx|java|go|rs|cpp|h|md|json|ya?ml|toml)\b|'
-    r'\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9_]+)+\b|'
-    r'\b[A-Za-z][a-z0-9]+[A-Z][A-Za-z0-9]*\b|'
-    r'[A-Z]{2,}[-_]?[0-9]{2,}|'
-    r'(?i:(?:HTTP|ERR(?:OR)?)[-_ ]?[0-9]{3,})',
-)
+
+def _meta_payload(memory: dict) -> dict:
+    return {k: memory[k] for k in ('name', 'description', 'trigger', 'tags') if k in memory}
 
 
 def _metadata(memory: dict) -> str:
-    tags = memory.get('tags') or []
-    return ' '.join([
-        str(memory.get('name') or ''),
-        str(memory.get('description') or ''),
-        str(memory.get('trigger') or ''),
-        ' '.join(str(tag) for tag in tags),
-    ]).strip()
-
-
-_TOOL_IDENTIFIER_RE = re.compile(r'\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b')
+    return _rb.call('prefetch', {'action': 'metadata_text', 'memory': _meta_payload(memory)})
 
 
 def _fits_role(memory: dict, held_tools: frozenset[str] | None) -> bool:
-    """Whether the request can act on a lesson about tools (role fit).
-
-    A lesson whose title, description or tags name registered tools, none of
-    which this request holds, teaches how to use tools this role cannot call
-    (a Router given an ``edit_file`` trap). It is left out; a lesson naming no
-    tool, or one the request holds, stays. Unknown holdings filter nothing.
-    """
+    """Whether the request can act on a lesson about tools (role fit)."""
     if held_tools is None:
         return True
     from lib.tools.registry._spec import tool_declared_by_registry
-    named = {name for name in _TOOL_IDENTIFIER_RE.findall(_metadata(memory))
-             if tool_declared_by_registry(name)}
+    identifiers = _rb.call('prefetch', {'action': 'tool_identifiers', 'memory': _meta_payload(memory)})
+    named = {name for name in identifiers if tool_declared_by_registry(name)}
     return not named or bool(named & held_tools)
 
 
 def _todo_identifiers(task: dict | None) -> list[str]:
-    values: list[str] = []
-    for row in (task or {}).get('_todos') or []:
-        if not isinstance(row, dict):
-            continue
-        text = str(row.get('content') or row.get('text') or '')
-        values.extend(match.group(0) for match in _SPECIFIC_RE.finditer(text))
-    return values[:12]
+    todos = (task or {}).get('_todos') or []
+    if not todos:
+        return []
+    return _rb.call('prefetch', {'action': 'todo_identifiers', 'todos': list(todos)})
 
 
 def _confidence(query: str, memory: dict) -> tuple[bool, str, int]:
-    meta = _metadata(memory)
-    q_tokens = set(_tokenize(query))
-    m_tokens = set(_tokenize(meta))
-    overlap = len(q_tokens & m_tokens)
-    meta_lower = meta.lower()
-    exact = [match.group(0) for match in _SPECIFIC_RE.finditer(query)
-             if match.group(0).lower() in meta_lower]
-    if exact:
-        return True, 'exact_identifier:' + exact[0], overlap
-    if overlap >= 2:
-        return True, f'distinct_token_overlap:{overlap}', overlap
-    return False, f'low_confidence_overlap:{overlap}', overlap
+    keep, reason, overlap = _rb.call('prefetch', {
+        'action': 'confidence', 'query': query, 'memory': _meta_payload(memory),
+    })
+    return bool(keep), str(reason), int(overlap)
 
 
 def run_memory_prefetch(messages: list, project_path: str | None,
@@ -97,19 +56,12 @@ def run_memory_prefetch(messages: list, project_path: str | None,
                         active_tools: list[str] | None = None,
                         extra_paths: list[str] | None = None,
                         usage_sink=None) -> list[dict]:
-    """Select at most two local memories and stash them for the Composer.
-
-    The corpus comes from the resident memory listing (``list_prefetch_corpus``);
-    its rows are shared and only read here: selected rows are copied.
-    ``active_tools`` are the tool names this request holds (``None``: unknown);
-    a lesson about tools it holds none of is not selected (``_fits_role``).
-    """
-    del usage_sink  # no auxiliary model call, hence no billing
+    """Select at most two local memories and stash them for the Composer."""
+    del usage_sink
     held_tools = None if active_tools is None else frozenset(active_tools)
-    # Every selection attempt owns a fresh result, including empty/failed
-    # attempts. Do not leak the last task snapshot through early returns.
     if task is not None:
         task['_prefetchedMemories'] = []
+
     def emit(phase: str, **payload):
         data = {'phase': phase, **payload}
         if task is not None:
@@ -119,7 +71,7 @@ def run_memory_prefetch(messages: list, project_path: str | None,
             try:
                 emit_event(build_event(EventType.MEMORY_PREFETCH, **data))
             except EventContractError:
-                raise  # raised only in strict (test) mode; production warns instead
+                raise
             except Exception as exc:
                 logger.debug('[MemPrefetch] event emit failed: %s', exc)
 
@@ -128,29 +80,19 @@ def run_memory_prefetch(messages: list, project_path: str | None,
         return []
 
     started = time.monotonic()
-    current = _extract_current_user_request(messages)
+    query = _extract_current_user_request(messages)
     identifiers = _todo_identifiers(task)
-    query = current
     if identifiers:
         query += '\n' + ' '.join(identifiers)
     if not query.strip():
-        # An opaque UserPromptSubmit hook that blanked the authored provenance
-        # leaves no recoverable query, but that is acquisition provenance loss
-        # — not the user typing nothing. Record unavailable so the composer
-        # retains the last complete memory snapshot instead of withdrawing it.
-        if _last_authored_provenance_blanked(messages):
-            emit('failed', reason='query_unavailable')
-        else:
-            emit('skipped', reason='empty_query')
+        emit('failed' if _last_authored_provenance_blanked(messages) else 'skipped',
+             reason='query_unavailable' if _last_authored_provenance_blanked(messages) else 'empty_query')
         return []
 
-    # memory_list / memory_rank / memory_hydrate nest inside the caller's
-    # startup_memory stage and inherit its anchor identity.
     try:
-        listing_details = {}
+        listing_details: dict = {}
         with measure_task_startup('memory_list', details=listing_details):
-            memories = list_prefetch_corpus(project_path, extra_paths,
-                                            listing_details)
+            memories = list_prefetch_corpus(project_path, extra_paths, listing_details)
     except Exception as exc:
         emit('failed', reason=f'load_error:{exc}')
         return []
@@ -161,8 +103,7 @@ def run_memory_prefetch(messages: list, project_path: str | None,
     emit('started', total_memories=len(memories),
          candidate_target=PREFETCH_BM25_TOP_N, strategy='local_high_confidence')
     with measure_task_startup('memory_rank'):
-        scored = _bm25_top_n(memories, query, top_n=PREFETCH_BM25_TOP_N,
-                             include_body=False)
+        scored = _bm25_top_n(memories, query, top_n=PREFETCH_BM25_TOP_N, include_body=False)
         selected: list[dict] = []
         rejected = 0
         rejected_role_fit = 0
@@ -188,19 +129,13 @@ def run_memory_prefetch(messages: list, project_path: str | None,
             with measure_task_startup('memory_hydrate'):
                 hydrated = load_eligible_memories(
                     [row.get('id', '') for row in selected if row.get('id')],
-                    project_path,
-                    extra_paths=extra_paths,
-                    body_char_limit=PREFETCH_MAX_BYTES,
+                    project_path, extra_paths=extra_paths, body_char_limit=PREFETCH_MAX_BYTES,
                 )
-            hydrated_by_id = {
-                memory['id']: memory for memory in hydrated
-            }
+            hydrated_by_id = {memory['id']: memory for memory in hydrated}
             refreshed = []
             for row in selected:
                 memory_id = row.get('id')
                 if not memory_id:
-                    # Synthetic/custom sources without repository identity
-                    # cannot be reloaded; retain their already-frozen row.
                     refreshed.append(row)
                     continue
                 loaded = hydrated_by_id.get(memory_id)
@@ -216,8 +151,6 @@ def run_memory_prefetch(messages: list, project_path: str | None,
                 refreshed.append(loaded)
             selected = refreshed
         except Exception as exc:
-            # Metadata evidence and an explicit read_files recovery path remain
-            # useful when a selected file disappears or cannot be hydrated.
             logger.debug('[MemPrefetch] selected body hydration failed: %s', exc)
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -226,19 +159,12 @@ def run_memory_prefetch(messages: list, project_path: str | None,
     emit('done', selected=len(selected), candidates=len(scored),
          rejectedLowConfidence=rejected, rejectedRoleFit=rejected_role_fit, total_ms=elapsed_ms,
          strategy='local_high_confidence', auxiliaryLlmCalls=0,
-         # The id is the exact usage record the owner-memory lookup reads.
-         memories=[{'id': row.get('id', ''),
-                    'name': row.get('name', ''),
-                    'scope': row.get('scope', ''),
-                    'description': row.get('description', ''),
-                    'reason': row.get('_prefetch_reason', '')}
-                   for row in selected])
-    audit_log('memory_prefetch',
-              task_id=(task or {}).get('id', ''),
-              conv_id=(task or {}).get('convId', ''),
-              injected=len(selected), candidates=len(scored),
-              rejected_low_confidence=rejected, total_ms=elapsed_ms,
-              strategy='local_high_confidence', auxiliary_llm_calls=0)
+         memories=[{'id': r.get('id', ''), 'name': r.get('name', ''), 'scope': r.get('scope', ''),
+                    'description': r.get('description', ''), 'reason': r.get('_prefetch_reason', '')}
+                   for r in selected])
+    audit_log('memory_prefetch', task_id=(task or {}).get('id', ''), conv_id=(task or {}).get('convId', ''),
+              injected=len(selected), candidates=len(scored), rejected_low_confidence=rejected,
+              total_ms=elapsed_ms, strategy='local_high_confidence', auxiliary_llm_calls=0)
     return selected
 
 

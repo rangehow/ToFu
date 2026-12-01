@@ -1,5 +1,5 @@
 //! Native Rust handlers for user profile, identity introspection, admin user
-//! reads/updates, and owner-scoped UI language mirror routes
+//! reads/updates/key-minting, and owner-scoped UI language mirror routes
 //! (mirrors `routes/api_v1/users.py` + `lib/ui_language_settings.py`):
 //! - `GET` / `HEAD` `/api/v4/users/me`
 //! - `GET` / `HEAD` `/api/v4/users/me/ui-language`
@@ -8,19 +8,20 @@
 //! - `GET` / `HEAD` `/api/v4/users`
 //! - `GET` / `HEAD` `/api/v4/users/{user_id}`
 //! - `PATCH` `/api/v4/users/{user_id}`
+//! - `POST` `/api/v4/users/{user_id}/keys`
 //!
 //! Intentionally kept proxied to Python:
 //! - `POST /api/v4/users/signup`, `POST /api/v4/users/login`,
-//!   `POST /api/v4/users/logout`, `POST /api/v4/users`, and
-//!   `POST /api/v4/users/{user_id}/keys` (bcrypt/PBKDF2 password hashing,
-//!   `data/config/relay.json` onboarding policy, welcome-credit billing
-//!   deposits, and `Set-Cookie` session cookie minting/clearing).
+//!   `POST /api/v4/users/logout`, and `POST /api/v4/users` (bcrypt/PBKDF2
+//!   password hashing, welcome-credit billing deposits, and `Set-Cookie`
+//!   session cookie minting/clearing).
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES};
 use crate::routes::{
-    parse_json_body, percent_decode_segment, query_param, random_hex, require_owner_id,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    now_seconds, optional_list_str, parse_json_body, percent_decode_segment, query_param,
+    random_hex, require_owner_id, require_str, sha256_hex, v4_bad_request,
+    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_not_found, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -70,11 +71,27 @@ fn match_user_id_path(path: &str) -> Option<String> {
     Some(decoded)
 }
 
+fn match_user_keys_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/v4/users/")?;
+    let raw_id = rest.strip_suffix("/keys")?;
+    if raw_id.is_empty() || raw_id.contains('/') {
+        return None;
+    }
+    let decoded = percent_decode_segment(raw_id)?;
+    if RESERVED_USER_SEGMENTS.contains(&decoded.as_str()) {
+        return None;
+    }
+    Some(decoded)
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     if path == "/api/v4/users/me/ui-language" && matches!(method, &Method::POST | &Method::PUT) {
         return true;
     }
     if method == Method::PATCH && match_user_id_path(path).is_some() {
+        return true;
+    }
+    if method == Method::POST && match_user_keys_path(path).is_some() {
         return true;
     }
     false
@@ -122,6 +139,14 @@ pub(crate) async fn handle(
             return None;
         }
         return Some(handle_list_users(routes, method, query, headers, request_id).await);
+    }
+    if let Some(user_id) = match_user_keys_path(path) {
+        if method != Method::POST {
+            return None;
+        }
+        return Some(
+            handle_mint_user_key(routes, method, path, &user_id, headers, body, request_id).await,
+        );
     }
     if let Some(user_id) = match_user_id_path(path) {
         return match *method {
@@ -731,6 +756,246 @@ async fn handle_patch_user(
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
+}
+
+const TOKEN_PREFIX_DISPLAY_LEN: usize = 16;
+const DEFAULT_USER_KEY_SCOPES: [&str; 5] =
+    ["chat", "tasks", "conversations", "usage", "capabilities"];
+
+fn model_relay_enabled(routes: &NativeRoutes) -> bool {
+    if let Ok(raw) = std::env::var("TOFU_RELAY_MODEL") {
+        if !raw.is_empty() {
+            return matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+    }
+    let relay_path = routes.config_dir().join("relay.json");
+    if let Ok(text) = std::fs::read_to_string(relay_path) {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
+            if let Some(val) = map.get("model_relay_enabled") {
+                return match val {
+                    Value::Bool(b) => *b,
+                    Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+                    Value::String(s) => !s.is_empty(),
+                    Value::Null => false,
+                    _ => true,
+                };
+            }
+        }
+    }
+    true
+}
+
+fn parse_py_int_or_default(value: Option<&Value>, default: i64) -> Result<i64, String> {
+    let Some(val) = value else {
+        return Ok(default);
+    };
+    let parsed = match val {
+        Value::Null => return Ok(default),
+        Value::Bool(false) => return Ok(default),
+        Value::Bool(true) => 1,
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i == 0 {
+                    return Ok(default);
+                }
+                i
+            } else if let Some(f) = n.as_f64() {
+                if f == 0.0 {
+                    return Ok(default);
+                }
+                f as i64
+            } else {
+                return Err("rate limit must be an integer".to_owned());
+            }
+        }
+        Value::String(s) => {
+            if s.is_empty() {
+                return Ok(default);
+            }
+            s.trim()
+                .parse::<i64>()
+                .map_err(|_| "rate limit must be an integer".to_owned())?
+        }
+        _ => return Err("rate limit must be an integer".to_owned()),
+    };
+    if parsed == 0 {
+        Ok(default)
+    } else {
+        Ok(parsed)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_mint_user_key(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    user_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let mut get_payload = Map::new();
+    get_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
+    let user_row = match routes.query("tenant.user.get", get_payload).await {
+        Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
+        Ok(row) => row,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let Some(user_obj) = user_row.as_object() else {
+        let err = RouteStorageError::new(
+            "database_integrity",
+            "tenant user row must be an object",
+            false,
+            None,
+            None,
+        );
+        return v4_storage_problem(method, &err, path, request_id, false);
+    };
+    let Some(owner_user_id) = json_exact_i64(user_obj.get("owner_user_id")).filter(|v| *v > 0)
+    else {
+        let err = RouteStorageError::new(
+            "database_integrity",
+            "tenant user missing owner_user_id",
+            false,
+            None,
+            None,
+        );
+        return v4_storage_problem(method, &err, path, request_id, false);
+    };
+    let account_user_id = user_obj
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(user_id)
+        .to_owned();
+    let user_email = user_obj
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["name", "rate_limit_rpm", "rate_limit_tpd", "scopes"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let name = match require_str(&parsed, "name", Some(80)) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let rpm = match parse_py_int_or_default(parsed.get("rate_limit_rpm"), 60) {
+        Ok(val) if val >= 0 => val,
+        Ok(_) => return v4_bad_request(method, "rate_limit_rpm must be >= 0", path, request_id),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let tpd = match parse_py_int_or_default(parsed.get("rate_limit_tpd"), 0) {
+        Ok(val) if val >= 0 => val,
+        Ok(_) => return v4_bad_request(method, "rate_limit_tpd must be >= 0", path, request_id),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let requested_scopes = match optional_list_str(&parsed, "scopes") {
+        Ok(list) => list,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let mut scopes: Vec<String> = if requested_scopes.is_empty() {
+        DEFAULT_USER_KEY_SCOPES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        requested_scopes
+    };
+    if !model_relay_enabled(routes) {
+        scopes.retain(|s| s != "chat");
+    }
+    let scope_set: BTreeSet<String> = scopes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && (*s == ADMIN_SCOPE || ALL_SCOPES.contains(s)))
+        .map(str::to_owned)
+        .collect();
+    if scope_set.is_empty() {
+        return v4_bad_request(method, "at least one scope required", path, request_id);
+    }
+
+    let token_kind = if scope_set.contains(ADMIN_SCOPE) {
+        "admin"
+    } else {
+        "live"
+    };
+    let token_rand = match random_hex(16) {
+        Ok(hex) => hex,
+        Err(msg) => {
+            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+    };
+    let key_rand = match random_hex(8) {
+        Ok(hex) => hex,
+        Err(msg) => {
+            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+    };
+    let plaintext = format!("tofu_{token_kind}_{token_rand}");
+    let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
+    let key_id = format!("k_{key_rand}");
+    let secret_hash = sha256_hex(plaintext.as_bytes());
+    let sorted_scopes: Vec<Value> = scope_set.into_iter().map(Value::String).collect();
+
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    payload.insert("tenant_id".to_owned(), Value::String(String::new()));
+    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
+    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
+    payload.insert("name".to_owned(), Value::String(name));
+    payload.insert("prefix".to_owned(), Value::String(prefix));
+    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
+    payload.insert("scopes".to_owned(), Value::Array(sorted_scopes));
+    payload.insert("rate_limit_rpm".to_owned(), Value::from(rpm));
+    payload.insert("rate_limit_tpd".to_owned(), Value::from(tpd));
+    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
+    payload.insert("expires_at".to_owned(), Value::Null);
+    payload.insert(
+        "metadata".to_owned(),
+        json!({"origin": "admin_mint", "email": user_email}),
+    );
+
+    let row = match routes
+        .command(
+            "credential.create",
+            payload,
+            Some(format!("credential.create:{key_id}")),
+        )
+        .await
+    {
+        Ok(row) if !row.is_null() => row,
+        Ok(_) => {
+            let err = RouteStorageError::new(
+                "database_integrity",
+                "credential.create returned null",
+                false,
+                None,
+                None,
+            );
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    v4_json_response(
+        method,
+        StatusCode::CREATED,
+        &json!({"key": row, "token": plaintext}),
+        request_id,
+    )
 }
 
 #[cfg(test)]

@@ -53,7 +53,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 open_storage_client(Path::new(&path), owner_id).map_err(std::io::Error::other)?;
             let auth = StorageAuth::from_client(Arc::clone(&client), owner_id);
             let sse = ConversationSse::with_storage_client(Arc::clone(&client));
-            let native_routes = NativeRoutes::with_storage_client(client);
+            let mut native_routes = NativeRoutes::with_storage_client(client)
+                .with_wake_broker(Arc::clone(sse.broker()));
+            if let Some(hub) = host.push_hub() {
+                native_routes = native_routes.with_push_hub(hub);
+            }
             host.with_auth(Arc::new(AuthGate::new(Arc::new(auth))))
                 .with_conversation_sse(sse)
                 .with_native_routes(native_routes)

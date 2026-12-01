@@ -1,16 +1,15 @@
 """Durable task dependencies in the existing owner-scoped record authority.
 
-prepare/confirm retain revision extrema, not prompt bodies or request history.
-Prepared evidence survives uncertain provider/ACK loss; only the existing
-verified-return boundary can confirm it. query projects current source changes.
+Pure revision-range state transitions and dependency projections are owned by
+the pure-Rust `tofu-memory-cli` engine.
 """
-from copy import deepcopy
 import time
 
+from lib.memory import _rust_bridge as _rb
+from lib.memory.user_profile._context import ContextConflictError
 from lib.storage import get_storage_client
 from .contract import limit, validate
 from .repository import FactConflict, FactRepository, FactsUnavailable, digest
-from .dependencies import assess_dependency
 
 NAMESPACE = 'working_fact_consumers_v1'
 
@@ -34,22 +33,11 @@ class ConsumerRepository(FactRepository):
 
 
 def _references(facts):
-    if not isinstance(facts, list) or not 1 <= len(facts) <= limit('maxFacts'):
-        raise ValueError('Invalid working fact dependency population')
-    result = {}
-    for row in facts:
-        identifier, revision = row.get('id'), row.get('revision')
-        if (not isinstance(identifier, str) or not 1 <= len(identifier) <= 128
-                or type(revision) is not int or revision < 1 or identifier in result):
-            raise ValueError('Invalid working fact dependency identity')
-        result[identifier] = revision
-    return result
-
-
-def _extend(target, references):
-    for identifier, revision in references.items():
-        previous = target.get(identifier, [revision, revision])
-        target[identifier] = [min(previous[0], revision), max(previous[1], revision)]
+    return _rb.call('working-facts', {
+        'action': 'validate_consumer_references',
+        'facts': facts,
+        'max_facts': limit('maxFacts'),
+    })
 
 
 def prepare(conversation_id, *, principal, task_id, facts, turn_id='', attempt_id=''):
@@ -60,22 +48,22 @@ def prepare(conversation_id, *, principal, task_id, facts, turn_id='', attempt_i
             raise ValueError('Invalid working fact execution identity')
     repository = ConsumerRepository(conversation_id, principal, task_id)
     document, version = repository.read()
-    if not version:
-        document = {'taskId': task_id, 'turnId': turn_id, 'attemptId': attempt_id,
-                    'prepared': {}, 'confirmed': {}, 'uncertain': {}, 'pending': {},
-                    'lastConfirmedDigest': ''}
-    elif (document.get('turnId'), document.get('attemptId')) != (turn_id, attempt_id):
-        raise FactConflict('Working fact consumer execution identity changed')
-    previous = deepcopy(document)
-    if document['pending'] and document['pending'] != references:
-        _extend(document['uncertain'], document['pending'])
-    document['pending'] = references
-    _extend(document['prepared'], references)
-    if len(document['prepared']) > limit('maxFacts'):
-        raise ValueError('Working fact consumer capacity reached; existing evidence was preserved')
-    if document != previous:
-        document['updatedAt'] = int(time.time() * 1000)
-        repository.put(document, version)
+    try:
+        res = _rb.call('working-facts', {
+            'action': 'prepare_consumer_state',
+            'document': document if version else None,
+            'version': version,
+            'task_id': task_id,
+            'turn_id': turn_id,
+            'attempt_id': attempt_id,
+            'references': references,
+            'max_facts': limit('maxFacts'),
+            'now_ms': int(time.time() * 1000),
+        })
+    except ContextConflictError as exc:
+        raise FactConflict(str(exc)) from exc
+    if res['changed']:
+        repository.put(res['document'], version)
 
 
 def confirm(conversation_id, *, principal, task_id, facts):
@@ -83,15 +71,18 @@ def confirm(conversation_id, *, principal, task_id, facts):
     references = _references(facts)
     repository = ConsumerRepository(conversation_id, principal, task_id)
     document, version = repository.read()
-    if version and not document['pending'] and document['lastConfirmedDigest'] == digest(references):
-        return
-    if not version or document['pending'] != references:
-        raise FactConflict('Working fact consumption was not prepared')
-    _extend(document['confirmed'], references)
-    document['pending'] = {}
-    document['lastConfirmedDigest'] = digest(references)
-    document['updatedAt'] = int(time.time() * 1000)
-    repository.put(document, version)
+    try:
+        res = _rb.call('working-facts', {
+            'action': 'confirm_consumer_state',
+            'document': document if version else None,
+            'version': version,
+            'references': references,
+            'now_ms': int(time.time() * 1000),
+        })
+    except ContextConflictError as exc:
+        raise FactConflict(str(exc)) from exc
+    if res['changed']:
+        repository.put(res['document'], version)
 
 
 def query(conversation_id, *, principal, cursor='', page_size=None):
@@ -112,29 +103,11 @@ def query(conversation_id, *, principal, cursor='', page_size=None):
                 or document.get('conversationId') != conversation_id
                 or row['key'] != prefix + digest(document.get('taskId'))):
             raise FactsUnavailable('Working fact consumer unavailable')
-        dependencies = []
-        uncertain = False
-        for identifier, prepared in sorted(document['prepared'].items()):
-            confirmed = document['confirmed'].get(identifier)
-            fact = current.get(identifier)
-            reasons = []
-            unconfirmed = (identifier in document['pending'] or identifier in document['uncertain']
-                           or confirmed != prepared)
-            if unconfirmed:
-                uncertain = True
-                reasons.append('provider_consumption_not_fully_confirmed')
-            status, source_reasons = assess_dependency(fact, *prepared)
-            reasons.extend(source_reasons)
-            if status == 'current':
-                status = 'unconfirmed' if unconfirmed else 'current'
-            dependencies.append({'id': identifier, 'preparedFirstRevision': prepared[0],
-                'preparedLastRevision': prepared[1], 'confirmedFirstRevision': confirmed[0] if confirmed else None,
-                'confirmedLastRevision': confirmed[1] if confirmed else None,
-                'currentRevision': fact['revision'] if fact else None, 'status': status, 'reasons': reasons})
-        consumers.append({'taskId': document['taskId'], 'turnId': document['turnId'],
-            'attemptId': document['attemptId'], 'dependencies': dependencies,
-            'requiresRevalidation': any(row['status'] in {'changed', 'unavailable', 'needs_review'} for row in dependencies),
-            'consumptionUncertain': uncertain, 'updatedAt': document['updatedAt']})
+        consumers.append(_rb.call('working-facts', {
+            'action': 'project_consumer_dependencies',
+            'document': document,
+            'current_facts': current,
+        }))
     return {'schemaVersion': 1, 'conversationId': conversation_id, 'factsRevision': view['revision'],
         'coverage': 'admitted_working_fact_context_since_enablement',
         'consumers': consumers, 'nextCursor': rows[page_size - 1]['key'][len(prefix):] if len(rows) > page_size else '',

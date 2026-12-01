@@ -37,16 +37,32 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from tofu_search._native_kernels import build_provider_request, parse_provider_response
 from tofu_search.config import get_config
-from tofu_search.http_client import http_post
+from tofu_search.http_client import http_get, http_post
 from tofu_search.log import get_logger
 from tofu_search.search._common import EngineUnavailable, engine_circuit, make_result
 
 logger = get_logger(__name__)
 
-__all__ = ['GATEWAY_TAG_PREFIX', 'GatewayError', 'search_gateway_source']
+__all__ = [
+    'BYOK_PROVIDER_FIELDS',
+    'GATEWAY_TAG_PREFIX',
+    'GatewayError',
+    'configured_byok_providers',
+    'search_byok_provider',
+    'search_gateway_source',
+]
 
 GATEWAY_TAG_PREFIX = 'API:'
+
+BYOK_PROVIDER_FIELDS = (
+    ('tavily', 'tavily_api_key'),
+    ('brave_api', 'brave_api_key'),
+    ('exa', 'exa_api_key'),
+    ('serper', 'serper_api_key'),
+    ('bocha', 'bocha_api_key'),
+)
 
 _RESPONSE_BYTE_LIMIT = 8 * 1024 * 1024
 _MAX_TOP_K = 50
@@ -260,5 +276,121 @@ def search_gateway_source(source_id, query, max_results=10, freshness=''):
         logger.warning('[Search] %s rate limited by the gateway; cooling down %ds',
                        tag, int(_RATE_LIMIT_COOLDOWN_SECS))
         return EngineUnavailable('rate_limited')
+    engine_circuit.record_success(tag)
+    return results
+
+
+# ═══════════════════════════════════════════════════════
+#  Standard BYOK search APIs (Rust protocol builders/parsers)
+# ═══════════════════════════════════════════════════════
+
+def configured_byok_providers(config=None) -> list[tuple[str, str]]:
+    """Return ``[(provider_name, api_key), ...]`` for configured BYOK providers."""
+    cfg = config if config is not None else get_config()
+    active: list[tuple[str, str]] = []
+    for provider_name, field_name in BYOK_PROVIDER_FIELDS:
+        key = str(getattr(cfg, field_name, '') or '').strip()
+        if key:
+            active.append((provider_name, key))
+    return active
+
+
+def _read_bounded_body(response, deadline: float, timeout_secs: float) -> str:
+    try:
+        if response.status_code == 429:
+            return '__RATE_LIMITED__'
+        if response.status_code != 200:
+            raise GatewayError('provider HTTP %d' % response.status_code)
+        length = response.headers.get('content-length')
+        if length is not None and (not length.isdigit() or int(length) > _RESPONSE_BYTE_LIMIT):
+            raise GatewayError('provider response length rejected')
+        raw = bytearray()
+        for chunk in response.iter_content(chunk_size=65536):
+            raw.extend(chunk)
+            if len(raw) > _RESPONSE_BYTE_LIMIT:
+                raise GatewayError('provider response exceeds byte budget')
+            if time.monotonic() > deadline:
+                raise GatewayError('provider timed out after %ds' % timeout_secs)
+    finally:
+        response.close()
+    return bytes(raw).decode('utf-8', errors='replace')
+
+
+def search_byok_provider(provider_name, query, max_results=10, freshness=''):
+    """Query one standard BYOK search API via Rust protocol builder/parser.
+
+    Supported providers: ``tavily``, ``brave_api``, ``exa``, ``serper``,
+    ``bocha``. Uses Tofu's shared outbound transport, circuit breaker, and
+    rate-limit cooldown. Never logs API keys or raw response bodies.
+    """
+    config = get_config()
+    name = str(provider_name or '').strip().lower()
+    field_map = dict(BYOK_PROVIDER_FIELDS)
+    field_name = field_map.get(name)
+    if not field_name:
+        return EngineUnavailable('not_configured')
+    api_key = str(getattr(config, field_name, '') or '').strip()
+    if not api_key:
+        return EngineUnavailable('not_configured')
+
+    tag = GATEWAY_TAG_PREFIX + name
+    cooldown_key = _cooldown_key('byok://' + name, api_key, name)
+    if _cooling_down(cooldown_key):
+        return EngineUnavailable('rate_limited')
+    if engine_circuit.is_open(tag):
+        return EngineUnavailable('circuit_open')
+
+    timeout_secs = max(1, int(config.gateway_timeout_secs or 10))
+    deadline_secs = int(getattr(config, 'search_deadline_secs', 0) or 0)
+    if deadline_secs > 0:
+        timeout_secs = max(1, min(timeout_secs, deadline_secs - 2))
+
+    spec = build_provider_request(
+        name, query, max(1, min(int(max_results or 10), 20)),
+        freshness or '', bool(config.gateway_full_content), api_key,
+    )
+    deadline = time.monotonic() + timeout_secs + 3
+    try:
+        try:
+            if spec['method'] == 'GET':
+                resp = http_get(
+                    spec['url'], params=spec['params'], headers=spec['headers'],
+                    timeout=(5, timeout_secs + 3), stream=True,
+                )
+            else:
+                resp = http_post(
+                    spec['url'], data=spec['body_json'].encode('utf-8'),
+                    headers=spec['headers'], timeout=(5, timeout_secs + 3), stream=True,
+                )
+            raw_text = _read_bounded_body(resp, deadline, timeout_secs + 3)
+        except requests.Timeout:
+            raise GatewayError('%s timed out after %ds' % (tag, timeout_secs + 3)) from None
+        except requests.RequestException as exc:
+            raise GatewayError('%s request failed (%s)' % (tag, type(exc).__name__)) from None
+
+        if raw_text == '__RATE_LIMITED__':
+            _start_cooldown(cooldown_key)
+            logger.warning('[Search] %s rate limited (HTTP 429); cooling down %ds',
+                           tag, int(_RATE_LIMIT_COOLDOWN_SECS))
+            return EngineUnavailable('rate_limited')
+
+        try:
+            parsed = parse_provider_response(name, raw_text, max(1, int(max_results or 10)))
+        except ValueError as exc:
+            raise GatewayError('%s invalid payload: %s' % (tag, _safe_message(exc, api_key))) from None
+    except GatewayError:
+        engine_circuit.record_failure(tag)
+        raise
+
+    results = []
+    for row in parsed:
+        result = make_result(row['title'], row.get('snippet', ''), row['url'], tag)
+        if row.get('published_date'):
+            pub = _published_date(row['published_date']) or row['published_date']
+            result['published_date'] = pub
+        body = _clean_body(str(row.get('full_content') or ''))
+        if len(body) >= _MIN_PROVIDER_CONTENT_CHARS and len(body) > len(result['snippet']):
+            result['full_content'] = body
+        results.append(result)
     engine_circuit.record_success(tag)
     return results

@@ -544,13 +544,20 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
                                  cancel_futures=True)
 
     _run_engine_wave(engine_allow)
-    # Free engines deferred behind gateway sources run only when the gateway
-    # produced no query-relevant candidate, including when every source failed.
+    # Deferred engines run only when the initial wave produced no query-relevant
+    # candidate (paid APIs -> free engines under 'fallback', or free -> paid
+    # APIs under 'free_first').
     _left = _budget_left()
     if (deferred_engines and not _has_useful_candidates() and not _deadline_hit
             and (_left is None or _left > 5)):
-        logger.info('[Search] No useful gateway evidence, running free engines: %r', query[:80])
-        fallback_attempts.append('free-engines')
+        deferred_label = (
+            'api-providers'
+            if all(str(name).startswith(GATEWAY_TAG_PREFIX) for name in deferred_engines)
+            else 'free-engines'
+        )
+        logger.info('[Search] No useful first-wave evidence, running %s: %r',
+                    deferred_label, query[:80])
+        fallback_attempts.append(deferred_label)
         _run_engine_wave(deferred_engines)
 
     step_timings['step1_engines'] = time.monotonic() - step1_t0

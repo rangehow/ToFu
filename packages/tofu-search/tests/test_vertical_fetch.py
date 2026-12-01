@@ -240,3 +240,67 @@ def test_academic_verticals_fall_back_to_openalex(monkeypatch):
 
     s = s2_mod.search('Attention Is All You Need', {'mode': 'related'})
     assert s and s['source'] == 'OpenAlex' and s['items'][0]['arxiv_id'] == '1706.03762'
+
+
+def test_news_reference_and_code_free_text_verticals(monkeypatch):
+    import json
+    from tofu_search.search.vertical import search_vertical_domain
+
+    rss = (
+        '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+        '<item><title>AI Search Breakthrough</title>'
+        '<link>https://news.example/ai-search</link>'
+        '<description>Keyless news feed.</description>'
+        '<pubDate>Tue, 01 Dec 2026 09:00:00 GMT</pubDate><source>Wire</source></item>'
+        '</channel></rss>'
+    )
+
+    class _Resp:
+        def __init__(self, text='', payload=None):
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload) if payload is not None else text
+
+        @property
+        def ok(self):
+            return True
+
+        def json(self):
+            return self._payload or {}
+
+    def fake_get(url, **kw):
+        if 'news.google.com' in url or 'bing.com/news' in url:
+            return _Resp(text=rss)
+        if 'wikipedia.org/w/api.php' in url:
+            if (kw.get('params') or {}).get('list') == 'search':
+                return _Resp(payload={'query': {'search': [
+                    {'title': 'Retrieval-augmented generation', 'snippet': 'RAG combines search.'},
+                ]}})
+            return _Resp(payload={'query': {'pages': {'1': {
+                'title': 'Retrieval-augmented generation',
+                'extract': 'RAG improves factual grounding.',
+            }}}})
+        if 'api.github.com/search/repositories' in url:
+            return _Resp(payload={'items': [
+                {'full_name': 'vllm-project/vllm', 'html_url': 'https://github.com/vllm-project/vllm',
+                 'stargazers_count': 50000, 'language': 'Python', 'description': 'Fast LLM serving'},
+            ]})
+        if 'api.stackexchange.com/2.3/search/advanced' in url:
+            return _Resp(payload={'items': [
+                {'title': 'How does asyncio TaskGroup cancel tasks?',
+                 'link': 'https://stackoverflow.com/questions/12345/taskgroup',
+                 'score': 42, 'answer_count': 3, 'is_answered': True, 'tags': ['python']},
+            ]})
+        return _Resp(payload={})
+
+    monkeypatch.setattr(base, 'http_get', fake_get)
+
+    news_res = search_vertical_domain('news', 'AI search')
+    assert news_res and news_res['items'][0]['url'] == 'https://news.example/ai-search'
+
+    ref_res = search_vertical_domain('reference', 'Retrieval-augmented generation')
+    assert ref_res and 'RAG improves factual grounding.' in ref_res['content']
+
+    code_res = search_vertical_domain('code', 'Python asyncio TaskGroup cancellation')
+    assert code_res and any('vllm-project/vllm' in it['title'] for it in code_res['items'])
+    assert any('stackoverflow.com/questions/12345' in it['url'] for it in code_res['items'])

@@ -101,7 +101,12 @@ def test_overlong_query_ignored():
 
 def test_domains_intact():
     assert set(list_domains(available_only=False)) == {
-        "academic", "code", "finance", "security", "network", "travel"}
+        "academic", "code", "news", "reference", "finance", "security", "network", "travel"}
+
+
+def test_detect_crates_package():
+    out = detect("crates:tokio")
+    assert out == ("github", "tokio", {"registry": "crates"})
 
 
 def test_travel_domain_keyless_via_flyai():

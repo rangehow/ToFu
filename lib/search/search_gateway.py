@@ -51,7 +51,7 @@ __all__ = [
 ]
 
 SEARCH_GATEWAY_VAULT_ENTRY = 'search_gateway_key'
-FREE_ENGINE_POLICIES = ('fallback', 'parallel', 'off')
+FREE_ENGINE_POLICIES = ('fallback', 'free_first', 'parallel', 'off')
 _MAX_SOURCES = 32
 _MAX_KEY_BYTES = 8192  # the credentials vault's value bound
 _ID_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,63}$')

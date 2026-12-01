@@ -4,6 +4,7 @@ Entry: select_engines. Provider objects and engine callables are borrowed from
 the request-bound orchestrator. This owner validates selection before any worker
 pool starts; it never broadens an explicit selection to generic fallback.
 """
+from importlib import import_module
 import re
 from dataclasses import dataclass
 
@@ -49,6 +50,7 @@ def select_engines(query, engines, freshness, *, web_engines, site_provider,
     FREE_ENGINE_NAMES = tuple(tag for tag, _fn, _limit in web_engines)
     ALL_ENGINE_NAMES = list(FREE_ENGINE_NAMES)
     gateway_engine_specs = []
+    seen_api_tags = set()
     if (str(getattr(config, 'gateway_url', '') or '').strip()
             and str(getattr(config, 'gateway_api_key', '') or '').strip()):
         for source_id in dict.fromkeys(
@@ -59,10 +61,24 @@ def select_engines(query, engines, freshness, *, web_engines, site_provider,
             def _gateway_search(q, n=10, fresh='', *, _sid=source_id):
                 return gateway_search(_sid, q, n, fresh)
 
-            gateway_engine_specs.append((gateway_tag_prefix + source_id, _gateway_search, 10))
-            ALL_ENGINE_NAMES.append(gateway_tag_prefix + source_id)
+            tag = gateway_tag_prefix + source_id
+            gateway_engine_specs.append((tag, _gateway_search, 10))
+            seen_api_tags.add(tag)
+            ALL_ENGINE_NAMES.append(tag)
+    _gw_mod = import_module('tofu_search.search.engines.gateway')
+    for provider_name, _api_key in _gw_mod.configured_byok_providers(config):
+        tag = gateway_tag_prefix + provider_name
+        if tag in seen_api_tags:
+            continue
+
+        def _byok_search(q, n=10, fresh='', *, _pname=provider_name, _mod=_gw_mod):
+            return _mod.search_byok_provider(_pname, q, n, fresh)
+
+        gateway_engine_specs.append((tag, _byok_search, 10))
+        seen_api_tags.add(tag)
+        ALL_ENGINE_NAMES.append(tag)
     free_policy = str(getattr(config, 'free_engines', 'fallback') or 'fallback').strip().lower()
-    if free_policy not in ('fallback', 'parallel', 'off'):
+    if free_policy not in ('fallback', 'free_first', 'parallel', 'off'):
         logger.warning('[Search] Unknown free_engines=%r; using fallback', free_policy)
         free_policy = 'fallback'
     site_engine_specs = []
@@ -113,10 +129,15 @@ def select_engines(query, engines, freshness, *, web_engines, site_provider,
         engine_allow = requested
     else:
         engine_allow = set(ALL_ENGINE_NAMES)
-        if gateway_engine_specs and free_policy != 'parallel':
-            engine_allow -= set(FREE_ENGINE_NAMES)
-            if free_policy == 'fallback':
-                deferred_engines = set(FREE_ENGINE_NAMES)
+        if gateway_engine_specs:
+            api_names = {spec[0] for spec in gateway_engine_specs}
+            if free_policy == 'free_first':
+                engine_allow -= api_names
+                deferred_engines = api_names
+            elif free_policy != 'parallel':
+                engine_allow -= set(FREE_ENGINE_NAMES)
+                if free_policy == 'fallback':
+                    deferred_engines = set(FREE_ENGINE_NAMES)
     # An explicit selection is an authority boundary, not a fallback hint.
     # Under the 'off' policy the DDG/Brave retry and the browser-search
     # fallback count as free engines too.

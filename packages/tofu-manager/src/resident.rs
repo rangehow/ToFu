@@ -6,10 +6,10 @@
 //! writer only this manager keeps, so manager death is the host's EOF.
 //! Policies (storage, execution) supply identity, launch and preparation.
 
-use crate::bridge::Bridge;
 use crate::child::{self, Spec};
 use crate::envpolicy::Env;
 use crate::json::{read_object, write_private_atomic, Object, ObjectExt};
+use crate::process_owner::{self, RecordExitError};
 use crate::procfs;
 use crate::timing::{sleep, Deadline};
 use serde_json::{json, Value};
@@ -574,12 +574,7 @@ impl ResidentService {
     }
 
     /// Signal, join physical exit and release the lease of this manager's host.
-    pub fn stop(
-        &self,
-        timeout: f64,
-        retire_failed_close: bool,
-        bridge: &Bridge,
-    ) -> Result<String, ServiceError> {
+    pub fn stop(&self, timeout: f64, retire_failed_close: bool) -> Result<String, ServiceError> {
         let record = self.record();
         let refusal = self.stop_refusal(&record);
         if !refusal.is_empty() {
@@ -645,7 +640,7 @@ impl ResidentService {
         if self.lock_path.exists() {
             let lease = self.acquire_released_lease(retire_failed_close.then_some(deadline))?;
             if !record.is_empty() && self.record().get("serviceId") == record.get("serviceId") {
-                self.record_exit(&record, deadline, bridge);
+                self.record_exit(&record, deadline);
                 close_manager_control(&record);
                 let _ = std::fs::remove_file(&self.state_path);
             }
@@ -655,7 +650,7 @@ impl ResidentService {
     }
 
     /// Publish the joined exit of the host's self-reported incarnation (`_record_exit`).
-    fn record_exit(&self, record: &Object, deadline: Deadline, bridge: &Bridge) {
+    fn record_exit(&self, record: &Object, deadline: Deadline) {
         let owner = record.obj_of("processOwner");
         let directory = record.str_of("exitEvidence");
         if owner.is_empty()
@@ -669,12 +664,13 @@ impl ResidentService {
         {
             return;
         }
+        let owner_value = Value::Object(owner);
+        let directory_path = Path::new(directory);
         let error = loop {
-            match bridge.record_exit(&Value::Object(owner.clone()), directory) {
-                Ok(Some(_)) => return,
-                Ok(None) if !deadline.expired() => sleep(0.05),
-                Ok(None) => break "process exit is not proved by local kernel evidence".to_owned(),
-                Err(error) => break error,
+            match process_owner::record_exit(&owner_value, directory_path) {
+                Ok(_) => return,
+                Err(RecordExitError::NotProved) if !deadline.expired() => sleep(0.05),
+                Err(err) => break err.to_string(),
             }
         };
         crate::log::write(

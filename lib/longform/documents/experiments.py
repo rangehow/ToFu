@@ -161,11 +161,13 @@ def direction_from_research(
     research_payload: dict,
     out_dir: str | Path,
     *,
-    venue: str = 'acl',
+    venue: str = 'arr',
+    venue_year: int | None = None,
     paper_type: str = 'long',
     idea_index: int = 0,
     writer_model: str = '',
     judge_model: str = 'gpt-5.5',
+    project_lead: str = 'research-lead',
 ) -> dict:
     """Bridge ``produce_research`` output (survey + open gaps + accepted ideas) into
     a validated ``direction.json``, canonical ``references.bib``, and CCF-A
@@ -290,12 +292,22 @@ def direction_from_research(
         for g in (open_gaps if isinstance(open_gaps, list) else [])[:3]
         if str(g.get('title') or g.get('gap') or g).strip()
     ]
+    resolved_year = venue_year
+    if resolved_year is None:
+        try:
+            from . import venue_registry as reg
+            pinned = [ed for ed in reg.editions(venue) if ed.get('status') == 'pinned' and ed.get('year')]
+            if pinned:
+                resolved_year = max(int(ed['year']) for ed in pinned)
+        except Exception:
+            resolved_year = None
     brief = {
         'type': 'paper',
         'title': title,
         'topic': topic,
         'venue': venue,
         'paper_type': paper_type,
+        'project_lead': project_lead,
         'audience': f'{venue.upper()} reviewers and practitioners',
         'goal': f'Demonstrate and rigorously evaluate: {hypothesis}',
         'voice': 'direct, technical, calibrated; state measured results for tested settings',
@@ -305,6 +317,8 @@ def direction_from_research(
         'judge_model': judge_model,
         'novelty_queries': gap_queries or [title],
     }
+    if resolved_year is not None:
+        brief['venue_year'] = int(resolved_year)
     if writer_model:
         brief['writer_model'] = writer_model
     _write_json(out / BRIEF_FILE, brief)

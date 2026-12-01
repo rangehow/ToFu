@@ -404,10 +404,12 @@ def _from_research(args) -> int:
         payload,
         args.out,
         venue=args.venue,
+        venue_year=args.venue_year,
         paper_type=args.paper_type,
         idea_index=args.idea_index,
         writer_model=args.writer_model or '',
         judge_model=args.judge_model,
+        project_lead=args.project_lead,
     )
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
@@ -497,11 +499,13 @@ def build_parser() -> argparse.ArgumentParser:
     fr = sub.add_parser('from-research')
     fr.add_argument('research_json', help='JSON output from produce_research (survey + accepted ideas)')
     fr.add_argument('--out', required=True, help='target paper directory to initialize')
-    fr.add_argument('--venue', default='acl')
+    fr.add_argument('--venue', default='arr')
+    fr.add_argument('--venue-year', type=int, default=None)
     fr.add_argument('--paper-type', default='long')
     fr.add_argument('--idea-index', type=int, default=0)
     fr.add_argument('--writer-model', default='')
     fr.add_argument('--judge-model', default='gpt-5.5')
+    fr.add_argument('--project-lead', default='research-lead')
     gf = sub.add_parser('generate-figures')
     gf.add_argument('paper_dir', help='paper directory containing results/summary.json and/or CSVs')
     gf.add_argument('--summary', default='', help='explicit path to summary.json')

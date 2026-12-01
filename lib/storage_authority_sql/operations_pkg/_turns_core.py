@@ -12,7 +12,7 @@ from lib.storage_authority_sql.operations_pkg._common import (
     _required_text,
 )
 from lib.storage_authority_sql.operations_pkg._turn_search_outbox import (
-    _TURN_SEARCH_PROJECTION_NAME,
+    _TURN_SEARCH_PROJECTION_NAME as _TURN_SEARCH_PROJECTION_NAME,
     _mark_conversation_search_projection_dirty,
     _mark_turn_search_projection_dirty,
 )

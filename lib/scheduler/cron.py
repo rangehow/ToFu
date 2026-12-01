@@ -141,6 +141,57 @@ def next_cron_run(cron_expr, from_dt=None, max_lookahead_days=366):
     return None
 
 
+def previous_cron_run(cron_expr, from_dt=None, max_lookback_days=366):
+    """Find the latest datetime at or before ``from_dt`` matching the cron.
+
+    The scheduler names the occurrence a claim executes with this slot, so a
+    failed occurrence retried in a later minute still names the same slot; the
+    next cron point names a new one. Days that cannot match are skipped whole,
+    mirroring :func:`next_cron_run`.
+    """
+    dt = (from_dt or datetime.now()).replace(second=0, microsecond=0)
+
+    fields = cron_expr.strip().split()
+    if len(fields) != 5:
+        raise ValueError(f'Invalid cron expression (need 5 fields): {cron_expr}')
+
+    dom_set = _parse_cron_field(fields[2], 1, 31)
+    month_set = _parse_cron_field(fields[3], 1, 12)
+    dow_set = _parse_cron_field(fields[4], 0, 6)
+    python_dow = {(d - 1) % 7 for d in dow_set}
+
+    end = dt - timedelta(days=max_lookback_days)
+    while dt >= end:
+        day_ok = (dt.month in month_set and dt.day in dom_set
+                  and dt.weekday() in python_dow)
+        if not day_ok:
+            dt = (dt - timedelta(days=1)).replace(hour=23, minute=59)
+            continue
+        if cron_matches(cron_expr, dt):
+            return dt
+        dt -= timedelta(minutes=1)
+    return None
+
+
+def scheduled_occurrence(schedule, now=None):
+    """The scheduler occurrence a claim at ``now`` executes.
+
+    A ``once:`` row has exactly one occurrence: its schedule. A cron row's
+    occurrence is the latest matching slot at or before the claim, so retries
+    of one occurrence keep one command identity while the next cron point
+    starts a new one.
+    """
+    moment = now or datetime.now()
+    schedule = str(schedule or '')
+    if schedule.startswith('once:'):
+        return schedule
+    try:
+        previous = previous_cron_run(schedule, moment)
+    except ValueError:
+        previous = None
+    return (previous or moment).strftime('%Y-%m-%dT%H:%M')
+
+
 def _python_describe_cron(cron_expr):
     """Human-readable description of a cron expression.
 
@@ -202,7 +253,8 @@ def _python_describe_cron(cron_expr):
     return ', '.join(parts) if parts else cron_expr
 
 
-__all__ = ['cron_matches', 'next_cron_run', 'describe_cron']
+__all__ = ['cron_matches', 'next_cron_run', 'previous_cron_run', 'scheduled_occurrence',
+           'describe_cron']
 
 def cron_matches(cron_expr, dt=None):
     if _native is not None and isinstance(cron_expr, str) and cron_expr.isascii():

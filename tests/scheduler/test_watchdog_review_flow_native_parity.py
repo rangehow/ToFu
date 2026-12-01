@@ -37,7 +37,7 @@ class Recorder:
             'record_review': lambda owner, schedule: self.records.append(
                 (owner, schedule)),
             'wake': self.wake,
-            'now_minute': lambda: '2026-11-30T09:00',
+            'occurrence': lambda: '2026-11-30T09:00',
             'owner_wide_counts': review._OWNER_WIDE_COUNTS,
             'review_system_key': review.REVIEW_SYSTEM_KEY,
             'default_schedule': review.DEFAULT_REVIEW_SCHEDULE,
@@ -118,6 +118,32 @@ def test_command_id_is_deterministic():
     content, command_id = recorder.wakes[0]
     assert command_id.startswith('router-watchdog-review:')
     assert len(command_id.rsplit(':', 1)[1]) == 64
+
+
+def test_command_id_follows_the_occurrence_dependency():
+    same = []
+    for _ in range(2):
+        recorder = Recorder([_page({'open_signals': 1})])
+        review._native.run_scheduled_review_task(TASK, recorder.deps())
+        same.append(recorder.wakes[0][1])
+    assert same[0] == same[1]
+
+    recorder = Recorder([_page({'open_signals': 1})])
+    deps = recorder.deps()
+    deps['occurrence'] = lambda: '2026-11-30T09:30'
+    review._native.run_scheduled_review_task(TASK, deps)
+    assert recorder.wakes[0][1] != same[0]
+
+
+def test_command_id_matches_the_python_oracle_for_one_occurrence():
+    import hashlib
+    import json
+
+    occurrence = '2026-11-30T09:00'
+    expected = 'router-watchdog-review:' + hashlib.sha256(json.dumps(
+        [7, 'review-task', occurrence], separators=(',', ':')).encode()).hexdigest()
+    assert review._native.watchdog_review_command_id(
+        7, 'review-task', occurrence) == expected
 
 
 def test_native_wrapper_matches_python_handler(monkeypatch):

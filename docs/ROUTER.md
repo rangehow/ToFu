@@ -858,10 +858,11 @@ through `dispatch_scheduled_turn(..., inject_mode='steer')`:
   sidebar entry.
 - **Periodic review.** An owner-visible keyed scheduler task (type
   `router_watchdog_review`). Its run builds the deterministic health snapshot
-  and wakes the Watchdog (`proactive`, one command id per task and minute)
-  only on a fault: a stalled lead, an open signal, an outbox item, an
-  unhealthy channel or an unreadable router. Workers making progress are not
-  a fault.
+  and wakes the Watchdog (`proactive`, one command id per task and scheduler
+  occurrence) only on a fault: a stalled lead, an open signal, an outbox item,
+  an unhealthy channel or an unreadable router. Retries of one occurrence
+  reuse that command id, so they replay the first Turn; the next cron point is
+  a new occurrence. Workers making progress are not a fault.
 - **Re-checks.** The Watchdog arms one-shot `once:` scheduler tasks for
   intermittent faults and keeps re-arming until recovery; a re-check always
   wakes it.

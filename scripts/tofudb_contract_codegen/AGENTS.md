@@ -5,17 +5,17 @@ authority; `generation.OUTPUT_PATHS` declares all generated artifacts.
 See `docs/modules/data_tier.md` for the architectural decision.
 
 - `inputs.py` captures each JSON file once per invocation. Keep this lifetime
-  local, including after failures; projections must not reopen input files.
+  local, including after failures; validation must not reopen input files.
 - `validation.py` preserves the order of format, receipt, migration, engine,
-  catalog and table checks. `validate_*.py` owns the named domain guards.
-  Exact compatibility literals are intentional and must not be weakened to
-  make a changed contract pass.
-- `native*.py`, `paper.py`, `python_outputs.py` and `search.py` own output
-  projections. Worker and automation validation live in `auxiliary.py`.
-- `generation.py` runs every `.rs` output through
-  `scripts/generated_rust.py` (rustfmt), because `cargo fmt` formats
-  generated files too.
-- `generation.py` builds the complete output map before publication. The CLI
+  catalog and table checks. `validate_*.py` owns the named domain guards;
+  worker and automation validation live in `auxiliary.py`. Exact compatibility
+  literals are intentional and must not be weakened to make a changed contract
+  pass.
+- `generation.py` bundles the captured contracts after validation and delegates
+  all output rendering (Rust, Python, C, including rustfmt via
+  `packages/tofu-xtask/src/output.rs`) to `tofu-xtask tofudb-ir`
+  (`packages/tofu-xtask/src/tofudb_ir.rs`).
+- `generation.py` returns the complete output map before publication. The CLI
   retains normal sequential writes and a read-only `--check`; this is not a
   multi-file transactional publisher or an atomic cross-file input snapshot.
 

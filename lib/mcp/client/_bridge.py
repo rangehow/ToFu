@@ -277,22 +277,7 @@ class _MCPServerHandle:
         self.tools_list_changed = False
 
 
-def catalog_snapshot_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """One ``get_tool_catalog_snapshot`` row (fresh containers) of a catalog row."""
-    return {
-        'server_id': row['server_name'],
-        'server_name': row['server_name'],
-        'tool_name': row['tool_name'],
-        'namespaced_name': row['namespaced_name'],
-        'description': row.get('description', ''),
-        'openai_def': row['openai_def'],
-        'read_only_hint': bool(row.get('read_only_hint')),
-        'annotations': dict(row.get('annotations') or {}),
-        'output_schema': dict(row.get('output_schema') or {}),
-        'meta': dict(row.get('meta') or {}),
-        'schema_hash': str(row.get('schema_hash') or ''),
-        'catalog_version': str(row.get('catalog_version') or ''),
-    }
+from lib.mcp.bridge_relay import catalog_snapshot_row  # noqa: F401 (re-exported for oracle tests)
 
 
 class MCPBridge:

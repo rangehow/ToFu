@@ -174,7 +174,10 @@ pub fn run(
     run_with_content(config, messages, String::new(), ports, cancel)
 }
 
-pub(crate) fn run_with_content(
+/// Continue an accepted Turn attempt from a verified recovered message history
+/// and durable presentation prefix (`content`). Callers outside replay must
+/// supply only state validated by `engine::recovery`.
+pub fn run_with_content(
     config: &SessionConfig,
     messages: Vec<Message>,
     content: String,

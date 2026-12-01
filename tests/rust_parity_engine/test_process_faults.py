@@ -195,3 +195,46 @@ def test_process_gate_is_red_without_real_recovery_adapter(tmp_path):
     assert {row['case'] for row in report['cases']} == {
         'restart_after_first_request', 'restart_after_tool_round'}
     assert all(not row['identical'] and 'error' in row for row in report['cases'])
+
+
+@pytest.mark.parametrize('case_name', [
+    'restart_after_first_request',
+    'restart_after_tool_round',
+])
+def test_python_process_adapter_recovers_across_real_sigkill_matching_golden(tmp_path, case_name):
+    from lib.storage import StorageSupervisor
+    from .compare import HERE, _parts
+
+    cases = [json.loads(line) for line in (HERE / 'cases.jsonl').read_text().splitlines()
+             if line.strip()]
+    case = next(c for c in cases if c['name'] == case_name)
+    golden = json.loads(
+        (HERE.parents[1] / 'packages' / 'tofu-core-rs' / 'tests' / 'fixtures'
+         / 'engine_session_golden.json').read_text())
+
+    supervisor = StorageSupervisor(
+        project_root=tmp_path / 'authority', backend='sqlite', startup_timeout=30)
+    supervisor.start()
+    try:
+        config_path = tmp_path / 'storage_config.json'
+        config_path.write_text(json.dumps({
+            'backend': 'sqlite',
+            'host': '127.0.0.1',
+            'port': supervisor._endpoint_port,
+            'token': supervisor._token,
+            'owner_user_id': 1,
+            'authority_id': f'sqlite:127.0.0.1:{supervisor._endpoint_port}',
+        }))
+        result = run_crash_case(
+            [sys.executable, '-m', 'tests.rust_parity_engine.python_process_adapter'],
+            {'id': case_name, 'boundary': 'engine_session', 'input': case['input']},
+            data_root=tmp_path / f'run-{case_name}',
+            storage_config=config_path,
+            timeout=60,
+        )
+    finally:
+        supervisor.stop()
+
+    assert result['initialExit'] == -signal.SIGKILL
+    assert result['initialPid'] != result['resumePid']
+    assert _parts(result['answer']) == golden['cases'][case_name]

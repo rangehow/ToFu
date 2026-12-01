@@ -112,6 +112,448 @@ fn acknowledgement(message: &str) -> StoreError {
     }
 }
 
+/// Storage-issued publication fence for a durable `conversation-attempt` job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerClaim {
+    pub worker_id: String,
+    pub fencing_token: u64,
+}
+
+impl WorkerClaim {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "worker_id": self.worker_id,
+            "fencing_token": self.fencing_token,
+        })
+    }
+
+    pub fn from_job_document(doc: &Value, expected_worker_id: &str) -> Result<Self, StoreError> {
+        let worker_id = doc
+            .get("claimOwner")
+            .or_else(|| doc.get("claim_owner"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| acknowledgement("Worker job claim missing claimOwner"))?;
+        if worker_id != expected_worker_id {
+            return Err(acknowledgement(
+                "Worker job claimOwner differs from expected worker",
+            ));
+        }
+        let fencing_token = doc
+            .get("fencingToken")
+            .or_else(|| doc.get("fencing_token"))
+            .and_then(Value::as_u64)
+            .filter(|token| *token > 0)
+            .ok_or_else(|| acknowledgement("Worker job claim missing positive fencingToken"))?;
+        Ok(Self {
+            worker_id: worker_id.to_owned(),
+            fencing_token,
+        })
+    }
+}
+
+/// Read an authoritative Attempt document (`turn.attempt.get`).
+pub fn read_attempt(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    attempt_id: &str,
+    include_execution_config: bool,
+) -> Result<Value, StoreError> {
+    if owner_user_id == 0 || client.owner_id() != owner_user_id || attempt_id.is_empty() {
+        return Err(refused("Invalid owner or attempt identity"));
+    }
+    let payload = json!({
+        "attempt_id": attempt_id,
+        "user_id": owner_user_id,
+        "include_execution_config": include_execution_config,
+    });
+    client
+        .query("turn.attempt.get", payload.as_object(), None, None)
+        .map_err(storage_error)
+}
+
+/// Read an authoritative Turn document (`turn.get`).
+pub fn read_turn_record(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    turn_id: &str,
+) -> Result<Value, StoreError> {
+    if owner_user_id == 0
+        || client.owner_id() != owner_user_id
+        || conversation_id.is_empty()
+        || turn_id.is_empty()
+    {
+        return Err(refused("Invalid owner, conversation, or turn identity"));
+    }
+    let payload = json!({
+        "conversation_id": conversation_id,
+        "turn_id": turn_id,
+        "user_id": owner_user_id,
+    });
+    client
+        .query("turn.get", payload.as_object(), None, None)
+        .map_err(storage_error)
+}
+
+/// Pin a settled source snapshot via `turn.resume.plan.read`.
+pub fn read_resume_source_plan(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    projection_revision: u64,
+) -> Result<Value, StoreError> {
+    if owner_user_id == 0
+        || client.owner_id() != owner_user_id
+        || conversation_id.is_empty()
+        || turn_id.is_empty()
+        || attempt_id.is_empty()
+    {
+        return Err(refused("Invalid resume plan source identity"));
+    }
+    let payload = json!({
+        "user_id": owner_user_id,
+        "conversation_id": conversation_id,
+        "turn_id": turn_id,
+        "attempt_id": attempt_id,
+        "projection_revision": projection_revision,
+    });
+    client
+        .query("turn.resume.plan.read", payload.as_object(), None, None)
+        .map_err(storage_error)
+}
+
+/// Read every committed task-log row for `task_id` in strictly ascending sequence order.
+pub fn read_all_task_events(
+    client: &StorageV2Client,
+    task_id: &str,
+) -> Result<Vec<Value>, StoreError> {
+    if task_id.is_empty() {
+        return Err(refused("Task event read requires non-empty task_id"));
+    }
+    const PAGE_LIMIT: u64 = 500;
+    let mut after_sequence: u64 = 0;
+    let mut out = Vec::new();
+    loop {
+        let payload = json!({
+            "task_id": task_id,
+            "after_sequence": after_sequence,
+            "limit": PAGE_LIMIT,
+        });
+        let page = client
+            .query("event.list", payload.as_object(), None, None)
+            .map_err(storage_error)?;
+        let rows = page
+            .as_array()
+            .ok_or_else(|| acknowledgement("event.list did not return an array"))?;
+        if rows.is_empty() {
+            break;
+        }
+        let mut last_seq = after_sequence;
+        for row in rows {
+            let seq = row
+                .get("sequence")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| acknowledgement("event.list row missing numeric sequence"))?;
+            if seq <= last_seq {
+                return Err(acknowledgement(
+                    "event.list returned non-ascending sequence numbers",
+                ));
+            }
+            last_seq = seq;
+            out.push(row.clone());
+        }
+        after_sequence = last_seq;
+        if (rows.len() as u64) < PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Read a checkpoint archive envelope including its `postMessages` (`compaction_archive.get`).
+pub fn read_checkpoint_archive(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    archive_id: &str,
+) -> Result<Value, StoreError> {
+    if owner_user_id == 0
+        || client.owner_id() != owner_user_id
+        || conversation_id.is_empty()
+        || archive_id.is_empty()
+    {
+        return Err(refused("Invalid checkpoint archive identity"));
+    }
+    let payload = json!({
+        "conversation_id": conversation_id,
+        "user_id": owner_user_id,
+        "archive_scope": "",
+        "archive_id": archive_id,
+        "include_messages": false,
+        "include_post_messages": true,
+    });
+    client
+        .query("compaction_archive.get", payload.as_object(), None, None)
+        .map_err(storage_error)
+}
+
+/// Retire a proven-dead source Attempt to `interrupted` with resumable settlement options.
+#[allow(clippy::too_many_arguments)]
+pub fn retire_attempt_interrupted(
+    client: &StorageV2Client,
+    identity: &StorageIdentity,
+    base_revision: u64,
+    projection: Map<String, Value>,
+    next_sequence: u64,
+    cause: &str,
+    now_ms: u64,
+    worker_claim: Option<&WorkerClaim>,
+    command_id: &str,
+) -> Result<Value, StoreError> {
+    if identity.owner_user_id == 0 || client.owner_id() != identity.owner_user_id {
+        return Err(refused("Storage client owner does not match retire owner"));
+    }
+    let target_revision = base_revision
+        .checked_add(1)
+        .ok_or_else(|| refused("Projection revision overflow during retirement"))?;
+    let event = json!({
+        "type": "aborted",
+        "reason": cause,
+        "taskId": identity.task_id,
+        "attemptId": identity.attempt_id,
+    });
+    admit(event.clone()).map_err(|_| refused("Invalid contracted retirement event"))?;
+    let mut payload = json!({
+        "attempt_id": identity.attempt_id,
+        "user_id": identity.owner_user_id,
+        "task_id": identity.task_id,
+        "terminal": true,
+        "status": "interrupted",
+        "settlement": {
+            "outcome": "interrupted",
+            "cause": cause,
+            "evidence": "system_recovery",
+            "streamState": Value::Null,
+            "providerFinishReason": "interrupted",
+            "error": Value::Null,
+            "resumeOptions": [
+                {"operation": "continue", "anchor": {}},
+                {"operation": "checkpoint_resume", "anchor": {}},
+            ],
+        },
+        "error": Value::Null,
+        "event_type": "terminal_settlement",
+        "event_payload": {
+            "updateKind": "aborted",
+            "cause": cause,
+        },
+        "now": now_ms,
+        "projection_patch": {
+            "version": 1,
+            "baseRevision": base_revision,
+            "targetRevision": target_revision,
+            "operations": [{"op": "set", "path": [], "value": projection}],
+        },
+        "task_event": {
+            "task_id": identity.task_id,
+            "sequence": next_sequence,
+            "event": event,
+            "user_id": identity.owner_user_id,
+        },
+    });
+    if let Some(claim) = worker_claim {
+        payload["worker_claim"] = claim.to_json();
+    }
+    client
+        .command(
+            "turn.event.record",
+            payload.as_object(),
+            Some(command_id),
+            None,
+        )
+        .map_err(storage_error)
+}
+
+/// Create a storage-issued accepted successor Attempt (`turn.attempt.create`).
+#[allow(clippy::too_many_arguments)]
+pub fn create_successor_attempt(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    turn_id: &str,
+    operation: &str,
+    expected_projection_revision: u64,
+    config: Value,
+    command_id: &str,
+) -> Result<Value, StoreError> {
+    if owner_user_id == 0 || client.owner_id() != owner_user_id {
+        return Err(refused(
+            "Storage client owner does not match successor attempt owner",
+        ));
+    }
+    let payload = json!({
+        "conversation_id": conversation_id,
+        "turn_id": turn_id,
+        "user_id": owner_user_id,
+        "command_id": command_id,
+        "operation": operation,
+        "dispatch_mode": "conversation_executor",
+        "expected_projection_revision": expected_projection_revision,
+        "config": config,
+    });
+    client
+        .command(
+            "turn.attempt.create",
+            payload.as_object(),
+            Some(command_id),
+            None,
+        )
+        .map_err(storage_error)
+}
+
+/// Dispatch an accepted Attempt onto the durable worker queue (`turn.attempt.dispatch_worker`).
+pub fn dispatch_attempt_worker(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    attempt_id: &str,
+    now_ms: u64,
+    command_id: &str,
+) -> Result<Value, StoreError> {
+    if owner_user_id == 0 || client.owner_id() != owner_user_id || attempt_id.is_empty() {
+        return Err(refused("Invalid worker dispatch identity"));
+    }
+    let payload = json!({
+        "attempt_id": attempt_id,
+        "user_id": owner_user_id,
+        "principal": {
+            "kind": "user",
+            "subject_id": format!("user:{owner_user_id}"),
+            "owner_user_id": owner_user_id,
+            "tenant_id": Value::Null,
+            "scopes": [],
+        },
+        "priority": 100,
+        "now_ms": now_ms,
+    });
+    client
+        .command(
+            "turn.attempt.dispatch_worker",
+            payload.as_object(),
+            Some(command_id),
+            None,
+        )
+        .map_err(storage_error)
+}
+
+/// Claim the next available worker job (`worker_job.claim_next`).
+pub fn claim_next_worker_job(
+    client: &StorageV2Client,
+    worker_id: &str,
+    task_kinds: &[&str],
+    now_ms: u64,
+    lease_ms: u64,
+    command_id: &str,
+) -> Result<Value, StoreError> {
+    let payload = json!({
+        "worker_id": worker_id,
+        "task_kinds": task_kinds,
+        "now_ms": now_ms,
+        "lease_ms": lease_ms,
+    });
+    client
+        .command(
+            "worker_job.claim_next",
+            payload.as_object(),
+            Some(command_id),
+            None,
+        )
+        .map_err(storage_error)
+}
+
+/// Verify a publication fence is still live and uncancelled in storage (`worker_job.claim_state`).
+pub fn verify_worker_claim_state(
+    client: &StorageV2Client,
+    task_id: &str,
+    claim: &WorkerClaim,
+    now_ms: u64,
+) -> Result<Value, StoreError> {
+    let payload = json!({
+        "task_id": task_id,
+        "worker_id": claim.worker_id,
+        "fencing_token": claim.fencing_token,
+        "now_ms": now_ms,
+    });
+    client
+        .query("worker_job.claim_state", payload.as_object(), None, None)
+        .map_err(storage_error)
+}
+
+/// Start an accepted Attempt under its verified worker publication fence (`turn.attempt.start`).
+#[allow(clippy::too_many_arguments)]
+pub fn start_attempt(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    attempt_id: &str,
+    task_id: &str,
+    claim: &WorkerClaim,
+    worker_process: Option<Value>,
+    command_id: &str,
+) -> Result<Value, StoreError> {
+    if owner_user_id == 0 || client.owner_id() != owner_user_id {
+        return Err(refused("Storage client owner does not match start owner"));
+    }
+    let mut payload = json!({
+        "attempt_id": attempt_id,
+        "task_id": task_id,
+        "user_id": owner_user_id,
+        "worker_claim": claim.to_json(),
+    });
+    if let Some(process) = worker_process {
+        payload["worker_process"] = process;
+    }
+    client
+        .command(
+            "turn.attempt.start",
+            payload.as_object(),
+            Some(command_id),
+            None,
+        )
+        .map_err(storage_error)
+}
+
+/// Complete a claimed durable worker job (`worker_job.complete`).
+#[allow(clippy::too_many_arguments)]
+pub fn complete_worker_job(
+    client: &StorageV2Client,
+    task_id: &str,
+    claim: &WorkerClaim,
+    terminal_status: &str,
+    result_ref: &str,
+    error: Value,
+    now_ms: u64,
+    command_id: &str,
+) -> Result<Value, StoreError> {
+    let payload = json!({
+        "task_id": task_id,
+        "worker_id": claim.worker_id,
+        "fencing_token": claim.fencing_token,
+        "now_ms": now_ms,
+        "terminal_status": terminal_status,
+        "result_ref": result_ref,
+        "error": error,
+    });
+    client
+        .command(
+            "worker_job.complete",
+            payload.as_object(),
+            Some(command_id),
+            None,
+        )
+        .map_err(storage_error)
+}
+
 impl StorageV2DurableStore {
     pub fn new(
         client: Arc<StorageV2Client>,
@@ -159,6 +601,14 @@ impl StorageV2DurableStore {
 
     pub fn identity(&self) -> &StorageIdentity {
         &self.identity
+    }
+
+    pub fn client(&self) -> &Arc<StorageV2Client> {
+        &self.client
+    }
+
+    pub fn worker_claim(&self) -> Option<&Value> {
+        self.worker_claim.as_ref()
     }
 
     pub fn checkpoint_archive_id(&self) -> &str {

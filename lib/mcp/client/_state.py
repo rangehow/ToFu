@@ -132,9 +132,16 @@ def local_bridge(user_id):
         from lib.mcp.rust_host import host_binary
         binary = host_binary()
         if binary:
-            from lib.mcp.rust_host import RustMCPBridge, RustMCPHost, launcher_callbacks
-            bridge = RustMCPBridge(
-                RustMCPHost(binary, callbacks=launcher_callbacks()), owner)
+            from lib.mcp.rust_host import (
+                RustMCPBridge, RustMCPHost, default_host_settings, launcher_callbacks,
+            )
+            host = RustMCPHost(binary, callbacks=launcher_callbacks())
+            try:
+                host.call('configure', default_host_settings())
+            except Exception:
+                host.close()
+                raise
+            bridge = RustMCPBridge(host, owner)
         else:
             bridge = pkg.MCPBridge(owner_user_id=owner)
         pkg._bridges[owner] = bridge

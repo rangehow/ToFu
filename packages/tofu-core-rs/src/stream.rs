@@ -21,7 +21,7 @@ mod reasoning;
 mod responses;
 mod usage;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 
@@ -141,6 +141,249 @@ pub fn parse(
     body: &[u8],
 ) -> Result<StreamOutcome> {
     parse_request(protocol, model, None, trace_id, body)
+}
+
+/// Incremental delta emitted as SSE chunks arrive over a live stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncrementalDelta {
+    Text(String),
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+/// Result of feeding one raw byte chunk into [`StreamParser`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeedResult {
+    /// Continue feeding subsequent chunks from the transport.
+    Continue,
+    /// Stream reached `[DONE]` or a protocol-mismatch stop.
+    Done,
+    /// Provider emitted an in-stream error event.
+    Raised(Raised),
+}
+
+/// Incremental SSE parser wrapping [`framer::IncrementalFramer`] and the P4
+/// [`Accumulator`], emitting text and completed tool-call deltas as chunks arrive
+/// while producing the exact same finalized [`StreamOutcome`] as [`parse_request`].
+pub struct StreamParser {
+    framer: framer::IncrementalFramer,
+    accumulator: Accumulator,
+    stopped: bool,
+    raised: Option<Raised>,
+    emitted_content_len: usize,
+    emitted_tool_slots: BTreeSet<usize>,
+}
+
+impl StreamParser {
+    pub fn new(protocol: Protocol, model: &str, max_tokens: Option<i64>, trace_id: &str) -> Self {
+        let translator = match protocol {
+            Protocol::OpenAi => Translator::Chat,
+            Protocol::Anthropic => Translator::Anthropic(Box::default()),
+            Protocol::Responses => Translator::Responses(Box::default()),
+        };
+        let mut accumulator = Accumulator::new(model, trace_id, translator);
+        accumulator.max_tokens = max_tokens.unwrap_or(0);
+        Self {
+            framer: framer::IncrementalFramer::new(),
+            accumulator,
+            stopped: false,
+            raised: None,
+            emitted_content_len: 0,
+            emitted_tool_slots: BTreeSet::new(),
+        }
+    }
+
+    /// Accumulated assistant text decoded so far (useful on mid-stream cancel or drop).
+    pub fn partial_text(&self) -> &str {
+        &self.accumulator.content
+    }
+
+    /// Feed a newly arrived byte slice, emitting ready deltas immediately.
+    pub fn feed(
+        &mut self,
+        chunk: &[u8],
+        on_delta: &mut dyn FnMut(IncrementalDelta),
+    ) -> Result<FeedResult> {
+        if let Some(raised) = &self.raised {
+            return Ok(FeedResult::Raised(raised.clone()));
+        }
+        if self.stopped {
+            return Ok(FeedResult::Done);
+        }
+        let frames = match self.framer.feed_bytes(chunk) {
+            Ok(frames) => frames,
+            Err(Stop::Raise(raised)) => {
+                self.stopped = true;
+                self.raised = Some((*raised).clone());
+                return Ok(FeedResult::Raised(*raised));
+            }
+            Err(Stop::Unsupported(what)) => {
+                return Err(Unsupported(format!("stream: {what}")).into());
+            }
+        };
+        self.consume_frames(frames, on_delta)
+    }
+
+    /// Finalize at transport EOF, emitting any remaining deltas on a clean finish.
+    pub fn finish(mut self, on_delta: &mut dyn FnMut(IncrementalDelta)) -> Result<StreamOutcome> {
+        if let Some(raised) = self.raised.take() {
+            return Ok(StreamOutcome::Raised(raised));
+        }
+        let (tail_frames, truncated) = match std::mem::take(&mut self.framer).finish() {
+            Ok(done) => done,
+            Err(Stop::Raise(raised)) => return Ok(StreamOutcome::Raised(*raised)),
+            Err(Stop::Unsupported(what)) => {
+                return Err(Unsupported(format!("stream: {what}")).into());
+            }
+        };
+        if !self.stopped {
+            match self.consume_frames(tail_frames, on_delta)? {
+                FeedResult::Raised(raised) => return Ok(StreamOutcome::Raised(raised)),
+                FeedResult::Done | FeedResult::Continue => {}
+            }
+        }
+        if !self.stopped && truncated {
+            self.accumulator.malformed += 1;
+        }
+        let ordered_slot_keys: Vec<usize> = self
+            .accumulator
+            .tool_calls
+            .iter()
+            .filter_map(|(&idx, slot)| {
+                let name = slot_str(slot, "name");
+                (!INTERNAL_TOOL_PREFIXES
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix)))
+                .then_some(idx)
+            })
+            .collect();
+        match self.accumulator.finalize() {
+            Ok(finished) => {
+                if finished.state == "provider_finished" && !finished.is_model_refusal() {
+                    if let Some(content) = finished.message.get("content").and_then(Value::as_str) {
+                        if content.len() > self.emitted_content_len {
+                            on_delta(IncrementalDelta::Text(
+                                content[self.emitted_content_len..].to_owned(),
+                            ));
+                            self.emitted_content_len = content.len();
+                        }
+                    }
+                    if let Some(calls) =
+                        finished.message.get("tool_calls").and_then(Value::as_array)
+                    {
+                        for (slot_key, call) in ordered_slot_keys.into_iter().zip(calls.iter()) {
+                            if self.emitted_tool_slots.insert(slot_key) {
+                                let id = call["id"].as_str().unwrap_or("").to_owned();
+                                let name =
+                                    call["function"]["name"].as_str().unwrap_or("").to_owned();
+                                let arguments = call["function"]["arguments"]
+                                    .as_str()
+                                    .unwrap_or("{}")
+                                    .to_owned();
+                                if !name.is_empty() {
+                                    on_delta(IncrementalDelta::ToolCall {
+                                        id,
+                                        name,
+                                        arguments,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(StreamOutcome::Finished(Box::new(finished)))
+            }
+            Err(Stop::Raise(raised)) => Ok(StreamOutcome::Raised(*raised)),
+            Err(Stop::Unsupported(what)) => Err(Unsupported(format!("stream: {what}")).into()),
+        }
+    }
+
+    fn consume_frames(
+        &mut self,
+        frames: Vec<Frame>,
+        on_delta: &mut dyn FnMut(IncrementalDelta),
+    ) -> Result<FeedResult> {
+        for frame in frames {
+            match frame {
+                Frame::Issue => self.accumulator.malformed += 1,
+                Frame::Event(data) => match self.accumulator.feed_payload(&data) {
+                    Ok(stop) => {
+                        self.emit_ready_deltas(on_delta);
+                        if stop {
+                            self.stopped = true;
+                            return Ok(FeedResult::Done);
+                        }
+                    }
+                    Err(Stop::Raise(raised)) => {
+                        self.stopped = true;
+                        self.raised = Some((*raised).clone());
+                        return Ok(FeedResult::Raised(*raised));
+                    }
+                    Err(Stop::Unsupported(what)) => {
+                        return Err(Unsupported(format!("stream: {what}")).into());
+                    }
+                },
+            }
+        }
+        Ok(FeedResult::Continue)
+    }
+
+    fn emit_ready_deltas(&mut self, on_delta: &mut dyn FnMut(IncrementalDelta)) {
+        if self.accumulator.content.len() > self.emitted_content_len {
+            let delta = self.accumulator.content[self.emitted_content_len..].to_owned();
+            self.emitted_content_len = self.accumulator.content.len();
+            on_delta(IncrementalDelta::Text(delta));
+        }
+        let max_slot = self.accumulator.tool_calls.keys().next_back().copied();
+        let saw_finish = self.accumulator.saw_finish_reason;
+        let ready: Vec<(usize, String, String, String)> = self
+            .accumulator
+            .tool_calls
+            .iter()
+            .filter_map(|(&idx, slot)| {
+                if self.emitted_tool_slots.contains(&idx) {
+                    return None;
+                }
+                let name = slot_str(slot, "name");
+                if name.is_empty()
+                    || INTERNAL_TOOL_PREFIXES
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                {
+                    return None;
+                }
+                let raw_args = slot_str(slot, "arguments");
+                let closed_by_next_or_finish = max_slot.is_some_and(|max| max > idx) || saw_finish;
+                let complete_json_object = !raw_args.is_empty()
+                    && serde_json::from_str::<Value>(raw_args).is_ok_and(|value| value.is_object());
+                if !closed_by_next_or_finish && !complete_json_object {
+                    return None;
+                }
+                let arguments = if py::strip(raw_args).is_empty() {
+                    "{}".to_owned()
+                } else {
+                    raw_args.to_owned()
+                };
+                Some((
+                    idx,
+                    slot_str(slot, "id").to_owned(),
+                    name.to_owned(),
+                    arguments,
+                ))
+            })
+            .collect();
+        for (idx, id, name, arguments) in ready {
+            self.emitted_tool_slots.insert(idx);
+            on_delta(IncrementalDelta::ToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+    }
 }
 
 /// [`parse`] for a `{model, max_tokens}` request; `max_tokens` only shapes

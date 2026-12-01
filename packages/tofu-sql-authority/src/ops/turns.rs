@@ -32,7 +32,7 @@ mod worker;
 mod write;
 
 use self::core::turn_change_capture as capture;
-pub(crate) use self::core::turn_status_and_settlement;
+pub(crate) use self::core::{append_conversation_change, turn_status_and_settlement};
 
 pub fn register(registry: &mut Registry) {
     add(registry, "turn.create_pair", OperationSpec::command(false, write::turn_create_pair).with_after(capture));

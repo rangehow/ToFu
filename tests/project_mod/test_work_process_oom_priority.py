@@ -191,18 +191,22 @@ def test_one_job_helper_is_the_preferred_victim(server_priority, tmp_path):
     assert _values(output.read_text(encoding='utf-8')) == RAISED
 
 
-def test_stdio_mcp_server_is_the_preferred_victim(server_priority, tmp_path):
-    pytest.importorskip('mcp')
-    from lib.mcp.client import MCPBridge
+def test_stdio_mcp_server_is_the_preferred_victim(server_priority, tmp_path, monkeypatch):
+    from lib.mcp.client import disconnect_all_bridges, get_bridge
+    from lib.mcp.rust_host import host_binary
+    if not host_binary():
+        pytest.importorskip('mcp')
+    monkeypatch.setenv('TOFU_MCP_CACHE_DIR', str(tmp_path / 'mcp-cache'))
     server = tmp_path / 'oom_probe_mcp.py'
     server.write_text(_MCP_PROBE_SERVER, encoding='utf-8')
-    bridge = MCPBridge()
+    disconnect_all_bridges()
+    bridge = get_bridge(1)
     try:
         bridge.connect_server('oomprobe', {'transport': 'stdio', 'command': sys.executable,
                                            'args': [str(server)], 'enabled': True})
         assert bridge.call_tool('mcp__oomprobe__oom_score_adj', {}) == str(OOM_SCORE_ADJ_MAX)
     finally:
-        bridge.disconnect_all()
+        disconnect_all_bridges()
 
 
 def test_the_raise_keeps_arguments_and_launch_failures(server_priority, tmp_path):

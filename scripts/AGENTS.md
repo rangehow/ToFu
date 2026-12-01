@@ -14,28 +14,31 @@ an undocumented second source of product policy.
 - Contract generators move to the Rust `packages/tofu-xtask` (Rust rewrite
   Phase 7): `make contracts` renders everything `contracts/api_v1.yaml`,
   `events_v1.json`, `storage_operations_v1.json`, `storage_v2.json`,
-  `api_v4.yaml`, and `api_v1_model_routing.yaml` derive, `make contracts-check`
-  rejects a stale output. The scripts named after them
-  (`gen_api_v1_contract.py`, `gen_api_endpoint_index.py`,
-  `gen_event_contract.py`, `gen_storage_operation_catalog.py`) render nothing:
-  they check the Python owner that still implements each contract (route
-  assembly, event registry, sidecar registry) in both directions.
-  `gen_storage_v2_contract.py`, `gen_api_v4_contract.py`, and
-  `gen_api_v1_model_routing_contract.py` keep each contract's own validation
-  and delegate writing/checking to `tofu-xtask` (`storage-v2`, `api-v4`,
-  `api-v1-model-routing`). Port a generator by matching its outputs byte for
-  byte, then delete its Python renderer. `contracts/storage_operations_v1.json` is authored and never
-  written; never maintain a separate handshake version in the Python wire
-  client.
+  `api_v4.yaml`, `api_v1_model_routing.yaml`, `conversation_sync_v3.yaml`, and
+  `tofudb_ir_v1.json` derive, `make contracts-check` rejects a stale output.
+  The scripts named after them (`gen_api_v1_contract.py`,
+  `gen_api_endpoint_index.py`, `gen_event_contract.py`,
+  `gen_storage_operation_catalog.py`) render nothing: they check the Python
+  owner that still implements each contract (route assembly, event registry,
+  sidecar registry) in both directions. `gen_storage_v2_contract.py`,
+  `gen_api_v4_contract.py`, `gen_api_v1_model_routing_contract.py`,
+  `gen_conversation_sync_contract.py`, and `gen_tofudb_ir_contract.py` keep
+  each contract's own validation and delegate writing/checking to `tofu-xtask`
+  (`storage-v2`, `api-v4`, `api-v1-model-routing`, `conversation-sync`,
+  `tofudb-ir`). Port a generator by matching its outputs byte for byte, then
+  delete its Python renderer. `contracts/storage_operations_v1.json` is authored
+  and never written; never maintain a separate handshake version in the Python
+  wire client.
 - `gen_test_classification.py` derives the test classification manifest on
   demand (stdout, `--output`, `--check` in `make contracts-check`); never
   commit its output.
 - `gen_tofudb_ir_contract.py` also consumes `conversation_search_v2.json` for
   native projection limits. Search benchmarks measure a complete logical query,
   including every continuation needed to reach its requested result limit.
-  Its authored owner is `tofudb_contract_codegen/`: per-invocation input capture,
-  ordered domain validation and output projection. Read that directory's guide
-  before changing the generator; the CLI owns only check/write publication.
+  Its Python validation owner is `tofudb_contract_codegen/`: per-invocation
+  input capture and ordered domain validation, delegating output rendering to
+  `tofu-xtask tofudb-ir`. Read that directory's guide before changing the
+  generator; the CLI owns only check/write publication.
 - Validation scripts are read-only and return actionable nonzero failures.
   Avoid network access and machine-specific assumptions in release gates.
 - Migration and maintenance tools require explicit targets, preflight,

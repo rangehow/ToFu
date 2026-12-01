@@ -19,7 +19,9 @@ use crate::session::{Row, Session, SqlValue};
 mod clone;
 mod diagnostic;
 pub(crate) mod legacy;
+mod portable_import;
 mod search;
+mod segments;
 pub(crate) mod support;
 mod usage;
 
@@ -48,6 +50,11 @@ pub fn register(registry: &mut Registry) {
     add(registry, "conversation.delete", OperationSpec::command(true, conversation_delete));
     add(registry, "conversation.restore", OperationSpec::command(true, conversation_restore));
     add(registry, "conversation.clone", OperationSpec::command(true, conversation_clone));
+    add(
+        registry,
+        "conversation.portable_import",
+        OperationSpec::command(true, portable_import::conversation_portable_import),
+    );
     add(registry, "conversation.purge", OperationSpec::command(true, conversation_purge));
     add(registry, "conversation.trash.prune", OperationSpec::command(false, conversation_trash_prune));
 }
@@ -1054,7 +1061,7 @@ fn conversation_count(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
 
 // ── Header commands ───────────────────────────────────────────────────────
 
-fn conversation_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn conversation_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
     let settings = match get(payload, "settings") {
         value if !truthy(value) => Value::Object(Map::new()),

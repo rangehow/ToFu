@@ -1,11 +1,13 @@
 """Rendering-admission signals from the extraction owner's sanitized DOM.
 
-Entries: javascript_notice, rendering_signals, empty_application_main,
-needs_rendering. This module makes no request and does not sanitize or reparse
-HTML. html_extract supplies the same restored/visible tree used for evidence.
+``needs_rendering`` delegates directly to Rust ``readability.rs``.
 """
 
+from __future__ import annotations
+
 import re
+
+from tofu_search._rust_bridge import bridge as _rb
 
 PRIMARY_SELECTORS = ('main', '[role="main"]', 'article')
 _ROOT_IDS = frozenset({'root', 'app', '__next', '__nuxt', 'main-app', 'react-root', 'vue-app'})
@@ -25,10 +27,10 @@ def javascript_notice(soup):
 
 
 def rendering_signals(soup, *, requires_javascript=False):
-    roots = soup.find_all(lambda node: (
+    roots = [node for node in soup.find_all(lambda node: (
         node.get('id') in _ROOT_IDS or node.has_attr('data-reactroot')
         or node.has_attr('ng-app') or node.has_attr('ng-version')))
-    roots = [node for node in roots if not any(p.name == 'template' for p in node.parents)]
+        if not any(p.name == 'template' for p in node.parents)]
     regions = []
     for selector in PRIMARY_SELECTORS:
         regions = [node for node in soup.select(selector)
@@ -50,14 +52,9 @@ def empty_application_main(signals):
 
 
 def needs_rendering(html_length, extracted_text, signals):
-    # A readable short section or server-rendered article remains usable even
-    # when a noscript notice advertises optional interactive features.
-    if signals.get('readable_primary'):
-        return False
-    if empty_application_main(signals):
-        return True
-    text_length = len(extracted_text or '')
-    if signals.get('application_root'):
-        if signals.get('requires_javascript') or text_length < 150:
-            return True
-    return html_length > 2000 and text_length < 100
+    return bool(_rb.call('extract-html', {
+        'action': 'needs_rendering',
+        'html_length': int(html_length or 0),
+        'extracted_text': extracted_text or '',
+        'signals': signals if isinstance(signals, dict) else {},
+    }))

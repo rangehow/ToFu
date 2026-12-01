@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.log import get_logger
 from tofu_search.search._common import (
@@ -80,31 +81,27 @@ def _searxng_parse_html(html, max_results=6):
 
 
 def _searxng_parse_json(data, max_results=6):
-    """Parse a real result envelope, refusing malformed success-shaped data."""
-    if not isinstance(data, dict) or not isinstance(data.get('results'), list) or data.get('error'):
+    """Parse a real result envelope via Rust ``parse-provider``."""
+    if not isinstance(data, dict):
         raise _SearxFailure('invalid_json_envelope')
-    results = []
-    for item in data['results']:
-        if len(results) >= max_results:
-            break
-        if not isinstance(item, dict):
-            continue
-        url, title = item.get('url'), item.get('title')
-        if not _valid_url(url) or not isinstance(title, str) or not title.strip():
-            continue
-        content = item.get('content')
-        result = make_result(title, content if isinstance(content, str) else '', url, 'SearXNG')
-        engines = item.get('engines')
-        if isinstance(engines, list):
-            upstream = list(dict.fromkeys(name for name in engines
-                                          if isinstance(name, str) and 0 < len(name) <= 64))[:32]
-            if upstream:
-                result['upstream_engines'] = upstream
-                result['engine_count'] = len(upstream)
-        results.append(result)
-    if data['results'] and not results:
-        raise _SearxFailure('invalid_result_records')
-    return results
+    try:
+        body = json.dumps(data, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise _SearxFailure('invalid_json_envelope') from None
+    try:
+        out = _rb.call(
+            'parse-provider',
+            {'provider': 'searxng', 'body': body, 'max_results': int(max_results)},
+        )
+    except (ValueError, RuntimeError) as exc:
+        msg = str(exc)
+        for code in ('invalid_json_envelope', 'invalid_result_records', 'invalid_json'):
+            if code in msg:
+                raise _SearxFailure(code) from None
+        if 'upstream_unavailable' in msg:
+            return []
+        raise _SearxFailure('invalid_json_envelope') from None
+    return list(out.get('rows') or [])
 
 
 _BOT_WALL_MARKERS = ("making sure you", 'just a moment', 'attention required')

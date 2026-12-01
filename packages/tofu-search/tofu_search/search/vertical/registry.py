@@ -13,6 +13,7 @@ from importlib import import_module
 from types import SimpleNamespace
 from urllib.parse import quote_plus
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search._native_kernels import format_wikipedia_extract, parse_rss_feed
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.log import get_logger
@@ -416,74 +417,27 @@ def _structured_items_from_record(record):
     }]
 
 
+def _rust_domain_subtypes(domain, query):
+    plans = _rb.call(
+        'query-plan',
+        {'action': 'domain_subtypes', 'domain': str(domain or ''), 'query': str(query or '')},
+    )
+    return [(p['type'], p['identifier'], dict(p.get('params') or {})) for p in plans]
+
+
 def _academic_subtypes_for(query):
-    """Pick which academic sub-handlers to fan out for an explicit query.
-
-    Strategy:
-      - arXiv id present → ('arxiv', id) AND semantic_scholar citations
-      - DOI present → ('doi', doi)
-      - 'related to / similar to / citing X' phrase → semantic_scholar
-      - 'trending / daily' phrase → hf_papers
-      - free-text → hf_papers (keyword) AND semantic_scholar (related)
-    """
-    plans = []
-    arxiv_m = re.search(r'\b(\d{4}\.\d{4,5}(?:v\d+)?)\b', query)
-    if arxiv_m:
-        plans.append(('arxiv', arxiv_m.group(1), {}))
-        plans.append(('semantic_scholar', arxiv_m.group(1), {'mode': 'citations'}))
-        return plans
-    doi_m = re.search(r'(10\.\d{4,}/\S+)', query)
-    if doi_m:
-        plans.append(('doi', doi.strip_doi(doi_m.group(1)), {}))
-        return plans
-
-    ss_intent = semantic_scholar.detect(query)
-    if ss_intent:
-        plans.append(ss_intent)
-
-    hf_intent = hf_papers.detect(query)
-    if hf_intent:
-        plans.append(hf_intent)
-
-    if not plans:
-        # Free-text academic query: fan out HF keyword + S2 related.
-        plans.append(('hf_papers', query, {'period': 'day'}))
-        plans.append(('semantic_scholar', query, {'mode': 'related'}))
-    return plans
+    """Pick which academic sub-handlers to fan out via Rust ``query-plan``."""
+    return _rust_domain_subtypes('academic', query)
 
 
 def _travel_subtypes_for(domain, query):
-    """Plan a travel fan-out from the query's own intent.
-
-    Firing both sub-handlers unconditionally would send a hotel query to the
-    flight endpoint (and vice versa) — two guaranteed-empty round trips on a
-    live inventory API. Intent cues pick the right one; a query that mentions
-    both (a trip plan) legitimately fans out to both.
-    """
-    from tofu_search.search.vertical import travel_slots
-
-    wants_flight = travel_slots.looks_like_flight(query)
-    wants_hotel = travel_slots.looks_like_hotel(query)
-    if not wants_flight and not wants_hotel:
-        wants_flight = wants_hotel = True
-    plans = []
-    if wants_flight:
-        plans.append(('flight', query, {}))
-    if wants_hotel:
-        plans.append(('hotel', query, {}))
-    return plans
+    """Plan a travel fan-out from the query's own intent via Rust ``query-plan``."""
+    return _rust_domain_subtypes(domain, query)
 
 
 def _code_subtypes_for(domain, query):
-    """Plan code vertical fan-out: exact IDs -> package/repo lookup, free text -> search."""
-    q = (query or '').strip()
-    for mod in (pypi, npm, github):
-        hit = mod.detect(q)
-        if hit:
-            return [hit]
-    if ' ' not in q and '/' not in q:
-        return [('pypi', q, {}), ('npm', q, {}), ('github', q, {'registry': 'crates'})]
-    return [('github', q, {'mode': 'search'})]
+    """Plan code vertical fan-out via Rust ``query-plan``."""
+    return _rust_domain_subtypes(domain, query)
 
 
 def _simple_subtypes_for(domain, query):

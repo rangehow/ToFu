@@ -44,7 +44,9 @@ fn valid_http_url(url: &str) -> bool {
     let trimmed = url.trim();
     (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
         && trimmed.len() <= 8192
-        && !trimmed.chars().any(|c| c.is_whitespace() || (c as u32) < 32)
+        && !trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) < 32)
 }
 
 /// Build the HTTP method, URL, headers, query params, and JSON body for one
@@ -405,8 +407,9 @@ mod tests {
 
     #[test]
     fn builds_and_parses_all_five_byok_providers() {
-        let req = build_provider_request("tavily", "vLLM tensor parallel", 5, "week", true, "tvly-k")
-            .unwrap();
+        let req =
+            build_provider_request("tavily", "vLLM tensor parallel", 5, "week", true, "tvly-k")
+                .unwrap();
         assert_eq!(req.method, "POST");
         assert!(req.body_json.contains("\"time_range\":\"week\""));
         let rows = parse_provider_response(
@@ -419,10 +422,13 @@ mod tests {
         assert_eq!(rows[0].full_content, "Full page body");
         assert_eq!(rows[0].source, "API:tavily");
 
-        let req_b = build_provider_request("brave_api", "rust pyo3", 6, "month", false, "brv-k")
-            .unwrap();
+        let req_b =
+            build_provider_request("brave_api", "rust pyo3", 6, "month", false, "brv-k").unwrap();
         assert_eq!(req_b.method, "GET");
-        assert!(req_b.params.iter().any(|(k, v)| k == "freshness" && v == "pm"));
+        assert!(req_b
+            .params
+            .iter()
+            .any(|(k, v)| k == "freshness" && v == "pm"));
         let rows_b = parse_provider_response(
             "brave_api",
             r#"{"web":{"results":[{"title":"PyO3","url":"https://pyo3.rs/","description":"Rust bindings","extra_snippets":["abi3 wheels"]}]}}"#,
@@ -431,8 +437,8 @@ mod tests {
         .unwrap();
         assert_eq!(rows_b[0].snippet, "Rust bindings abi3 wheels");
 
-        let req_e = build_provider_request("exa", "neural retrieval", 4, "", false, "exa-k")
-            .unwrap();
+        let req_e =
+            build_provider_request("exa", "neural retrieval", 4, "", false, "exa-k").unwrap();
         assert_eq!(req_e.url, "https://api.exa.ai/search");
         let rows_e = parse_provider_response(
             "exa",
@@ -442,8 +448,8 @@ mod tests {
         .unwrap();
         assert_eq!(rows_e[0].snippet, "Dense retrieval wins");
 
-        let req_s = build_provider_request("serper", "gemini pricing", 8, "day", false, "srp-k")
-            .unwrap();
+        let req_s =
+            build_provider_request("serper", "gemini pricing", 8, "day", false, "srp-k").unwrap();
         assert!(req_s.body_json.contains("\"tbs\":\"qdr:d\""));
         let rows_s = parse_provider_response(
             "serper",
@@ -453,8 +459,8 @@ mod tests {
         .unwrap();
         assert_eq!(rows_s[0].url, "https://ai.google.dev/pricing");
 
-        let req_bo = build_provider_request("bocha", "2026新能源销量", 6, "month", false, "bch-k")
-            .unwrap();
+        let req_bo =
+            build_provider_request("bocha", "2026新能源销量", 6, "month", false, "bch-k").unwrap();
         assert!(req_bo.body_json.contains("\"freshness\":\"oneMonth\""));
         let rows_bo = parse_provider_response(
             "bocha",

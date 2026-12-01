@@ -103,11 +103,6 @@ def _selection_error(reason, detail):
     return result
 
 
-def _url_dedup_key(url: str) -> str:
-    """Compatibility wrapper around the shared canonical URL key."""
-    return canonical_url_key(url)
-
-
 def perform_web_search(query, max_results=None, user_question='', freshness='',
                        *, fetch_pages=True, filter_pages=True, rerank=True,
                        engines=None, max_chars_per_page=None, deepen=None,
@@ -483,7 +478,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         submitted = 0
         with _lock:
             for result in candidates:
-                key = _url_dedup_key(result.get('url') or '')
+                key = canonical_url_key(result.get('url') or '')
                 if (not key or key in submitted_fetch_keys
                         or len(submitted_fetch_keys) >= fetch_candidate_budget):
                     continue
@@ -525,9 +520,9 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
 
             # Keep the recall floor for sparse/translated snippets, but do not
             # fetch every generic partial match from a degraded engine.
-            floor_keys = {_url_dedup_key(r['url']) for r in new_results[:gate_min_fetch]}
+            floor_keys = {canonical_url_key(r['url']) for r in new_results[:gate_min_fetch]}
             to_fetch = [r for r in to_fetch if r.get('relevance') != 'weak_match'
-                        or _url_dedup_key(r['url']) in floor_keys]
+                        or canonical_url_key(r['url']) in floor_keys]
             to_fetch.sort(key=lambda r: r.get('relevance') != 'lexical_match')
         else:
             to_fetch = new_results
@@ -535,7 +530,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         if not to_fetch:
             return
 
-        fetch_eligible_keys.update(_url_dedup_key(r['url']) for r in to_fetch)
+        fetch_eligible_keys.update(canonical_url_key(r['url']) for r in to_fetch)
         # Start a few top candidates immediately for pipeline overlap, but leave
         # worker capacity for slower engines. Once all SERPs arrive, a cheap
         # global rank fills the remaining candidate budget below.
@@ -692,7 +687,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
 
     if fetch_pages and len(submitted_fetch_keys) < fetch_candidate_budget:
         eligible = [r for r in unique_results
-                    if _url_dedup_key(r['url']) in fetch_eligible_keys]
+                    if canonical_url_key(r['url']) in fetch_eligible_keys]
         if eligible:
             ranked_candidates = rerank_by_bm25(
                 query, eligible, min(fetch_candidate_budget, len(eligible)))

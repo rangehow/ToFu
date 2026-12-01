@@ -17,7 +17,10 @@ pub mod authority;
 pub mod bm25;
 pub mod chars;
 pub mod citations;
+pub mod core;
 pub mod dedup;
+pub mod formatting;
+pub mod fusion;
 pub mod html;
 pub mod json_lite;
 pub mod lexical;
@@ -27,16 +30,21 @@ pub mod providers_api;
 pub mod py_tables;
 pub mod pyre;
 pub mod pyurl;
+pub mod quality;
+pub mod query_plan;
 pub mod rerank;
 pub mod structured;
 #[rustfmt::skip]
 pub mod unicode_tables;
 pub mod urlkey;
+pub mod vertical_parsers;
 
 #[cfg(feature = "python")]
 mod python;
 #[cfg(feature = "python")]
 mod python_layers;
+#[cfg(feature = "python")]
+mod python_pipeline;
 #[cfg(feature = "python")]
 mod python_rerank;
 #[cfg(feature = "python")]

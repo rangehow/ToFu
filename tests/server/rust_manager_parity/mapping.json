@@ -172,9 +172,16 @@
         "tests/server/rust_manager_parity/test_execution_parity.py::test_stop_joins_execution_then_storage_and_the_hosts_exit",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_the_installed_interpreter_prepares_and_runs_the_execution_host",
         "tests/server/rust_manager_parity/test_reload_parity.py::test_reload_reexecs_in_place_and_keeps_the_worker_and_storage_host",
-        "packages/tofu-manager/src/process_owner.rs::tests::records_exit_only_after_kernel_proves_death_with_private_modes"
+        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_manager_supervises_real_tofu_engine_and_tofudb_end_to_end",
+        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_tofu_engine_tears_down_on_owner_exit",
+        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_tofu_engine_retires_via_manager_fd_eof_on_manager_sigkill",
+        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_auto_discovery_launches_real_tofu_engine_when_env_unset",
+        "packages/tofu-manager/src/process_owner.rs::tests::records_exit_only_after_kernel_proves_death_with_private_modes",
+        "packages/tofu-manager/src/resident.rs::tests::explicit_env_selects_python_rust_or_fails_closed",
+        "packages/tofu-manager/src/resident.rs::tests::auto_discovery_respects_fake_project_fixtures_and_discovers_real_checkouts",
+        "packages/tofu-manager/src/resident.rs::tests::rust_engine_lifecycle_prepublishes_before_exec_and_stops_cleanly"
       ],
-      "note": "Manager side of the resident execution service (exact pipe control verified by the host double, retention across API restarts and manager exec, joined stop, failed-close handling, prepared interpreter) black-box against Rust tofu-manager. Exit-record kernel proof is ported natively in packages/tofu-manager/src/process_owner.rs."
+      "note": "Manager side of the resident execution service (exact pipe control, retention across API restarts and manager exec, joined stop, failed-close handling, prepared interpreter, and Phase 4 resident Rust `tofu-engine serve` supervision) black-box against Rust tofu-manager. Exit-record kernel proof is ported natively in packages/tofu-manager/src/process_owner.rs and Rust engine discovery/prepublished lifecycle in packages/tofu-manager/src/resident.rs."
     },
     "tests/server/test_execution_shards.py": {
       "category": "python-owner-retained",

@@ -21,12 +21,16 @@ import {
   canonicalPaperHash,
   paperSourceRetryRequired,
 } from './source-start';
+import {
+  applyPaperBatchProgress, findPaperToolOccurrence, finishPaperBatchProgress,
+  isPaperBatchProgress, settlePaperToolRound, type PaperToolOccurrence,
+} from './tool-batch-progress';
 
 type JsonObject = Record<string, unknown>;
 type QAStatus = 'running' | 'done' | 'error' | 'aborted';
 const PAPER_QA_SOURCE_MAX_CHARS = 1_000_000;
 
-interface QAToolRound extends JsonObject {
+interface QAToolRound extends JsonObject, PaperToolOccurrence {
   roundNum?: unknown;
   toolName?: unknown;
   status?: string;
@@ -432,9 +436,9 @@ export function applyQAEvent(
     return true;
   }
   if (event.type === 'tool_done') {
-    const round = rounds.find((candidate) => candidate.roundNum === event.roundNum);
-    if (round) {
-      round.status = 'done';
+    const round = findPaperToolOccurrence(rounds, event);
+    if (round && round.status === 'searching') {
+      settlePaperToolRound(round, event);
       if (event.elapsed != null) round._elapsed = `${String(event.elapsed)}s`;
       if (event.toolContent) round.toolContent = event.toolContent;
       if (event.results) round.results = event.results;
@@ -444,6 +448,11 @@ export function applyQAEvent(
       if (event.verticals) round.verticals = event.verticals;
     }
     return true;
+  }
+  if (event.type === 'tool_progress') {
+    if (!isPaperBatchProgress(event)) return false;
+    const round = findPaperToolOccurrence(rounds, event);
+    return round ? applyPaperBatchProgress(round, event) : false;
   }
   if (event.type === 'delta') {
     assistant.content += stringValue(event.delta);
@@ -476,10 +485,12 @@ export async function pollQATask(
       ));
       if (event.type === 'done') {
         assistant.status = 'done';
+        assistant.toolRounds?.forEach(finishPaperBatchProgress);
         if (event.answer) assistant.content = stringValue(event.answer);
         dirty = true;
       } else if (event.type === 'error') {
         assistant.status = 'error';
+        assistant.toolRounds?.forEach(finishPaperBatchProgress);
         dirty = true;
       }
       if (dirty) renderPaperQA();
@@ -512,12 +523,14 @@ export async function pollQATask(
       cursor = replay.nextCursor;
       if (data.status === 'done') {
         assistant.status = 'done';
+        assistant.toolRounds?.forEach(finishPaperBatchProgress);
         if (data.answer) assistant.content = stringValue(data.answer);
         if (startPaperId === globals()._activePaperId) renderPaperQA();
         break;
       }
       if (data.status === 'error') {
         assistant.status = 'error';
+        assistant.toolRounds?.forEach(finishPaperBatchProgress);
         assistant.content += '\n\n' + icon('alertTriangle', 14) + ' '
           + `${translate('paper.qaError', 'Error')}: `
           + errorMessage(data.error, 'Error');

@@ -54,6 +54,21 @@ function _renderNativeAgentPill(round, noColon) {
   return `<span class="ptool-root" title="Native multi-agent worker: ${escapeHtml(full)}">agent ${escapeHtml(label)}${sep}</span>`;
 }
 
+/* Resource Fabric execution-location pill: surfaces which node and access path
+ * (e.g. "Server B · ssh") actually executed a distributed-workspace tool call. */
+function _renderExecutionLocationPill(round, noColon) {
+  const results = round && Array.isArray(round.results) ? round.results : [];
+  const meta = results[0] || {};
+  const loc = meta && meta.executionLocation;
+  if (!loc || typeof loc !== "object") return "";
+  const node = String(loc.nodeName || loc.nodeId || "").trim();
+  if (!node) return "";
+  const access = String(loc.accessKind || "").trim();
+  const label = access ? `${node} · ${access}` : node;
+  const sep = noColon ? "" : ":";
+  return `<span class="ptool-root ptool-exec-loc" title="Execution node: ${escapeHtml(label)}">${escapeHtml(label)}${sep}</span>`;
+}
+
 
 /**
  * Render the "auto-fixed" badge shown when the harness repaired a tool
@@ -310,11 +325,14 @@ function _renderUnifiedToolLine(round, isSearching) {
       : _recoveryRoundFallbackTitle(round, td));
   const results = round.results || [];
   const meta = results[0] || {};
-  const rootPill = _renderNativeAgentPill(round) + _renderToolRootPill(round);
+  const rootPill = _renderNativeAgentPill(round)
+    + _renderExecutionLocationPill(round)
+    + _renderToolRootPill(round);
   /* run_command / code_exec render the root prefix inline on the title
    * line (alongside the description), where a trailing colon reads as if
    * it introduces the description — so the command-header variant drops it. */
   const cmdRootPill = _renderNativeAgentPill(round, true)
+    + _renderExecutionLocationPill(round, true)
     + _renderToolRootPill(round, true);
   /* Harness self-repair badge — the backend auto-corrected this call's
    *   malformed arguments (truncated/invalid JSON, or schema-shape coercion).

@@ -5,12 +5,15 @@
 //! module owns the offering × deployment × credential × account eligibility
 //! loops, health/quota admission, and the score/reason tuple.
 
+use std::collections::BTreeSet;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
 
 use crate::candidate;
 use crate::candidate_py::{contains_text, credential_authorization_core, float_or_zero};
 use crate::py_support::{get_or_none, text_or_empty};
+use crate::subscriptions;
 
 fn mapping<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
     value.cast::<PyDict>().cloned().map_err(|_| {
@@ -206,6 +209,17 @@ pub fn iter_candidate_specs<'py>(
         Some(value) => value.cast::<PyDict>().ok().cloned(),
         None => None,
     };
+    let mut plan_subscription_ids = BTreeSet::new();
+    if let Some(plan_ids) = get_or_none(idx, "plan_subscription_ids")? {
+        if !plan_ids.is_none() {
+            for item in plan_ids.try_iter()? {
+                let id = text_or_empty(Some(&item?))?;
+                if !id.is_empty() {
+                    plan_subscription_ids.insert(id);
+                }
+            }
+        }
+    }
     let revoked_grants =
         get_or_none(idx, "revoked_grants")?.unwrap_or_else(|| PyDict::new(py).into_any());
 
@@ -453,13 +467,13 @@ pub fn iter_candidate_specs<'py>(
                             .as_ref(),
                     )?;
                     let price_score = input + output;
-                    let preferred_rank = if preferred_provider_id.is_empty()
-                        || provider_id == preferred_provider_id
-                    {
-                        0
-                    } else {
-                        1
-                    };
+                    let preferred_rank = subscriptions::preferred_provider_rank(
+                        &provider_id,
+                        preferred_provider_id,
+                        &plan_subscription_ids,
+                    );
+                    let channel_tier =
+                        subscriptions::channel_tier(&provider_id, &plan_subscription_ids);
                     let cache_rank = if cache_affinity_connection_id == connection_id {
                         0
                     } else {
@@ -481,6 +495,7 @@ pub fn iter_candidate_specs<'py>(
                         100,
                     )?)?;
                     score.append(health_penalty)?;
+                    score.append(channel_tier)?;
                     score.append(cache_rank)?;
                     score.append(int_or(
                         py,
@@ -505,6 +520,8 @@ pub fn iter_candidate_specs<'py>(
                     reasons.push(
                         if preferred_rank == 0 && !preferred_provider_id.is_empty() {
                             "preferred_provider".to_owned()
+                        } else if preferred_rank == 1 {
+                            "subscription_credit_overflow".to_owned()
                         } else {
                             "eligible_provider".to_owned()
                         },
@@ -517,6 +534,9 @@ pub fn iter_candidate_specs<'py>(
                         },
                     );
                     reasons.extend(health_reasons);
+                    if channel_tier == 1 {
+                        reasons.push("subscription_api_credit".to_owned());
+                    }
                     if !account_id.is_empty() {
                         reasons.push(if account_default {
                             "default_account".to_owned()

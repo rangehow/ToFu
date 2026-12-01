@@ -244,7 +244,9 @@ pub(crate) fn run_pack_adoption_driver(
                 })
                 .map_or(0, |ids| ids.len());
             if backlog < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                if !stopping.load(Ordering::Acquire) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(100));
+                }
                 continue;
             }
         }
@@ -260,13 +262,17 @@ pub(crate) fn run_pack_adoption_driver(
                 | Ok(crate::engine::PackAdoptionPreparation::Busy) => {
                     drop(_hold);
                     drop(guard);
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    if !stopping.load(Ordering::Acquire) {
+                        std::thread::park_timeout(std::time::Duration::from_millis(25));
+                    }
                     continue;
                 }
                 Err(_) => {
                     drop(_hold);
                     drop(guard);
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if !stopping.load(Ordering::Acquire) {
+                        std::thread::park_timeout(std::time::Duration::from_millis(250));
+                    }
                     continue;
                 }
             }
@@ -293,7 +299,9 @@ pub(crate) fn run_pack_adoption_driver(
                     &format!("pack adoption failed: {error}"),
                 );
                 drop(guard);
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                if !stopping.load(Ordering::Acquire) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(250));
+                }
             }
             Ok(_) => {}
         }
@@ -419,13 +427,17 @@ pub(crate) fn run_rotation_driver(
                 // A publication/defer round trip is ordinary flow control,
                 // not a failure: re-probe promptly instead of parking the
                 // lane behind an error backoff (2026-09-20 swarm-p99).
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                if !stopping.load(Ordering::Acquire) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(5));
+                }
             } else {
                 crate::engine_log::error(
                     "rotation_checkpoint",
                     &format!("rotation checkpoint failed: {error}"),
                 );
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                if !stopping.load(Ordering::Acquire) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(250));
+                }
             }
         }
     }
@@ -434,6 +446,7 @@ pub(crate) fn run_rotation_driver(
 /// Thread owner for [`run_rotation_driver`].
 pub(crate) struct RotationDriver {
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    rotation_barrier: std::sync::Arc<crate::rotation_barrier::RotationBarrier>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -451,25 +464,38 @@ impl RotationDriver {
         }
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
+        let worker_barrier = std::sync::Arc::clone(&rotation_barrier);
         let worker = std::thread::Builder::new()
             .name("tofu-db-rotation".to_owned())
             .stack_size(512 * 1024)
-            .spawn(move || run_rotation_driver(database, worker_stopping, rotation_barrier))?;
+            .spawn(move || run_rotation_driver(database, worker_stopping, worker_barrier))?;
         Ok(Self {
             stopping,
+            rotation_barrier,
             worker: Mutex::new(Some(worker)),
         })
     }
 
-    pub(crate) fn stop_and_join(&self) -> io::Result<()> {
+    pub(crate) fn signal_stop(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        self.rotation_barrier.signal_install();
+        if let Ok(guard) = self.worker.lock() {
+            if let Some(worker) = guard.as_ref() {
+                worker.thread().unpark();
+            }
+        }
+    }
+
+    pub(crate) fn stop_and_join(&self) -> io::Result<()> {
+        self.signal_stop();
         let worker = self
             .worker
             .lock()
             .map_err(|_| io::Error::other("rotation driver state poisoned"))?
             .take();
         if let Some(worker) = worker {
+            worker.thread().unpark();
             worker
                 .join()
                 .map_err(|_| io::Error::other("rotation driver panicked"))?;
@@ -498,15 +524,25 @@ impl PackAdoptionDriver {
         })
     }
 
-    pub(crate) fn stop_and_join(&self) -> io::Result<()> {
+    pub(crate) fn signal_stop(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(guard) = self.worker.lock() {
+            if let Some(worker) = guard.as_ref() {
+                worker.thread().unpark();
+            }
+        }
+    }
+
+    pub(crate) fn stop_and_join(&self) -> io::Result<()> {
+        self.signal_stop();
         let worker = self
             .worker
             .lock()
             .map_err(|_| io::Error::other("pack adoption driver state poisoned"))?
             .take();
         if let Some(worker) = worker {
+            worker.thread().unpark();
             worker
                 .join()
                 .map_err(|_| io::Error::other("pack adoption driver panicked"))?;
@@ -544,53 +580,63 @@ pub(crate) fn checkpoint_wal_windows_for_fast_reopen(
     database: &Arc<Mutex<AuthorityDatabase>>,
     search_projection: Option<&Arc<Mutex<TurnSearchProjection>>>,
 ) {
-    let mut guard = match database.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            crate::engine_log::warn(
-                "shutdown_checkpoint",
-                "authority mutex poisoned; skipping shutdown WAL checkpoint",
-            );
-            return;
-        }
-    };
-    match crate::engine_log::lifecycle_step("shutdown_timing", "authority_checkpoint", || {
-        guard.retire_wal_window_for_stop()
-    }) {
-        Ok(()) => {}
-        Err(error) => {
-            crate::engine_log::warn(
-                "shutdown_checkpoint",
-                &format!("authority shutdown checkpoint failed: {error}"),
-            );
-        }
-    }
-    drop(guard);
-    if let Some(projection) = search_projection {
-        let mut guard = match projection.lock() {
+    let checkpoint_authority = || {
+        let mut guard = match database.lock() {
             Ok(guard) => guard,
             Err(_) => {
                 crate::engine_log::warn(
                     "shutdown_checkpoint",
-                    "search projection mutex poisoned; skipping its shutdown \
-                     WAL checkpoint",
+                    "authority mutex poisoned; skipping shutdown WAL checkpoint",
                 );
                 return;
             }
         };
-        match crate::engine_log::lifecycle_step("shutdown_timing", "search_checkpoint", || {
-            guard.checkpoint_wal_window_for_shutdown()
+        match crate::engine_log::lifecycle_step("shutdown_timing", "authority_checkpoint", || {
+            guard.retire_wal_window_for_stop()
         }) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Ok(()) => {}
             Err(error) => {
                 crate::engine_log::warn(
                     "shutdown_checkpoint",
-                    &format!("search projection shutdown checkpoint failed: {error}"),
+                    &format!("authority shutdown checkpoint failed: {error}"),
                 );
             }
         }
-    }
+    };
+    let Some(projection) = search_projection else {
+        checkpoint_authority();
+        return;
+    };
+    // Authority and search projection own disjoint directories and mutexes;
+    // retiring both WAL windows concurrently halves shutdown checkpoint latency.
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut guard = match projection.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    crate::engine_log::warn(
+                        "shutdown_checkpoint",
+                        "search projection mutex poisoned; skipping its shutdown \
+                         WAL checkpoint",
+                    );
+                    return;
+                }
+            };
+            match crate::engine_log::lifecycle_step("shutdown_timing", "search_checkpoint", || {
+                guard.checkpoint_wal_window_for_shutdown()
+            }) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) => {
+                    crate::engine_log::warn(
+                        "shutdown_checkpoint",
+                        &format!("search projection shutdown checkpoint failed: {error}"),
+                    );
+                }
+            }
+        });
+        checkpoint_authority();
+    });
 }
 
 /// Default online-backup location: a sibling of the authority directory so
@@ -1005,6 +1051,30 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
             parent_lease.poll_alive()
         },
     );
+    // Signal every driver to stop in parallel before joining any of them so
+    // background threads unwind concurrently instead of serially.
+    if let Some(driver) = maintenance.as_ref() {
+        driver.signal_stop();
+    }
+    if let Some(driver) = online_gc_driver.as_ref() {
+        driver.signal_stop();
+    }
+    if let Some(driver) = search_gc_driver.as_ref() {
+        driver.signal_stop();
+    }
+    if let Some(driver) = archive_seal_driver.as_ref() {
+        driver.signal_stop();
+    }
+    if let Some(driver) = online_backup_driver.as_ref() {
+        driver.signal_stop();
+    }
+    authority_watch.signal_stop();
+    if let Some(driver) = background_packer.as_ref() {
+        driver.signal_stop();
+    }
+    adoption_driver.signal_stop();
+    rotation_driver.signal_stop();
+
     let maintenance_result = maintenance
         .as_ref()
         .map(|driver| {

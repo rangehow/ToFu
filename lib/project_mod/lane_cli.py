@@ -69,6 +69,16 @@ def _parser() -> argparse.ArgumentParser:
 
     commands.add_parser('list', help='show divergence and uncommitted files')
     commands.add_parser('queue', help='show durable landing intents')
+    green = commands.add_parser(
+        'green', help='show or advance asynchronous Green Spine verification status')
+    green.add_argument('--run', action='store_true',
+                       help='run one synchronous Green Spine verification pass now')
+    green.add_argument('--audit-worktrees', action='store_true',
+                       help='audit registered Git worktrees via native tofu-land')
+    green.add_argument('--prune-orphans', action='store_true',
+                       help='prune only provably safe missing/merged orphan worktrees')
+    green.add_argument('--json', action='store_true',
+                       help='print the full report as JSON')
     commands.add_parser('prepare-spare', help='prepare the next lane checkout')
     return parser
 
@@ -287,6 +297,30 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
             print(f"{row['state']:10} {row['branch']}  owner={row['owner'] or '-'}"
                   f"{progress}  {detail}")
         return 0
+    if args.command == 'green':
+        from lib.project_mod import green_spine
+        if args.audit_worktrees or args.prune_orphans:
+            report = green_spine.worktree_audit(cwd, prune=bool(args.prune_orphans))
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+            else:
+                classes = ', '.join(f'{k}={v}' for k, v in sorted((report.get('byClass') or {}).items()))
+                print(f"worktrees: total={report['total']} pruned={report['prunedCount']} "
+                      f"kept={report['keptCount']} ({classes})")
+            return 0
+        payload = green_spine.run_once(cwd) if args.run else green_spine.status(cwd)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        elif args.run:
+            print(f"green-spine: {payload.get('status')} "
+                  f"verified={(payload.get('verifiedSha') or payload.get('revertCommit') or '-')[:12]}")
+        else:
+            verified = (payload.get('verifiedSha') or '-')[:12]
+            head = (payload.get('headSha') or '-')[:12]
+            state_name = (payload.get('state') or {}).get('status') or 'idle'
+            print(f"green-spine: status={state_name} verified={verified} head={head} "
+                  f"unverified={int(payload.get('unverifiedCount') or 0)}")
+        return 0
     if args.command == 'prepare-spare':
         print(lanes.prepare_spare(cwd))
         return 0
@@ -296,7 +330,7 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
 def main(argv: list[str] | None = None, *, cwd: Any = None,
          environ: Mapping[str, str] | None = None) -> int:
     """Run one lane command; return 0 on success, 1 on a typed lane refusal."""
-    from lib.project_mod import lanes, merge_queue
+    from lib.project_mod import green_spine, lanes, merge_queue
 
     args = _parser().parse_args(argv)
     here = Path(cwd) if cwd is not None else Path.cwd()
@@ -307,7 +341,7 @@ def main(argv: list[str] | None = None, *, cwd: Any = None,
             if bound is not None:
                 raise lanes.BoundWorktreeError(bound)
         return _dispatch(args, here, lanes, env)
-    except (lanes.LaneError, merge_queue.MergeQueueError, OSError) as error:
+    except (lanes.LaneError, merge_queue.MergeQueueError, green_spine.GreenSpineError, OSError) as error:
         print(f'lane: {error}', file=sys.stderr)
         return 1
 

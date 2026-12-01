@@ -353,6 +353,38 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
     return el('p', 'devices-muted', t('devicesPage.drawer.removeInProcess'));
   };
 
+  const discoveredResources = (row: DeviceRow, snapshot: DevicesSnapshot) => {
+    if (snapshot.sources?.fabric?.state !== 'ok' || !snapshot.sources.fabric.value.available) return null;
+    const targetId = row.kind === 'self' ? 'home' : row.nodeId;
+    if (!targetId) return null;
+    const node = snapshot.sources.fabric.value.resource_center?.nodes.find(n => n.id === targetId);
+    if (!node) return null;
+    const hasFacts = !!(node.compute || (node.runtimes && node.runtimes.length) || (node.reachability && node.reachability.length));
+    if (!hasFacts) return null;
+    const section = el('section', 'devices-drawer__section');
+    section.append(el('h3', '', t('devicesPage.fabric.discovered')));
+    const list = el('dl', 'devices-drawer__facts');
+    if (node.compute?.cpu_cores !== undefined) {
+      definition(list, t('devicesPage.fabric.cpu'), String(node.compute.cpu_cores));
+    }
+    if (node.compute?.memory_gib !== undefined) {
+      definition(list, t('devicesPage.fabric.ram'), `${node.compute.memory_gib} GiB`);
+    }
+    if (node.compute?.accelerators?.length) {
+      definition(list, t('devicesPage.fabric.gpu'), node.compute.accelerators
+        .map(a => `${a.count}× ${a.model || a.kind}`).join(', '));
+    }
+    if (node.runtimes?.length) {
+      definition(list, t('devicesPage.fabric.runtimes'), node.runtimes.join(', '));
+    }
+    if (node.reachability?.length) {
+      definition(list, t('devicesPage.fabric.directReachability'), node.reachability
+        .map(r => `${r.target}: ${r.state}`).join(' · '));
+    }
+    section.append(list);
+    return section;
+  };
+
   const render = (snapshot: DevicesSnapshot) => {
     const row = snapshot.fleet?.rows.find(candidate => candidate.key === key) || null;
     const focusLabel = (document.activeElement as HTMLElement | null)?.closest('label')?.textContent || '';
@@ -366,8 +398,10 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
       return;
     }
     lastRow = row;
-    body.replaceChildren(...[header(row), removalAlert, health(row), homeHelp(row), capabilities(row, snapshot), folders(row),
-      routing(row, snapshot), removal(row)].filter((node): node is HTMLElement => !!node));
+    body.replaceChildren(...[
+      header(row), removalAlert, health(row), discoveredResources(row, snapshot),
+      homeHelp(row), capabilities(row, snapshot), folders(row), routing(row, snapshot), removal(row),
+    ].filter((node): node is HTMLElement => !!node));
     if (focusLabel) {
       const match = [...body.querySelectorAll('label')].find(label => label.textContent === focusLabel);
       match?.querySelector('input')?.focus();

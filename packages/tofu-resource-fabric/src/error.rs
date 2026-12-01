@@ -34,6 +34,13 @@ pub mod codes {
     pub const CYCLE: &str = "cycle";
     pub const STEP_BLOCKED: &str = "step_blocked";
     pub const CONTRACT: &str = "contract_violation";
+    pub const MANIFEST_RESYNC_REQUIRED: &str = "manifest_resync_required";
+    pub const SECRET_FORBIDDEN: &str = "secret_forbidden";
+    pub const POLICY_DENIED: &str = "policy_denied";
+    pub const DATA_RESIDENCY_DENIED: &str = "data_residency_denied";
+    pub const AUTH_REQUIRED: &str = "auth_required";
+    pub const TRANSITIVE_DENIED: &str = "transitive_sharing_denied";
+    pub const NETWORK_UNAVAILABLE: &str = "network_unavailable";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

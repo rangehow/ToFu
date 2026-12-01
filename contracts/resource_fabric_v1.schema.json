@@ -11,7 +11,11 @@
     "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}},
     "grants": {"type": "array", "items": {"$ref": "#/$defs/grant"}},
     "workspaces": {"type": "array", "items": {"$ref": "distributed_workspace_v1.schema.json#/$defs/workspace"}},
-    "services": {"type": "array", "items": {"$ref": "service_resource_v1.schema.json#/$defs/service"}}
+    "services": {"type": "array", "items": {"$ref": "service_resource_v1.schema.json#/$defs/service"}},
+    "manifests": {"type": "array", "items": {"$ref": "node_manifest_v1.schema.json"}},
+    "network_observations": {"type": "array", "items": {"$ref": "network_observation_v1.schema.json#/$defs/networkObservation"}},
+    "network_exports": {"type": "array", "items": {"$ref": "network_service_export_v1.schema.json#/$defs/networkServiceExport"}},
+    "task_network_grants": {"type": "array", "items": {"$ref": "network_service_export_v1.schema.json#/$defs/taskNetworkGrant"}}
   },
   "$defs": {
     "id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
@@ -457,7 +461,25 @@
         "roles": {"type": "array", "items": {"$ref": "#/$defs/nodeRole"}},
         "labels": {"type": "array", "items": {"type": "string"}},
         "access": {"type": "array", "items": {"$ref": "#/$defs/accessKind"}},
-        "resources": {"type": "array", "items": {"$ref": "#/$defs/resourceSummary"}}
+        "resources": {"type": "array", "items": {"$ref": "#/$defs/resourceSummary"}},
+        "compute": {"$ref": "node_manifest_v1.schema.json#/$defs/computeFacts"},
+        "runtimes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "reachability": {"type": "array", "items": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityCell"}},
+        "shared_resources": {"type": "array", "items": {"$ref": "#/$defs/sharedResourceSummary"}},
+        "discovery_state": {"enum": ["complete", "partial", "basic", "unavailable"]}
+      }
+    },
+
+    "sharedResourceSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["export_id", "provider_node_id", "target", "bridge_kind", "authorized"],
+      "properties": {
+        "export_id": {"$ref": "#/$defs/id"},
+        "provider_node_id": {"$ref": "#/$defs/nodeId"},
+        "target": {"type": "string", "minLength": 1, "maxLength": 512},
+        "bridge_kind": {"enum": ["service_relay", "task_scoped_egress", "network_gateway"]},
+        "authorized": {"type": "boolean"}
       }
     },
 
@@ -508,7 +530,10 @@
         "resources": {"type": "integer", "minimum": 0},
         "model_services": {"type": "integer", "minimum": 0},
         "workspaces": {"type": "integer", "minimum": 0},
-        "services": {"type": "integer", "minimum": 0}
+        "services": {"type": "integer", "minimum": 0},
+        "network_exports": {"type": "integer", "minimum": 0},
+        "graph_entities": {"type": "integer", "minimum": 0},
+        "graph_edges": {"type": "integer", "minimum": 0}
       }
     },
 
@@ -520,7 +545,9 @@
         "counts": {"$ref": "#/$defs/resourceCounts"},
         "nodes": {"type": "array", "items": {"$ref": "#/$defs/nodeSummary"}},
         "workspaces": {"type": "array", "items": {"$ref": "#/$defs/workspaceSummary"}},
-        "services": {"type": "array", "items": {"$ref": "#/$defs/serviceSummary"}}
+        "services": {"type": "array", "items": {"$ref": "#/$defs/serviceSummary"}},
+        "reachability_matrix": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityMatrix"},
+        "network_exports": {"type": "array", "items": {"$ref": "#/$defs/sharedResourceSummary"}}
       }
     }
   }

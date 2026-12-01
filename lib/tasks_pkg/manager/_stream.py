@@ -63,7 +63,8 @@ def _watchdog_owner(task) -> int | None:
     """
     try:
         from lib.router.watchdog.binding import is_watchdog_location, is_watchdog_scope
-        scope = task.get('_coordinatorDispatchScope')
+        from lib.tasks_pkg.coordinator_policy import pinned_coordinator_scope
+        scope = pinned_coordinator_scope(task)
         if scope:
             return int(scope['user_id']) if is_watchdog_scope(scope) else None
         config = task.get('config') or {}

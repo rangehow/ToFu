@@ -1,0 +1,253 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.node-manifest/v1",
+  "title": "ToFu node resource manifest v1",
+  "description": "Seven-dimension auto-discovered node inventory snapshot and incremental delta (docs/modules/resource_fabric.md). Separates static facts, runtime facts, dynamic state and resource declarations from Home authorization. A manifest never grants permission and never carries secrets or credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "node", "inventory"],
+  "properties": {
+    "schema": {"const": "tofu.node-manifest/v1"},
+    "protocol": {"$ref": "#/$defs/protocolNegotiation"},
+    "node": {"$ref": "#/$defs/nodeIdentity"},
+    "inventory": {"$ref": "#/$defs/inventoryMeta"},
+    "compute": {"$ref": "#/$defs/computeFacts"},
+    "storage": {"$ref": "#/$defs/storageFacts"},
+    "runtime": {"$ref": "#/$defs/runtimeFacts"},
+    "network": {"$ref": "#/$defs/networkFacts"},
+    "models": {"type": "array", "items": {"$ref": "#/$defs/declaredModel"}},
+    "services": {"type": "array", "items": {"$ref": "#/$defs/declaredService"}},
+    "interaction": {"$ref": "#/$defs/interactionFacts"},
+    "dynamic_state": {"$ref": "#/$defs/dynamicState"},
+    "capabilities": {"$ref": "resource_fabric_v1.schema.json#/$defs/capabilitySet"},
+    "policy": {"$ref": "#/$defs/discoveryPolicy"}
+  },
+  "$defs": {
+    "protocolFeatures": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resource_manifest": {"type": "integer", "minimum": 0},
+        "inventory_delta": {"type": "integer", "minimum": 0},
+        "network_observation": {"type": "integer", "minimum": 0},
+        "workspace_binding": {"type": "integer", "minimum": 0},
+        "service_export": {"type": "integer", "minimum": 0},
+        "execution_receipt": {"type": "integer", "minimum": 0}
+      },
+      "description": "Omitted features are unknown/unsupported; older nodes are never assumed to support newer features."
+    },
+    "protocolNegotiation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bridge_version", "features"],
+      "properties": {
+        "bridge_version": {"type": "integer", "minimum": 1},
+        "features": {"$ref": "#/$defs/protocolFeatures"}
+      }
+    },
+    "nodeIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "kind", "platform", "architecture"],
+      "properties": {
+        "id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "kind": {"enum": ["home", "computer", "server", "ssh_host", "service"]},
+        "platform": {"type": "string", "minLength": 1, "maxLength": 64},
+        "architecture": {"type": "string", "minLength": 1, "maxLength": 64},
+        "boot_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "home_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"}
+      }
+    },
+    "inventoryMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "discovery_state", "discovery_source", "collected_at", "ttl_seconds"],
+      "properties": {
+        "generation": {"type": "integer", "minimum": 1},
+        "discovery_state": {"enum": ["complete", "partial", "basic", "unavailable"]},
+        "discovery_source": {"enum": ["local", "native", "ssh", "service"]},
+        "collected_at": {"type": "number", "minimum": 0},
+        "ttl_seconds": {"type": "number", "minimum": 1}
+      }
+    },
+    "acceleratorFact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "count"],
+      "properties": {
+        "kind": {"type": "string", "minLength": 1, "maxLength": 64},
+        "model": {"type": "string", "minLength": 1, "maxLength": 128},
+        "count": {"type": "integer", "minimum": 1},
+        "memory_gib_per_device": {"type": "number", "minimum": 0}
+      }
+    },
+    "computeFacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_cores": {"type": "integer", "minimum": 1},
+        "memory_gib": {"type": "number", "minimum": 0},
+        "accelerators": {"type": "array", "items": {"$ref": "#/$defs/acceleratorFact"}}
+      },
+      "description": "Observational hardware inventory only. Never used to cap, queue, refuse or shrink local admission."
+    },
+    "discoveredRoot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "path", "access", "filesystem_id"],
+      "properties": {
+        "id": {"$ref": "resource_fabric_v1.schema.json#/$defs/resourceId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "access": {"enum": ["read_only", "read_write"]},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "git_workspace": {"type": "boolean"},
+        "project_types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 64}}
+      }
+    },
+    "storageFacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disk_total_gib": {"type": "number", "minimum": 0},
+        "disk_free_gib": {"type": "number", "minimum": 0},
+        "roots": {"type": "array", "items": {"$ref": "#/$defs/discoveredRoot"}}
+      }
+    },
+    "toolchainFact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["available"],
+      "properties": {
+        "available": {"type": "boolean"},
+        "version": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+    "runtimeFacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "toolchains": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/toolchainFact"}
+        },
+        "shells": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 32}}
+      }
+    },
+    "exportedServiceDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "target", "protocol", "bridge_kind"],
+      "properties": {
+        "service_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/serviceId"},
+        "target": {"type": "string", "minLength": 1, "maxLength": 512},
+        "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+        "bridge_kind": {"enum": ["service_relay", "task_scoped_egress", "network_gateway"]},
+        "authorization": {"const": "required"}
+      }
+    },
+    "networkFacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "connection_kind": {"type": "string", "minLength": 1, "maxLength": 64},
+        "reachability": {
+          "type": "array",
+          "items": {"$ref": "network_observation_v1.schema.json#/$defs/networkObservation"}
+        },
+        "exported_services": {"type": "array", "items": {"$ref": "#/$defs/exportedServiceDecl"}},
+        "gateway_refs": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 256}}
+      }
+    },
+    "declaredModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource_id", "service_id", "protocol", "authorization"],
+      "properties": {
+        "resource_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/resourceId"},
+        "service_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/serviceId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+        "endpoint_ref": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "models": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+        "context_limit": {"type": "integer", "minimum": 1},
+        "authorization": {"const": "required"}
+      },
+      "description": "Declared model service metadata only. Secrets and API keys are forbidden here; Home grants authorize use."
+    },
+    "declaredService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "name", "endpoint_ref", "protocol", "environment"],
+      "properties": {
+        "service_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/serviceId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "endpoint_ref": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+        "environment": {"enum": ["development", "test", "production"]},
+        "workspace_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/workspaceId"},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 256},
+        "dependencies": {"type": "array", "items": {"$ref": "resource_fabric_v1.schema.json#/$defs/serviceId"}}
+      }
+    },
+    "interactionFacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "browser": {"type": "boolean"},
+        "desktop": {"type": "boolean"},
+        "terminal": {"type": "boolean"},
+        "gui": {"type": "boolean"}
+      }
+    },
+    "dynamicState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observed_at"],
+      "properties": {
+        "cpu_load_1m": {"type": "number", "minimum": 0},
+        "memory_available_gib": {"type": "number", "minimum": 0},
+        "accelerator_free_gib": {"type": "number", "minimum": 0},
+        "active_tasks": {"type": "integer", "minimum": 0},
+        "observed_at": {"type": "number", "minimum": 0}
+      }
+    },
+    "discoveryPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network_export", "discovery_scope"],
+      "properties": {
+        "network_export": {"enum": ["disabled", "declared_only"]},
+        "discovery_scope": {"enum": ["registered_resources", "local_system"]}
+      }
+    },
+    "inventoryDelta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "node_id", "base_generation", "generation", "collected_at", "ttl_seconds"],
+      "properties": {
+        "schema": {"const": "tofu.node-manifest-delta/v1"},
+        "node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "boot_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "base_generation": {"type": "integer", "minimum": 1},
+        "generation": {"type": "integer", "minimum": 2},
+        "collected_at": {"type": "number", "minimum": 0},
+        "ttl_seconds": {"type": "number", "minimum": 1},
+        "dynamic_state": {"$ref": "#/$defs/dynamicState"},
+        "runtime": {"$ref": "#/$defs/runtimeFacts"},
+        "network_observations": {
+          "type": "array",
+          "items": {"$ref": "network_observation_v1.schema.json#/$defs/networkObservation"}
+        },
+        "capabilities": {"$ref": "resource_fabric_v1.schema.json#/$defs/capabilitySet"},
+        "added_roots": {"type": "array", "items": {"$ref": "#/$defs/discoveredRoot"}},
+        "removed_root_ids": {"type": "array", "items": {"$ref": "resource_fabric_v1.schema.json#/$defs/resourceId"}},
+        "added_models": {"type": "array", "items": {"$ref": "#/$defs/declaredModel"}},
+        "removed_model_ids": {"type": "array", "items": {"$ref": "resource_fabric_v1.schema.json#/$defs/resourceId"}},
+        "added_services": {"type": "array", "items": {"$ref": "#/$defs/declaredService"}},
+        "removed_service_ids": {"type": "array", "items": {"$ref": "resource_fabric_v1.schema.json#/$defs/serviceId"}}
+      }
+    }
+  }
+}

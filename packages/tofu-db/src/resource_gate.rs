@@ -47,8 +47,7 @@ pub const RESOURCE_GATE_COMMIT_EXIT_WITHOUT_DESTRUCTORS: i32 = 87;
 
 const KIB: u64 = 1024;
 const INLINE_PREFIX: &[u8] = b"tofu-db.resource-gate.inline.";
-const BLOCK_FILL_A: u64 = 131;
-const BLOCK_FILL_B: u64 = 251;
+const BLOCK_SEED_PREFIX: &[u8] = b"tofu-db.resource-gate.block.";
 const COMMIT_ATTRIBUTION_WITNESS: &str = ".gate-commit-attribution";
 const CHECKPOINT_ATTRIBUTION_WITNESS: &str = ".gate-checkpoint-attribution";
 
@@ -195,10 +194,13 @@ fn gate_inline_payload(sequence: u64) -> Vec<u8> {
     payload
 }
 
-fn gate_block_payload() -> Vec<u8> {
-    (0..RESOURCE_GATE_BLOCK_BYTES)
-        .map(|index| ((index as u64 * BLOCK_FILL_A + index as u64 / BLOCK_FILL_B) & 0xff) as u8)
-        .collect()
+fn gate_block_payload(index: usize) -> Vec<u8> {
+    let mut payload = vec![0u8; RESOURCE_GATE_BLOCK_BYTES];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(BLOCK_SEED_PREFIX);
+    hasher.update(&(index as u64).to_le_bytes());
+    hasher.finalize_xof().fill(&mut payload);
+    payload
 }
 
 fn total_commits() -> u64 {
@@ -289,7 +291,6 @@ fn retained_store_footprint(data_dir: &Path) -> io::Result<(u64, u64)> {
 /// destructors so the later stages prove recovery from this workload.
 pub fn commit_stage(data_dir: &Path) -> io::Result<()> {
     let mut engine = Engine::initialize(data_dir)?;
-    let block = gate_block_payload();
     for index in 0..RESOURCE_GATE_COMMIT_INLINE_OPS {
         let payload = gate_inline_payload(index as u64);
         if payload.len() > RESOURCE_GATE_MAX_INLINE_BYTES {
@@ -302,7 +303,8 @@ pub fn commit_stage(data_dir: &Path) -> io::Result<()> {
             engine.checkpoint()?;
         }
     }
-    for _ in 0..RESOURCE_GATE_COMMIT_BLOCK_OPS {
+    for index in 0..RESOURCE_GATE_COMMIT_BLOCK_OPS {
+        let block = gate_block_payload(index);
         engine.commit_transaction(&[], &[block.as_slice()])?;
     }
     require_authority_shape(&engine, total_commits(), "commit")?;

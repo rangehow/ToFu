@@ -97,12 +97,14 @@ impl Drop for Permit<'_> {
 enum Waiter {
     Thread(Thread),
     Continuation(Waker),
+    Immediate,
 }
 impl Waiter {
     fn notify(&self) {
         match self {
             Self::Thread(thread) => thread.unpark(),
             Self::Continuation(wake) => wake.wake_by_ref(),
+            Self::Immediate => {}
         }
     }
 }
@@ -158,8 +160,42 @@ impl QueuedAdmission {
     }
 }
 impl AuthorityAdmission {
+    /// Register on the same FIFO used by synchronous connections, returning an
+    /// immediate permit when the queue is empty without allocating or firing a
+    /// continuation wake.
+    pub(crate) fn try_enter_or_enqueue(
+        self: &Arc<Self>,
+        make_wake: impl FnOnce() -> Waker,
+    ) -> io::Result<AdmissionPoll> {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .map_err(|_| io::Error::other("authority admission poisoned"))?;
+        if waiting.is_empty() {
+            let waiter = Arc::new(Waiter::Immediate);
+            waiting.push_back(Arc::clone(&waiter));
+            drop(waiting);
+            return Ok(AdmissionPoll::Entered(OwnedPermit {
+                _registration: OwnedRegistration {
+                    admission: Arc::clone(self),
+                    waiter,
+                },
+            }));
+        }
+        let waiter = Arc::new(Waiter::Continuation(make_wake()));
+        waiting.push_back(Arc::clone(&waiter));
+        drop(waiting);
+        Ok(AdmissionPoll::Waiting(QueuedAdmission {
+            registration: OwnedRegistration {
+                admission: Arc::clone(self),
+                waiter,
+            },
+        }))
+    }
+
     /// Register on the same FIFO used by synchronous connections. Wake targets
     /// are scheduler signals, never storage/user callbacks; run outside the lock.
+    #[cfg(test)]
     pub(crate) fn enqueue(self: &Arc<Self>, wake: Waker) -> io::Result<QueuedAdmission> {
         let waiter = Arc::new(Waiter::Continuation(wake));
         let first = {
@@ -338,6 +374,46 @@ mod tests {
         };
         assert_eq!(gate.waiting_count(), 1);
         drop(tail);
+        assert_eq!(gate.waiting_count(), 0);
+    }
+
+    #[test]
+    fn try_enter_or_enqueue_avoids_waker_when_uncontended_and_preserves_fifo_when_contended() {
+        let gate = Arc::new(AuthorityAdmission::default());
+        let waker_builds = std::sync::atomic::AtomicUsize::new(0);
+        let wake = Arc::new(ReentrantWake {
+            gate: Arc::clone(&gate),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let AdmissionPoll::Entered(first) = gate
+            .try_enter_or_enqueue(|| {
+                waker_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Waker::from(Arc::clone(&wake))
+            })
+            .unwrap()
+        else {
+            panic!("empty gate must enter inline without queuing")
+        };
+        assert_eq!(waker_builds.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(gate.waiting_count(), 1);
+
+        let AdmissionPoll::Waiting(second) = gate
+            .try_enter_or_enqueue(|| {
+                waker_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Waker::from(Arc::clone(&wake))
+            })
+            .unwrap()
+        else {
+            panic!("contended gate must enqueue waiter")
+        };
+        assert_eq!(waker_builds.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(gate.waiting_count(), 2);
+
+        drop(first);
+        let AdmissionPoll::Entered(second) = second.try_enter().unwrap() else {
+            panic!("releasing first permit must hand turn to queued waiter")
+        };
+        drop(second);
         assert_eq!(gate.waiting_count(), 0);
     }
 }

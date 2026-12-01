@@ -29,9 +29,25 @@ projection-byte limits remain deterministic request inputs. A deadline-shortened
 window is request-dependent and is ineligible even if it is valid resumable JSON.
 Completion evidence follows the actual execution into final result certification;
 the compiler cannot mint it from the requested operation or response shape.
-New operations or IR shapes default to ineligible, including task-result special
-reads, leases, timers, search and
-plugin operations. Commands and requests carrying command IDs never reuse it.
+Single-step deterministic queries (`record.get`, `record.list`,
+`conversation.count`, `conversation.get`, `conversation.list`, and completed
+`turn.sync.snapshot`) certify snapshot stability in `transaction_ir.rs`.
+`QueryResultCache` uses a shared `RwLock<HashMap + VecDeque CLOCK>` with an
+atomic `hot` bit and atomic hit/miss counters so concurrent hits take zero
+writer locks. For `conversation.search`, `PublishedSearchView`
+(`turn_search_runtime.rs`) reuses the same `PublishedEntityReads` +
+`QueryResultCache` boundary over the projection's `AuthorityDatabase` once an
+owner is admitted, gated by lock-free `SearchInvalidations::pending` so any
+unconsumed authority write immediately bypasses cached `"ready"` pages and
+reports `"indexing"`. In the C ABI (`embed.rs`), `try_cached_json` runs before
+input payload allocation via zero-alloc `admit_borrowed_query`, and
+`try_inline_query_json` executes cache-resident published reads non-blocking
+(`try_read`/`try_lock`, zero pins, zero disk I/O) on the caller thread for
+those hot read operations, falling back cleanly to the watchdog worker on any
+cold page, external blob, contention, or non-ok result. Other operations or
+IR shapes default to ineligible, including task-result special reads, leases,
+timers, and plugin operations. Commands and requests carrying command IDs
+never reuse it.
 
 Keys compare owner, tenant, schema, operation and exact payload bytes after
 hash lookup. Hash collisions can evict or miss; they cannot return another key.

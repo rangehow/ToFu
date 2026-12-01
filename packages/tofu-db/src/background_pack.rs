@@ -544,6 +544,14 @@ impl BackgroundPacker {
             .unwrap_or_default()
     }
 
+    pub(crate) fn signal_stop(&self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.stopping = true;
+        }
+        self.shared.wake.notify_all();
+        let _ = self.shared.blocks.wake_background_packer();
+    }
+
     pub fn stop_and_join(&self) -> io::Result<()> {
         {
             let mut state = self
@@ -985,7 +993,11 @@ mod tests {
     fn worker_stop_reclaims_its_unpublished_segment_and_keeps_staged_payloads() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(BlockStore::initialize(directory.path()).unwrap());
-        let payload = vec![0x59; 2 * 1024 * 1024];
+        let mut payload = vec![0u8; 2 * 1024 * 1024];
+        blake3::Hasher::new()
+            .update(b"worker-stop-reclaims-unpublished-segment")
+            .finalize_xof()
+            .fill(&mut payload);
         let id = store.put_deferred(&payload).unwrap().0;
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
         for _ in 0..200 {

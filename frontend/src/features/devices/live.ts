@@ -10,7 +10,7 @@
  */
 import { t } from '../../i18n';
 import { createDevicesClient, type DevicesClient } from './client';
-import { projectFleet, TIERS, type DevicePermissions, type Fleet, type FleetSources, type Source, type Tier, type Tiers } from './model';
+import { projectFleet, TIERS, type DevicePermissions, type FabricSnapshot, type Fleet, type FleetSources, type Source, type Tier, type Tiers } from './model';
 
 export interface PushPorts {
   subscribe(handler: (frame: unknown) => void): () => void;
@@ -57,7 +57,7 @@ export interface DevicesStore {
   readonly client: DevicesClient;
 }
 
-const SOURCE_KEYS: Array<keyof FleetSources> = ['nodes', 'permissions', 'defaults', 'browsers', 'waits', 'home'];
+const SOURCE_KEYS = ['nodes', 'permissions', 'defaults', 'browsers', 'waits', 'home'] as const;
 
 export function isDevicesChangedFrame(frame: unknown): frame is { type: 'devices.changed'; userId?: unknown } {
   return !!frame && typeof frame === 'object' && (frame as { type?: unknown }).type === 'devices.changed';
@@ -102,12 +102,13 @@ export function createDevicesStore(push: PushPorts | null, client: DevicesClient
     controller = new AbortController();
     const signal = controller.signal;
     const beforeCeilingWrites = ceilingAcknowledgements;
-    const [nodes, permissions, defaults, browsers, waits, home] = await Promise.all([
+    const [nodes, permissions, defaults, browsers, waits, home, fabric] = await Promise.all([
       client.nodes(signal), client.permissions(signal), client.defaults(signal),
       client.browsers(signal), client.waits(signal), client.home(signal),
+      client.fabric ? client.fabric(signal) : Promise.resolve<Source<FabricSnapshot>>({ state: 'absent' }),
     ]);
     if (signal.aborted) return;
-    const fresh: FleetSources = { nodes, permissions, defaults, browsers, waits, home };
+    const fresh: FleetSources = { nodes, permissions, defaults, browsers, waits, home, fabric };
     const previous = state.sources;
     const merged = { ...fresh } as FleetSources;
     const stale: Array<keyof FleetSources> = [];

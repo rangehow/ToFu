@@ -145,7 +145,8 @@ def test_worker_model_reads_any_bound_router_without_changing_it(flask_client, c
                                                                   monkeypatch, tmp_path):
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     from lib.project_dispatch import delegation
-    monkeypatch.setattr(delegation, 'admit_worker_model', lambda owner, model, *, tenant_id=None: model)
+    monkeypatch.setattr(delegation, 'admit_worker_model',
+                        lambda owner, model, *, tenant_id=None, field='workerModel': model)
     project = tmp_path / 'project'
     project.mkdir()
     binding = ProjectCoordinationRepository(1).provision(
@@ -153,10 +154,44 @@ def test_worker_model_reads_any_bound_router_without_changing_it(flask_client, c
     endpoint = '/api/v4/router/worker-model'
     read = flask_client.get(endpoint, query_string={'path': str(project)})
     assert read.status_code == 200, read.get_json()
-    assert {key: value for key, value in read.get_json().items() if key != 'ok'} == {**binding, 'workerModel': ''}
+    assert {key: value for key, value in read.get_json().items() if key != 'ok'} == {
+        **binding, 'workerModel': '', 'fastWorkerModel': '', 'reviewerModel': '', 'workerThinkingDepth': '',
+    }
     flask_client.post(endpoint, json={'path': str(project), 'workerModel': 'fast-model'},
                       headers={'Idempotency-Key': 'project-model'})
     assert flask_client.get(endpoint, query_string={'path': str(project)}).get_json()['workerModel'] == 'fast-model'
+    tier_set = flask_client.post(
+        endpoint,
+        json={'path': str(project), 'fastWorkerModel': 'cheap-model',
+              'reviewerModel': 'audit-model', 'workerThinkingDepth': 'medium'},
+        headers={'Idempotency-Key': 'project-tiers'},
+    )
+    assert tier_set.status_code == 200, tier_set.get_json()
+    tier_body = tier_set.get_json()
+    assert tier_body['workerModel'] == 'fast-model'
+    assert tier_body['fastWorkerModel'] == 'cheap-model'
+    assert tier_body['reviewerModel'] == 'audit-model'
+    assert tier_body['workerThinkingDepth'] == 'medium'
+    bad_depth = flask_client.post(
+        endpoint,
+        json={'path': str(project), 'workerThinkingDepth': 'ludicrous'},
+        headers={'Idempotency-Key': 'bad-depth'},
+    )
+    assert bad_depth.status_code == 400
+    empty_patch = flask_client.post(
+        endpoint, json={'path': str(project)}, headers={'Idempotency-Key': 'empty-patch'})
+    assert empty_patch.status_code == 400
+    cleared = flask_client.post(
+        endpoint,
+        json={'path': str(project), 'fastWorkerModel': None, 'reviewerModel': None,
+              'workerThinkingDepth': None},
+        headers={'Idempotency-Key': 'clear-tiers'},
+    )
+    assert cleared.status_code == 200
+    assert cleared.get_json()['fastWorkerModel'] == ''
+    assert cleared.get_json()['reviewerModel'] == ''
+    assert cleared.get_json()['workerThinkingDepth'] == ''
+    assert cleared.get_json()['workerModel'] == 'fast-model'
     unbound = flask_client.get(endpoint, query_string={'path': str(tmp_path / 'unbound')}).get_json()
     assert unbound['availability'] == 'unbound' and unbound['workerModel'] == ''
     assert flask_client.get(endpoint).status_code == 400

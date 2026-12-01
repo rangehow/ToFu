@@ -93,7 +93,7 @@ export function renderCodexSharedLogin(
     actions.append(button);
     content.append(heading, description, actions, feedback, hint);
     panel.append(icon, content);
-    host.querySelector('.oauth-provider-desc')?.after(panel);
+    (host.querySelector('.oauth-provider-desc') ?? host.querySelector('.oauth-provider-header'))?.after(panel);
     current.paint = () => {
       const s = current.status;
       const shared = s?.credential_source === 'local_codex' || s?.credential_source === 'desktop_codex';

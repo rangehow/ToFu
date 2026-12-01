@@ -14,6 +14,8 @@ pub(crate) struct StorageV2Bindings {
         Option<std::sync::Arc<crate::daemon_checkpoint::DaemonCheckpointControl>>,
     pub(crate) authority_admission: std::sync::Arc<crate::authority_admission::AuthorityAdmission>,
     pub(crate) published_queries: Option<crate::authority::PublishedQueryView>,
+    pub(crate) published_search:
+        Option<std::sync::Arc<crate::turn_search_projection::PublishedSearchView>>,
     pub(crate) authority_gc_budget: AuthorityGarbageCollectionBudget,
     /// Strict-mode durability coordinator: command responses park on it
     /// *after* the authority mutex is released, so concurrent connections
@@ -54,6 +56,7 @@ impl<'stores> StorageV2Stores<'stores> {
                 worker_control: None,
                 authority_admission: std::sync::Arc::default(),
                 published_queries: None,
+                published_search: None,
                 authority_gc_budget: AuthorityGarbageCollectionBudget::conservative(),
                 wal_barrier: None,
                 control_observers: None,
@@ -104,6 +107,14 @@ impl<'stores> StorageV2Stores<'stores> {
         self
     }
 
+    pub(crate) fn with_published_search(
+        mut self,
+        view: std::sync::Arc<crate::turn_search_projection::PublishedSearchView>,
+    ) -> Self {
+        self.bindings.to_mut().published_search = Some(view);
+        self
+    }
+
     pub(crate) fn with_authority_admission(
         mut self,
         admission: std::sync::Arc<crate::authority_admission::AuthorityAdmission>,
@@ -151,6 +162,7 @@ mod tests {
             worker_control: None,
             authority_admission: Arc::default(),
             published_queries: None,
+            published_search: None,
             authority_gc_budget: AuthorityGarbageCollectionBudget::conservative(),
             wal_barrier: None,
             rotation_barrier: None,

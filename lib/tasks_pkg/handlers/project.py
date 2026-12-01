@@ -28,7 +28,7 @@ from lib.tasks_pkg.handlers._write_freshness_gate import (
     partition_stale_edits,
     record_read_paths,
 )
-from lib.desktop.remote import remote_worktree_binding
+from lib.desktop.remote import distributed_workspace_binding, remote_worktree_binding
 from lib.tools.meta import build_project_tool_meta
 from lib.tools.project import PROJECT_TOOL_NAMES, retired_edit_operation_error
 from lib.tools.result_projection import (
@@ -389,6 +389,300 @@ def _execute_remote_project_tool(task, fn_name, tc_id, fn_args, rn,
     return _finish(format_desktop_result(cmd_type, result))
 
 
+def _fabric_logical_path(fn_name: str, fn_args: dict) -> str:
+    if fn_name == 'read_files':
+        for key in ('reads', 'paths'):
+            entries = fn_args.get(key)
+            if isinstance(entries, list) and entries:
+                first = entries[0]
+                if isinstance(first, dict):
+                    return str(first.get('path') or '')
+                return str(first or '')
+    if fn_name == 'edit_file':
+        edits = fn_args.get('edits')
+        if isinstance(edits, list) and edits and isinstance(edits[0], dict):
+            return str(edits[0].get('path') or fn_args.get('path') or '')
+    if fn_name == 'run_command':
+        return str(fn_args.get('cwd') or fn_args.get('path') or '')
+    return str(fn_args.get('path') or '')
+
+
+def _fabric_operation_kind(fn_name: str) -> str:
+    if fn_name in ('write_file', 'edit_file', 'apply_diff', 'apply_diffs',
+                   'insert_content', 'insert_contents'):
+        return 'write'
+    if fn_name == 'run_command':
+        return 'execute'
+    return 'read'
+
+
+def _execute_distributed_workspace_tool(
+    task, fn_name, tc_id, fn_args, rn, round_entry, cfg, workspace_binding,
+):
+    """Route one project tool call over a Distributed Workspace via Rust `tofu-fabric`.
+
+    Resolves logical paths (`alias/rel/path`) to their authoritative node,
+    resource and access path (Local / Native / SSH), enforces placement and
+    version checks in Rust, and stamps `executionLocation` on the tool round.
+    """
+    from lib.desktop import fabric
+
+    workspace_id = workspace_binding['workspace_id']
+    owner = task.get('_userId')
+    logical = _fabric_logical_path(fn_name, fn_args)
+
+    def _finish(text: str, location: dict | None = None, *, badge: str = '', status: str = 'done', extra: dict | None = None):
+        meta = build_project_tool_meta(fn_name, fn_args, text)
+        if location:
+            meta['executionLocation'] = location
+            meta['source'] = f"{location.get('nodeName', location.get('nodeId', ''))} · {location.get('accessKind', '')}"
+        if badge:
+            meta['badge'] = badge
+        if extra:
+            meta.update(extra)
+        _finalize_tool_round(task, rn, round_entry, [meta], status=status)
+        return tc_id, text, False
+
+    try:
+        built = fabric.project_owner_inventory(owner)
+        inventory = built['inventory']
+    except fabric.FabricError as exc:
+        return _finish(f'Error: resource fabric unavailable ({exc})', badge='fabric error', status='error')
+
+    # Determine logical target: if bare (e.g. list_dir/run_command without path), pick primary binding.
+    ws = next((w for w in inventory.get('workspaces') or [] if w.get('id') == workspace_id), None)
+    if ws is None:
+        return _finish(f'Error: distributed workspace {workspace_id!r} is not registered', badge='unknown workspace', status='error')
+    if not logical:
+        bindings = ws.get('bindings') or []
+        primary = next((b for b in bindings if b.get('primary')), bindings[0] if bindings else None)
+        if primary is None:
+            return _finish(f'Error: distributed workspace {workspace_id!r} has no bindings', badge='empty workspace', status='error')
+        logical = primary['alias']
+
+    try:
+        resolved = fabric.resolve_path(inventory, workspace_id, logical)
+        decision = fabric.place(
+            inventory,
+            {
+                'policy': {'mode': 'workspace_affinity'},
+                'operation': _fabric_operation_kind(fn_name),
+                'workspace_id': workspace_id,
+                'path': logical,
+            },
+        )
+    except fabric.FabricError as exc:
+        return _finish(f'Error: {exc}', badge='placement refused', status='error')
+
+    node_id = str(decision['node_id'])
+    resource_id = str(decision['resource_id'])
+    access_kind = str((decision.get('access') or {}).get('kind') or '')
+    access_id = str((decision.get('access') or {}).get('id') or '')
+    node = next((n for n in inventory.get('nodes') or [] if n.get('id') == node_id), {})
+    resource = next((r for r in node.get('resources') or [] if r.get('id') == resource_id), {})
+    ws_root = (resource.get('workspace') or {}).get('root') or {}
+    root_path = str(ws_root.get('path') or '')
+    location = {
+        'workspaceId': workspace_id,
+        'alias': resolved.get('alias', ''),
+        'nodeId': node_id,
+        'nodeName': str(node.get('name') or node_id),
+        'resourceId': resource_id,
+        'accessKind': access_kind,
+        'filesystemId': str(resolved.get('filesystem_id') or ''),
+    }
+    rel_inside = str(resolved.get('relative') or '')
+    abs_target = str(resolved.get('absolute') or root_path)
+
+    # ── Local Node execution: reuse existing local project engine ──
+    if access_kind == 'local':
+        local_args = dict(fn_args)
+        if fn_name == 'read_files':
+            if isinstance(fn_args.get('reads'), list):
+                local_args['reads'] = [
+                    {**item, 'path': rel_inside or '.'} if isinstance(item, dict) else {'path': rel_inside or '.'}
+                    for item in fn_args['reads']
+                ]
+            elif isinstance(fn_args.get('paths'), list):
+                local_args['reads'] = [{'path': rel_inside or '.'}]
+                local_args.pop('paths', None)
+        elif fn_name == 'run_command':
+            if rel_inside:
+                local_args['cwd'] = rel_inside
+        elif 'path' in local_args:
+            local_args['path'] = rel_inside or '.'
+        from lib.project_mod import execute_tool
+        text = execute_tool(
+            fn_name, local_args, root_path,
+            conv_id=task.get('convId'), task_id=task.get('id'), task=task,
+        )
+        return _finish(text, location)
+
+    # ── Native Node execution: reuse existing Desktop Bridge project_* verbs ──
+    if access_kind == 'native':
+        native_args = dict(fn_args)
+        if fn_name == 'read_files':
+            if isinstance(fn_args.get('reads'), list):
+                native_args['reads'] = [
+                    {**item, 'path': rel_inside or '.'} if isinstance(item, dict) else {'path': rel_inside or '.'}
+                    for item in fn_args['reads']
+                ]
+            elif isinstance(fn_args.get('paths'), list):
+                native_args['paths'] = [rel_inside or '.']
+        elif fn_name == 'edit_file' and isinstance(fn_args.get('edits'), list):
+            native_args['edits'] = [
+                {**e, 'path': rel_inside} if isinstance(e, dict) else e
+                for e in fn_args['edits']
+            ]
+        elif 'path' in native_args:
+            native_args['path'] = rel_inside or '.'
+        root_name = str(resource.get('name') or resolved.get('alias') or '')
+        tc_out, text_out, flag = _execute_remote_project_tool(
+            task, fn_name, tc_id, native_args, rn, round_entry,
+            {'agent_id': node_id, 'root': root_name},
+        )
+        # Stamp real execution location on the round's meta entry.
+        for item in round_entry.get('results') or []:
+            if isinstance(item, dict):
+                item['executionLocation'] = location
+        return tc_out, text_out, flag
+
+    # ── SSH / Agentless Node execution: delegated directly to Rust `tofu-fabric ssh-exec` ──
+    if access_kind == 'ssh':
+        access_entry = next(
+            (a for a in node.get('access') or [] if a.get('id') == access_id and a.get('kind') == 'ssh'),
+            None,
+        )
+        ssh_access = (access_entry or {}).get('ssh')
+        if not isinstance(ssh_access, dict):
+            return _finish(f'Error: node {node_id} has no configured SSH access block', location, badge='ssh missing', status='error')
+        version_cache = task.setdefault('_fabricFileVersions', {})
+        version_key = (node_id, resource_id, rel_inside)
+        try:
+            if fn_name == 'read_files':
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='read',
+                    path=abs_target,
+                )
+                if reply.get('version'):
+                    version_cache[version_key] = reply['version']
+                content = str(reply.get('content') or '')
+                header = f'=== {logical} ({location["nodeName"]} · ssh) ===\n'
+                return _finish(header + content, location)
+            if fn_name == 'list_dir':
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='list_dir',
+                    path=abs_target,
+                )
+                entries = reply.get('entries') or []
+                return _finish('\n'.join(entries) if entries else '(empty directory)', location)
+            if fn_name in ('search_files', 'grep_search'):
+                pattern = str(fn_args.get('pattern') or fn_args.get('query') or '')
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='grep',
+                    path=abs_target,
+                    pattern=pattern,
+                )
+                out = str(reply.get('output') or '')
+                return _finish(out or 'No matches found.', location)
+            if fn_name == 'find_files':
+                pattern = str(fn_args.get('pattern') or '')
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='find_files',
+                    path=abs_target,
+                    pattern=pattern,
+                )
+                files = reply.get('files') or []
+                return _finish('\n'.join(files) if files else 'No files found.', location)
+            if fn_name == 'write_file':
+                content = str(fn_args.get('content') or '')
+                expected = version_cache.get(version_key)
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='write',
+                    path=abs_target,
+                    content=content,
+                    expected_version=expected,
+                )
+                if reply.get('version'):
+                    version_cache[version_key] = reply['version']
+                return _finish(
+                    f'Wrote {logical} on {location["nodeName"]} via SSH (sha256={((reply.get("version") or {}).get("content_sha256") or "")[:12]}).',
+                    location,
+                    extra={'writeOk': True},
+                )
+            if fn_name == 'run_command':
+                cmd = str(fn_args.get('command') or '')
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='run',
+                    path=abs_target if rel_inside else root_path,
+                    command=cmd,
+                )
+                exit_code = int(reply.get('exit_code') or 0)
+                combined = (str(reply.get('stdout') or '') + str(reply.get('stderr') or '')).strip()
+                return _finish(
+                    combined or f'(exit {exit_code})',
+                    location,
+                    status='done' if exit_code == 0 else 'error',
+                    extra={'exitCode': exit_code, 'command': cmd},
+                )
+            return _finish(
+                f'Error: {fn_name} is not supported directly over SSH; use read_files/write_file/search_files/find_files/list_dir/run_command',
+                location,
+                badge='ssh unsupported',
+                status='error',
+            )
+        except fabric.FabricError as exc:
+            # Distinguish version conflict & unknown write outcome cleanly (never blind replay!).
+            if exc.code == 'version_unknown':
+                retry_info = fabric.retry_decision('write', {'state': 'unknown', 'detail': exc.message})
+                return _finish(
+                    f'Error: remote write outcome unknown ({exc.message}); action={retry_info["action"]} — re-read {logical} before retrying.',
+                    location,
+                    badge='reconcile required',
+                    status='error',
+                    extra={'writeOk': False},
+                )
+            return _finish(
+                f'Error: {exc}',
+                location,
+                badge=exc.code,
+                status='error',
+                extra={'writeOk': False} if fn_name == 'write_file' else None,
+            )
+
+    return _finish(f'Error: unsupported access kind {access_kind!r}', location, badge='unsupported', status='error')
+
+
 def _admit_project_guidance(task, fn_name, fn_args):
     """Freeze a command's directory, then check scoped project guidance.
 
@@ -518,6 +812,11 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
     # 远程绑定的会话在此分流:同名工具 → 桥命令寻址入队。服务器 FS 门
     # (下方 ReadGate/FreshGate/abs_path_guard)不适用 —— agent 自守。
     _result_projection_items = [] if fn_name == 'read_files' else None
+    _distributed = distributed_workspace_binding(cfg)
+    if _distributed:
+        return _execute_distributed_workspace_tool(
+            task, fn_name, tc_id, fn_args, rn, round_entry, cfg, _distributed)
+
     _remote = remote_worktree_binding(cfg)
     if _remote:
         if fn_name == 'read_files' and fn_args.get('bind_sources') is True:

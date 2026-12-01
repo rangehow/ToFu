@@ -129,11 +129,11 @@ mod tests {
         );
         let mut rebuilt = TurnSearchProjection::open(&projection, 1 << 20).unwrap();
         rebuilt.publish_scope(7, 11, "conversation", 1, "").unwrap();
-        assert_eq!(
+        assert!(
             crate::authority_gc_online::OnlineGcDatabase::gc_database(&rebuilt)
                 .unwrap()
-                .entity_overlay_entries_for_test(),
-            0
+                .entity_overlay_entries_for_test()
+                > 0
         );
         // A fresh index cannot claim complete source coverage.
         rebuilt.require_source_admission(source_uuid);
@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn reopening_healthy_projection_keeps_synchronous_writes_and_index_identity() {
+    fn reopening_healthy_projection_keeps_overlay_writes_and_index_identity() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("projection");
         let fresh = TurnSearchProjection::initialize(&path, 1 << 20).unwrap();
@@ -167,11 +167,11 @@ mod tests {
         reopened
             .publish_scope(7, 11, "conversation", 1, "")
             .unwrap();
-        assert_eq!(
+        assert!(
             crate::authority_gc_online::OnlineGcDatabase::gc_database(&reopened)
                 .unwrap()
-                .entity_overlay_entries_for_test(),
-            0
+                .entity_overlay_entries_for_test()
+                > 0
         );
     }
 

@@ -257,13 +257,21 @@ after a landing and before a new lane: a bound lane waits for release or
 bytes stay restorable at the WIP ref (visible as a saved-only `lane.py list`
 row). `branch_landing.py` owns the landing command (`scripts/git_land.py` is its
 thin wrapper); `merge_queue.py` owns durable landing intents, condition-based
-retry, repair-Turn dispatch and the per-repository driver. A non-fast-forward
-landing verifies the merged result; a fast-forward uses the lane's verified
-tree. Contracts: "Landing verification", "Merge queue" and "Lanes" in
+retry, repair-Turn dispatch and the per-repository driver; `green_spine.py` is
+the thin Python boundary adapter over the Rust Green Spine authority
+(`packages/tofu-workspace/src/green_spine.rs`, CLI `tofu-land`,
+`refs/tofu/verified`, O(log N) bisect, object-only `mainline=1` auto-revert,
+and worktree orphan audit). Landing publishes fast by default (owner decision
+2026-11-30): merged-result tests are decoupled to the asynchronous Green Spine
+verifier, `--verify` opts into synchronous pre-publication verification, and
+only the delta-sized publication section holds the protected step. A
+fast-forward uses the lane's verified tree.
+Contracts: "Landing verification", "Merge queue" and "Lanes" in
 `docs/modules/project_integration.md`. Verify
 `test_integration_radar.py`, `test_landing_verification.py`,
 `test_impact_selection.py`, `test_lane_cli.py`, `test_lane_cleanup.py`,
-`test_lane_sync.py`, `test_merge_queue.py` and both `test_git_land_*` suites.
+`test_lane_sync.py`, `test_merge_queue.py`, `test_green_spine.py` and both
+`test_git_land_*` suites.
 
 `task_spares.py` owns the prepared checkouts task workspaces take instead of
 checking out a whole tree, the recycling of retired task checkouts into them,

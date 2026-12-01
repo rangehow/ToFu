@@ -1,7 +1,7 @@
 /** Subscription account Settings controller. The generated client owns wire paths. */
 import {ApiError, request} from '../../api/transport';
 import {
-  createOAuthAccountClient, type flow,
+  createOAuthAccountClient, type account, type flow,
 } from '../../api/oauth-accounts.generated';
 import {t} from '../../i18n';
 import {subscriptionUsage} from './subscription-usage';
@@ -12,6 +12,7 @@ import {
   type AccountTextParams,
 } from './oauth-account-view';
 import {runAccountFlow} from './oauth-account-flow';
+import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
 
 function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'number') return t('settings.oauthAccountNumber', {n: params?.n ?? 0});
@@ -27,7 +28,6 @@ function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'accountDetailsNoQuota') return t('settings.subscriptionAccountDetailsNoQuota', {n: params?.n ?? 0, tokens: params?.tokenText ?? '0'});
   if (key === 'accountDetailsReading') return t('settings.subscriptionAccountDetailsReading', {n: params?.n ?? 0, tokens: params?.tokenText ?? '0'});
   if (key === 'keyLabel') return t('settings.subscriptionAccountKeyLabel');
-  if (key === 'keyHint') return t('settings.subscriptionAccountKeyHint');
   if (key === 'keyPlaceholder') return t('settings.subscriptionAccountKeyPlaceholder');
   if (key === 'aliasPlaceholder') return t('settings.subscriptionAccountAliasLabel');
   if (key === 'connect') return t('settings.subscriptionAccountConnect');
@@ -78,8 +78,12 @@ export interface SubscriptionAccountOptions {
   multiAccount: boolean;
   /** False for a subscription whose only sign-in is the legacy hero card. */
   manage: boolean;
+  /** Optional heading override (e.g. Kimi Code plan keys inside unified Kimi card). */
+  headingOverride?: string;
   onInventory?(summary: {total: number; ready: number;
     defaultId: string | null; revision: number}): void;
+  /** Full inventory snapshot for sibling companion API-credit presenter (single GET). */
+  onInventorySnapshot?(snapshot: {revision: number; accounts: account[]; refresh: () => Promise<void>}): void;
 }
 
 const mounted = new Map<string, () => void>();
@@ -109,33 +113,37 @@ export function mountSubscriptionAccounts(
     post: (path, json) => request(path, {method: 'POST', json}),
   });
   const list = document.createElement('div'), flowRoot = document.createElement('div');
-  const notice = document.createElement('p'), help = document.createElement('p');
+  const notice = document.createElement('p');
   notice.className = 'oauth-account-notice';
-  help.className = 'oauth-account-help';
   notice.setAttribute('role', 'status');
-  help.textContent = t('settings.subscriptionAccountsHelp');
-  root.setAttribute('aria-label', t('settings.subscriptionAccountsHeading'));
-  root.append(list, notice, help, flowRoot);
+  root.setAttribute('aria-label', options.headingOverride ?? t('settings.subscriptionAccountsHeading'));
+  root.append(list, notice, flowRoot);
   let revision: number | null = null;
   let generation = 0;
   let inventory: Awaited<ReturnType<typeof client.inventory>> | null = null;
+
+  function primaryAccountsOf(rows: account[]): account[] {
+    return rows.filter(row => row.method !== 'api_credit');
+  }
 
   function paint(): void {
     if (!isCurrent() || !inventory) return;
     const reading = subscriptionUsage.quotaReading(options.provider);
     const quotas = (reading.quota?.accounts ?? {}) as Record<string, AccountQuota>;
+    const primary = primaryAccountsOf(inventory.accounts);
     view.present({
       provider: options.provider,
       selectedId: inventory.default_account_id,
       usage: inventory.usage ?? null,
       quotas,
       quotaState: {phase: reading.phase, reason: reading.reason},
-      accounts: inventory.accounts.map(row => ({
+      accounts: primary.map(row => ({
         id: row.account_id, alias: row.alias,
         status: row.status === 'authorized' ? 'ready'
           : row.status === 'needs_reauth' ? 'expired'
           : row.status === 'disabled' ? 'disabled' : 'unknown',
-        method: row.method, credentialId: row.credential_id,
+        method: row.method as 'oauth' | 'api_key' | 'local_cli',
+        credentialId: row.credential_id,
         isDefault: row.is_default, keyHint: row.key_hint,
         expiresAt: row.expires_at,
         usage: inventory!.usage?.accounts?.[row.account_id],
@@ -157,11 +165,17 @@ export function mountSubscriptionAccounts(
       revision = next.revision;
       inventory = next;
       paint();
+      const primary = primaryAccountsOf(next.accounts);
       options.onInventory?.({
-        total: next.accounts.length,
-        ready: next.accounts.filter(row => row.status === 'authorized').length,
+        total: primary.length,
+        ready: primary.filter(row => row.status === 'authorized').length,
         defaultId: next.default_account_id,
         revision: next.revision,
+      });
+      options.onInventorySnapshot?.({
+        revision: next.revision,
+        accounts: next.accounts,
+        refresh: () => refresh(false),
       });
     } catch {
       if (!isCurrent() || generation !== read) return;
@@ -250,7 +264,8 @@ export function mountSubscriptionAccounts(
   }
 
   const view = createSubscriptionAccountView(list, {
-    text: copy, isCurrent, refresh,
+    text: (k, params) => (k === 'heading' && options.headingOverride ? options.headingOverride : copy(k, params)),
+    isCurrent, refresh,
     multiAccount: options.multiAccount,
     addOauth: options.method === 'oauth' ? () => login() : undefined,
     addKey: options.method === 'api_key' ? addKey : undefined,
@@ -273,11 +288,44 @@ export function unmountSubscriptionAccounts(provider: string, root: HTMLElement)
 export function setCodexAccountDetailActive(active: boolean): void {
   const session = currentSettingsReadSession();
   const root = document.getElementById('oauthCodexAccounts');
+  const creditRoot = document.getElementById('oauthCodexCredit');
   if (!session?.isCurrent() || !root) return;
   if (!active) {
     mounted.get('codex:oauthCodexAccounts')?.();
+    if (creditRoot) unmountSubscriptionApiCredit('codex', creditRoot);
     return;
   }
-  mountSubscriptionAccounts(root, {provider: 'codex', method: 'oauth',
-    multiAccount: true, manage: true});
+  const creditHandle = creditRoot
+    ? mountSubscriptionApiCredit(creditRoot, {provider: 'codex', sharedInventory: true})
+    : null;
+  mountSubscriptionAccounts(root, {
+    provider: 'codex', method: 'oauth',
+    multiAccount: true, manage: true,
+    onInventorySnapshot(snapshot) {
+      creditHandle?.syncSnapshot(snapshot);
+    },
+  });
+}
+
+export function setKimiAccountDetailActive(active: boolean): void {
+  const session = currentSettingsReadSession();
+  const root = document.getElementById('oauthKimiPlanAccounts');
+  const creditRoot = document.getElementById('oauthKimiCredit');
+  if (!session?.isCurrent() || !root) return;
+  if (!active) {
+    mounted.get('kimi:oauthKimiPlanAccounts')?.();
+    if (creditRoot) unmountSubscriptionApiCredit('kimi', creditRoot);
+    return;
+  }
+  const creditHandle = creditRoot
+    ? mountSubscriptionApiCredit(creditRoot, {provider: 'kimi', sharedInventory: true})
+    : null;
+  mountSubscriptionAccounts(root, {
+    provider: 'kimi', method: 'api_key',
+    multiAccount: true, manage: true,
+    headingOverride: t('settings.subscriptionAccountMethodKey'),
+    onInventorySnapshot(snapshot) {
+      creditHandle?.syncSnapshot(snapshot);
+    },
+  });
 }

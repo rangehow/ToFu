@@ -11522,11 +11522,19 @@ pub(crate) fn compile_exclusive_rehearsal(
     compile_admitted_transaction(admitted, now_unix_ms).ok()
 }
 
-pub fn execute_search_admitted_request(
-    projection: &TurnSearchProjection,
-    admitted: AdmittedRequest<'_>,
+struct ParsedSearchParams {
+    tenant_id: u64,
+    user_id: u64,
+    limit: usize,
+    snippet_radius: usize,
+    deadline_budget: Duration,
+    page_mode: bool,
+}
+
+fn parse_search_admitted_params(
+    admitted: &AdmittedRequest<'_>,
     now_unix_ms: u64,
-) -> Result<Vec<u8>, SemanticExecutionError> {
+) -> Result<(ParsedSearchParams, Map<String, Value>), SemanticExecutionError> {
     if now_unix_ms >= admitted.request.deadline_unix_ms {
         return Err(SemanticExecutionError::DeadlineElapsed);
     }
@@ -11542,10 +11550,9 @@ pub fn execute_search_admitted_request(
         .request
         .tenant_id
         .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
-    let query = payload
-        .get("query")
-        .and_then(Value::as_str)
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    if payload.get("query").and_then(Value::as_str).is_none() {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
     let limit = optional_nonnegative_integer(&payload, "limit", 50)?;
     let snippet_radius = optional_nonnegative_integer(&payload, "snippet_radius", 40)?;
     let limit = usize::try_from(limit).map_err(|_| SemanticExecutionError::InvalidPayload)?;
@@ -11557,43 +11564,40 @@ pub fn execute_search_admitted_request(
             .deadline_unix_ms
             .saturating_sub(now_unix_ms),
     );
-    let started_at = Instant::now();
     let page_mode = match payload.get("page") {
         None => false,
         Some(Value::Bool(value)) => *value,
         _ => return Err(SemanticExecutionError::InvalidPayload),
     };
-    let cursor = match payload.get("cursor") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => Some(value.as_str()),
-        _ => return Err(SemanticExecutionError::InvalidPayload),
-    };
-    let page = projection
-        .search_page_until(
-            &ConversationSearchRequest {
-                tenant_id,
-                owner_user_id: user_id,
-                query: query.to_owned(),
-                limit,
-                snippet_radius,
-            },
-            cursor,
-            || started_at.elapsed() >= deadline_budget,
-        )
-        .map_err(map_storage_error)?;
-    let source_incomplete = if page_mode {
-        projection
-            .source_incomplete(tenant_id, user_id)
-            .map_err(map_storage_error)?
-    } else {
-        false
-    };
-    let result = if page_mode {
-        let incomplete = page.incomplete;
+    if let Some(cursor_val) = payload.get("cursor") {
+        if !cursor_val.is_null() && !cursor_val.is_string() {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
+    }
+    Ok((
+        ParsedSearchParams {
+            tenant_id,
+            user_id,
+            limit,
+            snippet_radius,
+            deadline_budget,
+            page_mode,
+        },
+        payload,
+    ))
+}
+
+fn encode_search_page_result(
+    result: crate::turn_search_projection::ConversationSearchPageWithCoverage,
+    pending_invalidations: bool,
+    page_mode: bool,
+) -> Result<Vec<u8>, SemanticExecutionError> {
+    let encoded = if page_mode {
+        let incomplete = result.page.incomplete;
         let mut value =
-            serde_json::to_value(page).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            serde_json::to_value(result.page).map_err(|_| SemanticExecutionError::InvalidPayload)?;
         let mut reasons = Vec::new();
-        if source_incomplete {
+        if result.source_incomplete {
             reasons.push("oversize_source");
         }
         if incomplete {
@@ -11601,10 +11605,7 @@ pub fn execute_search_admitted_request(
         }
         value["coverage"] = json!(if !reasons.is_empty() {
             "partial"
-        } else if projection
-            .owner_indexing(tenant_id, user_id)
-            .map_err(map_storage_error)?
-        {
+        } else if result.owner_indexing_durable || pending_invalidations {
             "indexing"
         } else {
             "ready"
@@ -11612,10 +11613,79 @@ pub fn execute_search_admitted_request(
         value["coverage_reasons"] = json!(reasons);
         Ok(value)
     } else {
-        serde_json::to_value(page.items)
+        serde_json::to_value(result.page.items)
     }
     .map_err(|_| SemanticExecutionError::InvalidPayload)?;
-    canonical_json(&result)
+    canonical_json(&encoded)
+}
+
+pub(crate) fn execute_search_admitted_on_database(
+    database: &AuthorityDatabase,
+    owner_admitted: bool,
+    pending_invalidations: bool,
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<Vec<u8>, SemanticExecutionError> {
+    let (params, payload) = parse_search_admitted_params(&admitted, now_unix_ms)?;
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let cursor = match payload.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let started_at = Instant::now();
+    let result = crate::turn_search_projection::search_page_with_coverage_in_database(
+        database,
+        owner_admitted,
+        &ConversationSearchRequest {
+            tenant_id: params.tenant_id,
+            owner_user_id: params.user_id,
+            query: query.to_owned(),
+            limit: params.limit,
+            snippet_radius: params.snippet_radius,
+        },
+        cursor,
+        params.page_mode,
+        || started_at.elapsed() >= params.deadline_budget,
+    )
+    .map_err(map_storage_error)?;
+    encode_search_page_result(result, pending_invalidations, params.page_mode)
+}
+
+pub fn execute_search_admitted_request(
+    projection: &TurnSearchProjection,
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<Vec<u8>, SemanticExecutionError> {
+    let (params, payload) = parse_search_admitted_params(&admitted, now_unix_ms)?;
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let cursor = match payload.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let started_at = Instant::now();
+    let (result, pending_invalidations) = projection
+        .search_page_with_coverage_until(
+            &ConversationSearchRequest {
+                tenant_id: params.tenant_id,
+                owner_user_id: params.user_id,
+                query: query.to_owned(),
+                limit: params.limit,
+                snippet_radius: params.snippet_radius,
+            },
+            cursor,
+            params.page_mode,
+            || started_at.elapsed() >= params.deadline_budget,
+        )
+        .map_err(map_storage_error)?;
+    encode_search_page_result(result, pending_invalidations, params.page_mode)
 }
 
 #[cfg(test)]

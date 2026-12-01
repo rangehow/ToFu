@@ -4603,6 +4603,51 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/devices/fabric"),
+        rule: "/api/v4/devices/fabric",
+        operation_id: Some("api_v1_devices_v4_device_fabric_4_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: None,
+        documented: true,
+        owner: "routes/api_v1/devices.py",
+        handler: "device_fabric",
+    },
+    Operation {
+        method: "PUT",
+        path: Some("/api/v4/devices/fabric/config"),
+        rule: "/api/v4/devices/fabric/config",
+        operation_id: Some("api_v1_devices_v4_update_device_fabric_config_5_put"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: None,
+        documented: true,
+        owner: "routes/api_v1/devices.py",
+        handler: "update_device_fabric_config",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/devices/fabric/ssh-hosts/{node_id}/discover"),
+        rule: "/api/v4/devices/fabric/ssh-hosts/<node_id>/discover",
+        operation_id: Some("api_v1_devices_v4_discover_ssh_host_6_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: None,
+        documented: true,
+        owner: "routes/api_v1/devices.py",
+        handler: "discover_ssh_host",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/devices/permissions"),
         rule: "/api/v4/devices/permissions",
         operation_id: Some("api_v1_devices_v4_device_permissions_0_get"),
@@ -41036,6 +41081,81 @@ pub type ApiV1DevicesV4UpdateDeviceDefaults3PutResponseN500 = Problem;
 /// `503` JSON response of `PUT /api/v4/devices/defaults`.
 pub type ApiV1DevicesV4UpdateDeviceDefaults3PutResponseN503 = Problem;
 
+/// `200` JSON response of `GET /api/v4/devices/fabric`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DevicesV4DeviceFabric4GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `503` JSON response of `GET /api/v4/devices/fabric`.
+pub type ApiV1DevicesV4DeviceFabric4GetResponseN503 = Problem;
+
+/// JSON request body of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutRequest =
+    serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `PUT /api/v4/devices/fabric/config`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN200 {
+    #[serde(rename = "data")]
+    pub data: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN400 = Problem;
+
+/// `401` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN401 = Problem;
+
+/// `403` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN403 = Problem;
+
+/// `404` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN404 = Problem;
+
+/// `429` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN429 = Problem;
+
+/// `500` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN500 = Problem;
+
+/// `503` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN503 = Problem;
+
+/// Path and query parameters of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DevicesV4DiscoverSshHost6PostParams {
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+}
+
+/// JSON request body of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+pub type ApiV1DevicesV4DiscoverSshHost6PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DevicesV4DiscoverSshHost6PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `404` JSON response of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+pub type ApiV1DevicesV4DiscoverSshHost6PostResponseN404 = Problem;
+
+/// `503` JSON response of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+pub type ApiV1DevicesV4DiscoverSshHost6PostResponseN503 = Problem;
+
 /// `200` JSON response of `GET /api/v4/browser/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50598,16 +50718,7 @@ pub type ApiV1RouterV4RouterWorkerModelRead2GetResponseN429 = Problem;
 pub type ApiV1RouterV4RouterWorkerModelRead2GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/router/worker-model`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1RouterV4RouterWorkerModel3PostRequest {
-    /// Router home or project path of the bound coordinator.
-    #[serde(rename = "path")]
-    pub path: String,
-    /// Model for delegated Workers; null returns to the owner's default model.
-    #[serde(rename = "workerModel")]
-    pub worker_model: Option<String>,
-}
+pub type ApiV1RouterV4RouterWorkerModel3PostRequest = serde_json::Value;
 
 /// `200` JSON response of `POST /api/v4/router/worker-model`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

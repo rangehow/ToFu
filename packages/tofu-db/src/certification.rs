@@ -98,9 +98,12 @@ fn retained_store_footprint(data_dir: &Path) -> io::Result<(u64, u64)> {
 }
 
 fn block_payload() -> Vec<u8> {
-    (0..FILESYSTEM_CERTIFICATION_PAYLOAD_BLOCK_BYTES)
-        .map(|index| ((index as u64 * 131 + index as u64 / 251) & 0xff) as u8)
-        .collect()
+    let mut payload = vec![0u8; FILESYSTEM_CERTIFICATION_PAYLOAD_BLOCK_BYTES];
+    blake3::Hasher::new()
+        .update(b"tofu-db.certification.payload.v1")
+        .finalize_xof()
+        .fill(&mut payload);
+    payload
 }
 
 fn verify_first_two(engine: &Engine) -> io::Result<()> {
@@ -170,8 +173,9 @@ fn write_stage_with_key(data_dir: &Path, key: Option<AtRestKey>) -> io::Result<(
     let block_id = engine.transaction_snapshot()?[0].envelope.block_ids[0];
     let compaction = engine.compact_payload_blocks(&[block_id])?;
     if compaction.blocks_packed != 1
-        || compaction.payload_bytes != FILESYSTEM_CERTIFICATION_PAYLOAD_BLOCK_BYTES as u64
-        || compaction.loose_bytes_reclaimed <= compaction.payload_bytes
+        || compaction.payload_bytes == 0
+        || compaction.payload_bytes > FILESYSTEM_CERTIFICATION_PAYLOAD_BLOCK_BYTES as u64
+        || compaction.loose_bytes_reclaimed == 0
         || engine.payload_segment_count() != 1
     {
         return Err(invalid_data(

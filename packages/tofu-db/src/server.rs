@@ -511,6 +511,29 @@ impl StorageV2Session {
         .into_response()
     }
 
+    pub(crate) fn admit_borrowed_query<'a>(
+        &self,
+        owner_id: u64,
+        tenant_id: Option<u64>,
+        schema_id: u32,
+        operation: &'a str,
+        payload_len: usize,
+        deadline_unix_ms: u64,
+        now_unix_ms: u64,
+    ) -> Option<(crate::semantic::AdmittedOperation<'a>, u64)> {
+        crate::semantic::admit_borrowed_query(
+            owner_id,
+            tenant_id,
+            schema_id,
+            operation,
+            payload_len,
+            deadline_unix_ms,
+            self.negotiated,
+            self.authenticated_scope,
+            now_unix_ms,
+        )
+    }
+
     pub(crate) fn admit<'request>(
         &self,
         request: &'request Request,
@@ -552,7 +575,7 @@ impl StorageV2Session {
         })
     }
 
-    fn dispatch_admitted(
+    pub(crate) fn dispatch_admitted(
         &self,
         database: &mut AuthorityDatabase,
         admitted: crate::semantic::AdmittedRequest<'_>,
@@ -592,6 +615,37 @@ impl StorageV2Session {
         match result {
             Ok(payload) => DispatchedResponse::successful(request, payload),
             Err(error) => error_response(request, self.negotiated.schema_id, error).into(),
+        }
+    }
+
+    fn dispatch_search_on_database(
+        &self,
+        database: &AuthorityDatabase,
+        owner_admitted: bool,
+        pending_invalidations: bool,
+        admitted: crate::semantic::AdmittedRequest<'_>,
+        now_unix_ms: u64,
+    ) -> Response {
+        let request = admitted.request;
+        let result = crate::semantic_executor::execute_search_admitted_on_database(
+            database,
+            owner_admitted,
+            pending_invalidations,
+            admitted,
+            now_unix_ms,
+        )
+        .map_err(SessionDispatchError::Execution);
+        match result {
+            Ok(payload) => Response {
+                correlation_id: request.correlation_id,
+                schema_id: request.schema_id,
+                payload,
+                status: 0,
+                error_code: None,
+                error_message: None,
+                retryable: false,
+            },
+            Err(error) => error_response(request, self.negotiated.schema_id, error),
         }
     }
 
@@ -1250,24 +1304,65 @@ pub(crate) fn dispatch_one_request_inner_mode(
                         SessionDispatchError::Execution(SemanticExecutionError::StorageUnavailable),
                     )
                     .into(),
-                    Some(projection) => match acquire_search_projection_until(
-                        projection,
-                        admitted.remaining_millis,
-                        connection_alive,
-                    )? {
-                        SearchProjectionAcquisition::Acquired(projection) => session
-                            .dispatch_search_admitted(&projection, admitted, now_unix_ms())
-                            .into(),
-                        SearchProjectionAcquisition::DeadlineElapsed => error_response(
-                            request,
-                            session.negotiated.schema_id,
-                            SessionDispatchError::Admission(AdmissionError::DeadlineElapsed),
-                        )
-                        .into(),
-                        SearchProjectionAcquisition::ConnectionClosed => {
-                            return Ok(RequestDispatch::ConnectionClosed)
+                    Some(projection) => {
+                        if request.command_id.is_none()
+                            && !projection.is_poisoned()
+                            && connection_alive()
+                            && now_unix_ms() < request.deadline_unix_ms
+                        {
+                            if let Some(published) = stores.published_search.as_ref() {
+                                if let Some(cached) = published.try_cached(request.into()) {
+                                    return Ok(RequestDispatch::Responded(
+                                        DispatchedResponse::successful(
+                                            request,
+                                            cached.into_response(),
+                                        ),
+                                    ));
+                                }
+                                if let Some(tenant_id) = request.tenant_id {
+                                    if let Some(Ok((replica, pending))) =
+                                        published.try_build_replica(tenant_id, request.owner_id)
+                                    {
+                                        let snapshot = replica.query_snapshot();
+                                        let response = session.dispatch_search_on_database(
+                                            &replica,
+                                            true,
+                                            pending,
+                                            admitted,
+                                            now_unix_ms(),
+                                        );
+                                        if response.status == 0 {
+                                            published.remember(
+                                                request,
+                                                snapshot,
+                                                &response.payload,
+                                                pending,
+                                            );
+                                        }
+                                        return Ok(RequestDispatch::Responded(response.into()));
+                                    }
+                                }
+                            }
                         }
-                    },
+                        match acquire_search_projection_until(
+                            projection,
+                            admitted.remaining_millis,
+                            connection_alive,
+                        )? {
+                            SearchProjectionAcquisition::Acquired(projection) => session
+                                .dispatch_search_admitted(&projection, admitted, now_unix_ms())
+                                .into(),
+                            SearchProjectionAcquisition::DeadlineElapsed => error_response(
+                                request,
+                                session.negotiated.schema_id,
+                                SessionDispatchError::Admission(AdmissionError::DeadlineElapsed),
+                            )
+                            .into(),
+                            SearchProjectionAcquisition::ConnectionClosed => {
+                                return Ok(RequestDispatch::ConnectionClosed)
+                            }
+                        }
+                    }
                 }
             }
             Ok(admitted)

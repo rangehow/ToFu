@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.resource-graph/v1",
+  "title": "ToFu unified resource graph v1",
+  "description": "Ephemeral directed resource topology projecting nodes, workspaces, models, services, storage, runtimes, compute, interaction and network endpoints from existing owners (docs/modules/resource_fabric.md).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "home_id", "generated_at", "entities", "edges"],
+  "properties": {
+    "schema": {"const": "tofu.resource-graph/v1"},
+    "home_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+    "generated_at": {"type": "number", "minimum": 0},
+    "entities": {"type": "array", "items": {"$ref": "#/$defs/graphEntity"}},
+    "edges": {"type": "array", "items": {"$ref": "#/$defs/graphEdge"}}
+  },
+  "$defs": {
+    "entityKind": {
+      "enum": [
+        "node",
+        "project",
+        "workspace",
+        "model",
+        "service",
+        "network_endpoint",
+        "storage",
+        "runtime",
+        "compute",
+        "interaction",
+        "task"
+      ]
+    },
+    "edgeKind": {
+      "enum": [
+        "hosts",
+        "provides",
+        "exports",
+        "reaches",
+        "depends_on",
+        "executes_on",
+        "infers_on",
+        "reads_from",
+        "uses_network",
+        "backed_by"
+      ]
+    },
+    "graphEntity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "label"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "kind": {"$ref": "#/$defs/entityKind"},
+        "label": {"type": "string", "minLength": 1, "maxLength": 256},
+        "node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "health": {"$ref": "resource_fabric_v1.schema.json#/$defs/health"},
+        "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}}
+      }
+    },
+    "graphEdge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to", "kind", "authorized"],
+      "properties": {
+        "from": {"type": "string", "minLength": 1, "maxLength": 256},
+        "to": {"type": "string", "minLength": 1, "maxLength": 256},
+        "kind": {"$ref": "#/$defs/edgeKind"},
+        "authorized": {"type": "boolean"},
+        "state": {"type": "string", "minLength": 1, "maxLength": 64},
+        "caveat": {"type": "string", "maxLength": 512}
+      }
+    }
+  }
+}

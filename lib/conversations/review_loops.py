@@ -57,9 +57,15 @@ ROLE_CHECKLISTS = {
         'entries must be complete and consistent. Verify against the sources themselves, not memory.'),
 }
 TERMINAL = frozenset({'completed', 'failed', 'interrupted', 'truncated', 'superseded', 'cancelled'})
-_VERDICT = re.compile(r'^[\s>*_`#-]*REVIEW_VERDICT\s*:\s*\**\s*(pass|fail|impasse)\b', re.I | re.M)
+_VERDICT = re.compile(
+    r'^[\s>*_`#-]*REVIEW_VERDICT[*_`]*\s*:\s*[*_`]*\s*(pass|fail|impasse)\b',
+    re.I | re.M,
+)
 _FACT = re.compile(r'^(?P<markup>\*\*|)REVIEW_FACT: ([A-Za-z0-9_-]{1,128})@([1-9][0-9]*)(?P=markup)$', re.M)
-_AUTHOR_IMPASSE = re.compile(r'^[\s>*_`#-]*AUTHOR_VERDICT\s*:\s*\**\s*impasse\b', re.I | re.M)
+_AUTHOR_IMPASSE = re.compile(
+    r'^[\s>*_`#-]*AUTHOR_VERDICT[*_`]*\s*:\s*[*_`]*\s*impasse\b',
+    re.I | re.M,
+)
 
 
 def is_loop_id(identity) -> bool:
@@ -140,14 +146,34 @@ def _reviewer_brief(loop, round_number, reviewer, author):
              'do not judge unseen output. Named project files may still be inspected independently.')
     earlier = ''
     if round_number > 1:
+        prev_checkpoint = (loop['rounds'][-1].get('author') or {}).get('checkpointSha')
+        delta_hint = ''
+        if checkpoint and prev_checkpoint:
+            if prev_checkpoint != checkpoint:
+                delta_hint = (
+                    f' Round {round_number - 1}\'s delivery checkpoint was {prev_checkpoint}; inspect the rework '
+                    f'delta first with `git diff {prev_checkpoint} {checkpoint} --stat` and '
+                    f'`git diff {prev_checkpoint} {checkpoint} -- <affected-paths>` to verify each fix before '
+                    f're-checking the rest of the pinned tree at {checkpoint} (supplemental only; never replaces '
+                    f'`git show {checkpoint}:<path>`).'
+                )
+            else:
+                delta_hint = (
+                    f' Note: this round\'s delivery checkpoint ({checkpoint}) is identical to round '
+                    f'{round_number - 1}\'s delivery checkpoint ({prev_checkpoint}); no repository tree delta '
+                    f'occurred between those checkpoints. Inspect the affected paths at {checkpoint} with '
+                    f'`git show {checkpoint}:<path>` to verify whether earlier file findings persist.'
+                )
         earlier = ('\n\nThis is re-audit round {0}. Earlier rounds found the defects below and the author '
                    'reports fixing them. Verify each fix, then audit the whole subject again; do not stop at '
-                   'the earlier list.\n\n{1}').format(round_number, loop['rounds'][-1]['findings'])
+                   'the earlier list.{1}\n\n{2}').format(round_number, delta_hint, loop['rounds'][-1]['findings'])
     return (f'You are an independent reviewer ({role}) of another Worker\'s result, round {round_number} of '
             f'a review loop. You have no access to the author\'s reasoning and must not rely on it: judge only '
             f'the artifact and its sources.\n\nWhat to audit:\n{loop["subject"]}\n\n{where}\n\n'
             f'Audit: {checklist}{focus}{earlier}\n\nRules: do not edit, commit or deliver project files; your '
-            'deliverable is the audit. List every defect with its exact location (file:line, table/figure, '
+            'deliverable is the audit. Batch independent read-only inspections and git commands instead of '
+            'single-file round trips, and keep the report concise (state each defect once without copying '
+            'passing files). List every defect with its exact location (file:line, table/figure, '
             'claim) and the evidence (the recomputed value, the source text, the command output). '
             'Label unverified claims unknown; a source location or self-declared verified marker does not '
             'verify a citation. Give a counterexample or competing mechanism and a discriminating repair '
@@ -157,7 +183,8 @@ def _reviewer_brief(loop, round_number, reviewer, author):
             'claim, missing source or owner assertion cannot certify independent inspection. This proves '
             'the quote exists at its source version, not that an external citation is genuine or supports '
             'the claim; independently check external references and mark uncertainty. '
-            'End your final answer with exactly one line:\n'
+            'Before finishing: if passing, place the standalone `REVIEW_FACT: id@revision` line immediately '
+            'above `REVIEW_VERDICT: pass`; every completed audit must end with exactly one standalone line:\n'
             'REVIEW_VERDICT: pass   (no defect in your scope remains)\n'
             'REVIEW_VERDICT: fail   (defects listed above must be fixed)\n'
             'REVIEW_VERDICT: impasse   (the audit cannot be completed or the work cannot meet the bar; say why)')
@@ -166,10 +193,11 @@ def _reviewer_brief(loop, round_number, reviewer, author):
 def _rework_instruction(round_number, failures):
     findings = '\n\n'.join(f'### {label} reviewer\n{content.strip()}' for label, content in failures)
     return (f'Independent reviewers audited your result (round {round_number}) and found defects. Fix every '
-            'finding below in the files themselves, re-verify, commit and save a checkpoint, and report what '
-            'you changed per finding. If a finding is wrong, say why with evidence and leave the work as is; '
-            'if a finding cannot be resolved, end your answer with the line `AUTHOR_VERDICT: impasse` and '
-            f'the reason.\n\n{findings}')
+            'finding below in the files themselves (batch independent reads/edits), run the relevant '
+            'deterministic verification checks before committing, commit and save a checkpoint so the next '
+            'audit sees every fix, and report concisely what you changed per finding. If a finding is wrong, '
+            'say why with evidence and leave the work as is; if a finding cannot be resolved, end your answer '
+            f'with the line `AUTHOR_VERDICT: impasse` and the reason.\n\n{findings}')
 
 
 def advance(loop: dict, ports) -> tuple[bool, list[str]]:
@@ -259,9 +287,11 @@ def _step(loop, ports):
         return False, pending
     failures = []
     uncertified = {}
+    statuses = {}
     for reviewer in current['reviewers']:
         view = views[reviewer['assignmentId']]
         status = _status(view)
+        statuses[reviewer['label']] = status
         verdict = reviewer_verdict(_content(view)) if status == 'completed' else None
         if verdict == 'pass':
             facts = [match.groups()[1:] for match in _FACT.finditer(_content(view))]
@@ -279,10 +309,19 @@ def _step(loop, ports):
     verdicts = [reviewer['verdict'] for reviewer in current['reviewers']]
     if all(verdict == 'pass' for verdict in verdicts):
         return _end(loop, 'passed', f'every reviewer passed round {current["round"]}')
-    blocked = [reviewer['label'] for reviewer in current['reviewers'] if reviewer['verdict'] in ('impasse', 'missing')]
+    blocked = [reviewer for reviewer in current['reviewers'] if reviewer['verdict'] in ('impasse', 'missing')]
     if blocked:
-        reasons = [f'{label}: {uncertified[label]}' if label in uncertified else
-                   f'{label} reported an impasse or ended without a REVIEW_VERDICT line' for label in blocked]
+        reasons = []
+        for reviewer in blocked:
+            label = reviewer['label']
+            if label in uncertified:
+                reasons.append(f'{label}: {uncertified[label]}')
+            elif reviewer['verdict'] == 'impasse':
+                reasons.append(f'{label} reported REVIEW_VERDICT: impasse')
+            elif statuses.get(label) != 'completed':
+                reasons.append(f'{label} ended {statuses.get(label) or "unknown"} without a REVIEW_VERDICT line')
+            else:
+                reasons.append(f'{label} completed without a REVIEW_VERDICT line')
         return _end(loop, 'impasse', 'reviewer(s) ' + '; '.join(reasons))
     current['findings'] = '\n\n'.join(f'{label}: {content.strip()}' for label, content in failures)
     author_view = ports.view(current['author']['assignmentId'], settlement_only=True)
@@ -415,7 +454,7 @@ class _Ports:
         from .coordinator_workers import delegate
         try:
             return delegate(self.task, self.scope, {'title': title, 'brief': brief, 'idempotency_key': key},
-                            repository=self.repository)['assignment_id']
+                            repository=self.repository, _worker_role='reviewer')['assignment_id']
         except coordinator_births.BirthFailed as failure:
             raise ValueError(f'review loop reviewer could not start: {failure.payload}') from failure
 

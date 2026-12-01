@@ -8,8 +8,8 @@
  */
 import { ApiError, request as transportRequest, type RequestOptions } from '../../api/transport';
 import type {
-  DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, HomeFacts, PermissionsView, Source, Tiers,
-  WireBrowserClient, WireNode, WireWait,
+  DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, FabricOwnerConfig, FabricSnapshot,
+  HomeFacts, PermissionsView, Source, Tiers, WireBrowserClient, WireNode, WireWait,
 } from './model';
 
 export type Request = <T = unknown>(path: string, options?: RequestOptions) => Promise<T>;
@@ -30,6 +30,7 @@ export interface DevicesClient {
   browsers(signal: AbortSignal): Promise<Source<WireBrowserClient[]>>;
   waits(signal: AbortSignal): Promise<Source<WireWait[]>>;
   home(signal: AbortSignal): Promise<Source<HomeFacts>>;
+  fabric?(signal: AbortSignal): Promise<Source<FabricSnapshot>>;
   pairCode(base: string): Promise<PairCode>;
   confirm(nodeId: string, name: string): Promise<unknown>;
   reject(nodeId: string): Promise<unknown>;
@@ -37,6 +38,8 @@ export interface DevicesClient {
   remove(nodeId: string): Promise<unknown>;
   setCeiling(nodeId: string, tiers: Partial<Tiers>, expectedRevision: number): Promise<DevicePermissions>;
   setDefault(kind: DefaultKind, nodeId: string | null): Promise<DefaultsWriteResponse>;
+  saveFabricConfig?(config: FabricOwnerConfig, expectedVersion?: number): Promise<FabricSnapshot>;
+  discoverSshHost?(nodeId: string): Promise<{ rev: number; manifest: unknown }>;
 }
 
 const NOT_SERVED = new Set([404, 405, 501]);
@@ -104,6 +107,7 @@ export function createDevicesClient(request: Request = transportRequest): Device
         storage: typeof health?.storage?.backend === 'string' ? health.storage.backend : undefined,
       };
     }),
+    fabric: signal => read(async () => get<FabricSnapshot>('/api/v4/devices/fabric', signal)),
     // The mint route ignores a body kind: the redeeming node declares its own kind.
     pairCode: base => request<PairCode>('/api/v4/desktop/pair-code', {
       method: 'POST', query: base ? { base } : {}, onError: 'throw',
@@ -115,5 +119,12 @@ export function createDevicesClient(request: Request = transportRequest): Device
     setCeiling: (nodeId, tiers, expectedRevision) => send<DevicePermissions>(
       `/api/v4/devices/${path(nodeId)}/ceiling`, 'PUT', { tiers, expected_revision: expectedRevision }),
     setDefault: (kind, nodeId) => send<DefaultsWriteResponse>('/api/v4/devices/defaults', 'PUT', { [kind]: nodeId }),
+    saveFabricConfig: (config, expectedVersion) => send<FabricSnapshot>(
+      '/api/v4/devices/fabric/config', 'PUT',
+      expectedVersion === undefined ? config : { ...config, expected_version: expectedVersion },
+    ),
+    discoverSshHost: nodeId => send<{ rev: number; manifest: unknown }>(
+      `/api/v4/devices/fabric/ssh-hosts/${path(nodeId)}/discover`, 'POST',
+    ),
   };
 }

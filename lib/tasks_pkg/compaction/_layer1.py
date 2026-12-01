@@ -235,10 +235,20 @@ def micro_compact(messages: list, conv_id: str = '', task: dict | None = None,
     ignore_cache_prefix = bool(kwargs.get('ignore_cache_prefix', False))
     dry_run = bool(kwargs.get('_dry_run', False))
     idle_activity = 0
+    cold_route = False
     if not ignore_cache_prefix and not dry_run and task is not None:
         from lib.tasks_pkg.compaction._idle import idle_l1_activity
         idle_activity = idle_l1_activity(task, now=time.time())
-        ignore_cache_prefix = bool(idle_activity)
+        if idle_activity:
+            ignore_cache_prefix = True
+        else:
+            from lib.tasks_pkg.compaction._cache_evidence import current_route_cache_cold
+            if current_route_cache_cold(task):
+                # Once the current (task, model, provider) route has failed
+                # consecutive cache readbacks, protecting stale tool outputs
+                # pays 1.0x uncached input every round for a cache nobody reads.
+                cold_route = True
+                ignore_cache_prefix = True
     sent_count = 0
     if conv_id and not ignore_cache_prefix:
         try:
@@ -319,6 +329,14 @@ def micro_compact(messages: list, conv_id: str = '', task: dict | None = None,
                 logger.debug('[L1] idle cache notification failed: %s', exc)
             logger.info('[L1] conv=%s cloud idle policy saved ~%d tokens',
                         conv_id, tokens_saved)
+    elif cold_route and tokens_saved > 0 and not task.get('aborted'):
+        try:
+            from lib.tasks_pkg.cache_tracking._roi import notify_compaction
+            notify_compaction(conv_id, user_id=owner_id, intended_rewrite_index=0)
+        except Exception as exc:
+            logger.debug('[L1] cold-route cache notification failed: %s', exc)
+        logger.info('[L1] conv=%s cold-route cleanup saved ~%d tokens',
+                    conv_id, tokens_saved)
 
     if sent_step is not None and messages[rewrite_from:sent_count] != sent_step:
         # Admitted edit of cached bytes: the next read drop from this index on

@@ -2349,7 +2349,7 @@ def _worker_loop() -> None:
     # Boot with a full claim so a crash-interrupted claim from the previous
     # process is considered immediately rather than one cadence later.
     boot_claim_pending = True
-    from lib.project_mod import delivery, merge_queue
+    from lib.project_mod import delivery, green_spine, merge_queue
     from lib.storage.commit_events import subscribe_committed_operations
     # Boot recovery resumes every pending receipt. Later passes follow commits
     # observed by this worker's subscription, errors and rows awaiting action.
@@ -2368,6 +2368,9 @@ def _worker_loop() -> None:
                 # Lane landings are durable intents too: start a repository's
                 # queue driver when its branch or shared branch moved.
                 progressed = merge_queue.resume_due() or progressed
+                # Asynchronous Green Spine: verify landed commits in batches,
+                # CAS-advance refs/tofu/verified, and auto-bisect/revert culprits.
+                progressed = green_spine.resume_due() or progressed
             except StorageError as exc:
                 delivery.request_workspace_delivery_scan(recovery=True)
                 logger.warning(
@@ -2521,10 +2524,11 @@ def stop_worker(timeout: float = 2.0) -> bool:
             if _WORKER is worker:
                 _WORKER = None
     rows_stopped = _wait_for_inflight_rows(max(0.0, deadline - time.monotonic()))
-    from lib.project_mod import delivery, merge_queue
+    from lib.project_mod import delivery, green_spine, merge_queue
     lanes_stopped = delivery.stop_project_lanes(max(0.0, deadline - time.monotonic()))
     queue_stopped = merge_queue.stop(max(0.0, deadline - time.monotonic()))
-    return stopped and rows_stopped and lanes_stopped and queue_stopped
+    spine_stopped = green_spine.stop(max(0.0, deadline - time.monotonic()))
+    return stopped and rows_stopped and lanes_stopped and queue_stopped and spine_stopped
 
 
 def reconcile_candidate_with_head(

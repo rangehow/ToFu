@@ -4,11 +4,13 @@
 //! entry sizing. Depends only on the entity types and generated format bounds.
 //! Version 1 remains readable; version 2 front-codes sorted keys against the
 //! preceding key. Expanded bytes remain independently bounded before allocation.
+//! Decoded pages are materialized directly into two flat contiguous boxed
+//! slices (`data` + `slots`), checking ordering in the same single pass.
 
 use super::{
-    invalid_data, push_u16, read_u16, take, Child, EntityValue, Page,
+    invalid_data, push_u16, read_u16, take, InternalPage, InternalSlot, LeafPage, LeafSlot, Page,
     MAX_ENTITY_INLINE_VALUE_BYTES, MAX_ENTITY_KEY_BYTES, MAX_TREE_DEPTH, PAGE_MAGIC,
-    PAGE_MAX_BYTES, PAGE_PACK_TARGET_BYTES,
+    PAGE_MAX_BYTES, PAGE_PACK_TARGET_BYTES, TOMBSTONE_VALUE_LEN,
 };
 use crate::generated_tofudb_ir::{ENTITY_PAGE_WRITE_VERSION, MAX_ENTITY_PAGE_EXPANDED_BYTES};
 use std::io;
@@ -63,7 +65,7 @@ fn write_key_lengths(bytes: &mut Vec<u8>, previous: &[u8], key: &[u8]) -> io::Re
 fn key_lengths(
     bytes: &[u8],
     offset: &mut usize,
-    previous: &[u8],
+    previous_len: usize,
     version: u32,
 ) -> io::Result<(usize, usize)> {
     let prefix = if version == 2 {
@@ -72,17 +74,10 @@ fn key_lengths(
         0
     };
     let suffix = read_u16(bytes, offset)?;
-    if prefix > previous.len() || prefix + suffix > MAX_ENTITY_KEY_BYTES + 82 {
+    if prefix > previous_len || prefix + suffix > MAX_ENTITY_KEY_BYTES + 82 {
         return Err(invalid_data("invalid entity key prefix or expanded length"));
     }
     Ok((prefix, suffix))
-}
-
-fn reconstruct_key(previous: &[u8], prefix: usize, suffix: &[u8]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(prefix + suffix.len());
-    key.extend_from_slice(&previous[..prefix]);
-    key.extend_from_slice(suffix);
-    key
 }
 
 fn expand_size(expanded: &mut usize, bytes: usize) -> io::Result<()> {
@@ -99,9 +94,9 @@ impl Page {
         let mut encoded = HEADER_BYTES;
         let mut expanded = HEADER_BYTES;
         match self {
-            Self::Leaf(entries) => {
-                for (key, entity) in entries {
-                    let value_len = entity.value.as_ref().map_or(0, Vec::len);
+            Self::Leaf(leaf) => {
+                for (key, _, value) in leaf.iter() {
+                    let value_len = value.map_or(0, <[u8]>::len);
                     if key.len() > MAX_ENTITY_KEY_BYTES + 82
                         || value_len > MAX_ENTITY_INLINE_VALUE_BYTES
                     {
@@ -113,14 +108,15 @@ impl Page {
                     previous = key;
                 }
             }
-            Self::Internal { children, .. } => {
-                for child in children {
-                    if child.lower_bound.len() > MAX_ENTITY_KEY_BYTES + 82 {
+            Self::Internal(internal) => {
+                for index in 0..internal.len() {
+                    let key = internal.key_at(index);
+                    if key.len() > MAX_ENTITY_KEY_BYTES + 82 {
                         return Err(invalid_data("unbounded entity internal key"));
                     }
-                    expand_size(&mut expanded, 34 + child.lower_bound.len())?;
-                    encoded += internal_entry_bytes(previous, &child.lower_bound);
-                    previous = &child.lower_bound;
+                    expand_size(&mut expanded, 34 + key.len())?;
+                    encoded += internal_entry_bytes(previous, key);
+                    previous = key;
                 }
             }
         }
@@ -135,34 +131,35 @@ impl Page {
         let size = self.encoded_bytes()?;
         let mut previous = &[][..];
         let mut bytes = match self {
-            Self::Leaf(entries) => header(0, 0, entries.len(), size)?,
-            Self::Internal { level, children } => {
-                if *level == 0 || *level as usize > MAX_TREE_DEPTH {
+            Self::Leaf(leaf) => header(0, 0, leaf.len(), size)?,
+            Self::Internal(internal) => {
+                if internal.level == 0 || internal.level as usize > MAX_TREE_DEPTH {
                     return Err(invalid_data("invalid internal entity page level"));
                 }
-                header(1, *level, children.len(), size)?
+                header(1, internal.level, internal.len(), size)?
             }
         };
         match self {
-            Self::Leaf(entries) => {
-                for (key, entity) in entries {
+            Self::Leaf(leaf) => {
+                for (key, version, value) in leaf.iter() {
                     let prefix = write_key_lengths(&mut bytes, previous, key)?;
-                    push_u16(&mut bytes, entity.value.as_ref().map_or(0, Vec::len))?;
-                    bytes.extend_from_slice(&entity.version.to_le_bytes());
-                    bytes.push(u8::from(entity.value.is_none()));
+                    push_u16(&mut bytes, value.map_or(0, <[u8]>::len))?;
+                    bytes.extend_from_slice(&version.to_le_bytes());
+                    bytes.push(u8::from(value.is_none()));
                     bytes.extend_from_slice(&key[prefix..]);
-                    if let Some(value) = &entity.value {
+                    if let Some(value) = value {
                         bytes.extend_from_slice(value);
                     }
                     previous = key;
                 }
             }
-            Self::Internal { children, .. } => {
-                for child in children {
-                    let prefix = write_key_lengths(&mut bytes, previous, &child.lower_bound)?;
-                    bytes.extend_from_slice(&child.lower_bound[prefix..]);
-                    bytes.extend_from_slice(&child.block_id.0);
-                    previous = &child.lower_bound;
+            Self::Internal(internal) => {
+                for index in 0..internal.len() {
+                    let key = internal.key_at(index);
+                    let prefix = write_key_lengths(&mut bytes, previous, key)?;
+                    bytes.extend_from_slice(&key[prefix..]);
+                    bytes.extend_from_slice(&internal.block_id_at(index).0);
+                    previous = key;
                 }
             }
         }
@@ -181,7 +178,7 @@ impl Page {
         let kind = bytes[12];
         let level = bytes[13];
         let count = u16::from_le_bytes(bytes[14..16].try_into().unwrap()) as usize;
-        // Refuse impossible counts before allocating a decoded entry vector.
+        // Refuse impossible counts before allocating decoded buffers.
         let minimum_entry = match kind {
             0 => {
                 if version == 2 {
@@ -206,10 +203,13 @@ impl Page {
         let mut expanded = HEADER_BYTES;
         let page = match kind {
             0 if level == 0 => {
-                let mut entries: Vec<(Vec<u8>, EntityValue)> = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let previous = entries.last().map_or(&[][..], |entry| entry.0.as_slice());
-                    let (prefix, suffix) = key_lengths(bytes, &mut offset, previous, version)?;
+                let mut data = Vec::with_capacity(bytes.len());
+                let mut slots = Vec::with_capacity(count);
+                let mut prev_key_start = 0usize;
+                let mut prev_key_len = 0usize;
+                for index in 0..count {
+                    let (prefix, suffix) =
+                        key_lengths(bytes, &mut offset, prev_key_len, version)?;
                     let value_len = read_u16(bytes, &mut offset)?;
                     let commit_version =
                         u64::from_le_bytes(take(bytes, &mut offset, 8)?.try_into().unwrap());
@@ -217,51 +217,94 @@ impl Page {
                     if value_len > MAX_ENTITY_INLINE_VALUE_BYTES || tombstone > 1 {
                         return Err(invalid_data("unbounded entity leaf entry"));
                     }
-                    expand_size(&mut expanded, 13 + prefix + suffix + value_len)?;
-                    let key = reconstruct_key(previous, prefix, take(bytes, &mut offset, suffix)?);
-                    let value = if tombstone == 1 {
-                        if value_len != 0 {
-                            return Err(invalid_data("entity tombstone carries bytes"));
-                        }
-                        None
+                    if tombstone == 1 && value_len != 0 {
+                        return Err(invalid_data("entity tombstone carries bytes"));
+                    }
+                    let key_len = prefix + suffix;
+                    expand_size(&mut expanded, 13 + key_len + value_len)?;
+                    let suffix_bytes = take(bytes, &mut offset, suffix)?;
+                    let value_bytes = if tombstone == 1 {
+                        &[][..]
                     } else {
-                        Some(take(bytes, &mut offset, value_len)?.to_vec())
+                        take(bytes, &mut offset, value_len)?
                     };
-                    entries.push((
-                        key,
-                        EntityValue {
-                            version: commit_version,
-                            value,
+                    let key_start = data.len();
+                    if prefix > 0 {
+                        data.extend_from_within(prev_key_start..prev_key_start + prefix);
+                    }
+                    data.extend_from_slice(suffix_bytes);
+                    let key_end = data.len();
+                    if index > 0
+                        && data[prev_key_start..prev_key_start + prev_key_len]
+                            >= data[key_start..key_end]
+                    {
+                        return Err(invalid_data("entity leaf keys are empty or unsorted"));
+                    }
+                    if tombstone == 0 {
+                        data.extend_from_slice(value_bytes);
+                    }
+                    slots.push(LeafSlot {
+                        key_offset: key_start as u32,
+                        key_len: key_len as u16,
+                        value_len: if tombstone == 1 {
+                            TOMBSTONE_VALUE_LEN
+                        } else {
+                            value_len as u16
                         },
-                    ));
+                        version: commit_version,
+                    });
+                    prev_key_start = key_start;
+                    prev_key_len = key_len;
                 }
-                Self::Leaf(entries)
+                Self::Leaf(LeafPage::from_parts(
+                    data.into_boxed_slice(),
+                    slots.into_boxed_slice(),
+                ))
             }
             1 if level > 0 && level as usize <= MAX_TREE_DEPTH => {
-                let mut children: Vec<Child> = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let previous = children
-                        .last()
-                        .map_or(&[][..], |child| child.lower_bound.as_slice());
-                    let (prefix, suffix) = key_lengths(bytes, &mut offset, previous, version)?;
-                    expand_size(&mut expanded, 34 + prefix + suffix)?;
-                    children.push(Child {
-                        lower_bound: reconstruct_key(
-                            previous,
-                            prefix,
-                            take(bytes, &mut offset, suffix)?,
-                        ),
-                        block_id: super::BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()),
+                let mut data = Vec::with_capacity(bytes.len());
+                let mut slots = Vec::with_capacity(count);
+                let mut prev_key_start = 0usize;
+                let mut prev_key_len = 0usize;
+                for index in 0..count {
+                    let (prefix, suffix) =
+                        key_lengths(bytes, &mut offset, prev_key_len, version)?;
+                    let key_len = prefix + suffix;
+                    expand_size(&mut expanded, 34 + key_len)?;
+                    let suffix_bytes = take(bytes, &mut offset, suffix)?;
+                    let block_id =
+                        super::BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap());
+                    let key_start = data.len();
+                    if prefix > 0 {
+                        data.extend_from_within(prev_key_start..prev_key_start + prefix);
+                    }
+                    data.extend_from_slice(suffix_bytes);
+                    let key_end = data.len();
+                    if index > 0
+                        && data[prev_key_start..prev_key_start + prev_key_len]
+                            >= data[key_start..key_end]
+                    {
+                        return Err(invalid_data("entity children are empty or unsorted"));
+                    }
+                    slots.push(InternalSlot {
+                        key_offset: key_start as u32,
+                        key_len: key_len as u16,
+                        block_id,
                     });
+                    prev_key_start = key_start;
+                    prev_key_len = key_len;
                 }
-                Self::Internal { level, children }
+                Self::Internal(InternalPage::from_parts(
+                    level,
+                    data.into_boxed_slice(),
+                    slots.into_boxed_slice(),
+                ))
             }
             _ => return Err(invalid_data("invalid entity page kind or level")),
         };
         if offset != bytes.len() {
             return Err(invalid_data("entity page has trailing bytes"));
         }
-        page.validate()?;
         Ok(page)
     }
 }

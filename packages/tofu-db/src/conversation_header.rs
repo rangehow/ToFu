@@ -2434,18 +2434,20 @@ pub(crate) fn relink_project_settings(
     }
     Ok((active_candidates.len(), trashed_candidates.len()))
 }
-pub(crate) fn count(
+pub(crate) fn count_encoded(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<crate::response_json::EncodedResponse> {
     let count_key = key(
         transaction.tenant_id(),
         transaction.owner_user_id(),
         CONVERSATION_COUNT_NAMESPACE,
         COUNT_KEY,
     )?;
-    serde_json::to_vec(&json!({"count": read_count(database, transaction, &count_key)?}))
-        .map_err(|_| invalid_data("conversation count cannot be encoded"))
+    crate::response_json::EncodedResponse::from_value(json!({
+        "count": read_count(database, transaction, &count_key)?
+    }))
+    .map_err(|_| invalid_data("conversation count cannot be encoded"))
 }
 
 pub(crate) fn backfill_activity_candidates(
@@ -2760,6 +2762,30 @@ pub(crate) fn get_anchored(
     anchor_turn_id: Option<&str>,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<Option<Vec<u8>>> {
+    Ok(get_anchored_encoded(
+        database,
+        transaction,
+        conversation_id,
+        include_messages,
+        message_window,
+        before_sequence,
+        anchor_turn_id,
+        deadline_elapsed,
+    )?
+    .map(crate::response_json::EncodedResponse::into_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_anchored_encoded(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    include_messages: bool,
+    message_window: usize,
+    before_sequence: Option<i64>,
+    anchor_turn_id: Option<&str>,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<Option<crate::response_json::EncodedResponse>> {
     let Some((mut metadata, _physical_version)) =
         load_header(database, transaction, conversation_id)?
     else {
@@ -2850,7 +2876,7 @@ pub(crate) fn get_anchored(
             .unwrap()
             .insert("message_page".to_owned(), page);
     }
-    serde_json::to_vec(&response)
+    crate::response_json::EncodedResponse::from_value(response)
         .map(Some)
         .map_err(|_| invalid_data("conversation document cannot be encoded"))
 }
@@ -3460,16 +3486,16 @@ fn list_header_matches(
 
 /// Updated-descending lists the directory does not cover: compact candidates
 /// when every filter is decidable from them, otherwise the document plan.
-fn newest_list(
+fn newest_list_encoded(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &ListRequest,
     deadline_elapsed: &mut dyn FnMut() -> bool,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<crate::response_json::EncodedResponse> {
     if let Some(rows) = candidate_list_rows(database, transaction, request, deadline_elapsed)? {
-        return encode_newest_list(database, transaction, request, rows, deadline_elapsed);
+        return encode_newest_list_encoded(database, transaction, request, rows, deadline_elapsed);
     }
-    document_list(database, transaction, request, deadline_elapsed)
+    document_list_encoded(database, transaction, request, deadline_elapsed)
 }
 
 /// Conversation id and header document of each list candidate.
@@ -3522,12 +3548,22 @@ fn candidate_list_rows(
 
 /// The exact plan: every live header in stable key order, filtered, newest
 /// first.
+#[cfg(test)]
 fn document_list(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &ListRequest,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<Vec<u8>> {
+    Ok(document_list_encoded(database, transaction, request, deadline_elapsed)?.into_bytes())
+}
+
+fn document_list_encoded(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &ListRequest,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<crate::response_json::EncodedResponse> {
     let tenant_id = transaction.tenant_id();
     let owner_user_id = transaction.owner_user_id();
     let title_needle = request
@@ -3561,22 +3597,25 @@ fn document_list(
         .newest_first()
         .map(|((_, conversation_id), header)| (conversation_id, header))
         .collect();
-    encode_newest_list(database, transaction, request, rows, deadline_elapsed)
+    encode_newest_list_encoded(database, transaction, request, rows, deadline_elapsed)
 }
 
-fn encode_newest_list(
+fn encode_newest_list_encoded(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &ListRequest,
     rows: Vec<(String, Map<String, Value>)>,
     deadline_elapsed: &mut dyn FnMut() -> bool,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<crate::response_json::EncodedResponse> {
     let maximum_bytes = if request.include_messages {
         crate::generated_tofudb_ir::MAX_FROZEN_TRANSCRIPT_PAGE_BYTES
     } else {
         crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES
     };
-    let mut response = vec![b'['];
+    let mut builder = crate::response_json::EncodedArrayBuilder::new(
+        maximum_bytes,
+        rows.len().saturating_mul(256).min(64 * 1024),
+    );
     for (id, header) in rows {
         let mut document = project_header(header, request.settings_keys.as_deref())?;
         if request.include_messages {
@@ -3597,33 +3636,34 @@ fn encode_newest_list(
             document["messages"] = Value::Array(messages);
             document["metadata"]["msg_count"] = Value::from(count as u64);
         }
-        let bytes = serde_json::to_vec(&document)
+        let fits = builder
+            .push_value(&document)
             .map_err(|_| invalid_data("conversation list cannot be encoded"))?;
-        let separator = usize::from(response.len() > 1);
-        if response
-            .len()
-            .checked_add(separator + bytes.len() + 1)
-            .is_none_or(|length| length > maximum_bytes)
-        {
+        if !fits {
             return Err(crate::resource_exhaustion::domain_bound(
                 "conversation list response exceeds its byte budget",
             ));
         }
-        if separator != 0 {
-            response.push(b',');
-        }
-        response.extend_from_slice(&bytes);
     }
-    response.push(b']');
-    Ok(response)
+    Ok(builder.finish())
 }
 
+#[cfg(test)]
 pub(crate) fn list(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &ListRequest,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<Vec<u8>> {
+    Ok(list_encoded(database, transaction, request, deadline_elapsed)?.into_bytes())
+}
+
+pub(crate) fn list_encoded(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &ListRequest,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<crate::response_json::EncodedResponse> {
     let maximum_response_bytes = if request.include_messages {
         crate::generated_tofudb_ir::MAX_FROZEN_TRANSCRIPT_PAGE_BYTES
     } else {
@@ -3631,18 +3671,18 @@ pub(crate) fn list(
     };
 
     if request.limit == 0 {
-        return Ok(b"[]".to_vec());
+        return Ok(crate::response_json::EncodedArrayBuilder::new(maximum_response_bytes, 2).finish());
     }
     if matches!(request.order, ListOrder::UpdatedDescending) {
         // Covered requests are served from the per-owner recency directory
         // (docs/TOFUDB_RECENCY_DIRECTORY.md); every other one selects its rows
         // from the stable-keyed catalogs.
         if let Some(encoded) =
-            recency::try_directory_list(database, transaction, request, deadline_elapsed)?
+            recency::try_directory_list_encoded(database, transaction, request, deadline_elapsed)?
         {
             return Ok(encoded);
         }
-        return newest_list(database, transaction, request, deadline_elapsed);
+        return newest_list_encoded(database, transaction, request, deadline_elapsed);
     }
     let tenant_id = transaction.tenant_id();
     let owner_user_id = transaction.owner_user_id();
@@ -3652,8 +3692,10 @@ pub(crate) fn list(
         .title_contains
         .as_ref()
         .map(|value| value.to_lowercase());
-    let mut documents: Vec<Vec<u8>> = Vec::with_capacity(request.limit.min(1_000));
-    let mut response_bytes = 2_usize;
+    let mut builder = crate::response_json::EncodedArrayBuilder::new(
+        maximum_response_bytes,
+        request.limit.min(256).saturating_mul(256),
+    );
     // Projection and ordering do not discard rows. Every row filter must be
     // absent before limiting scan work to the requested result count; filtered
     // queries keep their existing page size and total scan allowance.
@@ -3666,7 +3708,7 @@ pub(crate) fn list(
 
     'pages: for page_number in 0..MAX_INDEX_SCAN_PAGES {
         let page_rows = if unfiltered {
-            (request.limit - documents.len()).min(INDEX_SCAN_PAGE_ROWS)
+            (request.limit - builder.len()).min(INDEX_SCAN_PAGE_ROWS)
         } else {
             INDEX_SCAN_PAGE_ROWS
         };
@@ -3753,18 +3795,15 @@ pub(crate) fn list(
                 document["messages"] = Value::Array(messages);
                 document["metadata"]["msg_count"] = Value::from(total_count as u64);
             }
-            let document_bytes = serde_json::to_vec(&document)
+            let fits = builder
+                .push_value(&document)
                 .map_err(|_| invalid_data("conversation list cannot be encoded"))?;
-            response_bytes = response_bytes
-                .checked_add(document_bytes.len() + usize::from(!documents.is_empty()))
-                .filter(|bytes| *bytes <= maximum_response_bytes)
-                .ok_or_else(|| {
-                    crate::resource_exhaustion::domain_bound(
-                        "conversation list response exceeds its byte budget",
-                    )
-                })?;
-            documents.push(document_bytes);
-            if documents.len() == request.limit {
+            if !fits {
+                return Err(crate::resource_exhaustion::domain_bound(
+                    "conversation list response exceeds its byte budget",
+                ));
+            }
+            if builder.len() == request.limit {
                 break 'pages;
             }
         }
@@ -3778,23 +3817,7 @@ pub(crate) fn list(
         }
         start = continuation;
     }
-    // Serialize each row once; joining with commas is byte-identical to
-    // serializing the array, and response_bytes tracked the same total.
-    let mut response = Vec::with_capacity(response_bytes);
-    response.push(b'[');
-    for (index, document_bytes) in documents.iter().enumerate() {
-        if index > 0 {
-            response.push(b',');
-        }
-        response.extend_from_slice(document_bytes);
-    }
-    response.push(b']');
-    if response.len() > maximum_response_bytes {
-        return Err(crate::resource_exhaustion::domain_bound(
-            "conversation list response exceeds its byte budget",
-        ));
-    }
-    Ok(response)
+    Ok(builder.finish())
 }
 
 #[cfg(test)]

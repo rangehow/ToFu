@@ -1154,14 +1154,13 @@ def force_compact_if_needed(messages: list, task: dict | None = None,
 
     _explicit_trigger = (kwargs.get('_compaction_trigger')
                          if isinstance(kwargs, dict) else None)
-    _effective = _window_threshold = _working_set = 0
+    _effective, _window_threshold, _working_set = (
+        _compaction_trigger_threshold(task))
     if _explicit_trigger:
         _trigger = _explicit_trigger
     elif force:
         _trigger = 'force'
     else:
-        _effective, _window_threshold, _working_set = (
-            _compaction_trigger_threshold(task))
         _trigger = ('working_set'
                     if 0 < _working_set <= _window_threshold else 'window')
     _reason = (kwargs.get('_compaction_reason')
@@ -1186,6 +1185,18 @@ def force_compact_if_needed(messages: list, task: dict | None = None,
         if _request_tokens_before <= 0:
             from lib.tasks_pkg.compaction._tokens import _count_tokens_authoritative
             _request_tokens_before = _count_tokens_authoritative(messages, task)[0]
+    # Authoritative automatic triggers — explicit force, route-window safety,
+    # the Coordinator working-set policy, and external provider pricing-tier
+    # cliffs — must not be vetoed by the speculative 1-round payback ROI gate,
+    # which rejects rewrites on low cache-read-multiplier routes (0.02x-0.05x)
+    # even when the long-lived session or 2x tier surcharge makes compaction
+    # strictly better. Ordinary non-working-set calls below window safety
+    # retain proactive economics accounting.
+    _proactive_economic = (
+        not force
+        and _working_set <= 0
+        and int(_measurement_out.get('gate_tokens') or 0) <= _window_threshold
+    )
     execute_compact_tool(
         messages, task=task,
         keep_recent_pairs=keep_recent_pairs,
@@ -1200,9 +1211,7 @@ def force_compact_if_needed(messages: list, task: dict | None = None,
         _scheduled_request_id=kwargs.get('_scheduled_request_id'),
         _dispatch_prompt_target=kwargs.get('_dispatch_prompt_target'),
         _dispatch_prompt_measure=kwargs.get('_dispatch_prompt_measure'),
-        _proactive_economic=(not force and int(
-            _measurement_out.get('gate_tokens') or 0)
-            <= _compaction_trigger_threshold(task)[1]),
+        _proactive_economic=_proactive_economic,
         _allow_deterministic_summary_fallback=bool(
             kwargs.get('_allow_deterministic_summary_fallback')),
         _message_tokens_before=(

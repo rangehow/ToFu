@@ -32,6 +32,29 @@ def test_dispatch_only_coordinator_does_not_receive_repository_rule_files(tmp_pa
     assert '_projectGuidance' not in task
 
 
+def test_coordinator_continuation_grant_skips_coding_rules_while_worker_receives_them(tmp_path):
+    coord_task, root = _task(tmp_path)
+    coord_task['_projectDispatchRole'] = {
+        'mode': 'coordinator',
+        'coordinatorScope': {
+            'project_path': str(root), 'binding_revision': 1,
+            'conversation_id': 'coordinator-x', 'user_id': 7},
+    }
+    coord_messages = [{'role': 'user', 'content': 'continue the request'}]
+    refresh_project_guidance(coord_task, coord_messages, model='')
+    assert coord_messages == [{'role': 'user', 'content': 'continue the request'}]
+    assert '_projectGuidance' not in coord_task
+
+    worker_root = tmp_path / 'worker'
+    worker_root.mkdir()
+    worker_task, _ = _task(worker_root)
+    worker_task['_projectDispatchRole'] = {'mode': 'project', 'coordinatorScope': None}
+    worker_messages = [{'role': 'user', 'content': 'implement the change'}]
+    refresh_project_guidance(worker_task, worker_messages, model='')
+    assert 'root instructions' in str(worker_messages)
+    assert worker_task['_projectGuidance']['delivered']
+
+
 def test_first_command_after_root_context_does_not_fail(tmp_path):
     task, root = _task(tmp_path)
     with execution_root_scope(task['id'], task['_workspaceRootPolicy']):

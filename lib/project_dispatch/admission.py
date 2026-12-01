@@ -454,8 +454,12 @@ class TrustedDispatch:
         if coordinator or profile['mode'] == 'project':
             # The next attempt uses the owned selection without rewriting the
             # grant, checkout, account or any previously accepted attempt.
+            # Workers pass their Coordinator ID so owner-configured
+            # workerThinkingDepth decouples Worker effort from Coordinator effort.
+            coord_id = None if coordinator else assignment['request'].get('coordinatorId')
             composer_route = apply_session_policy(recipient, config, owner=owner,
-                                                  use_composer_model=coordinator)
+                                                  use_composer_model=coordinator,
+                                                  coordinator_id=coord_id)
             if coordinator:
                 selection = request_selection(self.binding, assignment, model=config['model'],
                                               composer_route=composer_route)

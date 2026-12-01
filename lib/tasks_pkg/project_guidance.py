@@ -62,13 +62,12 @@ _STATUS_NOTES = {
 def _dispatch_only_coordinator(task: dict) -> bool:
     """Whether this Turn runs the dispatch-only Coordinator role.
 
-    The pinned dispatch scope is the authority; the provision marker covers the
-    first model round before a tool admission pins that scope. A conversation
-    name is never a role test.
+    Delegates to the shared storage-free Coordinator witness covering ordinary
+    Coordinator Turns, bound Coordinator continuation grants, and provisioned
+    Coordinator conversations. A conversation name is never a role test.
     """
-    config = task.get('config') or {}
-    return bool(task.get('_coordinatorDispatchScope')
-                or config.get('_coordinatorProvision'))
+    from lib.tasks_pkg.coordinator_policy import is_dispatch_only_coordinator
+    return is_dispatch_only_coordinator(task)
 
 
 def _state(task: dict) -> dict:

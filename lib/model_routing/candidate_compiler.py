@@ -15,6 +15,8 @@ from typing import Any
 from .domain import ModelRef, ModelRoutingError, NativeModelSelection
 from .health import RouteHealthRegistry
 from .selection_resolution import _indexes, _resolve_model_ref
+from lib.oauth.subscriptions import channel_tier as _channel_tier
+from lib.oauth.subscriptions import preferred_provider_rank as _preferred_provider_rank
 
 try:
     import tofu_model_routing as _native
@@ -31,6 +33,7 @@ class RoutePolicy:
     max_output_price: float | None = None
     price_currency: str = "USD"
     cache_affinity_connection_id: str = ""
+    location_reachability: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,10 +547,10 @@ def _python_iter_candidates(
                         continue
                     pricing = offering.get("actual_pricing") or {}
                     price_score = float(pricing.get("input") or 0.0) + float(pricing.get("output") or 0.0)
-                    preferred_rank = (
-                        0 if preferred_provider_id and provider["provider_id"] == preferred_provider_id
-                        else 1 if preferred_provider_id else 0
-                    )
+                    plan_ids = idx.get("plan_subscription_ids")
+                    preferred_rank = _preferred_provider_rank(
+                        provider["provider_id"], preferred_provider_id or "", plan_ids)
+                    tier_rank = _channel_tier(provider["provider_id"], plan_ids)
                     cache_rank = (
                         0 if policy.cache_affinity_connection_id == connection["connection_id"]
                         else 1
@@ -556,6 +559,7 @@ def _python_iter_candidates(
                         preferred_rank,
                         int(offering.get("priority", 100)),
                         health_penalty,
+                        tier_rank,
                         cache_rank,
                         int(connection.get("priority", 100)),
                         int(deployment.get("priority", 100)),
@@ -569,10 +573,14 @@ def _python_iter_candidates(
                         account_id,
                     )
                     reasons = [
-                        "preferred_provider" if preferred_rank == 0 and preferred_provider_id else "eligible_provider",
+                        ("preferred_provider" if preferred_rank == 0 and preferred_provider_id
+                         else "subscription_credit_overflow" if preferred_rank == 1
+                         else "eligible_provider"),
                         "cache_affinity" if cache_rank == 0 and policy.cache_affinity_connection_id else "score_ranked",
                         *health_reasons,
                     ]
+                    if tier_rank == 1:
+                        reasons.append("subscription_api_credit")
                     if account_id:
                         reasons.append("default_account" if account_default else "eligible_account")
                         if quota_rank:
@@ -709,6 +717,22 @@ def _iter_candidates(
     account_quota: Mapping[str, Mapping[str, Any]] | None = None,
     streaming: bool = False,
 ) -> Iterator[RouteCandidate]:
+    policy = policy or RoutePolicy()
+    effective_excluded_connections = list(excluded_connection_ids)
+    if callable(policy.location_reachability):
+        excluded_set = set(effective_excluded_connections)
+        for conn_id, conn in idx["connections"].items():
+            if conn_id in excluded_set or not conn.get("location"):
+                continue
+            verdict = policy.location_reachability(conn)
+            reachable = verdict[0] if isinstance(verdict, tuple) else bool(verdict)
+            if not reachable:
+                effective_excluded_connections.append(conn_id)
+                excluded_set.add(conn_id)
+                if rejections is not None:
+                    rejections["remote_model_service_unreachable"] = (
+                        rejections.get("remote_model_service_unreachable", 0) + 1
+                    )
     # A test or embedder may instrument the credential gate; honoring the
     # replacement keeps that observability seam exact.
     if (_native is None or streaming
@@ -716,7 +740,7 @@ def _iter_candidates(
         yield from _python_iter_candidates(
             idx, selection, policy=policy, health=health,
             excluded_deployment_ids=excluded_deployment_ids,
-            excluded_connection_ids=excluded_connection_ids,
+            excluded_connection_ids=effective_excluded_connections,
             excluded_credential_ids=excluded_credential_ids,
             rejections=rejections,
             one_authorization_witness=one_authorization_witness,
@@ -748,7 +772,7 @@ def _iter_candidates(
         selection.preferred_provider_id or '',
         sorted(policy.required_capabilities), policy.required_context,
         sorted(policy.required_protocols), policy.cache_affinity_connection_id,
-        list(excluded_deployment_ids), list(excluded_connection_ids),
+        list(excluded_deployment_ids), effective_excluded_connections,
         list(excluded_credential_ids), one_authorization_witness,
         health_state, quota_ranks, rejections,
         policy.max_input_price, policy.max_output_price, policy.price_currency,

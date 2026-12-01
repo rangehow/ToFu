@@ -187,7 +187,11 @@
     fn full_catalog_merge_uses_smallest_source_without_global_block_lookup() {
         let (vfs, mut engine) = initialized_simulated_engine();
         let store = engine.blocks.payload_segment_store().unwrap();
-        let large_bytes = vec![7; 64 * 1024];
+        let mut large_bytes = vec![0_u8; 64 * 1024];
+        blake3::Hasher::new()
+            .update(b"full_catalog_merge_large_segment")
+            .finalize_xof()
+            .fill(&mut large_bytes);
         let large_id = BlockId::for_payload(&large_bytes);
         let large = store.create(Uuid::new_v4(), vec![large_id],
             |_| Ok(large_bytes.clone())).unwrap();

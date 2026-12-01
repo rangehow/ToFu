@@ -218,109 +218,194 @@ fn drive(
     task: &Arc<Continuation<PhaseJob>>,
     mut job: PhaseJob,
 ) -> io::Result<Option<PhaseJob>> {
-    if poisoned.load(Ordering::Acquire) {
-        return Err(io::Error::other("embedded handle is poisoned"));
+    loop {
+        if poisoned.load(Ordering::Acquire) {
+            return Err(io::Error::other("embedded handle is poisoned"));
+        }
+        let result = match job.phase {
+            Phase::Compile {
+                operation,
+                payload,
+                command_id,
+                deadline,
+            } => match runtime.compile_owned_command(operation, payload, command_id, deadline)? {
+                EmbeddedCommandOutcome::Ready(command) => {
+                    let wait = crate::fsync_stats::ForegroundWait::start();
+                    match runtime
+                        .command_admission()
+                        .try_enter_or_enqueue(|| task.waker())?
+                    {
+                        AdmissionPoll::Waiting(ticket) => {
+                            job.phase = Phase::Capture {
+                                command,
+                                ticket,
+                                wait,
+                            };
+                            return Ok(Some(job));
+                        }
+                        AdmissionPoll::Entered(permit) => {
+                            drop(wait);
+                            match runtime.prepare_owned_command(command, permit, &mut || {
+                                !poisoned.load(Ordering::Acquire)
+                            })? {
+                                EmbeddedCommandOutcome::Ready(command) => {
+                                    let wait = crate::fsync_stats::ForegroundWait::start();
+                                    match runtime
+                                        .command_admission()
+                                        .try_enter_or_enqueue(|| task.waker())?
+                                    {
+                                        AdmissionPoll::Waiting(ticket) => {
+                                            job.phase = Phase::Commit {
+                                                command,
+                                                ticket,
+                                                wait,
+                                            };
+                                            return Ok(Some(job));
+                                        }
+                                        AdmissionPoll::Entered(permit) => {
+                                            drop(wait);
+                                            match runtime.finish_owned_command(
+                                                command,
+                                                permit,
+                                                &mut || !poisoned.load(Ordering::Acquire),
+                                            )? {
+                                                EmbeddedCommandOutcome::Finished(response) => {
+                                                    Some(response)
+                                                }
+                                                EmbeddedCommandOutcome::Fallback(request) => {
+                                                    job.phase = Phase::Fallback(request);
+                                                    continue;
+                                                }
+                                                EmbeddedCommandOutcome::Ready(()) => {
+                                                    return Err(io::Error::other(
+                                                        "embedded commit phase produced no response",
+                                                    ))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                EmbeddedCommandOutcome::Finished(response) => Some(response),
+                                EmbeddedCommandOutcome::Fallback(request) => {
+                                    job.phase = Phase::Fallback(request);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                EmbeddedCommandOutcome::Finished(response) => Some(response),
+                EmbeddedCommandOutcome::Fallback(request) => {
+                    job.phase = Phase::Fallback(request);
+                    continue;
+                }
+            },
+            Phase::Capture {
+                command,
+                ticket,
+                wait,
+            } => match ticket.try_enter()? {
+                AdmissionPoll::Waiting(ticket) => {
+                    job.phase = Phase::Capture {
+                        command,
+                        ticket,
+                        wait,
+                    };
+                    return Ok(Some(job));
+                }
+                AdmissionPoll::Entered(permit) => {
+                    drop(wait);
+                    let outcome = runtime.prepare_owned_command(command, permit, &mut || {
+                        !poisoned.load(Ordering::Acquire)
+                    })?;
+                    match outcome {
+                        EmbeddedCommandOutcome::Ready(command) => {
+                            let wait = crate::fsync_stats::ForegroundWait::start();
+                            match runtime
+                                .command_admission()
+                                .try_enter_or_enqueue(|| task.waker())?
+                            {
+                                AdmissionPoll::Waiting(ticket) => {
+                                    job.phase = Phase::Commit {
+                                        command,
+                                        ticket,
+                                        wait,
+                                    };
+                                    return Ok(Some(job));
+                                }
+                                AdmissionPoll::Entered(permit) => {
+                                    drop(wait);
+                                    match runtime.finish_owned_command(
+                                        command,
+                                        permit,
+                                        &mut || !poisoned.load(Ordering::Acquire),
+                                    )? {
+                                        EmbeddedCommandOutcome::Finished(response) => {
+                                            Some(response)
+                                        }
+                                        EmbeddedCommandOutcome::Fallback(request) => {
+                                            job.phase = Phase::Fallback(request);
+                                            continue;
+                                        }
+                                        EmbeddedCommandOutcome::Ready(()) => {
+                                            return Err(io::Error::other(
+                                                "embedded commit phase produced no response",
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        EmbeddedCommandOutcome::Finished(response) => Some(response),
+                        EmbeddedCommandOutcome::Fallback(request) => {
+                            job.phase = Phase::Fallback(request);
+                            continue;
+                        }
+                    }
+                }
+            },
+            Phase::Commit {
+                command,
+                ticket,
+                wait,
+            } => match ticket.try_enter()? {
+                AdmissionPoll::Waiting(ticket) => {
+                    job.phase = Phase::Commit {
+                        command,
+                        ticket,
+                        wait,
+                    };
+                    return Ok(Some(job));
+                }
+                AdmissionPoll::Entered(permit) => {
+                    drop(wait);
+                    let outcome = runtime.finish_owned_command(command, permit, &mut || {
+                        !poisoned.load(Ordering::Acquire)
+                    })?;
+                    match outcome {
+                        EmbeddedCommandOutcome::Finished(response) => Some(response),
+                        EmbeddedCommandOutcome::Fallback(request) => {
+                            job.phase = Phase::Fallback(request);
+                            continue;
+                        }
+                        EmbeddedCommandOutcome::Ready(()) => {
+                            return Err(io::Error::other(
+                                "embedded commit phase produced no response",
+                            ))
+                        }
+                    }
+                }
+            },
+            Phase::Fallback(request) => Some(runtime.execute_serialized_fallback(
+                request,
+                &mut || !poisoned.load(Ordering::Acquire),
+            )?),
+        };
+        let _ = job
+            .respond
+            .send(JobOutcome::timestamped(JobOutcome::Responded(Ok(
+                result.expect("completed response")
+            ))));
+        return Ok(None);
     }
-    let result = match job.phase {
-        Phase::Compile {
-            operation,
-            payload,
-            command_id,
-            deadline,
-        } => match runtime.compile_owned_command(operation, payload, command_id, deadline)? {
-            EmbeddedCommandOutcome::Ready(command) => {
-                job.phase = Phase::Capture {
-                    command,
-                    ticket: runtime.command_admission().enqueue(task.waker())?,
-                    wait: crate::fsync_stats::ForegroundWait::start(),
-                };
-                return Ok(Some(job));
-            }
-            EmbeddedCommandOutcome::Finished(response) => Some(response),
-            EmbeddedCommandOutcome::Fallback(request) => {
-                job.phase = Phase::Fallback(request);
-                task.schedule();
-                return Ok(Some(job));
-            }
-        },
-        Phase::Capture {
-            command,
-            ticket,
-            wait,
-        } => match ticket.try_enter()? {
-            AdmissionPoll::Waiting(ticket) => {
-                job.phase = Phase::Capture {
-                    command,
-                    ticket,
-                    wait,
-                };
-                return Ok(Some(job));
-            }
-            AdmissionPoll::Entered(permit) => {
-                drop(wait);
-                let outcome = runtime.prepare_owned_command(command, permit, &mut || {
-                    !poisoned.load(Ordering::Acquire)
-                })?;
-                match outcome {
-                    EmbeddedCommandOutcome::Ready(command) => {
-                        job.phase = Phase::Commit {
-                            command,
-                            ticket: runtime.command_admission().enqueue(task.waker())?,
-                            wait: crate::fsync_stats::ForegroundWait::start(),
-                        };
-                        return Ok(Some(job));
-                    }
-                    EmbeddedCommandOutcome::Finished(response) => Some(response),
-                    EmbeddedCommandOutcome::Fallback(request) => {
-                        job.phase = Phase::Fallback(request);
-                        task.schedule();
-                        return Ok(Some(job));
-                    }
-                }
-            }
-        },
-        Phase::Commit {
-            command,
-            ticket,
-            wait,
-        } => match ticket.try_enter()? {
-            AdmissionPoll::Waiting(ticket) => {
-                job.phase = Phase::Commit {
-                    command,
-                    ticket,
-                    wait,
-                };
-                return Ok(Some(job));
-            }
-            AdmissionPoll::Entered(permit) => {
-                drop(wait);
-                let outcome = runtime.finish_owned_command(command, permit, &mut || {
-                    !poisoned.load(Ordering::Acquire)
-                })?;
-                match outcome {
-                    EmbeddedCommandOutcome::Finished(response) => Some(response),
-                    EmbeddedCommandOutcome::Fallback(request) => {
-                        job.phase = Phase::Fallback(request);
-                        task.schedule();
-                        return Ok(Some(job));
-                    }
-                    EmbeddedCommandOutcome::Ready(()) => {
-                        return Err(io::Error::other(
-                            "embedded commit phase produced no response",
-                        ))
-                    }
-                }
-            }
-        },
-        Phase::Fallback(request) => Some(
-            runtime
-                .execute_serialized_fallback(request, &mut || !poisoned.load(Ordering::Acquire))?,
-        ),
-    };
-    let _ = job
-        .respond
-        .send(JobOutcome::timestamped(JobOutcome::Responded(Ok(
-            result.expect("completed response")
-        ))));
-    Ok(None)
 }

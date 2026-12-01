@@ -102,6 +102,133 @@ export interface HomeFacts {
   host: string;
 }
 
+export interface FabricAccelerator {
+  kind: string;
+  model?: string;
+  count: number;
+  memory_gib_per_device?: number;
+}
+
+export interface FabricComputeFacts {
+  cpu_cores?: number;
+  memory_gib?: number;
+  accelerators?: FabricAccelerator[];
+}
+
+export type FabricReachabilityState =
+  | 'unknown' | 'reachable' | 'auth_required' | 'unavailable' | 'policy_denied' | 'degraded' | 'stale';
+
+export interface FabricReachabilityCell {
+  target: string;
+  state: FabricReachabilityState;
+  evidence_source: 'probe' | 'real_request';
+  observed_at: number;
+  latency_ms?: number;
+  http_status?: number;
+  detail?: string;
+}
+
+export interface FabricSharedResource {
+  export_id: string;
+  provider_node_id: string;
+  target: string;
+  bridge_kind: 'service_relay' | 'task_scoped_egress' | 'network_gateway';
+  authorized: boolean;
+}
+
+export interface FabricResourceSummary {
+  id: string;
+  kind: 'workspace' | 'model_service' | 'compute' | 'service' | 'browser' | 'terminal';
+  name: string;
+  health: 'healthy' | 'degraded' | 'offline' | 'unknown';
+  capabilities: string[];
+  root?: string;
+  filesystem_id?: string;
+}
+
+export interface FabricNodeSummary {
+  id: string;
+  name: string;
+  online: boolean;
+  roles: string[];
+  labels: string[];
+  access: Array<'local' | 'native' | 'ssh' | 'service'>;
+  resources: FabricResourceSummary[];
+  compute?: FabricComputeFacts;
+  runtimes?: string[];
+  reachability?: FabricReachabilityCell[];
+  shared_resources?: FabricSharedResource[];
+  discovery_state?: 'complete' | 'partial' | 'basic' | 'unavailable';
+}
+
+export interface FabricWorkspaceSummary {
+  id: string;
+  name: string;
+  bindings: Array<{ alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write' }>;
+}
+
+export interface FabricServiceSummary {
+  id: string;
+  node_id: string;
+  environment: 'development' | 'test' | 'production';
+  health: 'healthy' | 'degraded' | 'offline' | 'unknown';
+  revision?: string;
+  dependencies: string[];
+}
+
+export interface FabricReachabilityMatrix {
+  generated_at: number;
+  targets: string[];
+  rows: Array<{ node_id: string; online: boolean; cells: FabricReachabilityCell[] }>;
+}
+
+export interface FabricResourceCenter {
+  counts: {
+    nodes: number;
+    nodes_online: number;
+    resources: number;
+    model_services: number;
+    workspaces: number;
+    services: number;
+    network_exports?: number;
+    graph_entities?: number;
+    graph_edges?: number;
+  };
+  nodes: FabricNodeSummary[];
+  workspaces: FabricWorkspaceSummary[];
+  services: FabricServiceSummary[];
+  reachability_matrix?: FabricReachabilityMatrix;
+  network_exports?: FabricSharedResource[];
+}
+
+export interface FabricGraph {
+  schema: string;
+  home_id: string;
+  generated_at: number;
+  entities: Array<{ id: string; kind: string; label: string; node_id?: string; health?: string; tags?: string[] }>;
+  edges: Array<{ from: string; to: string; kind: string; authorized: boolean; state?: string; caveat?: string }>;
+}
+
+export interface FabricOwnerConfig {
+  home_roots: Record<string, unknown>[];
+  ssh_hosts: Record<string, unknown>[];
+  service_nodes: Record<string, unknown>[];
+  grants: Record<string, unknown>[];
+  workspaces: Record<string, unknown>[];
+  services: Record<string, unknown>[];
+  network_exports: Record<string, unknown>[];
+  task_network_grants: Record<string, unknown>[];
+  ssh_manifests: Record<string, unknown>[];
+}
+
+export interface FabricSnapshot {
+  available: boolean;
+  rev: number;
+  config: FabricOwnerConfig;
+  resource_center: FabricResourceCenter | null;
+  graph: FabricGraph | null;
+}
+
 /** One read: served, not served by this Home (an older Home or a phase not landed), or failed. */
 export type Source<T> =
   | { state: 'ok'; value: T }
@@ -115,6 +242,7 @@ export interface FleetSources {
   browsers: Source<WireBrowserClient[]>;
   waits: Source<WireWait[]>;
   home: Source<HomeFacts>;
+  fabric?: Source<FabricSnapshot>;
 }
 
 export type DeviceState = 'online' | 'offline' | 'never' | 'pending' | 'conflict';

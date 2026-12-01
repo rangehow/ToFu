@@ -38,6 +38,23 @@ from lib.agent_core.storage_errors import StorageError
 
 def validate_finite_json_numbers(value: Any) -> None:
     """Reject values that JSON cannot represent without silent coercion."""
+    # Zero-allocation fast path for flat dicts of exact JSON scalars (the vast
+    # majority of storage.v2 request payloads).
+    if type(value) is dict:
+        for item in value.values():
+            item_type = type(item)
+            if item_type is str or item_type is int or item_type is bool or item is None:
+                continue
+            if item_type is float:
+                if not math.isfinite(item):
+                    raise StorageError(
+                        'database_protocol_error',
+                        'Storage value contains a non-finite JSON number',
+                    )
+                continue
+            break
+        else:
+            return
     pending = [value]
     visited_containers: set[int] = set()
     while pending:

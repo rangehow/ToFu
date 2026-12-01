@@ -29,13 +29,22 @@ merge crashes and pruning. See the [experiment record](TOFUDB_PERFORMANCE_EXPERI
 
 Each committed delta is indexed twice over shared immutable records: by
 `(key, commit_sequence)` for reads and `(commit_sequence, key)` for bounded
-materialization. Both indexes are copy-on-write AVL trees. Point lookup seeks
-in logarithmic work; transaction and replica capture clone roots in constant
-work. Writes and pruning copy only paths still leased by readers. Deterministic
-balancing bounds sorted and adversarial keys without a random-priority assumption.
-A range seeks once, borrows payloads and resolves versions in either direction.
-Persistent snapshot extraction materializes its captured logical view; OCC still
-fences publication. The WAL encoding and durable root format are unchanged.
+materialization. Both indexes are persistent copy-on-write B-Trees (`B=16`,
+15..=31 records per node, `entity_overlay_index.rs`) with exact tracked node
+byte accounting (`Index::node_bytes`, keeping `overlay.bytes() == overlay.resident_bytes()`
+when unpinned). Point lookup seeks in cache-friendly logarithmic work;
+transaction and replica capture clone roots in constant work. Writes and
+pruning copy only paths still leased by readers. Deterministic B-Tree
+splitting bounds sorted and adversarial keys without a random-priority
+assumption. A range seeks once, borrows payloads and resolves versions in
+either direction. Replay (`visit_overlay_delta` + `apply_replayed_latest`)
+deduplicates repeated keys before index insertion, and transient WAL overlay
+deltas at or above the 4 KiB physical filesystem block floor compress
+transparently with thread-local Zstd level 1 (sentinel `u32::MAX`, strictly
+smaller only) while smaller deltas avoid Zstd CPU under the writer mutex.
+Persistent snapshot extraction materializes its captured logical view; OCC
+still fences publication. The durable root format is unchanged and legacy
+uncompressed deltas remain readable.
 
 Independent transactions captured before another commit can append their delta
 without draining the overlay. Commit validation compares logical point and blind

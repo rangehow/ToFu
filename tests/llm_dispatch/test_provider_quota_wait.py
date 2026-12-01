@@ -323,3 +323,184 @@ def test_provider_wait_snapshot_names_the_deadline_and_action():
     assert snapshot['requiresUserAction'] is True
     assert 7100 < snapshot['secondsRemaining'] <= 7200
     assert 'Extra Usage' in snapshot['detail']
+
+
+class _Clock:
+    """The wait's own wall clock: only this test advances it."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+
+class _ClockTime:
+    """A module-shaped clock with fake ``time()`` and the real helpers."""
+
+    def __init__(self, clock):
+        self._clock = clock
+
+    def time(self):
+        return self._clock.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+@pytest.fixture()
+def provider_clock(monkeypatch):
+    """Make the provider wait, its phase frame and the reaper share one clock."""
+    import lib.tasks_pkg.manager._events as task_events
+    import lib.tasks_pkg.manager._maintenance as maintenance
+    import lib.tasks_pkg.provider_wait as provider_wait
+
+    clock = _Clock(1_700_000_000.0)
+    fake = _ClockTime(clock)
+    monkeypatch.setattr(provider_wait, 'time', fake)
+    monkeypatch.setattr(maintenance, 'time', fake)
+    monkeypatch.setattr(task_events, 'time', fake)
+    return clock
+
+
+def test_429_reset_three_hours_out_waits_through_reaper_threshold_and_resumes(
+        monkeypatch, provider_clock):
+    """429 + 3 h reset: cross the silence threshold without a lost worker,
+    keep the wait visible, then resume the SAME invocation at the reset.
+
+    The reaper and the provider-wait marker read one injected wall clock, so
+    advancing it past ``TOFU_STUCK_TASK_MAX_SILENT_SECS`` is deterministic.
+    Every model/transport call is faked: only the wait, its publication and
+    the liveness verdict are real.
+    """
+    from lib.http_transport import provider_pacing
+    from lib.http_transport.provider_pacing import ProviderPacer, RateSignals
+    from lib.llm_dispatch import _api_stream
+    from lib.tasks_pkg.manager import _maintenance
+    from lib.tasks_pkg.provider_wait import (
+        live_provider_wait, provider_wait, provider_wait_snapshot,
+    )
+    from tests.support.chat_tasks import (
+        chat_task_registry, isolated_reaper_registry,
+    )
+
+    monkeypatch.setenv('TOFU_STUCK_TASK_MAX_SILENT_SECS', '1800')
+    lane = ('fake-provider', 'cred-1', 'qwen-plus')
+    fake_now = provider_clock
+    pacer = ProviderPacer(clock=fake_now.time)
+
+    # The provider's answer: a 429 whose reset is three hours out.
+    seed = pacer.join(lane, window_s=60.0)
+    assert seed.poll()[0] == 0
+    seed.rejected(RateSignals(retry_after_s=3 * 3600.0))
+    monkeypatch.setattr(provider_pacing, '_shared', pacer)
+
+    slot = _make_slot()
+    dispatcher = _PacedFakeDispatcher(slot, lane)
+    monkeypatch.setattr(_api_stream, 'get_dispatcher', lambda: dispatcher)
+
+    import lib.llm as llm_mod
+    calls = []
+
+    def _stream(body, **_kwargs):
+        calls.append(body)
+        return 'resumed', 'stop', {'completion_tokens': 2}
+
+    monkeypatch.setattr(llm_mod, 'stream_chat', _stream)
+
+    task = _task()
+    # Both liveness clocks are already past the ordinary silence bound when
+    # the 429 arrives, exactly like a long-running turn.
+    task.update(created_at=fake_now.now - 400,
+                _t_last_event=fake_now.now - 400,
+                _dispatch_heartbeat=fake_now.now - 400)
+    task_id = task['id']
+    reaper_tasks = isolated_reaper_registry(monkeypatch)
+    monkeypatch.setattr(_maintenance, '_finalize_reaped_stuck_task',
+                        lambda _task: None, raising=True)
+    waiting = threading.Event()
+    results, errors = [], []
+
+    @contextmanager
+    def _scope(seconds, *, reason='', cause=None, announce=True):
+        cause = cause if isinstance(cause, dict) else {}
+        with provider_wait(
+                task, seconds, reason=cause.get('reason') or reason,
+                model='qwen-plus', provider='fake-provider',
+                announce=announce):
+            waiting.set()
+            yield
+
+    def _run():
+        try:
+            results.append(_api_stream.dispatch_stream(
+                [{'role': 'user', 'content': 'go'}],
+                log_prefix='[pw-clock]', provider_wait_scope=_scope))
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    reaper_tasks[task_id] = task
+    worker = threading.Thread(target=_run, daemon=True)
+    try:
+        worker.start()
+        assert waiting.wait(5), 'dispatch never entered the provider wait'
+        marker = live_provider_wait(task, fake_now.now)
+        assert marker is not None, 'the 429 wait must publish _providerWait'
+        assert marker['until'] == fake_now.now + 3 * 3600
+
+        # Cross the reaper's ordinary no-progress threshold while the provider
+        # reset is still hours away: the worker is waiting, not lost.
+        fake_now.now += 1900
+        from lib.tasks_pkg.liveness import judge
+        unwaited = dict(task)
+        unwaited.pop('_providerWait', None)
+        unwaited.pop('_livenessExplainedAt', None)
+        assert judge(unwaited, fake_now.now, 1800).state == 'wedged', \
+            'the same clocks must cross the ordinary no-progress bound'
+        assert _maintenance.reap_stuck_running_tasks() == 0
+        assert task['status'] == 'running' and not task.get('aborted')
+        assert '_abort_reason' not in task and task.get('error') is None
+
+        # The same state is user-visible: the phase frame names the wait and
+        # the public snapshot carries the reason, reset clock and remaining time.
+        phase = [event for event in task['events']
+                 if event.get('detailKey') == 'stream.phase.waitingQuotaReset']
+        assert phase, 'the provider wait must publish a visible phase frame'
+        assert phase[-1]['detailArgs']['until']
+        assert task['phase']['detailKey'] == 'stream.phase.waitingQuotaReset'
+        assert task['phase']['detailArgs']['until']
+        snapshot = provider_wait_snapshot(task, fake_now.now)
+        assert snapshot is not None
+        assert snapshot['reason'] == 'quota'
+        assert snapshot['model'] == 'qwen-plus'
+        assert snapshot['until'] == marker['until']
+        assert 8800 < snapshot['secondsRemaining'] <= 9000
+
+        # Repeated maintenance ticks across the remaining hours keep the same
+        # verdict: a live provider deadline is not a one-sweep pardon.
+        for _ in range(3):
+            fake_now.now += 1800
+            assert _maintenance.reap_stuck_running_tasks() == 0
+            assert task['status'] == 'running' and not task.get('aborted')
+
+        # Reach the provider's own reset: the blocked dispatch continues in
+        # place. No new task, no re-dispatch, exactly one model call.
+        fake_now.now = marker['until'] + 1
+        with pacer._lock:
+            pacer._pump_locked(pacer._lanes[lane], fake_now.now)
+        worker.join(5)
+        assert not worker.is_alive(), 'dispatch did not resume at the reset'
+        assert not errors, errors
+        assert len(calls) == 1, 'resuming must not make more than one call'
+        assert results and results[0][0] == 'resumed'
+        assert task.get('_providerWait') is None
+        assert provider_wait_snapshot(task, fake_now.now) is None
+        assert chat_task_registry.get(task_id) is task
+        assert list(reaper_tasks) == [task_id], 'the wait must not re-dispatch'
+        # The resumed dispatch refreshed its own clock: the same worker is
+        # live again, not merely un-reaped for the rest of the old window.
+        assert _maintenance.reap_stuck_running_tasks() == 0
+    finally:
+        worker.join(5)
+        chat_task_registry.pop(task_id, None)
+        reaper_tasks.pop(task_id, None)

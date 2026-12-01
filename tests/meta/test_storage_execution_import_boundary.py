@@ -44,10 +44,13 @@ def test_real_storage_layer_has_no_unapproved_execution_edges():
 
 
 def test_approved_exceptions_are_registered_with_a_reason():
-    for edge, reason in architecture._STORAGE_RUNTIME_APPROVED_EDGES.items():
+    for edge, approval in architecture._STORAGE_RUNTIME_APPROVED_EDGES.items():
         assert isinstance(edge, tuple) and len(edge) == 2, edge
         assert all(isinstance(part, str) and part for part in edge), edge
+        reason, allowed = approval
         assert isinstance(reason, str) and reason, edge
+        assert isinstance(allowed, frozenset), edge
+        assert all(isinstance(module, str) and module for module in allowed), edge
     assert (
         "lib.storage_authority_sql.operations_pkg._archives",
         "lib.storage_authority_sql.operations_pkg._invocations",
@@ -127,8 +130,30 @@ def test_approved_edge_is_honored(tmp_path):
     _write(root, "lib/storage/errors.py",
            "from lib.contracts.errors import StorageError\n")
     approved = {
-        ("lib.storage.errors", "lib.contracts.errors"): "synthetic approval",
+        ("lib.storage.errors", "lib.contracts.errors"): (
+            "synthetic approval", frozenset({"lib.agent_core.failures"}),
+        ),
     }
     assert architecture.storage_execution_boundary_violations(
         root=root, load_roots=(), lazy_entry=None,
         approved_edges=approved) == []
+
+
+def test_approved_edge_still_rejects_a_new_execution_target(tmp_path):
+    root = _synthetic_tree(tmp_path)
+    _write(root, "lib/agent_core/other.py", "VALUE = 1\n")
+    _write(root, "lib/storage/errors.py",
+           "from lib.contracts.errors import StorageError\n")
+    _write(root, "lib/contracts/errors.py",
+           "from lib.agent_core.failures import StorageError\n"
+           "from lib.agent_core.other import VALUE\n")
+    approved = {
+        ("lib.storage.errors", "lib.contracts.errors"): (
+            "synthetic approval", frozenset({"lib.agent_core.failures"}),
+        ),
+    }
+    violations = architecture.storage_execution_boundary_violations(
+        root=root, load_roots=(), lazy_entry=None,
+        approved_edges=approved)
+    assert len(violations) == 1
+    assert "lib.agent_core.other" in violations[0]

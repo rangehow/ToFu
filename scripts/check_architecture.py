@@ -180,20 +180,34 @@ _STORAGE_LAZY_ENTRY = "lib.storage_authority_sql.operations_pkg._archives"
 # interpreter-shutdown hook. Moving the generic executor is a separate
 # execution-layer change, so these pairs are the approved exception registry.
 _STORAGE_RUNTIME_APPROVED_EDGES = {
-    ("lib.storage.warmup", "lib.observability"):
+    ("lib.storage.warmup", "lib.observability"): (
         "shared instrumented thread-pool metrics; execution worker composition is runtime-only",
-    ("lib.storage.client", "lib.observability"):
+        frozenset(),
+    ),
+    ("lib.storage.client", "lib.observability"): (
         "lazy storage RPC metric recording; observability imports no execution at load",
-    ("lib.storage.v2_client", "lib.observability"):
+        frozenset(),
+    ),
+    ("lib.storage.v2_client", "lib.observability"): (
         "lazy storage RPC metric recording; observability imports no execution at load",
+        frozenset(),
+    ),
     # Explicit child-invocation archive scopes are validated against the
     # record authority. `_records` imports shared task-result/swarm contract
     # projections at load; duplicating a narrower record read here would
     # create a second record-access path. The edge is lazy (only an explicit
-    # archive_scope reaches it), so it is registered rather than hidden.
+    # archive_scope reaches it), so the exact targets are registered rather
+    # than hidden; any new execution target still fails the gate.
     ("lib.storage_authority_sql.operations_pkg._archives",
-     "lib.storage_authority_sql.operations_pkg._invocations"):
+     "lib.storage_authority_sql.operations_pkg._invocations"): (
         "child-invocation archive scope validation reuses the record authority",
+        frozenset({
+            "lib.swarm.message_contract",
+            "lib.swarm.persistence_contract",
+            "lib.task_replay.persistence_projection",
+            "lib.task_replay.task_result_checkpoint_contract",
+        }),
+    ),
 }
 
 # Composition roots wire routes into the app; they are the ONE place a lib
@@ -322,24 +336,35 @@ def _path_to(
     return None
 
 
+def _approved_targets(
+    approved_edges: dict[tuple[str, str], tuple[str, frozenset[str]]],
+    module: str,
+    dependency: str,
+) -> frozenset[str]:
+    approved = approved_edges.get((module, dependency))
+    return approved[1] if approved else frozenset()
+
+
 def _storage_execution_edge(
     *, module: str, dependency: str, eager: dict[str, set[str]],
-    approved_edges: dict[tuple[str, str], str],
+    approved_edges: dict[tuple[str, str], tuple[str, frozenset[str]]],
 ) -> list[str]:
     """Return a violation when importing ``dependency`` reaches execution."""
+    allowed = _approved_targets(approved_edges, module, dependency)
     if _is_execution_module(dependency):
+        if dependency in allowed:
+            return []
         return [
             f"storage module {module} imports execution module {dependency}; "
             "move shared types/constants to a neutral contract or inject the "
             "execution port"
         ]
-    if (module, dependency) in approved_edges:
-        return []
     reached = _reachable(eager, dependency)
     executions = sorted(node for node in reached if _is_execution_module(node))
-    if not executions:
+    unapproved = [node for node in executions if node not in allowed]
+    if not unapproved:
         return []
-    target = executions[0]
+    target = unapproved[0]
     path = _path_to(eager, dependency, target) or [dependency, target]
     return [
         f"storage module {module} reaches execution through "
@@ -354,7 +379,7 @@ def storage_execution_boundary_violations(
     storage_roots: tuple[str, ...] = _STORAGE_IMPORT_ROOTS,
     load_roots: tuple[str, ...] = _STORAGE_LOAD_ROOTS,
     lazy_entry: str | None = _STORAGE_LAZY_ENTRY,
-    approved_edges: dict[tuple[str, str], str] | None = None,
+    approved_edges: dict[tuple[str, str], tuple[str, frozenset[str]]] | None = None,
 ) -> list[str]:
     """Fail when the storage layer imports or transitively loads execution.
 
@@ -388,7 +413,9 @@ def storage_execution_boundary_violations(
         for execution in sorted(
             node for node in reached if _is_execution_module(node)
         ):
-            if (load_root, execution) in approved_edges:
+            if execution in _approved_targets(
+                approved_edges, load_root, execution
+            ):
                 continue
             path = _path_to(eager, load_root, execution) or [load_root, execution]
             violations.append(

@@ -2542,14 +2542,27 @@ assignment's phase remain protocol values in collapsed diagnostic disclosures,
 never inline progress copy or translated title matches. A readable request with
 no linked receipts means coverage is unknown: the coverage line states
 observed-work-only, not "execution progress unavailable"; only an unread
-request may claim assignment data is missing. A per-task line exists only
-when the observed receipts give it contrast, marking every task they do not
-name with the worker-conversation label. A board with no receipt at all draws
-no per-task line, so its absence is never repeated per task. Authored board
-status remains separate. An ended receipt uses the conservative
-unknown display label while retaining its exact `phase=ended` field, never an
-outcome-completed label. This source-only presentation requires no pending locale
-additions or translation fallback to pass committed generator validation.
+request may claim assignment data is missing. A task draws a Worker disclosure
+only when `progressEvidence` or a work receipt positively links a conversation;
+a task without one draws no per-task line, so bounded coverage is never repeated
+as an availability claim. The disclosure's summary carries the linked receipt's
+phase and count; its closed body holds last-evidence time, exact identities and
+the open-worker action. Authored board status remains separate. An ended receipt
+uses the conservative unknown display label while retaining its exact
+`phase=ended` field, never an outcome-completed label. This source-only
+presentation requires no pending locale additions or translation fallback to
+pass committed generator validation.
+
+Problem: a bounded work-evidence page names only some board tasks, so marking
+every task it does not name with the worker-conversation label repeated an
+absence once per row and read as a system outage on a large board.
+Decision: render positive Worker links only, as a compact per-task disclosure
+whose body holds phases, last evidence, exact identities and the open action;
+state unknown coverage once on the card. Link `progressEvidence` first
+(active-dispatch, board key, history) and add work receipts by assignment id.
+Rejected: keeping the per-row absence label (one line per task of noise and a
+false availability claim); hiding all Worker evidence (loses useful positive
+links); a complete coverage index (new authority and store).
 
 Problem: a missing task-to-assignment link is unknown coverage, not unavailable
 execution progress; an inline protocol dump made that distinction invisible.

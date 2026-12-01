@@ -528,12 +528,19 @@
 .coordinator-progress-content { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
 .coordinator-progress-content:empty { display: none; }
 .coordinator-progress-tasks { display: flex; flex-direction: column; margin: var(--space-0); padding: var(--space-0); list-style: none; }
-.coordinator-progress-task:has(> .coordinator-progress-live-receipt) { flex-wrap: wrap; }
-.coordinator-progress-live-receipt { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); flex-basis: 100%; min-width: 0; color: var(--text-secondary); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.coordinator-progress-task:has(> .coordinator-progress-workers) { flex-wrap: wrap; }
+/* A Worker link is a compact disclosure at the end of the task line: the summary is the phase,
+ * the body holds exact receipts and open actions. A task without one draws no evidence line. */
+.coordinator-progress-workers { min-width: 0; max-width: 100%; margin-inline-start: auto; }
+.coordinator-progress-workers > summary { display: inline-flex; align-items: center; padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--bg-tertiary); color: var(--text-secondary); font-size: var(--font-size-xs); line-height: 1.7; white-space: nowrap; }
+.coordinator-progress-workers > summary:hover { background: var(--bg-hover); color: var(--text-primary); }
+.coordinator-progress-workers[open] { flex-basis: 100%; margin-inline-start: 0; }
+.coordinator-progress-worker-list { display: flex; flex-direction: column; gap: var(--space-1); padding-block-start: var(--space-1); }
+.coordinator-progress-worker-fact { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; color: var(--text-secondary); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.coordinator-progress-worker-time { color: var(--text-tertiary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
 /* Evidence is a footnote to the tasks, never the first thing read. */
 .coordinator-progress-evidence-scope { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); padding-block-start: var(--space-2); border-top: 1px solid var(--border); color: var(--text-tertiary); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
 .coordinator-progress-evidence-scope code { align-self: flex-start; max-width: 100%; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--bg-tertiary); color: var(--text-tertiary); font-variant-numeric: tabular-nums; overflow-x: auto; }
-.coordinator-progress-live-receipt-fact { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; }
 .coordinator-progress-evidence-details { min-width: 0; max-width: 100%; font-size: var(--font-size-xs); }
 .coordinator-progress-evidence-details > code { display: block; max-width: 100%; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--bg-tertiary); color: var(--text-tertiary); font-variant-numeric: tabular-nums; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: auto; }
 .coordinator-progress-task { position: relative; display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); border-radius: var(--radius); min-width: 0; font-size: var(--font-size-md); line-height: var(--leading-title); }

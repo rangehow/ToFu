@@ -8,7 +8,8 @@
  * toggle shows the board as written. The head is one line (title, state,
  * summary, update time) that stays readable while the card is folded.
  * Exact positive assignment receipts from the latest and explicitly identified older requests may accompany
- * authored statuses; missing receipts remain unknown, never absence or completion.
+ * authored statuses; missing receipts remain unknown, never absence or completion. A positively linked
+ * Worker is one compact per-task disclosure; a task without one draws no evidence line.
  * Questions are ask_human cards in the chat. Tasks a later board omits
  * stay reachable through the footer's 历史任务 ("Task history") button
  * (coordinator-task-history.ts). Rendering reads nothing, acknowledges nothing
@@ -54,9 +55,94 @@ function protocolDetails(payload: object, requestId?: string | null): HTMLDetail
 export type CoordinatorProgressView =
   | { kind: 'board'; board: CoordinatorProgressBoard; translation?: CoordinatorProgressTranslation;
       /** History identity of each board task, in board order (progressState.taskKeys). */
-      taskKeys?: readonly string[]; workEvidence?: CoordinatorProgressState['workEvidence'] }
+      taskKeys?: readonly string[]; workEvidence?: CoordinatorProgressState['workEvidence'];
+      progressEvidence?: CoordinatorProgressState['progressEvidence'] }
   | { kind: 'empty' }
   | { kind: 'unavailable' };
+
+type BoardView = Extract<CoordinatorProgressView, { kind: 'board' }>;
+type WorkerPhase = NonNullable<CoordinatorProgressState['workEvidence']>['rows'][number]['phase'];
+type ProgressEvidenceRow = NonNullable<CoordinatorProgressState['progressEvidence']>[number];
+
+/** One positively linked Worker conversation: board progress evidence or a work receipt. */
+interface WorkerLink {
+  assignmentId: string;
+  conversationId: string;
+  phase: WorkerPhase;
+  requestId?: string | null;
+  sourceTurnId?: string | null;
+  source?: ProgressEvidenceRow['source'];
+  lastEvidenceAt?: number;
+}
+
+const WORKER_LABEL = {
+  queued: 'projectCoordination.graph.status.queued',
+  active: 'projectCoordination.graph.status.running',
+  awaiting_review: 'projectCoordination.graph.dependency.waiting_review',
+  awaiting_delivery: 'projectCoordination.graph.dependency.waiting_delivery',
+  delivered: 'projectCoordination.graph.deliveryConfirmed',
+  held: 'projectCoordination.graph.status.blocked',
+  ended: 'projectCoordination.graph.status.unknown',
+  unknown: 'projectCoordination.graph.status.unknown',
+} as const satisfies Record<WorkerPhase, string>;
+
+const WORKER_PHASES: ReadonlySet<string> = new Set(Object.keys(WORKER_LABEL));
+const WORKER_ORDER: Readonly<Record<WorkerPhase, number>> = {
+  active: 0, queued: 1, awaiting_review: 2, awaiting_delivery: 3, held: 4, delivered: 5, ended: 6, unknown: 7,
+};
+
+function workerPhase(value: string): WorkerPhase {
+  return WORKER_PHASES.has(value) ? value as WorkerPhase : 'unknown';
+}
+
+/** Positive Worker links per board task, keyed by task-history identity.
+ *
+ * `progressEvidence` links a task through its active-dispatch blocker, frozen
+ * board key, or history; the latest/older work receipts add the remaining
+ * assignments. An absent link is unknown coverage and draws no row.
+ */
+function collectTaskWorkers(view: BoardView): Map<string, WorkerLink[]> {
+  const byTask = new Map<string, Map<string, WorkerLink>>();
+  const add = (taskKey: string, link: WorkerLink) => {
+    let workers = byTask.get(taskKey);
+    if (!workers) { workers = new Map(); byTask.set(taskKey, workers); }
+    const existing = workers.get(link.assignmentId);
+    if (!existing) { workers.set(link.assignmentId, { ...link }); return; }
+    existing.requestId ??= link.requestId;
+    existing.sourceTurnId ??= link.sourceTurnId;
+    existing.source ??= link.source;
+    existing.lastEvidenceAt ??= link.lastEvidenceAt;
+    if (existing.phase === 'unknown' && link.phase !== 'unknown') existing.phase = link.phase;
+  };
+  for (const row of view.progressEvidence ?? []) {
+    if (!row.assignmentId || !row.conversationId) continue;
+    // A closed task's board status is its outcome; its historical assignment is not a live Worker link.
+    if (row.status === 'completed' || row.status === 'cancelled') continue;
+    add(row.taskKey, {
+      assignmentId: row.assignmentId, conversationId: row.conversationId,
+      phase: workerPhase(row.phase), source: row.source, lastEvidenceAt: row.lastEvidenceAt,
+    });
+  }
+  const seen = new Set<string>();
+  const requests = view.workEvidence
+    ? [view.workEvidence, ...(view.workEvidence.additionalRequests ?? [])] : [];
+  for (const request of requests) {
+    for (const receipt of request.rows) {
+      if (seen.has(receipt.assignmentId)) continue;
+      seen.add(receipt.assignmentId);
+      const link: WorkerLink = {
+        assignmentId: receipt.assignmentId, conversationId: receipt.conversationId, phase: receipt.phase,
+        requestId: request.requestId, sourceTurnId: request.sourceTurnId,
+      };
+      for (const taskKey of receipt.taskKeys) add(taskKey, link);
+    }
+  }
+  const result = new Map<string, WorkerLink[]>();
+  for (const [taskKey, workers] of byTask) {
+    result.set(taskKey, [...workers.values()].sort((a, b) => WORKER_ORDER[a.phase] - WORKER_ORDER[b.phase]));
+  }
+  return result;
+}
 
 export interface CoordinatorProgressPorts {
   /** Initial fold of the card and of its finished tasks; the owner keeps both across cards. */
@@ -228,7 +314,10 @@ export function coordinatorTaskExplanation(status: RowStatus, reason?: string, p
 }
 
 function taskRow(title: string, status: RowStatus | undefined, deliverables: TaskDeliverables | null,
-  { key, progress, reason, blocker, written, hasDeliveryReport }: { key?: string; progress?: string; reason?: string; blocker?: Blocker; written?: string; hasDeliveryReport?: boolean } = {},
+  { key, progress, reason, blocker, written, hasDeliveryReport, workers }: {
+    key?: string; progress?: string; reason?: string; blocker?: Blocker; written?: string; hasDeliveryReport?: boolean;
+    workers?: HTMLElement;
+  } = {},
 ): HTMLLIElement {
   const row = document.createElement('li');
   row.className = 'coordinator-progress-task';
@@ -278,6 +367,7 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
   const line = [mark, text];
   if (key && deliverables) expandable(row, line, key, title, qualifiers, deliverables);
   else row.append(...line);
+  if (workers) row.append(workers);
   return row;
 }
 
@@ -300,6 +390,7 @@ function taskGroup(className: string, label: string, rows: HTMLLIElement[], open
 
 export function createCoordinatorProgress(ports: CoordinatorProgressPorts): CoordinatorProgressCard {
   let finishedOpen = ports.finishedOpen, original = false, earlierOpen = false, droppedOpen = false;
+  const workersOpen = new Set<string>();
   let last: [CoordinatorProgressView, CoordinatorProgressActions] | null = null;
   let deliverables: TaskDeliverables | null = null;
 
@@ -330,7 +421,58 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
   body.append(content, actions);
   card.append(head, body);
 
-  function taskGroups(tasks: readonly CoordinatorProgressTask[], keys: readonly string[], say: (text: string) => string) {
+  /** The per-task Worker disclosure: a compact phase summary over the exact receipts and open actions. */
+  function workerDetails(taskKey: string, workers: readonly WorkerLink[],
+    openWorker?: (conversationId: string) => void): HTMLDetailsElement {
+    const details = document.createElement('details');
+    details.className = 'coordinator-progress-workers';
+    details.dataset.task = taskKey;
+    details.open = workersOpen.has(taskKey);
+    details.addEventListener('toggle', () => {
+      if (details.open) workersOpen.add(taskKey); else workersOpen.delete(taskKey);
+    });
+    const primary = workers[0];
+    const summary = createDisclosureSummary(document, workers.length > 1
+      ? `${t(WORKER_LABEL[primary.phase])} +${workers.length - 1}` : t(WORKER_LABEL[primary.phase]));
+    summary.dataset.workerTask = taskKey;
+    summary.setAttribute('aria-label', `${t('projectCoordination.graph.assignmentCoverage')} · ${t(WORKER_LABEL[primary.phase])}`);
+    details.append(summary);
+    const list = document.createElement('div');
+    list.className = 'coordinator-progress-worker-list';
+    for (const worker of workers) {
+      const fact = document.createElement('div');
+      fact.className = 'coordinator-progress-worker-fact';
+      fact.dataset.assignmentId = worker.assignmentId;
+      if (worker.requestId) fact.dataset.requestId = worker.requestId;
+      const phase = document.createElement('span');
+      phase.className = 'coordinator-progress-worker-phase';
+      phase.textContent = t(WORKER_LABEL[worker.phase]);
+      fact.append(phase);
+      if (worker.lastEvidenceAt) {
+        const time = document.createElement('time');
+        time.className = 'coordinator-progress-worker-time';
+        time.dateTime = new Date(worker.lastEvidenceAt).toISOString();
+        time.textContent = deliverableAge(worker.lastEvidenceAt, ports.now?.() ?? Date.now(), document.documentElement.lang);
+        if (time.textContent) fact.append(time);
+      }
+      fact.append(protocolDetails({
+        requestId: worker.requestId ?? null, sourceTurnId: worker.sourceTurnId ?? null,
+        assignmentId: worker.assignmentId, phase: worker.phase,
+        ...(worker.source ? { source: worker.source } : {}),
+        ...(worker.lastEvidenceAt ? { lastEvidenceAt: worker.lastEvidenceAt } : {}),
+      }, worker.requestId));
+      if (openWorker) fact.append(createButton({
+        label: t('projectCoordination.openWorker'), size: 'sm', variant: 'ghost',
+        onClick: () => openWorker(worker.conversationId),
+      }));
+      list.append(fact);
+    }
+    details.append(list);
+    return details;
+  }
+
+  function taskGroups(tasks: readonly CoordinatorProgressTask[], keys: readonly string[], say: (text: string) => string,
+    workersByKey: Map<string, WorkerLink[]>, openWorker?: (conversationId: string) => void) {
     const current = new Set(keys);
     const earlier = deliverables?.tasks().filter(task => !current.has(task.key)) ?? [];
     const rows: Record<RowStatus, HTMLLIElement[]> = {
@@ -340,9 +482,11 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     tasks.forEach((task, index) => {
       const key = keys[index];
       const status = coordinatorTaskStatus(task.status, task.reason, task.blocker);
+      const linked = key ? workersByKey.get(key) ?? [] : [];
       rows[status].push(taskRow(say(task.title), status, deliverables, {
         key, progress: task.progress ? say(task.progress) : undefined, reason: task.reason ? say(task.reason) : undefined,
         blocker: task.blocker, hasDeliveryReport: reportByKey.get(key),
+        workers: key && linked.length ? workerDetails(key, linked, openWorker) : undefined,
       }));
     });
     const archived = (task: TaskDeliverableSummary) => {
@@ -422,7 +566,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       headNodes.push(updated);
 
       const keys = view.taskKeys?.length === board.tasks.length ? view.taskKeys : [];
-      const groups = taskGroups(board.tasks, keys, say);
+      const groups = taskGroups(board.tasks, keys, say, collectTaskWorkers(view), actionPorts.openWorker);
       const seenAssignments = new Set<string>();
       const receipts = view.workEvidence ? [view.workEvidence, ...(view.workEvidence.additionalRequests ?? [])]
         .flatMap(request => request.rows.filter(receipt => {
@@ -442,45 +586,10 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
         requestId: view.workEvidence.requestId, sourceTurnId: view.workEvidence.sourceTurnId,
       }, view.workEvidence.requestId));
       contentNodes.push(...groups.nodes, coverage);
-      // A per-task line is the contrast against observed receipts; with none the
-      // coverage line below states it once instead of on every row.
-      const receiptRows = receipts.length
-        ? groups.nodes.flatMap(node => node instanceof Element ? [...node.querySelectorAll<HTMLLIElement>('.coordinator-progress-task')] : [])
-        : [];
-      for (const row of receiptRows) {
-        const key = row.dataset.taskKey;
-        if (!key) continue;
-        const taskReceipts = receipts.filter(receipt => receipt.taskKeys.includes(key));
-        const facts = document.createElement('div');
-        facts.className = 'coordinator-progress-live-receipt';
-        if (!taskReceipts.length) facts.textContent = t('projectCoordination.graph.missingConversation');
-        for (const receipt of taskReceipts) {
-          const fact = document.createElement('div');
-          fact.className = 'coordinator-progress-live-receipt-fact';
-          fact.dataset.assignmentId = receipt.assignmentId;
-          if (receipt.requestId) fact.dataset.requestId = receipt.requestId;
-          const labels = {
-            queued: 'projectCoordination.graph.status.queued', active: 'projectCoordination.graph.status.running',
-            awaiting_review: 'projectCoordination.graph.dependency.waiting_review',
-            awaiting_delivery: 'projectCoordination.graph.dependency.waiting_delivery',
-            delivered: 'projectCoordination.graph.deliveryConfirmed', held: 'projectCoordination.graph.status.blocked',
-            ended: 'projectCoordination.graph.status.unknown', unknown: 'projectCoordination.graph.status.unknown',
-          } as const;
-          fact.textContent = `${t('projectCoordination.graph.assignmentCoverage')} · ${t(labels[receipt.phase])}`;
-          fact.append(protocolDetails({ requestId: receipt.requestId, sourceTurnId: receipt.sourceTurnId,
-            assignmentId: receipt.assignmentId, phase: receipt.phase }, receipt.requestId));
-          facts.append(fact);
-          if (actionPorts.openWorker) facts.append(createButton({
-            label: t('projectCoordination.openWorker'), size: 'sm', variant: 'ghost',
-            onClick: () => actionPorts.openWorker?.(receipt.conversationId),
-          }));
-        }
-        row.append(facts);
-      }
       translated ||= groups.translated;
     }
     if (view.kind === 'empty') {
-      const groups = taskGroups([], [], text => text);
+      const groups = taskGroups([], [], text => text, new Map());
       contentNodes.push(...groups.nodes);
       translated = groups.translated;
     }
@@ -488,13 +597,18 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     originalToggle.textContent = t('chat.bilingualOriginal');
     originalToggle.hidden = !translated;
     originalToggle.setAttribute('aria-pressed', String(translated && original));
-    // A task toggle is rebuilt by every paint; keep keyboard focus on the same task's toggle.
-    const focusedTask = document.activeElement instanceof HTMLElement && content.contains(document.activeElement)
-      ? document.activeElement.closest<HTMLElement>('.coordinator-progress-task-toggle')?.dataset.task : undefined;
+    // A task toggle or Worker summary is rebuilt by every paint; keep keyboard focus on the same control.
+    const focused = document.activeElement instanceof HTMLElement && content.contains(document.activeElement)
+      ? document.activeElement : null;
+    const focusedTask = focused?.closest<HTMLElement>('.coordinator-progress-task-toggle')?.dataset.task;
+    const focusedWorker = focused?.closest<HTMLElement>('.coordinator-progress-workers')?.dataset.task;
     head.replaceChildren(...headNodes);
     content.replaceChildren(...contentNodes);
     if (focusedTask) {
       content.querySelector<HTMLElement>(`.coordinator-progress-task-toggle[data-task="${focusedTask}"]`)?.focus();
+    }
+    if (focusedWorker) {
+      content.querySelector<HTMLElement>(`.coordinator-progress-workers[data-task="${focusedWorker}"] > summary`)?.focus();
     }
     commandSlot.replaceChildren(...commandNodes);
   }
@@ -507,9 +621,11 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     },
     repaint() { if (last) render(...last); },
     invalidateEvidence() {
-      if (last?.[0].kind !== 'board' || !last[0].workEvidence) return false;
-      last = [{ ...last[0], workEvidence: undefined }, last[1]];
-      for (const receipt of content.querySelectorAll('.coordinator-progress-live-receipt')) receipt.remove();
+      if (!last || last[0].kind !== 'board') return false;
+      const view = last[0];
+      if (!view.workEvidence && !view.progressEvidence) return false;
+      last = [{ ...view, workEvidence: undefined, progressEvidence: undefined }, last[1]];
+      for (const workers of content.querySelectorAll('.coordinator-progress-workers')) workers.remove();
       const coverage = content.querySelector('.coordinator-progress-evidence-scope');
       if (coverage) coverage.textContent = t('projectCoordination.graph.assignmentsUnavailable');
       return true;

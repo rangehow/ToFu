@@ -381,6 +381,7 @@ export function createProjectCoordinationSurface(ports: {
       const progressBoard: CoordinatorProgressBoard | null = progress && progressMatches ? progress.board : null;
       const translation = progressBoard ? progress?.translation : undefined;
       const workEvidence = progressBoard && !detailsPending && !resumed ? progress?.workEvidence : undefined;
+      const progressEvidence = progressBoard && !detailsPending && !resumed ? progress?.progressEvidence : undefined;
 
       const returnedReport = reportRead.status === 'fulfilled' ? reportRead.value : undefined;
       const reportMatches = !returnedReport || !!binding && typeof returnedReport.projectPath === 'string'
@@ -397,7 +398,7 @@ export function createProjectCoordinationSurface(ports: {
       // A settled non-unread report changes no visible fact, so it must not
       // replace the row or its focus. Unread state and failures do.
       const visibleReport = report?.unread ? report : null;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressUnavailable, boardViewUnavailable, visibleReport,
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressUnavailable, boardViewUnavailable, visibleReport,
         reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;
@@ -520,7 +521,7 @@ export function createProjectCoordinationSurface(ports: {
       if (ports.mode !== 'sidebar' && binding?.availability === 'available' && binding.conversationId === scope.currentConversationId) {
         if (boardCard) {
           const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
-            : progressBoard ? { kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys, workEvidence }
+            : progressBoard ? { kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys, workEvidence, progressEvidence }
               : { kind: 'empty' };
           boardCard.card.render(view, { history, retry: invalidate, openWorker: navigate });
           if (progressBoard && progressBoard.revision !== shownBoardRevision) {

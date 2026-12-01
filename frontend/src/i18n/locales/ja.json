@@ -3411,7 +3411,7 @@
   "projectCoordination.graph.edge.rework": "やり直し",
   "projectCoordination.graph.empty": "達成したいことをコーディネーターに伝えてください。ワーカーの会話とその進捗がここに表示されます。",
   "projectCoordination.graph.hideHistory": "履歴を非表示（{count}）",
-  "projectCoordination.graph.missingConversation": "ワーカーの会話を利用できません",
+  "projectCoordination.graph.missingConversation": "ワーカーの会話が未接続",
   "projectCoordination.graph.noActiveWork": "ワーカーが作業を終えて戻りました。結果を確認するか、次に行うことをコーディネーターに伝えてください。",
   "projectCoordination.graph.open": "開く",
   "projectCoordination.graph.openConversation": "会話を開く：{task}",

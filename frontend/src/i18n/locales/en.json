@@ -262,7 +262,7 @@
   "projectCoordination.graph.reference": "Referenced task unavailable",
   "projectCoordination.graph.dependsOn": "Depends on {task}",
   "projectCoordination.graph.reworkOf": "Rework of {task}",
-  "projectCoordination.graph.missingConversation": "Worker conversation unavailable",
+  "projectCoordination.graph.missingConversation": "No worker conversation linked",
   "projectCoordination.graph.openConversation": "Open conversation: {task}",
   "projectCoordination.sidebarIdle": "No active work",
   "projectCoordination.graph.dependencyUnknown": "Dependency evidence unavailable",

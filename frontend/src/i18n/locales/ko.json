@@ -3411,7 +3411,7 @@
   "projectCoordination.graph.edge.rework": "재작업",
   "projectCoordination.graph.empty": "달성하려는 목표를 코디네이터에게 알려 주세요. 워커 대화와 진행 상황이 여기에 표시됩니다.",
   "projectCoordination.graph.hideHistory": "기록 숨기기 ({count})",
-  "projectCoordination.graph.missingConversation": "워커 대화를 사용할 수 없음",
+  "projectCoordination.graph.missingConversation": "워커 대화가 연결되지 않음",
   "projectCoordination.graph.noActiveWork": "워커가 작업을 마치고 돌아왔습니다. 결과를 검토하거나 다음에 할 일을 코디네이터에게 알려 주세요.",
   "projectCoordination.graph.open": "열기",
   "projectCoordination.graph.openConversation": "대화 열기: {task}",

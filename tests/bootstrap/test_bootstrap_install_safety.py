@@ -1,43 +1,95 @@
-"""Installer boundaries: verified targets, atomic validation and bounded runner."""
+"""Installer boundaries exercised directly against Rust ``tofu install``."""
+from __future__ import annotations
+
 import json
-from types import SimpleNamespace
+import os
+from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 
-from bootstrap_pkg import install
-
 pytestmark = pytest.mark.unit
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _discover_cargo() -> str | None:
+    found = shutil.which('cargo')
+    if found:
+        return found
+    for home in (os.environ.get('CARGO_HOME'), str(Path.home() / '.cargo')):
+        if home and (Path(home) / 'bin' / 'cargo').is_file():
+            return str(Path(home) / 'bin' / 'cargo')
+    return None
+
+
+@pytest.fixture(scope='module')
+def tofu_binary(tmp_path_factory) -> Path:
+    from bootstrap_pkg.runtime import resolve_tofu_binary
+    try:
+        return Path(resolve_tofu_binary(REPO))
+    except RuntimeError:
+        pass
+    cargo = _discover_cargo()
+    if cargo is None:
+        pytest.skip('`tofu` binary not found and cargo unavailable')
+    target = tmp_path_factory.getbasetemp().parent / 'tofu-cli-install-safety-target'
+    subprocess.run(
+        [cargo, 'build', '--locked', '--offline', '-p', 'tofu-cli', '--bin', 'tofu'],
+        cwd=REPO, check=True, env={**os.environ, 'CARGO_TARGET_DIR': str(target)},
+    )
+    return target / 'debug' / 'tofu'
+
+
+def _write_fake_python(path: Path, log: Path, *, pip_rc: int = 0, js_rc: int = 0, js_err: str = '') -> None:
+    path.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, sys\n'
+        f'log = {str(log)!r}\n'
+        'args = sys.argv[1:]\n'
+        'if args[:2] == ["-c", "import sys; print(sys.prefix)"]:\n'
+        f'    print({str(path.parent)!r})\n'
+        '    raise SystemExit(0)\n'
+        'with open(log, "a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(args) + "\\n")\n'
+        'if args and args[0] == "-c":\n'
+        f'    if {js_rc} != 0:\n'
+        f'        sys.stderr.write({js_err!r} + "\\n")\n'
+        f'        raise SystemExit({js_rc})\n'
+        '    print("JavaScript WASM execution and host bridge verified")\n'
+        '    raise SystemExit(0)\n'
+        'print("bounded redacted tail")\n'
+        f'raise SystemExit({pip_rc})\n',
+        encoding='utf-8',
+    )
+    path.chmod(0o755)
+
+
+def _write_fake_conda(path: Path, log: Path, *, rc: int = 0) -> None:
+    path.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, sys\n'
+        f'with open({str(log)!r}, "a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(["conda", *sys.argv[1:]]) + "\\n")\n'
+        'print("conda output")\n'
+        f'raise SystemExit({rc})\n',
+        encoding='utf-8',
+    )
+    path.chmod(0o755)
 
 
 @pytest.fixture
-def harness(monkeypatch, tmp_path):
-    events, calls = [], []
+def project_env(tmp_path: Path):
     (tmp_path / 'requirements.txt').write_text(
         'requests>=2.31\nlxml>=5.3\nlxml_html_clean>=0.4\nmcp>=2,<3\n'
-        'pip>=1\nsetuptools>=1\nwheel>=1\n', encoding='utf-8')
-    monkeypatch.setattr(install, 'BASE_DIR', str(tmp_path))
-    monkeypatch.setattr(install.sys, 'prefix', str(tmp_path))
-    monkeypatch.setattr(install.runtime, '_bus', SimpleNamespace(
-        emit=lambda kind, data: events.append((kind, data))))
-    monkeypatch.setattr('bootstrap_pkg.runtime_checks.check_javascript_runtime',
-                        lambda **kwargs: (True, 'verified'))
-    monkeypatch.setattr('bootstrap_pkg.runtime_repair.repair_javascript_runtime',
-                        lambda detail, **kwargs: (False, detail))
-    state = SimpleNamespace(rc=0, tail='bounded redacted tail', calls=calls,
-                            events=events, prefix=tmp_path)
-
-    def run(command, **kwargs):
-        calls.append((command, kwargs))
-        kwargs['emit'](state.tail)
-        return state.rc, state.tail
-
-    monkeypatch.setattr(install, 'run_command', run)
-    monkeypatch.setattr(install, '_find_conda_exe', lambda: '/fake/conda')
-    return state
+        'pip>=1\nsetuptools>=1\nwheel>=1\n',
+        encoding='utf-8',
+    )
+    return tmp_path
 
 
 @pytest.mark.parametrize('packages', [
-    [], 'requests', None, [None], [1], ['requests'] * 33,
+    [], ['requests'] * 33,
     ['requests', '--target=/tmp/elsewhere'], ['requests', '-e'],
     ['requests', 'https://example.invalid/pkg.whl'], ['requests', './pkg'],
     ['requests', '/tmp/pkg'], ['requests', r'C:\pkg'],
@@ -48,11 +100,25 @@ def harness(monkeypatch, tmp_path):
     ['requests\n--upgrade'], ['requests;python_version>="3"'],
     ['requests===anything'], ['requests>=garbage'], ['requests[--bad]'],
 ])
-def test_rejects_entire_suggestion_without_spawning(harness, packages):
-    success, message = install._pip_install(packages)
-    assert not success and message
-    assert harness.calls == []
-    assert harness.events == []
+def test_rejects_entire_suggestion_without_spawning(
+    tofu_binary: Path, project_env: Path, packages: list[str],
+):
+    log = project_env / 'calls.jsonl'
+    fake_py = project_env / 'fake_python'
+    _write_fake_python(fake_py, log)
+    res = subprocess.run(
+        [
+            str(tofu_binary), 'install', 'pip',
+            '--project', str(project_env),
+            '--python', str(fake_py),
+            *packages,
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert payload['ok'] is False and payload['output']
+    assert not log.exists()
 
 
 @pytest.mark.parametrize('package', [
@@ -60,89 +126,191 @@ def test_rejects_entire_suggestion_without_spawning(harness, packages):
     'LXML.HTML_CLEAN==0.4', 'requests!=2.0.*', 'requests~=2.31',
     'charset-normalizer', 'black', 'mypy',
 ])
-def test_valid_declared_and_known_packages_use_runner(harness, package):
-    assert install._pip_install([package]) == (True, harness.tail)
-    command, options = harness.calls[0]
-    assert command == [install.sys.executable, '-m', 'pip', 'install',
-                       '--no-input', package]
-    assert options['cwd'] == str(harness.prefix)
-    assert options['timeout'] == install.PIP_TIMEOUT
-    assert ('pip_output', harness.tail) in harness.events
+def test_valid_declared_and_known_packages_use_runner(
+    tofu_binary: Path, project_env: Path, package: str,
+):
+    log = project_env / 'calls.jsonl'
+    fake_py = project_env / 'fake_python'
+    _write_fake_python(fake_py, log)
+    res = subprocess.run(
+        [
+            str(tofu_binary), 'install', 'pip',
+            '--project', str(project_env),
+            '--python', str(fake_py),
+            package,
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    payload = json.loads(res.stdout)
+    assert payload['ok'] is True
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert calls == [['-m', 'pip', 'install', '--no-input', package]]
 
 
-def test_inherited_conda_activation_does_not_own_current_interpreter(harness, monkeypatch, tmp_path):
-    foreign = tmp_path / 'foreign'
+def test_inherited_conda_activation_does_not_own_current_interpreter(
+    tofu_binary: Path, project_env: Path,
+):
+    foreign = project_env / 'foreign'
     (foreign / 'conda-meta').mkdir(parents=True)
-    monkeypatch.setenv('CONDA_PREFIX', str(foreign))
-    monkeypatch.setenv('CONDA_DEFAULT_ENV', 'base')
-    monkeypatch.setattr(install.sys, 'executable', '/miniconda/bin/python')
-    assert not install._running_in_conda_env()
-    assert not install._try_conda_install_deps()
-    assert harness.calls == []
+    log = project_env / 'calls.jsonl'
+    fake_conda = project_env / 'fake_conda'
+    _write_fake_conda(fake_conda, log)
+    env = dict(os.environ, CONDA_PREFIX=str(foreign), CONDA_DEFAULT_ENV='base')
+    res = subprocess.run(
+        [
+            str(tofu_binary), 'install', 'conda-deps',
+            '--project', str(project_env),
+            '--prefix', str(project_env),
+            '--conda', str(fake_conda),
+        ],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert res.returncode == 1
+    assert not log.exists()
 
 
 @pytest.mark.parametrize('rc', [0, 1, 124, 127])
-def test_conda_only_modifies_verified_current_prefix(harness, monkeypatch, rc):
-    (harness.prefix / 'conda-meta').mkdir()
-    monkeypatch.setenv('CONDA_PREFIX', '/unrelated/base')
-    monkeypatch.setenv('CONDA_DEFAULT_ENV', 'base')
-    harness.rc = rc
-    assert install._running_in_conda_env()
-    assert install._try_conda_install_deps() is (rc == 0)
-    assert len(harness.calls) == 1
-    command, options = harness.calls[0]
-    assert command[:4] == ['/fake/conda', 'install', '-p', str(harness.prefix)]
-    assert not {'uninstall', 'update', 'config', 'base', '-n'} & set(command)
-    assert options['timeout'] == 600
-    phases = [json.loads(data) for kind, data in harness.events if kind == 'phase']
-    assert phases[-1]['status'] == ('done' if rc == 0 else 'error')
+def test_conda_only_modifies_verified_current_prefix(
+    tofu_binary: Path, project_env: Path, rc: int,
+):
+    (project_env / 'conda-meta').mkdir()
+    log = project_env / 'calls.jsonl'
+    fake_conda = project_env / 'fake_conda'
+    _write_fake_conda(fake_conda, log, rc=rc)
+    env = dict(os.environ, CONDA_PREFIX='/unrelated/base', CONDA_DEFAULT_ENV='base')
+    res = subprocess.run(
+        [
+            str(tofu_binary), 'install', 'conda-deps',
+            '--project', str(project_env),
+            '--prefix', str(project_env),
+            '--conda', str(fake_conda),
+        ],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert (res.returncode == 0) is (rc == 0)
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(calls) == 1
+    cmd = calls[0]
+    assert cmd[:4] == ['conda', 'install', '-p', str(project_env.resolve())]
+    assert not ({'uninstall', 'update', 'config', 'base', '-n'} & set(cmd))
 
 
 @pytest.mark.parametrize('flow', ['requirements', 'pip', 'mypyc'])
 @pytest.mark.parametrize('rc', [0, 124, 127])
-def test_all_pip_flows_delegate_and_report_failure(harness, flow, rc):
-    harness.rc = rc
+def test_all_pip_flows_delegate_and_report_failure(
+    tofu_binary: Path, project_env: Path, flow: str, rc: int,
+):
+    log = project_env / 'calls.jsonl'
+    fake_py = project_env / 'fake_python'
+    _write_fake_python(fake_py, log, pip_rc=rc, js_rc=0)
     if flow == 'requirements':
-        result = install._try_requirements_txt()
-        assert '-r' in harness.calls[0][0]
+        res = subprocess.run(
+            [
+                str(tofu_binary), 'install', 'requirements',
+                '--project', str(project_env),
+                '--python', str(fake_py),
+                '--prefix', str(project_env),
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        assert '-r' in calls[0]
     elif flow == 'pip':
-        result, output = install._pip_install(['requests'])
-        assert output == harness.tail
+        res = subprocess.run(
+            [
+                str(tofu_binary), 'install', 'pip',
+                '--project', str(project_env),
+                '--python', str(fake_py),
+                'requests',
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert json.loads(res.stdout)['ok'] is (rc == 0)
     else:
-        result = install._try_fix_mypyc("No module named 'abc123__mypyc'")
-        assert '--force-reinstall' in harness.calls[0][0]
-        assert 'charset-normalizer' in harness.calls[0][0]
-    assert result is (rc == 0)
-    assert len(harness.calls) == 1
-    assert harness.calls[0][1]['timeout'] == install.PIP_TIMEOUT
-    if flow != 'pip':
-        phases = [json.loads(data) for kind, data in harness.events if kind == 'phase']
-        assert phases[-1]['status'] == ('done' if rc == 0 else 'error')
+        res = subprocess.run(
+            [
+                str(tofu_binary), 'install', 'mypyc',
+                '--project', str(project_env),
+                '--python', str(fake_py),
+            ],
+            input="No module named 'abc123__mypyc'",
+            capture_output=True, text=True, timeout=15,
+        )
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        assert '--force-reinstall' in calls[0] and 'charset-normalizer' in calls[0]
+    assert (res.returncode == 0) is (rc == 0)
 
 
-def test_conda_failure_falls_back_without_preemptive_uninstall(harness):
-    (harness.prefix / 'conda-meta').mkdir()
-    harness.rc = 124
-    assert not install._try_requirements_txt()
-    assert len(harness.calls) == 2
-    assert harness.calls[1][0][1:4] == ['-m', 'pip', 'install']
-    assert all('uninstall' not in command for command, _ in harness.calls)
+def test_conda_failure_falls_back_without_preemptive_uninstall(
+    tofu_binary: Path, project_env: Path,
+):
+    (project_env / 'conda-meta').mkdir()
+    log = project_env / 'calls.jsonl'
+    fake_py = project_env / 'fake_python'
+    fake_conda = project_env / 'conda'
+    _write_fake_python(fake_py, log, pip_rc=1)
+    _write_fake_conda(fake_conda, log, rc=124)
+    env = dict(os.environ, CONDA_EXE=str(fake_conda))
+    res = subprocess.run(
+        [
+            str(tofu_binary), 'install', 'requirements',
+            '--project', str(project_env),
+            '--python', str(fake_py),
+            '--prefix', str(project_env),
+        ],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert res.returncode == 1
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(calls) == 2
+    assert calls[0][0] == 'conda'
+    assert calls[1][:3] == ['-m', 'pip', 'install']
+    assert all('uninstall' not in c for c in calls)
 
 
-def test_requirements_success_does_not_hide_unusable_native_runtime(harness, monkeypatch):
-    monkeypatch.setattr('bootstrap_pkg.runtime_checks.check_javascript_runtime',
-                        lambda **kwargs: (False, 'GLIBC_2.18 not found'))
-    assert not install._try_requirements_txt()
-    phases = [json.loads(data) for kind, data in harness.events if kind == 'phase']
-    assert phases[-1]['status'] == 'error'
-    assert 'GLIBC_2.18' in phases[-1]['detail']
+def test_requirements_success_does_not_hide_unusable_native_runtime(
+    tofu_binary: Path, project_env: Path,
+):
+    log = project_env / 'calls.jsonl'
+    fake_py = project_env / 'fake_python'
+    _write_fake_python(fake_py, log, pip_rc=0, js_rc=1, js_err='missing wasmtime')
+    res = subprocess.run(
+        [
+            str(tofu_binary), 'install', 'requirements',
+            '--project', str(project_env),
+            '--python', str(fake_py),
+            '--prefix', str(project_env),
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert res.returncode == 1
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(calls) == 2
+    assert calls[0][:3] == ['-m', 'pip', 'install']
+    assert calls[1][0] == '-c'
 
 
-def test_conda_requirements_success_still_requires_runtime_verification(harness, monkeypatch):
-    (harness.prefix / 'conda-meta').mkdir()
-    monkeypatch.setattr('bootstrap_pkg.runtime_checks.check_javascript_runtime',
-                        lambda **kwargs: (False, 'GLIBC_2.28 not found'))
-    assert not install._try_requirements_txt()
-    phases = [json.loads(data) for kind, data in harness.events if kind == 'phase']
-    assert phases[-1]['status'] == 'error'
-    assert len(harness.calls) == 1
+def test_conda_requirements_success_still_requires_runtime_verification(
+    tofu_binary: Path, project_env: Path,
+):
+    (project_env / 'conda-meta').mkdir()
+    log = project_env / 'calls.jsonl'
+    fake_py = project_env / 'fake_python'
+    fake_conda = project_env / 'conda'
+    _write_fake_python(fake_py, log, pip_rc=0, js_rc=1, js_err='missing wasmtime')
+    _write_fake_conda(fake_conda, log, rc=0)
+    env = dict(os.environ, CONDA_EXE=str(fake_conda))
+    res = subprocess.run(
+        [
+            str(tofu_binary), 'install', 'requirements',
+            '--project', str(project_env),
+            '--python', str(fake_py),
+            '--prefix', str(project_env),
+        ],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert res.returncode == 1
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert calls[0][0] == 'conda'
+    assert calls[1][0] == '-c'

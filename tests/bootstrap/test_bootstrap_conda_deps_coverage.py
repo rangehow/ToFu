@@ -202,6 +202,18 @@ class BootstrapCondaDepsCoverageTest(unittest.TestCase):
             f'({specs["mcp"]!r}); `pip install mcp` resolves to the breaking '
             f'2.x. Use ">=1.0,<2".')
 
+    def test_rust_tofu_install_conda_deps_matches_manifest(self):
+        """Rust `tofu install deps-json` stays in lockstep with `_CONDA_PYTHON_DEPS`."""
+        import json
+        from bootstrap_pkg.runtime import resolve_tofu_binary, run_tofu
+        try:
+            resolve_tofu_binary(_ROOT)
+        except RuntimeError:
+            self.skipTest('tofu binary not built on PATH')
+        res = run_tofu(['install', 'deps-json'], base_dir=_ROOT)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), list(bootstrap._CONDA_PYTHON_DEPS))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -149,7 +149,8 @@ def test_unsafe_archive_never_replaces_previous_cache(tmp_path, member):
 
 
 def test_uv_resolver_and_real_local_wheel_acquisition(tmp_path, monkeypatch):
-    if install_artifacts.shutil.which('uv') is None:
+    import shutil
+    if shutil.which('uv') is None:
         pytest.skip('uv is unavailable')
     # The target identity probe reads pip's tag table, as in the pip-seeded
     # environments install.sh creates; a venv built without --seed has none.
@@ -172,21 +173,14 @@ def test_uv_resolver_and_real_local_wheel_acquisition(tmp_path, monkeypatch):
     assert 'demo==1.0' in lock.read_text()
 
 
-def test_publication_failure_restores_previous_cache(tmp_path, monkeypatch):
+def test_publication_failure_restores_previous_cache(tmp_path):
     requirements = tmp_path / 'requirements.txt'
     requirements.write_text('demo>=1\n')
     cache = house(tmp_path, requirements)
     before = (cache / 'manifest.json').read_bytes()
-    stage = tmp_path / 'replacement'
-    stage.mkdir()
-    rename = Path.rename
-    def fail(source, dest):
-        if source == stage:
-            raise OSError('publication failure')
-        return rename(source, dest)
-    monkeypatch.setattr(Path, 'rename', fail)
-    with pytest.raises(OSError, match='publication failure'):
-        wheels._replace(stage, cache)
+    missing_stage = tmp_path / 'missing-replacement'
+    with pytest.raises(ValueError):
+        wheels._replace(missing_stage, cache)
     assert (cache / 'manifest.json').read_bytes() == before
 
 
@@ -204,16 +198,29 @@ def test_release_and_lock_changes_invalidate_cached_resolution(tmp_path):
 def test_incomplete_uv_acquisition_never_publishes(tmp_path, monkeypatch):
     requirements = tmp_path / 'requirements.txt'
     requirements.write_text('demo>=1\n')
-    monkeypatch.setattr(install_artifacts.shutil, 'which', lambda name: 'uv')
+    fake_bin = tmp_path / 'fake-bin'
+    fake_bin.mkdir()
+    fake_uv = fake_bin / 'uv'
+    fake_uv.write_text(
+        '#!/usr/bin/env python3\n'
+        'import sys\n'
+        'from pathlib import Path\n'
+        'args = sys.argv[1:]\n'
+        'if "compile" in args:\n'
+        '    Path(args[args.index("--output-file") + 1]).write_text("demo==1.0\\n")\n',
+        encoding='utf-8',
+    )
+    fake_uv.chmod(0o755)
+    fake_py = tmp_path / 'fake_python'
+    fake_py.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    fake_py.chmod(0o755)
+    from bootstrap_pkg.runtime import resolve_tofu_binary
+    tofu_dir = str(Path(resolve_tofu_binary()).parent)
+    monkeypatch.setenv('PATH', f'{fake_bin}:{tofu_dir}:/usr/bin:/bin')
     monkeypatch.setattr(wheels, 'identity', lambda python: RUNTIME)
     monkeypatch.setattr(wheels, 'release_bundle', lambda *args: None)
-    def run(command, **kwargs):
-        if 'compile' in command:
-            Path(command[command.index('--output-file') + 1]).write_text('demo==1.0\n')
-        # A fault-injected successful acquisition with an OMITTED wheel.
-    monkeypatch.setattr(install_artifacts.subprocess, 'run', run)
     with pytest.raises(ValueError, match='incomplete'):
-        install_artifacts.prepare_python_wheels('unused', requirements, tmp_path / 'house')
+        install_artifacts.prepare_python_wheels(str(fake_py), requirements, tmp_path / 'house')
     assert not (tmp_path / 'house').exists()
 
 
@@ -236,22 +243,33 @@ def test_pip_fallback_obeys_release_constraints(tmp_path, monkeypatch):
     requirements.write_text('demo>=1\n')
     constraints = tmp_path / 'install-constraints.txt'
     constraints.write_text('demo==1.0\n')
-    monkeypatch.setattr(install_artifacts.shutil, 'which', lambda name: None)
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append(command)
-        if '--dry-run' in command:
-            report = Path(command[command.index('--report') + 1])
-            report.write_text(json.dumps({'install': [{
-                'metadata': {'name': 'demo', 'version': '1.0'},
-                'download_info': {'url': 'https://example.invalid/demo.whl',
-                                  'archive_info': {'hashes': {'sha256': 'a' * 64}}}}]}))
-        else:
-            wheel(Path(command[command.index('--wheel-dir') + 1]))
-
-    monkeypatch.setattr(install_artifacts.subprocess, 'run', run)
-    install_artifacts._acquire_python_wheels('python', requirements, tmp_path / 'house')
+    calls_log = tmp_path / 'calls.jsonl'
+    fake_py = tmp_path / 'fake_python'
+    fake_py.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, sys, zipfile\n'
+        'from pathlib import Path\n'
+        f'with open({str(calls_log)!r}, "a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+        'args = sys.argv[1:]\n'
+        'if "--dry-run" in args:\n'
+        '    report = Path(args[args.index("--report") + 1])\n'
+        '    report.write_text(json.dumps({"install": [{\n'
+        '        "metadata": {"name": "demo", "version": "1.0"},\n'
+        '        "download_info": {"url": "https://example.invalid/demo.whl",\n'
+        '                          "archive_info": {"hashes": {"sha256": "a" * 64}}}}]}))\n'
+        'elif "wheel" in args:\n'
+        '    wdir = Path(args[args.index("--wheel-dir") + 1])\n'
+        '    with zipfile.ZipFile(wdir / "demo-1.0-py3-none-any.whl", "w") as zf:\n'
+        '        zf.writestr("demo-1.0.dist-info/METADATA", "Name: demo\\nVersion: 1.0\\n")\n',
+        encoding='utf-8',
+    )
+    fake_py.chmod(0o755)
+    from bootstrap_pkg.runtime import resolve_tofu_binary
+    tofu_dir = str(Path(resolve_tofu_binary()).parent)
+    monkeypatch.setenv('PATH', f'{tofu_dir}:/usr/bin:/bin')
+    install_artifacts._acquire_python_wheels(str(fake_py), requirements, tmp_path / 'house')
+    calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
     resolution = calls[0]
     assert '--constraint' in resolution
     assert resolution[resolution.index('--constraint') + 1] == str(constraints)

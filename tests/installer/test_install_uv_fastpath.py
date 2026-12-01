@@ -434,9 +434,16 @@ def test_healthcheck_probe_actually_launches_chromium():
     without that it would report a FALSE failure.
     """
     with open(os.path.join(ROOT, 'healthcheck.py'), 'r', encoding='utf-8') as f:
-        text = f.read()
-    probe = text[text.index('# 6. Optional browser engine'):]
-    probe = probe[:probe.index("print(f\"\\n{C.BOLD}")]
+        shim = f.read()
+    assert "'healthcheck'" in shim and 'resolve_tofu_binary' in shim, \
+        'healthcheck.py must delegate to the Rust `tofu healthcheck` binary'
+    with open(
+        os.path.join(ROOT, 'packages', 'tofu-cli', 'src', 'healthcheck.rs'),
+        'r', encoding='utf-8',
+    ) as f:
+        rs_text = f.read()
+    probe = rs_text[rs_text.index('const BROWSER_LAUNCH_PROBE_PY'):]
+    probe = probe[:probe.index('fn find_browser_binary')]
     assert 'chromium.launch' in probe, \
         'healthcheck browser probe never launches Chromium (import-only check)'
     assert 'measureText' in probe, \
@@ -769,6 +776,8 @@ def test_chromium_env_survives_the_export():
     import importlib
     pytest.importorskip('export', reason='export.py not shipped in opensource')
     export = importlib.import_module('export')
+    if not hasattr(export, '_should_exclude'):
+        pytest.skip('export.py not shipped in opensource')
 
     target = 'chromium_env.py'
     for mode in ('personal', 'internal', 'opensource'):

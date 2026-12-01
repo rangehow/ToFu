@@ -21,7 +21,16 @@ replacing `serverctl.py`, `healthcheck.py`, and `bootstrap_pkg/` entry glue
   `/api/health`, `/api/ready`, `/` HTML, supervisor `/health` and `/status`,
   `tofu-sql-authority status`, TofuDB/SQLite storage roots, `.server.lock`,
   `.storage-sidecar-lease.json`, cgroup memory, disk usage, listener PIDs,
-  static HTML/CDN/ESM asset integrity, and the compiled Rust binary inventory.
+  Chromium launch & glyph rendering, static HTML/CDN/ESM asset integrity, and
+  the compiled Rust binary inventory.
+- **Native bootstrap, installer & repair (`src/bootstrap.rs`, `src/bootstrap_status.rs`,
+  `src/bootstrap_providers.rs`, `src/bootstrap_install.rs`, `src/bounded_exec.rs`,
+  `src/install_tx.rs`, `src/runtime_repair.rs`, `src/python_wheels.rs`)**:
+  `tofu bootstrap`, `tofu status-page`, `tofu install <exec|tx|wheels|artifacts|pip|conda-deps|requirements|mypyc>`,
+  and `tofu repair [--check|--repair]` own the pre-boot repair launcher,
+  loopback SSE status server + API config form, provider template/discovery/staging,
+  bounded subprocess watchdog/redaction, transactional environment commit/cleanup,
+  portable Python wheelhouse admission, and Wasmtime native runtime verification/repair.
 - **Standalone binary dispatch (`src/dispatch.rs`)**: `serve`, `engine`, `db`,
   `sql-authority`, `node`, `mcp-host`, `channel-stdio-link`, `agent-runtime`,
   `fabric`, and `xtask` discover sibling -> repo `target/{release,debug}` ->

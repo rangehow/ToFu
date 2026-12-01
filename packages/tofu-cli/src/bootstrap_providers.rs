@@ -1,0 +1,1302 @@
+//! Provider templates, capability inference, SSRF-safe model catalogue
+//! discovery, and atomic secret-free provider staging.
+//!
+//! Replaces `bootstrap_pkg/providers.py` natively inside `tofu`.
+
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tofu_manager::envpolicy::{self, Env};
+use tofu_manager::json::python_pretty;
+
+const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STAGED_MODELS: usize = 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Minimal built-in bootstrap form scaffolding (overridden by disk tiers).
+pub fn builtin_provider_templates() -> Vec<Value> {
+    vec![
+        json!({
+            "key": "anthropic",
+            "brand": "claude",
+            "category": "official",
+            "name": "Anthropic",
+            "base_url": "https://api.anthropic.com/v1",
+            "models": [
+                {"model_id": "fable-5.1",         "capabilities": ["text", "vision", "thinking"]},
+                {"model_id": "fable-5",           "capabilities": ["text", "vision", "thinking"]},
+                {"model_id": "claude-opus-4-8",   "capabilities": ["text", "vision", "thinking"]},
+                {"model_id": "claude-opus-4-7",   "capabilities": ["text", "vision", "thinking"]},
+                {"model_id": "claude-sonnet-4-6", "capabilities": ["text", "vision", "thinking"]},
+                {"model_id": "claude-haiku-4-5",  "capabilities": ["text", "vision", "cheap"]},
+            ]
+        }),
+        json!({
+            "key": "custom",
+            "brand": "custom",
+            "category": "custom",
+            "name": "Custom (OpenAI-compatible)",
+            "base_url": "",
+            "models": [
+                {"model_id": "", "capabilities": ["text"]}
+            ]
+        }),
+    ]
+}
+
+fn expand_tilde(raw: &str, env: &Env) -> PathBuf {
+    if raw == "~" {
+        if let Some(home) = env.get("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = env.get("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn absolute_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path
+    }
+}
+
+/// Stdlib twin of `lib.runtime.runtime_paths.data_root` for pre-dependency setup.
+pub fn bootstrap_data_root(base_dir: &Path, env: &Env) -> PathBuf {
+    if let Some(explicit) = env
+        .get("TOFU_DATA_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let resolved = absolute_path(expand_tilde(explicit, env));
+        if resolved.file_name().and_then(|n| n.to_str()) == Some("data") {
+            return resolved;
+        }
+        return resolved.join("data");
+    }
+
+    let per_user_data = || -> PathBuf {
+        let home = env
+            .get("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/Tofu/data")
+        } else {
+            let base = env
+                .get("XDG_DATA_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share"));
+            base.join("Tofu/data")
+        }
+    };
+
+    let intree = base_dir.join("data");
+    let layout = env
+        .get("TOFU_DATA_LAYOUT")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "auto".into());
+    let layout = match layout.as_str() {
+        "auto" | "intree" | "xdg" => layout.as_str(),
+        _ => "auto",
+    };
+    let populated = intree.is_dir()
+        && fs::read_dir(&intree)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some();
+    if layout == "intree" || (layout == "auto" && populated) {
+        intree
+    } else {
+        per_user_data()
+    }
+}
+
+fn in_tree_bundle_template_dirs(base_dir: &Path) -> Vec<PathBuf> {
+    let bundles_root = base_dir.join("bundles");
+    let Ok(entries) = fs::read_dir(&bundles_root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.into_iter()
+        .map(|d| d.join("provider_templates"))
+        .filter(|d| d.is_dir())
+        .collect()
+}
+
+/// Merge builtin templates with package, deployment, bundle, and user tiers.
+pub fn load_provider_templates(
+    base_dir: &Path,
+    data_root: &Path,
+    extra_bundle_dirs: &[PathBuf],
+) -> Vec<Value> {
+    let mut out = builtin_provider_templates();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (idx, item) in out.iter().enumerate() {
+        if let Some(key) = item.get("key").and_then(Value::as_str) {
+            seen.insert(key.to_owned(), idx);
+        }
+    }
+
+    let mut template_dirs = vec![
+        base_dir.join("lib/model_info/data"),
+        base_dir.join("static/provider_templates"),
+    ];
+    let mut seen_bundle_roots: HashSet<PathBuf> = HashSet::new();
+    for dir in in_tree_bundle_template_dirs(base_dir)
+        .into_iter()
+        .chain(extra_bundle_dirs.iter().cloned())
+    {
+        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_bundle_roots.insert(canonical) {
+            template_dirs.push(dir);
+        }
+    }
+    template_dirs.push(data_root.join("config/provider_templates"));
+
+    for extras_dir in template_dirs {
+        if !extras_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&extras_dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".json"))
+            })
+            .collect();
+        files.sort();
+        for fpath in files {
+            let fname = fpath
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let text = match fs::read_to_string(&fpath) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("[bootstrap] Could not read template {fname}: {err}");
+                    continue;
+                }
+            };
+            let parsed: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("[bootstrap] Could not read template {fname}: {err}");
+                    continue;
+                }
+            };
+            let Some(mut obj) = parsed.as_object().cloned() else {
+                continue;
+            };
+            let Some(key) = obj
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let recipes: Vec<Value> =
+                if let Some(arr) = obj.get("offering_recipes").and_then(Value::as_array) {
+                    arr.iter().filter(|v| v.is_object()).cloned().collect()
+                } else if let Some(arr) = obj.get("models").and_then(Value::as_array) {
+                    arr.iter().filter(|v| v.is_object()).cloned().collect()
+                } else {
+                    Vec::new()
+                };
+            let is_discovery = obj.get("catalog_mode").and_then(Value::as_str) == Some("discovery");
+            if recipes.is_empty() && !is_discovery {
+                continue;
+            }
+            obj.insert("models".into(), Value::Array(recipes));
+            let val = Value::Object(obj);
+            if let Some(&idx) = seen.get(&key) {
+                out[idx] = val;
+            } else {
+                seen.insert(key, out.len());
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
+/// Infer default capabilities for live model IDs absent from bundled metadata.
+pub fn infer_capabilities(model_id: &str) -> Vec<String> {
+    let mid = model_id.to_ascii_lowercase();
+    if ["embedding", "embed-", "text-embedding"]
+        .iter()
+        .any(|x| mid.contains(x))
+    {
+        return vec!["embedding".into()];
+    }
+    if [
+        "image-gen",
+        "image_generation",
+        "gpt-image",
+        "dall-e",
+        "imagen",
+    ]
+    .iter()
+    .any(|x| mid.contains(x))
+    {
+        return vec!["image_gen".into()];
+    }
+    if ["transcribe", "whisper", "speech-to-text"]
+        .iter()
+        .any(|x| mid.contains(x))
+    {
+        return vec!["transcription".into()];
+    }
+    let mut caps = vec!["text".to_owned()];
+    if [
+        "vision", "-vl", "vl-", "omni", "gemini", "claude", "gpt-4o", "gpt-4.1", "gpt-5",
+    ]
+    .iter()
+    .any(|x| mid.contains(x))
+    {
+        caps.push("vision".into());
+    }
+    if [
+        "thinking",
+        "reasoner",
+        "reasoning",
+        "deepseek-r1",
+        "qwq",
+        "o1",
+        "o3",
+        "o4",
+        "gpt-5",
+        "claude",
+    ]
+    .iter()
+    .any(|x| mid.contains(x))
+    {
+        caps.push("thinking".into());
+    }
+    if ["mini", "nano", "flash", "lite", "haiku", "turbo", "small"]
+        .iter()
+        .any(|x| mid.contains(x))
+    {
+        caps.push("cheap".into());
+    }
+    caps
+}
+
+fn has_capability(model: &Value, cap: &str) -> bool {
+    model
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(cap)))
+}
+
+/// Keep a valid chat model selection; otherwise choose a cheap chat model.
+pub fn choose_model(models: &[Value], requested: &str) -> String {
+    let chat: Vec<&Value> = models
+        .iter()
+        .filter(|m| has_capability(m, "text"))
+        .collect();
+    if !requested.is_empty()
+        && chat
+            .iter()
+            .any(|m| m.get("model_id").and_then(Value::as_str) == Some(requested))
+    {
+        return requested.to_owned();
+    }
+    for model in &chat {
+        if has_capability(model, "cheap") {
+            if let Some(id) = model.get("model_id").and_then(Value::as_str) {
+                return id.to_owned();
+            }
+        }
+    }
+    chat.first()
+        .and_then(|m| m.get("model_id").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Convert the matching bundled template into persisted bootstrap rows.
+pub fn template_models(base_url: &str, templates: &[Value]) -> Vec<Value> {
+    let norm = base_url.trim_end_matches('/');
+    let Some(template) = templates.iter().find(|tpl| {
+        tpl.get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_end_matches('/')
+            == norm
+    }) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let Some(raw_models) = template.get("models").and_then(Value::as_array) else {
+        return result;
+    };
+    for raw in raw_models {
+        let Some(mut row) = raw.as_object().cloned() else {
+            continue;
+        };
+        let Some(model_id) = row
+            .get("model_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let caps: Vec<String> = match row.get("capabilities").and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => infer_capabilities(&model_id),
+        };
+        let thinking = caps.iter().any(|c| c == "thinking");
+        row.insert(
+            "capabilities".into(),
+            Value::Array(caps.into_iter().map(Value::String).collect()),
+        );
+        row.entry("aliases").or_insert_with(|| json!([]));
+        row.entry("rpm").or_insert_with(|| json!(30));
+        row.entry("cost").or_insert_with(|| json!(0.01));
+        row.entry("thinking_default")
+            .or_insert_with(|| json!(thinking));
+        row.insert("catalog_managed".into(), json!(true));
+        row.insert("catalog_source".into(), json!("template"));
+        result.push(Value::Object(row));
+    }
+    result
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedHttpUrl {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path_and_query: String,
+}
+
+pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        ("https".to_owned(), r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        ("http".to_owned(), r)
+    } else {
+        return Err("model endpoint must be an http(s) URL with a hostname".into());
+    };
+    let (authority, path_and_query) = match rest.find(|c| ['/', '?', '#'].contains(&c)) {
+        Some(idx) => {
+            let p = &rest[idx..];
+            let p = p.split('#').next().unwrap_or("");
+            let path = if p.is_empty() {
+                "/".to_owned()
+            } else if p.starts_with('/') {
+                p.to_owned()
+            } else {
+                format!("/{p}")
+            };
+            (&rest[..idx], path)
+        }
+        None => (rest, "/".to_owned()),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Invalid base_url".into());
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return Err("Invalid base_url".into());
+        };
+        let host = authority[1..end].to_owned();
+        let tail = &authority[end + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            envpolicy::valid_port(port_str).ok_or_else(|| "Invalid URL port".to_owned())?
+        } else {
+            return Err("Invalid base_url".into());
+        };
+        (host, port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let port = envpolicy::valid_port(port_str).ok_or_else(|| "Invalid URL port".to_owned())?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), default_port)
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        return Err("model endpoint must be an http(s) URL with a hostname".into());
+    }
+    Ok(ParsedHttpUrl {
+        scheme,
+        host,
+        port,
+        path_and_query,
+    })
+}
+
+fn is_ipv4_private(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+}
+
+fn is_ipv4_reserved(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    (o[0] >= 240) || ip.is_broadcast()
+}
+
+fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_ipv6_unique_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_blocked_ip(raw_ip: IpAddr, block_loopback: bool, block_private: bool) -> bool {
+    let ip = match raw_ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let blocked = v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || is_ipv4_reserved(v4);
+            blocked
+                || (block_loopback && v4.is_loopback())
+                || (block_private && is_ipv4_private(v4) && !v4.is_loopback())
+        }
+        IpAddr::V6(v6) => {
+            let blocked = is_ipv6_link_local(v6) || v6.is_multicast() || v6.is_unspecified();
+            blocked
+                || (block_loopback && v6.is_loopback())
+                || (block_private && is_ipv6_unique_local(v6) && !v6.is_loopback())
+        }
+    }
+}
+
+fn env_truthy(env: &Env, key: &str) -> bool {
+    env.get(key).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub fn check_ssrf_target(url: &str, env: &Env) -> Result<ParsedHttpUrl, String> {
+    let parsed = parse_http_url(url)?;
+    let allow_hosts: HashSet<String> = env
+        .get("TOFU_BYO_ALLOW_HOSTS")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !allow_hosts.contains(&parsed.host.to_ascii_lowercase()) {
+        let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?
+            .collect();
+        if addrs.is_empty() {
+            return Err("model endpoint DNS returned no addresses".into());
+        }
+        let block_loopback = env_truthy(env, "TOFU_BYO_BLOCK_LOOPBACK");
+        let block_private = env_truthy(env, "TOFU_BYO_BLOCK_PRIVATE");
+        for sock in addrs {
+            if is_blocked_ip(sock.ip(), block_loopback, block_private) {
+                return Err(format!(
+                    "model endpoint resolves to blocked address {}",
+                    sock.ip()
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn http_get_models(
+    parsed: &ParsedHttpUrl,
+    api_key: &str,
+    timeout_secs: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    let duration = Duration::from_secs(timeout_secs.clamp(1, 60));
+    if parsed.scheme == "http" {
+        let mut addrs = (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?;
+        let addr = addrs
+            .next()
+            .ok_or_else(|| "DNS returned no addresses".to_owned())?;
+        let mut stream = TcpStream::connect_timeout(&addr, duration).map_err(|e| e.to_string())?;
+        let _ = stream.set_read_timeout(Some(duration));
+        let _ = stream.set_write_timeout(Some(duration));
+        let host_hdr = if parsed.port == 80 {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {api_key}\r\nUser-Agent: Tofu-Bootstrap/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            parsed.path_and_query
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() > MAX_DISCOVERY_BYTES + 65536 {
+                        return Err("model discovery response exceeded 4 MiB".into());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err("missing HTTP header terminator".into());
+        };
+        let head = String::from_utf8_lossy(&raw[..end]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| "missing HTTP status code".to_owned())?;
+        let body = raw[end + 4..].to_vec();
+        if body.len() > MAX_DISCOVERY_BYTES {
+            return Err("model discovery response exceeded 4 MiB".into());
+        }
+        return Ok((status, body));
+    }
+
+    // HTTPS without following redirects; pass Authorization via curl stdin config (-K -)
+    // so the bearer token never appears in process argv.
+    let url = format!(
+        "{}://{}:{}{}",
+        parsed.scheme, parsed.host, parsed.port, parsed.path_and_query
+    );
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-redirs",
+            "0",
+            "--max-time",
+            &timeout_secs.clamp(1, 60).to_string(),
+            "--max-filesize",
+            &(MAX_DISCOVERY_BYTES + 1).to_string(),
+            "-K",
+            "-",
+            "-w",
+            "\n%{http_code}",
+            &url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let escaped_key = api_key.replace('\\', "\\\\").replace('"', "\\\"");
+        let cfg = format!(
+            "header = \"Authorization: Bearer {escaped_key}\"\n\
+             header = \"User-Agent: Tofu-Bootstrap/1.0\"\n\
+             header = \"Accept: application/json\"\n"
+        );
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            format!("curl exit {}", output.status.code().unwrap_or(1))
+        } else {
+            err
+        });
+    }
+    let Some(split) = output.stdout.iter().rposition(|&b| b == b'\n') else {
+        return Err("malformed curl output".into());
+    };
+    let status = std::str::from_utf8(&output.stdout[split + 1..])
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .ok_or_else(|| "missing HTTP status code".to_owned())?;
+    let body = output.stdout[..split].to_vec();
+    if body.len() > MAX_DISCOVERY_BYTES {
+        return Err("model discovery response exceeded 4 MiB".into());
+    }
+    Ok((status, body))
+}
+
+/// Fetch an authenticated OpenAI-compatible model catalogue with SSRF blocking.
+pub fn discover_models(
+    base_url: &str,
+    api_key: &str,
+    templates: &[Value],
+    timeout_secs: u64,
+    env: &Env,
+) -> Vec<Value> {
+    if base_url.is_empty() || api_key.is_empty() {
+        return Vec::new();
+    }
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let parsed = match check_ssrf_target(&url, env) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("[bootstrap] model discovery blocked for {base_url}: {err}");
+            return Vec::new();
+        }
+    };
+    let (status, raw) = match http_get_models(&parsed, api_key, timeout_secs) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("[bootstrap] model discovery failed for {base_url}: {err}");
+            return Vec::new();
+        }
+    };
+    if status >= 400 || (300..400).contains(&status) {
+        return Vec::new();
+    }
+    parse_discovered_models(base_url, &raw, templates)
+}
+
+/// Parse a raw `/models` response body into normalized bootstrap model rows.
+pub fn parse_discovered_models(base_url: &str, raw: &[u8], templates: &[Value]) -> Vec<Value> {
+    if raw.len() > MAX_DISCOVERY_BYTES {
+        eprintln!("[bootstrap] model discovery response exceeded 4 MiB");
+        return Vec::new();
+    }
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[bootstrap] invalid model catalogue JSON: {err}");
+            return Vec::new();
+        }
+    };
+    let data: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("[bootstrap] invalid model catalogue JSON: {err}");
+            return Vec::new();
+        }
+    };
+    let Some(rows) = data.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let norm_base = base_url.trim_end_matches('/');
+    let mut metadata: HashMap<String, &Map<String, Value>> = HashMap::new();
+    for tpl in templates {
+        if tpl
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_end_matches('/')
+            != norm_base
+        {
+            continue;
+        }
+        if let Some(models) = tpl.get("models").and_then(Value::as_array) {
+            for model in models {
+                if let Some(obj) = model.as_object() {
+                    if let Some(id) = obj
+                        .get("model_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        metadata.entry(id.to_owned()).or_insert(obj);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut result: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw_model in rows {
+        let Some(obj) = raw_model.as_object() else {
+            continue;
+        };
+        let model_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if model_id.is_empty()
+            || seen.contains(&model_id)
+            || model_id.starts_with("system-")
+            || model_id.starts_with("ft:")
+            || model_id.starts_with("ft-")
+        {
+            continue;
+        }
+        seen.insert(model_id.clone());
+        let known = metadata.get(&model_id).copied();
+        let caps: Vec<String> = known
+            .and_then(|k| k.get("capabilities"))
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| infer_capabilities(&model_id));
+        let aliases: Vec<Value> = known
+            .and_then(|k| k.get("aliases"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let rpm = known
+            .and_then(|k| k.get("rpm"))
+            .and_then(Value::as_i64)
+            .filter(|&n| n != 0)
+            .unwrap_or(30);
+        let cost = known
+            .and_then(|k| k.get("cost"))
+            .and_then(Value::as_f64)
+            .filter(|&c| c != 0.0)
+            .unwrap_or(0.01);
+        let thinking_default = caps.iter().any(|c| c == "thinking");
+        result.push(json!({
+            "model_id": model_id,
+            "aliases": aliases,
+            "capabilities": caps,
+            "rpm": rpm,
+            "cost": cost,
+            "thinking_default": thinking_default,
+            "catalog_managed": true,
+            "catalog_source": "provider",
+        }));
+    }
+    result.sort_by(|a, b| {
+        let ak = a
+            .get("model_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let bk = b
+            .get("model_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        ak.cmp(&bk)
+    });
+    result
+}
+
+fn atomic_write_json(
+    path: &Path,
+    value: &Value,
+    mode: Option<u32>,
+    prefix: &str,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!("{prefix}{}-{seq}.tmp", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    if let Some(m) = mode {
+        opts.mode(m);
+    }
+    let write_res = (|| -> io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        if let Some(m) = mode {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(m));
+        }
+        let body = format!("{}\n", python_pretty(value));
+        file.write_all(body.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+/// Stage a secret-free provider draft + default model selection atomically.
+pub fn persist_provider(
+    data_root: &Path,
+    base_url: &str,
+    models: &[Value],
+    templates: &[Value],
+    default_model: &str,
+) -> Result<(), String> {
+    if models.is_empty() {
+        return Ok(());
+    }
+    let norm = base_url.trim_end_matches('/');
+    let template = templates
+        .iter()
+        .find(|t| {
+            t.get("base_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_end_matches('/')
+                == norm
+        })
+        .and_then(Value::as_object);
+
+    let config_path = data_root.join("config/server_config.json");
+    let mut config: Map<String, Value> = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let pending_path = data_root.join("config/.bootstrap-provider-pending.json");
+    let previous_pending: Map<String, Value> = fs::read_to_string(&pending_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let rows: Vec<Value> = models
+        .iter()
+        .filter(|r| {
+            r.as_object().is_some_and(|o| {
+                o.get("model_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            })
+        })
+        .cloned()
+        .collect();
+
+    let chosen: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|r| {
+            let id = r.get("model_id").and_then(Value::as_str)?;
+            let pinned = r.get("catalog_pinned") == Some(&Value::Bool(true));
+            if id == default_model || pinned {
+                Some(id.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut room = MAX_STAGED_MODELS.saturating_sub(chosen.len());
+    let mut catalog_models: Vec<Value> = Vec::new();
+    for row in rows {
+        let id = row.get("model_id").and_then(Value::as_str).unwrap_or("");
+        if chosen.contains(id) {
+            catalog_models.push(row);
+        } else if room > 0 {
+            catalog_models.push(row);
+            room -= 1;
+        }
+    }
+
+    let mut live_ids: HashSet<String> = catalog_models
+        .iter()
+        .filter_map(|m| m.get("model_id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+
+    let prev_matches = previous_pending
+        .get("base_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim_end_matches('/')
+        == norm;
+    if prev_matches {
+        if let Some(prev_models) = previous_pending.get("models").and_then(Value::as_array) {
+            for old_model in prev_models {
+                let Some(id) = old_model
+                    .get("model_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if old_model.get("catalog_pinned") == Some(&Value::Bool(true))
+                    && !live_ids.contains(id)
+                {
+                    catalog_models.push(old_model.clone());
+                    live_ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+
+    let raw_proto = template
+        .and_then(|t| t.get("protocol"))
+        .and_then(Value::as_str)
+        .unwrap_or("openai")
+        .trim()
+        .to_ascii_lowercase();
+    let protocol = if raw_proto == "responses" || raw_proto == "openai-responses" {
+        "openai_responses".to_owned()
+    } else if raw_proto.is_empty() {
+        "openai".to_owned()
+    } else {
+        raw_proto
+    };
+
+    let name = template
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Bootstrap Provider");
+    let brand = template
+        .and_then(|t| t.get("brand"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("generic");
+
+    let pending = json!({
+        "contract_version": "tofu.bootstrap-provider-stage/v1",
+        "name": name,
+        "brand": brand,
+        "base_url": base_url,
+        "protocol": protocol,
+        "models": catalog_models,
+        "credential_env": "LLM_API_KEYS",
+        "default_model": default_model,
+    });
+
+    if !default_model.is_empty() {
+        let presets = config
+            .entry("presets".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(obj) = presets.as_object_mut() {
+            obj.insert("opus".into(), Value::String(default_model.to_owned()));
+        }
+        let models_obj = config
+            .entry("models".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(obj) = models_obj.as_object_mut() {
+            obj.insert("LLM_MODEL".into(), Value::String(default_model.to_owned()));
+        }
+        let defaults_obj = config
+            .entry("model_defaults".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(obj) = defaults_obj.as_object_mut() {
+            obj.insert(
+                "default_model".into(),
+                Value::String(default_model.to_owned()),
+            );
+        }
+    }
+
+    atomic_write_json(
+        &config_path,
+        &Value::Object(config),
+        None,
+        ".bootstrap-config-",
+    )?;
+    atomic_write_json(&pending_path, &pending, Some(0o600), ".bootstrap-provider-")?;
+    Ok(())
+}
+
+/// CLI entrypoint for `tofu bootstrap providers <subcommand>`.
+pub fn run_cli(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!(
+            "Usage: tofu bootstrap providers <list|data-root|infer-caps|choose|template-models|discover|persist>"
+        );
+        return 2;
+    };
+    let rest = &args[1..];
+    let env = envpolicy::process_environment();
+    match sub {
+        "data-root" => {
+            let mut project = crate::resolve_project_root(None);
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--project" {
+                    if let Some(val) = rest.get(i + 1) {
+                        project = PathBuf::from(val);
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            println!("{}", bootstrap_data_root(&project, &env).display());
+            0
+        }
+        "list" => {
+            let mut project = crate::resolve_project_root(None);
+            let mut data_root_override: Option<PathBuf> = None;
+            let mut extra_dirs: Vec<PathBuf> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--project" => {
+                        if let Some(v) = rest.get(i + 1) {
+                            project = PathBuf::from(v);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--data-root" => {
+                        if let Some(v) = rest.get(i + 1) {
+                            data_root_override = Some(PathBuf::from(v));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--extra-dir" => {
+                        if let Some(v) = rest.get(i + 1) {
+                            extra_dirs.push(PathBuf::from(v));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let data_root =
+                data_root_override.unwrap_or_else(|| bootstrap_data_root(&project, &env));
+            let templates = load_provider_templates(&project, &data_root, &extra_dirs);
+            println!("{}", Value::Array(templates));
+            0
+        }
+        "infer-caps" => {
+            let model_id = rest.first().map(String::as_str).unwrap_or("");
+            println!("{}", json!(infer_capabilities(model_id)));
+            0
+        }
+        "choose" | "template-models" | "discover" | "persist" => {
+            let mut stdin_buf = String::new();
+            if let Err(err) = io::stdin().read_to_string(&mut stdin_buf) {
+                eprintln!("error reading stdin JSON: {err}");
+                return 1;
+            }
+            let payload: Value = match serde_json::from_str(&stdin_buf) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("invalid JSON input: {err}");
+                    return 2;
+                }
+            };
+            match sub {
+                "choose" => {
+                    let models = payload
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let req = payload
+                        .get("requested")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    println!("{}", json!(choose_model(&models, req)));
+                    0
+                }
+                "template-models" => {
+                    let base_url = payload
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let templates = payload
+                        .get("templates")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    println!("{}", Value::Array(template_models(base_url, &templates)));
+                    0
+                }
+                "discover" => {
+                    let base_url = payload
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let api_key = payload.get("api_key").and_then(Value::as_str).unwrap_or("");
+                    let timeout = payload.get("timeout").and_then(Value::as_u64).unwrap_or(10);
+                    let templates = match payload.get("templates").and_then(Value::as_array) {
+                        Some(t) => t.clone(),
+                        None => {
+                            let project = payload
+                                .get("project")
+                                .and_then(Value::as_str)
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| crate::resolve_project_root(None));
+                            let data_root = bootstrap_data_root(&project, &env);
+                            load_provider_templates(&project, &data_root, &[])
+                        }
+                    };
+                    let rows = discover_models(base_url, api_key, &templates, timeout, &env);
+                    println!("{}", Value::Array(rows));
+                    0
+                }
+                "persist" => {
+                    let project = payload
+                        .get("project")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| crate::resolve_project_root(None));
+                    let data_root = payload
+                        .get("data_root")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| bootstrap_data_root(&project, &env));
+                    let base_url = payload
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let models = payload
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let templates = match payload.get("templates").and_then(Value::as_array) {
+                        Some(t) => t.clone(),
+                        None => load_provider_templates(&project, &data_root, &[]),
+                    };
+                    let default_model = payload
+                        .get("default_model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match persist_provider(&data_root, base_url, &models, &templates, default_model)
+                    {
+                        Ok(()) => 0,
+                        Err(err) => {
+                            eprintln!("{err}");
+                            1
+                        }
+                    }
+                }
+                _ => 2,
+            }
+        }
+        other => {
+            eprintln!("error: unknown providers subcommand `{other}`");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infers_capabilities_and_chooses_cheap_chat_model() {
+        assert_eq!(
+            infer_capabilities("text-embedding-3-small"),
+            vec!["embedding"]
+        );
+        assert_eq!(infer_capabilities("gpt-image-1"), vec!["image_gen"]);
+        assert_eq!(infer_capabilities("whisper-1"), vec!["transcription"]);
+        assert_eq!(
+            infer_capabilities("claude-haiku-4-5"),
+            vec!["text", "vision", "thinking", "cheap"]
+        );
+
+        let models = vec![
+            json!({"model_id": "expensive", "capabilities": ["text"]}),
+            json!({"model_id": "cheap-one", "capabilities": ["text", "cheap"]}),
+            json!({"model_id": "embed", "capabilities": ["embedding"]}),
+        ];
+        assert_eq!(choose_model(&models, "missing"), "cheap-one");
+        assert_eq!(choose_model(&models, "expensive"), "expensive");
+    }
+
+    #[test]
+    fn blocks_link_local_ssrf_targets() {
+        let env = Env::new();
+        assert!(is_blocked_ip(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            false,
+            false
+        ));
+        assert!(check_ssrf_target("http://169.254.169.254/v1/models", &env).is_err());
+        assert!(check_ssrf_target("file:///etc/passwd", &env).is_err());
+    }
+
+    #[test]
+    fn persists_secret_free_stage_and_preserves_pinned_rows() {
+        let dir =
+            std::env::temp_dir().join(format!("tofu-cli-providers-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let models = vec![
+            json!({"model_id": "live", "capabilities": ["text"]}),
+            json!({"model_id": "private", "capabilities": ["text"], "catalog_pinned": true, "catalog_source": "manual"}),
+        ];
+        persist_provider(&dir, "https://api.example.test/v1", &models, &[], "live").unwrap();
+        let cfg: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("config/server_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg["presets"]["opus"], json!("live"));
+        assert!(cfg.get("providers").is_none());
+
+        persist_provider(
+            &dir,
+            "https://api.example.test/v1",
+            &[json!({"model_id": "new-live", "capabilities": ["text"]})],
+            &[],
+            "new-live",
+        )
+        .unwrap();
+        let pending: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("config/.bootstrap-provider-pending.json")).unwrap(),
+        )
+        .unwrap();
+        let ids: Vec<&str> = pending["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["model_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["new-live", "private"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

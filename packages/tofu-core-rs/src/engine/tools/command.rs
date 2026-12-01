@@ -1,0 +1,649 @@
+//! Production `run_command` tool adapter preserving ALL standing invariants
+//! (`docs/RUST_REWRITE_EVIDENCE.md` "Behaviours that are easy to lose"):
+//! - Own session & process group (`setsid()` in `pre_exec`)
+//! - `oom_score_adj=1000` (and nice 19) written in `pre_exec` on Linux while
+//!   leaving the parent server process's OOM score and priority untouched
+//! - Scrubbed child environment (`lib/tools/process_environment.py`) stripping
+//!   ambient credentials and server-private storage handles
+//! - Orthogonal reporting of `timed_out`, `cancelled`, `exit_code`, `signal`,
+//!   and `error_kind` independently
+//! - Process-group reaping (`SIGTERM` -> grace -> `SIGKILL` to `-pgid`) on
+//!   cancellation or timeout, joining reader threads and direct child exit so
+//!   zero orphaned grandchildren or zombies survive
+//! - Live PID & foreground command handoff integration with `ActiveTurnRegistry`
+//!   for `command_control_v1` `interrupt` and `background` RPCs.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::engine::cancel::CancelToken;
+use crate::engine::resident::{ActiveTurnRegistry, BackgroundCommandHandle};
+use crate::engine::types::ToolRun;
+
+use super::fs_ops::resolve_confined_path;
+
+/// Bounded capture per stream (stdout/stderr) while continuing to drain pipes
+/// so noisy commands cannot deadlock or OOM the execution host.
+const MAX_CAPTURE_BYTES: usize = 512 * 1024;
+/// Grace window between `SIGTERM` and `SIGKILL` when reaping a process group.
+const REAP_GRACE_MS: u64 = 200;
+
+/// Exact sensitive variable names withheld from child processes
+/// (`lib/tools/process_environment.py::_SENSITIVE_ENV_EXACT`).
+const SENSITIVE_ENV_EXACT: [&str; 7] = [
+    "AWS_ACCESS_KEY_ID",
+    "DATABASE_URL",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "MYSQL_PWD",
+    "PGPASSWORD",
+    "REDIS_URL",
+    "SSH_AUTH_SOCK",
+];
+
+/// Server-private storage handles withheld from every child Tofu starts
+/// (`lib/tools/process_environment.py::_SERVER_PRIVATE_STORAGE_ENV`).
+const SERVER_PRIVATE_STORAGE_ENV: [&str; 6] = [
+    "TOFU_STORAGE_CONNECTION_FILE",
+    "TOFU_STORAGE_PARENT_PID",
+    "TOFU_STORAGE_RETAINED_ENGINE_SHA256",
+    "TOFU_STORAGE_SERVICE_ID",
+    "TOFU_STORAGE_SERVICE_STATE",
+    "TOFU_STORAGE_TOKEN",
+];
+
+/// Sensitive variable suffixes (`lib/tools/process_environment.py::_SENSITIVE_ENV_SUFFIX_RE`).
+const SENSITIVE_ENV_SUFFIXES: [&str; 13] = [
+    "API_KEY",
+    "API_KEYS",
+    "TOKEN",
+    "TOKENS",
+    "SECRET",
+    "SECRETS",
+    "PASSWORD",
+    "PASSWORDS",
+    "PASSWD",
+    "PASSWDS",
+    "PRIVATE_KEY",
+    "ACCESS_KEY",
+    "AUTH",
+];
+
+/// Returns true if `name` must be withheld from child process environments.
+pub fn is_sensitive_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if SENSITIVE_ENV_EXACT.contains(&upper.as_str())
+        || SERVER_PRIVATE_STORAGE_ENV.contains(&upper.as_str())
+    {
+        return true;
+    }
+    for suffix in SENSITIVE_ENV_SUFFIXES {
+        if upper == suffix {
+            return true;
+        }
+        if let Some(prefix) = upper.strip_suffix(suffix) {
+            if prefix.ends_with('_') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Build the scrubbed child environment from the current process environment,
+/// matching `lib/tools/process_environment.py::inherited_child_environment`.
+pub fn scrubbed_child_environment() -> BTreeMap<String, String> {
+    scrub_environment(std::env::vars())
+}
+
+/// Pure helper for scrubbing an arbitrary key/value environment iterator.
+pub fn scrub_environment<I>(vars: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter()
+        .filter(|(k, _)| !is_sensitive_env_name(k))
+        .collect()
+}
+
+/// Independently reported orthogonal outcomes of one `run_command` invocation
+/// (`docs/DEFENSIVE_PATTERNS.md` "Report orthogonal outcomes independently").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutcome {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub backgrounded: bool,
+    pub background_command_id: Option<String>,
+    pub error_kind: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub pid: Option<u32>,
+}
+
+impl CommandOutcome {
+    pub fn is_error(&self) -> bool {
+        if self.backgrounded {
+            return false;
+        }
+        self.timed_out || self.cancelled || self.error_kind.is_some() || self.exit_code != Some(0)
+    }
+
+    pub fn format_tool_output(&self, command: &str) -> String {
+        if self.backgrounded {
+            let bg_id = self.background_command_id.as_deref().unwrap_or("");
+            let pid = self.pid.unwrap_or(0);
+            return format!("$ {command}\n[backgrounded: command_id={bg_id} pid={pid}]");
+        }
+        let mut out = format!("$ {command}\n");
+        out.push_str(&self.stdout);
+        out.push_str(&self.stderr);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let code_display = self.exit_code.unwrap_or(-1);
+        out.push_str(&format!("[exit code: {code_display}]"));
+        if self.timed_out || self.cancelled || self.signal.is_some() || self.error_kind.is_some() {
+            let meta = json!({
+                "timed_out": self.timed_out,
+                "cancelled": self.cancelled,
+                "exit_code": self.exit_code,
+                "signal": self.signal,
+                "error_kind": self.error_kind,
+            });
+            out.push_str(&format!("\n[outcome: {meta}]"));
+        }
+        out
+    }
+}
+
+/// Parameters for executing one command.
+pub struct CommandSpec {
+    pub command: String,
+    pub cwd: PathBuf,
+    pub timeout: Option<Duration>,
+    pub extra_env: BTreeMap<String, String>,
+    pub owner_user_id: u64,
+    pub task_id: String,
+    pub tool_call_id: String,
+    pub registry: Option<Arc<ActiveTurnRegistry>>,
+}
+
+fn spawn_pipe_drainer<R: Read + Send + 'static>(mut reader: R) -> JoinHandle<String> {
+    thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut truncated = false;
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_CAPTURE_BYTES {
+                        let take = (MAX_CAPTURE_BYTES - captured.len()).min(n);
+                        captured.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let mut text = String::from_utf8_lossy(&captured).into_owned();
+        if truncated {
+            text.push_str("\n[output truncated]");
+        }
+        text
+    })
+}
+
+/// Write `oom_score_adj=1000` and nice=19 using strictly async-signal-safe
+/// syscalls inside `pre_exec` (never touches parent OOM score or stderr).
+#[cfg(unix)]
+pub(crate) fn apply_child_work_process_isolation() -> std::io::Result<()> {
+    // 1. New session & process group: child PID becomes its PGID.
+    // SAFETY: `setsid` is async-signal-safe in post-fork child.
+    unsafe {
+        libc::setsid();
+    }
+
+    // 2. Linux OOM victim priority: `oom_score_adj=1000` so the kernel kills
+    //    Tofu-started work before any server process.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
+        const VALUE: &[u8] = b"1000\n";
+        let fd = libc::open(PATH.as_ptr().cast(), libc::O_WRONLY);
+        if fd >= 0 {
+            let _ = libc::write(fd, VALUE.as_ptr().cast(), VALUE.len());
+            let _ = libc::close(fd);
+        }
+    }
+
+    // 3. Yield CPU to servers: best-effort nice 19 (unprivileged increase).
+    // SAFETY: `setpriority` is async-signal-safe.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+
+    Ok(())
+}
+
+/// Signal the child's entire process group (`-pgid`) and reap cleanly.
+#[cfg(unix)]
+fn reap_process_group(
+    child: &mut Child,
+    pgid: libc::pid_t,
+) -> std::io::Result<std::process::ExitStatus> {
+    if pgid > 0 {
+        // SAFETY: sending SIGTERM to the isolated session/process group we spawned.
+        unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    }
+    let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            // Ensure no lingering background member in the process group survives.
+            if pgid > 0 {
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            }
+            return Ok(status);
+        }
+        if Instant::now() >= grace_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if pgid > 0 {
+        // SAFETY: force-kill the entire isolated process group after grace expiry.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    child.wait()
+}
+
+/// Execute one shell command with full isolation, scrubbed environment,
+/// process-group reaping, orthogonal outcome reporting, and optional live
+/// `command_control_v1` handoff support.
+pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutcome {
+    if cancel.is_cancelled() {
+        return CommandOutcome {
+            exit_code: None,
+            signal: None,
+            timed_out: false,
+            cancelled: true,
+            backgrounded: false,
+            background_command_id: None,
+            error_kind: Some("cancelled".to_owned()),
+            stdout: String::new(),
+            stderr: String::new(),
+            pid: None,
+        };
+    }
+
+    for (k, v) in &spec.extra_env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            return CommandOutcome {
+                exit_code: None,
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+                backgrounded: false,
+                background_command_id: None,
+                error_kind: Some("invalid_environment".to_owned()),
+                stdout: String::new(),
+                stderr: format!("invalid subprocess environment variable {k:?}"),
+                pid: None,
+            };
+        }
+    }
+
+    let mut env = scrubbed_child_environment();
+    for (k, v) in &spec.extra_env {
+        env.insert(k.clone(), v.clone());
+    }
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(&spec.command)
+        .current_dir(&spec.cwd)
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `apply_child_work_process_isolation` performs only
+        // async-signal-safe raw syscalls (`setsid`, `open`/`write`/`close`, `setpriority`).
+        unsafe {
+            cmd.pre_exec(apply_child_work_process_isolation);
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return CommandOutcome {
+                exit_code: None,
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+                backgrounded: false,
+                background_command_id: None,
+                error_kind: Some("spawn_failed".to_owned()),
+                stdout: String::new(),
+                stderr: format!("Error starting command: {err}"),
+                pid: None,
+            };
+        }
+    };
+
+    let pid = child.id();
+    let stdout_handle = child.stdout.take().map(spawn_pipe_drainer);
+    let stderr_handle = child.stderr.take().map(spawn_pipe_drainer);
+
+    let bg_requested = Arc::new(AtomicBool::new(false));
+    let bg_confirmed: Arc<(Mutex<Option<String>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+
+    if let Some(ref reg) = spec.registry {
+        reg.set_pid(&spec.task_id, Some(pid));
+        let flag = Arc::clone(&bg_requested);
+        let confirm = Arc::clone(&bg_confirmed);
+        reg.register_foreground_command(
+            &spec.task_id,
+            &spec.tool_call_id,
+            pid,
+            Arc::new(move |budget: Duration| {
+                flag.store(true, Ordering::SeqCst);
+                let (lock, cv) = &*confirm;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref bg_id) = *guard {
+                    return Some(bg_id.clone());
+                }
+                let (guard, _) = cv
+                    .wait_timeout(guard, budget)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            }),
+        );
+    }
+
+    #[cfg(unix)]
+    let pgid = pid as libc::pid_t;
+    #[cfg(unix)]
+    let _cancel_guard = {
+        cancel.on_cancel(move || {
+            if pgid > 0 {
+                // SAFETY: immediate SIGTERM to the isolated process group on cancel.
+                unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            }
+        })
+    };
+
+    let deadline = spec.timeout.map(|d| Instant::now() + d);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let final_status: Option<std::process::ExitStatus>;
+
+    loop {
+        if bg_requested.load(Ordering::SeqCst) {
+            if let Some(ref reg) = spec.registry {
+                let bg_id = format!("bg-{pid}-{}", spec.tool_call_id);
+                reg.clear_foreground_command(&spec.task_id);
+                reg.set_pid(&spec.task_id, None);
+                reg.register_background_command(BackgroundCommandHandle::spawn_tracker(
+                    spec.owner_user_id,
+                    bg_id.clone(),
+                    spec.command.clone(),
+                    pid,
+                    child,
+                    stdout_handle,
+                    stderr_handle,
+                ));
+                {
+                    let (lock, cv) = &*bg_confirmed;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(bg_id.clone());
+                    cv.notify_all();
+                }
+                return CommandOutcome {
+                    exit_code: None,
+                    signal: None,
+                    timed_out: false,
+                    cancelled: false,
+                    backgrounded: true,
+                    background_command_id: Some(bg_id),
+                    error_kind: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    pid: Some(pid),
+                };
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    #[cfg(unix)]
+                    if pgid > 0 {
+                        // SAFETY: ensure no background grandchild survives in the cancelled
+                        // isolated process group when the leader exits immediately on SIGTERM.
+                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    }
+                }
+                final_status = Some(status);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if let Some(ref reg) = spec.registry {
+                    reg.clear_foreground_command(&spec.task_id);
+                    reg.set_pid(&spec.task_id, None);
+                }
+                let stdout = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return CommandOutcome {
+                    exit_code: None,
+                    signal: None,
+                    timed_out: false,
+                    cancelled: cancel.is_cancelled(),
+                    backgrounded: false,
+                    background_command_id: None,
+                    error_kind: Some("wait_failed".to_owned()),
+                    stdout,
+                    stderr: format!("{stderr}\nError waiting on command: {err}"),
+                    pid: Some(pid),
+                };
+            }
+        }
+
+        if cancel.is_cancelled() {
+            cancelled = true;
+            #[cfg(unix)]
+            {
+                final_status = reap_process_group(&mut child, pgid).ok();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill();
+                final_status = child.wait().ok();
+            }
+            break;
+        }
+
+        if let Some(limit) = deadline {
+            if Instant::now() >= limit {
+                timed_out = true;
+                #[cfg(unix)]
+                {
+                    final_status = reap_process_group(&mut child, pgid).ok();
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.kill();
+                    final_status = child.wait().ok();
+                }
+                break;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    if let Some(ref reg) = spec.registry {
+        reg.clear_foreground_command(&spec.task_id);
+        reg.set_pid(&spec.task_id, None);
+    }
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let exit_code = final_status.and_then(|s| s.code());
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        final_status.and_then(|s| s.signal())
+    };
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+
+    let error_kind = if cancelled {
+        Some("cancelled".to_owned())
+    } else if timed_out {
+        Some("timeout".to_owned())
+    } else if signal.is_some() {
+        Some("signal_exit".to_owned())
+    } else if exit_code != Some(0) {
+        Some("nonzero_exit".to_owned())
+    } else {
+        None
+    };
+
+    CommandOutcome {
+        exit_code,
+        signal,
+        timed_out,
+        cancelled,
+        backgrounded: false,
+        background_command_id: None,
+        error_kind,
+        stdout,
+        stderr,
+        pid: Some(pid),
+    }
+}
+
+/// Dispatch a `run_command` tool call through `ToolPort`.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_run_command(
+    workspace: &Path,
+    owner_user_id: u64,
+    task_id: &str,
+    tool_call_id: &str,
+    registry: Option<Arc<ActiveTurnRegistry>>,
+    default_timeout: Option<Duration>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let Some(command) = args
+        .get("command")
+        .or_else(|| args.get("CommandLine"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolRun::Finished {
+            output: "Error: run_command requires command".into(),
+            is_error: true,
+        };
+    };
+
+    let cwd = match args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rel) => match resolve_confined_path(workspace, rel) {
+            Ok(p) if p.is_dir() => p,
+            Ok(_) => {
+                return ToolRun::Finished {
+                    output: format!("Error: cwd {rel:?} is not a directory"),
+                    is_error: true,
+                };
+            }
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error: invalid cwd {rel:?}: {err}"),
+                    is_error: true,
+                };
+            }
+        },
+        None => workspace.to_path_buf(),
+    };
+
+    let timeout = args
+        .get("timeout_ms")
+        .or_else(|| args.get("timeoutMs"))
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .or_else(|| {
+            args.get("timeout_secs")
+                .or_else(|| args.get("timeout"))
+                .and_then(Value::as_f64)
+                .filter(|&s| s.is_finite() && s > 0.0)
+                .map(Duration::from_secs_f64)
+        })
+        .or(default_timeout);
+
+    let mut extra_env = BTreeMap::new();
+    if let Some(env_obj) = args.get("env").and_then(Value::as_object) {
+        for (k, v) in env_obj {
+            if let Some(vs) = v.as_str() {
+                extra_env.insert(k.clone(), vs.to_owned());
+            }
+        }
+    }
+
+    let spec = CommandSpec {
+        command: command.to_owned(),
+        cwd,
+        timeout,
+        extra_env,
+        owner_user_id,
+        task_id: task_id.to_owned(),
+        tool_call_id: tool_call_id.to_owned(),
+        registry,
+    };
+
+    let outcome = execute_command(&spec, cancel);
+    if outcome.cancelled {
+        return ToolRun::Cancelled { entered: true };
+    }
+    ToolRun::Finished {
+        output: outcome.format_tool_output(command),
+        is_error: outcome.is_error(),
+    }
+}

@@ -20,29 +20,27 @@
 //! `engine::recovery`, `engine::provider_wire`, `engine::session`, and
 //! `engine::storage_v2`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use tofu_storage_client::{
-    Cancellation, ClientConfig, CredentialFiles, CredentialRedactor, KnownCredentialRedactor,
-    OwnerCredentialSource, StorageV2Client,
-};
+use sha2::{Digest, Sha256};
+use tofu_storage_client::{Cancellation, ClientConfig, StorageV2Client};
 
 use crate::route::RouteSpec;
 use crate::wire::Protocol;
 
 use super::cancel::CancelToken;
 use super::ports::{
-    DurableStore, EventSink, ProviderPort, ProviderRequest, StoreError, StreamItem, ToolPort,
+    DurableStore, EventSink, ProviderPort, ProviderRequest, StoreError, StreamItem,
 };
+use super::provider_routing::{RouteLookup, StorageProviderResolver};
 use super::provider_wire::{
     prepare, stream_decode, HttpStreamingTransport, RequestOptions, StreamingTransportPort,
 };
@@ -54,7 +52,7 @@ use super::recovery::{
 use super::redaction::SettlementRedactor;
 use super::resident::{
     ActiveTurnRegistration, ActiveTurnRegistry, CommandControlServer, ResidentControlHandler,
-    FORMAT as CONTROL_FORMAT,
+    RetainedSourceFingerprint, FORMAT as CONTROL_FORMAT,
 };
 use super::session::{
     run, run_with_content, Ports, SessionConfig, SessionOutcome, AUTO_TURN_RETRY_MAX,
@@ -66,7 +64,11 @@ use super::storage_v2::{
     SteerRequeue, StorageCredentialRedactor, StorageIdentity, StorageProjection,
     StorageV2DurableStore, WorkerClaim,
 };
-use super::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
+use super::tools::{McpHostClient, ProductionToolPort};
+use super::types::{Message, ProviderOutcome, Role};
+
+/// Contract format for `tofu-manager` execution host state files (`--state-file`).
+pub const EXECUTION_SERVICE_FORMAT: &str = "tofu.execution-service/v1";
 
 /// Contract constants from `contracts/durable_worker_runtime_v1.json`.
 pub const WORKER_LEASE_MS: u64 = 60_000;
@@ -85,10 +87,17 @@ const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 pub struct ServeConfig {
     pub storage_config: PathBuf,
     pub data_root: PathBuf,
-    pub control_file: PathBuf,
+    pub control_file: Option<PathBuf>,
+    pub state_file: Option<PathBuf>,
     pub provider_base_url: Option<String>,
+    pub proxy_url: Option<String>,
+    pub mcp_host_bin: Option<PathBuf>,
     pub worker_id: Option<String>,
     pub service_id: Option<String>,
+    pub manager_pid: Option<u32>,
+    pub manager_start: Option<u64>,
+    pub manager_fd: Option<i32>,
+    pub lease_fd: Option<i32>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -192,26 +201,343 @@ fn load_storage_config(path: &Path) -> Result<StorageAuthority, String> {
         ))
         .map_err(|err| format!("StorageV2Client init failed: {}", err.message))?,
     );
-    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     Ok(StorageAuthority {
         client,
         owner_user_id,
     })
 }
 
-struct EmptyOwnerSecrets;
-impl OwnerCredentialSource for EmptyOwnerSecrets {
-    fn owner_credential_keys(&self, _owner: u64) -> Result<Vec<(String, String)>, String> {
-        Ok(Vec::new())
+fn install_redactor(
+    client: &Arc<StorageV2Client>,
+    data_root: &Path,
+) -> Arc<dyn SettlementRedactor> {
+    let config_dir = if data_root.join("config").is_dir() {
+        data_root.join("config")
+    } else {
+        data_root.to_path_buf()
+    };
+    let redactor = StorageProviderResolver::install_storage_redactor(client, &config_dir);
+    Arc::new(StorageCredentialRedactor(redactor))
+}
+
+fn current_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `gethostname` writes a NUL-terminated hostname into `buf`.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = String::from_utf8_lossy(&buf[..len]).trim().to_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "localhost".to_owned()
+}
+
+fn read_proc_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close_paren = stat.rfind(')')?;
+        stat[close_paren + 1..]
+            .split_whitespace()
+            .nth(19)?
+            .parse::<u64>()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
     }
 }
 
-fn build_redactor(data_root: &Path) -> Arc<dyn SettlementRedactor> {
-    let redactor = Arc::new(CredentialRedactor::new(
-        CredentialFiles::in_config_dir(data_root),
-        Arc::new(EmptyOwnerSecrets),
-    ));
-    Arc::new(StorageCredentialRedactor(redactor))
+fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{manager_pid}/stat")) else {
+            return false;
+        };
+        let Some(close_paren) = stat.rfind(')') else {
+            return false;
+        };
+        let fields: Vec<&str> = stat[close_paren + 1..].split_whitespace().collect();
+        if fields.len() <= 19 {
+            return false;
+        }
+        let state = fields[0];
+        let threads: u64 = fields[17].parse().unwrap_or(1);
+        if matches!(state, "Z" | "X" | "x") && threads <= 1 {
+            return false;
+        }
+        if let Some(expected) = manager_start {
+            if fields[19].parse::<u64>().ok() != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = manager_start;
+        // SAFETY: signal 0 checks process existence without delivering a signal.
+        unsafe { libc::kill(manager_pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (manager_pid, manager_start);
+        true
+    }
+}
+
+fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
+    let exe = std::env::current_exe().ok()?;
+    let mut file = File::open(exe).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(RetainedSourceFingerprint {
+        source_sha256: hex,
+        source_files: 1,
+    })
+}
+
+/// Read an existing manager-published `tofu.execution-service/v1` record if
+/// present, private (`0600`), and matching this `(service_id, pid)`.
+fn read_prepublished_state_record(
+    path: &Path,
+    service_id: &str,
+    self_pid: u32,
+) -> Option<Map<String, Value>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > 65536 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let Value::Object(map) = serde_json::from_str::<Value>(&raw).ok()? else {
+        return None;
+    };
+    if map.get("format").and_then(Value::as_str) != Some(EXECUTION_SERVICE_FORMAT) {
+        return None;
+    }
+    if map.get("serviceId").and_then(Value::as_str) != Some(service_id) {
+        return None;
+    }
+    if map.get("pid").and_then(Value::as_u64) != Some(u64::from(self_pid)) {
+        return None;
+    }
+    Some(map)
+}
+
+#[cfg(unix)]
+fn set_cloexec(fd: libc::c_int) {
+    // SAFETY: `fcntl(F_GETFD/F_SETFD)` on an open descriptor prevents children
+    // (`run_command`, `tofu-mcp-host`) from inheriting supervision descriptors.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+/// Holds the manager-inherited singleton `flock` lease descriptor open for the
+/// exact lifetime of `tofu-engine serve`, setting `FD_CLOEXEC` so child tools
+/// never retain the lease after this process exits.
+#[cfg(unix)]
+struct LeaseFdGuard {
+    fd: libc::c_int,
+}
+
+#[cfg(unix)]
+impl LeaseFdGuard {
+    fn acquire(fd: libc::c_int) -> Result<Self, String> {
+        if fd < 0 {
+            return Err(format!("invalid --lease-fd {fd}"));
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fstat` verifies the inherited lease descriptor is open.
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(format!(
+                "--lease-fd {fd} is not a valid open descriptor: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        set_cloexec(fd);
+        Ok(Self { fd })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LeaseFdGuard {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: sole owner closing the inherited lease descriptor on exit.
+            unsafe { libc::close(self.fd) };
+            self.fd = -1;
+        }
+    }
+}
+
+/// Dedicated watcher thread observing EOF on the manager-inherited pipe
+/// (`--manager-fd`). When `tofu-manager` closes the writer or dies, pipe EOF
+/// immediately triggers clean graceful drain and exit 0.
+#[cfg(unix)]
+struct ManagerFdWatcher {
+    wake_write_fd: libc::c_int,
+    watcher: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl ManagerFdWatcher {
+    fn start(
+        manager_fd: libc::c_int,
+        expected_control: Option<&Map<String, Value>>,
+        on_eof: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        if manager_fd < 0 {
+            return Err(format!("invalid --manager-fd {manager_fd}"));
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fstat` inspects the inherited manager control pipe.
+        if unsafe { libc::fstat(manager_fd, &mut st) } != 0 {
+            return Err(format!(
+                "--manager-fd {manager_fd} is not a valid open descriptor: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+            return Err(format!("--manager-fd {manager_fd} must be a pipe (FIFO)"));
+        }
+        let fl = unsafe { libc::fcntl(manager_fd, libc::F_GETFL) };
+        if fl < 0 || (fl & libc::O_ACCMODE) != libc::O_RDONLY {
+            return Err(format!("--manager-fd {manager_fd} must be open read-only"));
+        }
+        if let Some(control) = expected_control {
+            let dev_ok = control
+                .get("device")
+                .and_then(Value::as_u64)
+                .is_none_or(|d| d == st.st_dev);
+            let ino_ok = control
+                .get("inode")
+                .and_then(Value::as_u64)
+                .is_none_or(|i| i == st.st_ino);
+            if !dev_ok || !ino_ok {
+                return Err(
+                    "manager control pipe device/inode does not match published state record"
+                        .to_owned(),
+                );
+            }
+        }
+        set_cloexec(manager_fd);
+
+        let mut wake_fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
+            return Err(format!(
+                "failed creating manager watcher wake pipe: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let (wake_read_fd, wake_write_fd) = (wake_fds[0], wake_fds[1]);
+        set_cloexec(wake_read_fd);
+        set_cloexec(wake_write_fd);
+
+        let watcher = thread::spawn(move || {
+            let mut fds = [
+                libc::pollfd {
+                    fd: manager_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let mut buf = [0u8; 64];
+            loop {
+                fds[0].revents = 0;
+                fds[1].revents = 0;
+                // SAFETY: `poll` blocks on our owned pipe descriptors without busy spinning.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    on_eof();
+                    break;
+                }
+                if (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    // Normal shutdown requested by Drop.
+                    break;
+                }
+                let rev = fds[0].revents;
+                if (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    on_eof();
+                    break;
+                }
+                if (rev & libc::POLLIN) != 0 {
+                    let n = unsafe { libc::read(manager_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n <= 0 {
+                        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        on_eof();
+                        break;
+                    }
+                }
+            }
+            unsafe {
+                libc::close(manager_fd);
+                libc::close(wake_read_fd);
+            }
+        });
+
+        Ok(Self {
+            wake_write_fd,
+            watcher: Some(watcher),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ManagerFdWatcher {
+    fn drop(&mut self) {
+        if self.wake_write_fd >= 0 {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = libc::write(self.wake_write_fd, (&byte as *const u8).cast(), 1);
+                libc::close(self.wake_write_fd);
+            }
+            self.wake_write_fd = -1;
+        }
+        if let Some(handle) = self.watcher.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Atomically publish a private (`0600`) JSON file via same-directory temp+rename.
@@ -722,12 +1048,19 @@ impl DurableStore for ResidentDurableStore {
 
 // ── Streaming provider & resident tool bindings ──────────────────────────────
 
-struct ResidentStreamingProvider {
-    allowed_models: Vec<String>,
+#[derive(Clone)]
+struct ResolvedWireTarget {
+    wire_model_id: String,
     base_url: String,
     api_key: String,
     protocol: Protocol,
+    extra_headers: Vec<(String, String)>,
+    inference_profile: Option<Value>,
     max_tokens: u64,
+}
+
+struct ResidentStreamingProvider {
+    routes: HashMap<String, ResolvedWireTarget>,
     temperature: Option<f64>,
     tools: Option<Vec<Value>>,
     reasoning: Option<Value>,
@@ -744,32 +1077,37 @@ impl ProviderPort for ResidentStreamingProvider {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> ProviderOutcome {
-        if !self.allowed_models.iter().any(|m| m == &request.model) {
+        let Some(target) = self.routes.get(&request.model) else {
             return ProviderOutcome::Internal {
                 detail: format!(
                     "undeclared model {:?} refused by resident provider route",
                     request.model
                 ),
             };
-        }
+        };
+        let wire_request = ProviderRequest {
+            model: target.wire_model_id.clone(),
+            messages: request.messages.clone(),
+            round: request.round,
+        };
         let route = RouteSpec {
-            base_url: &self.base_url,
-            api_key: &self.api_key,
+            base_url: &target.base_url,
+            api_key: &target.api_key,
             gateway_profiles: &[],
-            inference_profile: None,
+            inference_profile: target.inference_profile.as_ref(),
             extended_cache_ttl: false,
             lineage: &self.lineage,
             working_dir: &self.working_dir,
         };
         let options = RequestOptions {
-            protocol: self.protocol,
+            protocol: target.protocol,
             route,
-            max_tokens: self.max_tokens,
+            max_tokens: target.max_tokens,
             temperature: self.temperature,
             tools: self.tools.as_deref(),
             reasoning: self.reasoning.as_ref(),
         };
-        let prepared = match prepare(request, &options) {
+        let mut prepared = match prepare(&wire_request, &options) {
             Ok(p) => p,
             Err(err) => {
                 return ProviderOutcome::Internal {
@@ -777,6 +1115,26 @@ impl ProviderPort for ResidentStreamingProvider {
                 };
             }
         };
+        // Merge route/deployment/credential extra headers without clobbering transport framing.
+        for (name, value) in &target.extra_headers {
+            if name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("content-type")
+            {
+                continue;
+            }
+            if let Some(slot) = prepared
+                .sealed
+                .headers
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            {
+                slot.1 = value.clone();
+            } else {
+                prepared.sealed.headers.push((name.clone(), value.clone()));
+            }
+        }
         if cancel.is_cancelled() {
             return ProviderOutcome::Cancelled {
                 partial_text: String::new(),
@@ -799,183 +1157,6 @@ impl ProviderPort for ResidentStreamingProvider {
             Err(super::provider_wire::TransportFailure::Internal(detail)) => {
                 ProviderOutcome::Internal { detail }
             }
-        }
-    }
-}
-
-struct ResidentToolPort {
-    workspace: PathBuf,
-    registry: Arc<ActiveTurnRegistry>,
-    task_id: String,
-}
-
-impl ResidentToolPort {
-    fn resolve_confined_path(&self, raw_rel: &str) -> Result<PathBuf, String> {
-        let rel = Path::new(raw_rel);
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(format!("path {raw_rel:?} escapes workspace root"));
-        }
-        let canonical_root = fs::canonicalize(&self.workspace)
-            .map_err(|err| format!("workspace root unavailable: {err}"))?;
-        let candidate = canonical_root.join(rel);
-        if let Some(parent) = candidate.parent() {
-            if parent.exists() {
-                let canon_parent = fs::canonicalize(parent)
-                    .map_err(|err| format!("invalid target parent: {err}"))?;
-                if !canon_parent.starts_with(&canonical_root) {
-                    return Err(format!("path {raw_rel:?} escapes workspace via symlink"));
-                }
-            }
-        }
-        Ok(candidate)
-    }
-}
-
-impl ToolPort for ResidentToolPort {
-    fn effect_class(&self, name: &str) -> EffectClass {
-        match name {
-            "read_files" | "list_files" | "search_files" => EffectClass::ReadOnly,
-            _ => EffectClass::Mutating,
-        }
-    }
-
-    fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
-        if cancel.is_cancelled() {
-            return ToolRun::Cancelled { entered: false };
-        }
-        let args: Value = match serde_json::from_str(&call.arguments) {
-            Ok(v) => v,
-            Err(err) => {
-                return ToolRun::Finished {
-                    output: format!("Error: invalid tool arguments JSON: {err}"),
-                    is_error: true,
-                };
-            }
-        };
-        match call.name.as_str() {
-            "read_files" => {
-                let Some(rel) = args.get("path").and_then(Value::as_str) else {
-                    return ToolRun::Finished {
-                        output: "Error: read_files requires path".into(),
-                        is_error: true,
-                    };
-                };
-                match self
-                    .resolve_confined_path(rel)
-                    .and_then(|p| fs::read_to_string(p).map_err(|e| e.to_string()))
-                {
-                    Ok(content) => ToolRun::Finished {
-                        output: content,
-                        is_error: false,
-                    },
-                    Err(err) => ToolRun::Finished {
-                        output: format!("Error reading {rel}: {err}"),
-                        is_error: true,
-                    },
-                }
-            }
-            "write_file" => {
-                let Some(rel) = args.get("path").and_then(Value::as_str) else {
-                    return ToolRun::Finished {
-                        output: "Error: write_file requires path".into(),
-                        is_error: true,
-                    };
-                };
-                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-                let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
-                let res = self.resolve_confined_path(rel).and_then(|path| {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    if append {
-                        let mut file = OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                            .map_err(|e| e.to_string())?;
-                        file.write_all(content.as_bytes())
-                            .map_err(|e| e.to_string())?;
-                        file.sync_all().map_err(|e| e.to_string())?;
-                    } else {
-                        let mut file = File::create(&path).map_err(|e| e.to_string())?;
-                        file.write_all(content.as_bytes())
-                            .map_err(|e| e.to_string())?;
-                        file.sync_all().map_err(|e| e.to_string())?;
-                    }
-                    Ok(format!("wrote {} bytes to {rel}", content.len()))
-                });
-                match res {
-                    Ok(msg) => ToolRun::Finished {
-                        output: msg,
-                        is_error: false,
-                    },
-                    Err(err) => ToolRun::Finished {
-                        output: format!("Error writing {rel}: {err}"),
-                        is_error: true,
-                    },
-                }
-            }
-            "run_command" => {
-                let Some(cmd) = args.get("command").and_then(Value::as_str) else {
-                    return ToolRun::Finished {
-                        output: "Error: run_command requires command".into(),
-                        is_error: true,
-                    };
-                };
-                let child = match Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(cmd)
-                    .current_dir(&self.workspace)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                {
-                    Ok(child) => child,
-                    Err(err) => {
-                        return ToolRun::Finished {
-                            output: format!("Error starting command: {err}"),
-                            is_error: true,
-                        };
-                    }
-                };
-                let pid = child.id();
-                self.registry.set_pid(&self.task_id, Some(pid));
-                #[cfg(unix)]
-                let _kill_guard = cancel.on_cancel(move || {
-                    // SAFETY: best-effort SIGTERM to the child process we spawned.
-                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-                });
-                let output = child.wait_with_output();
-                self.registry.set_pid(&self.task_id, None);
-                if cancel.is_cancelled() {
-                    return ToolRun::Cancelled { entered: true };
-                }
-                match output {
-                    Ok(out) => {
-                        let code = out.status.code().unwrap_or(-1);
-                        let mut text = format!("$ {cmd}\n");
-                        text.push_str(&String::from_utf8_lossy(&out.stdout));
-                        text.push_str(&String::from_utf8_lossy(&out.stderr));
-                        text.push_str(&format!("\n[exit code: {code}]"));
-                        ToolRun::Finished {
-                            output: text,
-                            is_error: code != 0,
-                        }
-                    }
-                    Err(err) => ToolRun::Finished {
-                        output: format!("Error waiting on command: {err}"),
-                        is_error: true,
-                    },
-                }
-            }
-            other => ToolRun::RefusedBeforeEntry {
-                reason: format!("unknown tool {other:?}"),
-            },
         }
     }
 }
@@ -1084,6 +1265,7 @@ struct ServeContext {
     registry: Arc<ActiveTurnRegistry>,
     transport: Arc<HttpStreamingTransport>,
     redactor: Arc<dyn SettlementRedactor>,
+    mcp_client: Option<Arc<McpHostClient>>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -1225,6 +1407,52 @@ fn sanitize_successor_config(source_config: &Map<String, Value>) -> Value {
     Value::Object(clean)
 }
 
+fn build_lookup_from_config(
+    owner_user_id: u64,
+    attempt_config: &Map<String, Value>,
+    model: &str,
+) -> RouteLookup {
+    let mut lookup = RouteLookup::for_model(owner_user_id, model);
+    if let Some(creator) = attempt_config
+        .get("creatorId")
+        .or_else(|| attempt_config.get("creator_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        lookup.creator_id = Some(creator.to_owned());
+    }
+    if let Some(preferred) = attempt_config
+        .get("preferredProviderId")
+        .or_else(|| attempt_config.get("providerId"))
+        .or_else(|| {
+            attempt_config
+                .get("routing")
+                .and_then(|r| r.get("preferred_provider_id"))
+        })
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        lookup.preferred_provider_id = Some(preferred.to_owned());
+    }
+    if let Some(offering) = attempt_config
+        .get("offeringId")
+        .or_else(|| attempt_config.get("offering_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        lookup.offering_id = Some(offering.to_owned());
+    }
+    if let Some(deployment) = attempt_config
+        .get("deploymentId")
+        .or_else(|| attempt_config.get("deployment_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        lookup.deployment_id = Some(deployment.to_owned());
+    }
+    lookup
+}
+
 fn build_provider_from_config(
     ctx: &ServeContext,
     attempt_config: &Map<String, Value>,
@@ -1233,31 +1461,16 @@ fn build_provider_from_config(
     conversation_id: &str,
     attempt_id: &str,
 ) -> Result<ResidentStreamingProvider, String> {
-    let base_url = attempt_config
+    let explicit_base_url = attempt_config
         .get("providerBaseUrl")
         .or_else(|| attempt_config.get("baseUrl"))
         .or_else(|| attempt_config.get("base_url"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| ctx.provider_base_url.clone())
-        .ok_or_else(|| {
-            "attempt config missing providerBaseUrl/baseUrl and no --provider-base-url configured"
-                .to_owned()
-        })?;
-    let protocol_name = attempt_config
-        .get("protocol")
-        .and_then(Value::as_str)
-        .unwrap_or("openai");
-    let protocol = Protocol::parse(protocol_name)
-        .ok_or_else(|| format!("unsupported provider protocol {protocol_name:?}"))?;
-    let api_key = attempt_config
-        .get("apiKey")
-        .or_else(|| attempt_config.get("api_key"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let max_tokens = attempt_config
+        .or_else(|| ctx.provider_base_url.clone());
+
+    let default_max_tokens = attempt_config
         .get("maxTokens")
         .or_else(|| attempt_config.get("max_tokens"))
         .and_then(Value::as_u64)
@@ -1269,16 +1482,91 @@ fn build_provider_from_config(
         .and_then(Value::as_array)
         .cloned();
     let reasoning = attempt_config.get("reasoning").cloned();
-    let mut allowed_models = vec![model.to_owned()];
-    if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
-        allowed_models.push(fb.to_owned());
+
+    let mut routes: HashMap<String, ResolvedWireTarget> = HashMap::new();
+
+    if let Some(base_url) = explicit_base_url {
+        // Explicit test override (`--provider-base-url` or attempt config override).
+        let protocol_name = attempt_config
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("openai");
+        let protocol = super::provider_routing::ProviderDialect::parse(protocol_name)
+            .map(|d| d.to_protocol())
+            .or_else(|| Protocol::parse(protocol_name))
+            .ok_or_else(|| format!("unsupported provider protocol {protocol_name:?}"))?;
+        let api_key = attempt_config
+            .get("apiKey")
+            .or_else(|| attempt_config.get("api_key"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let make_target = |m: &str| ResolvedWireTarget {
+            wire_model_id: m.to_owned(),
+            base_url: base_url.clone(),
+            api_key: api_key.clone(),
+            protocol,
+            extra_headers: Vec::new(),
+            inference_profile: None,
+            max_tokens: default_max_tokens,
+        };
+        routes.insert(model.to_owned(), make_target(model));
+        if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
+            routes.insert(fb.to_owned(), make_target(fb));
+        }
+    } else {
+        // Production storage-backed resolution from owner's `tofu.model-routing/v2`.
+        let config_dir = if ctx.data_root.join("config").is_dir() {
+            ctx.data_root.join("config")
+        } else {
+            ctx.data_root.clone()
+        };
+        let resolver =
+            StorageProviderResolver::for_storage_client(Arc::clone(&ctx.client), config_dir);
+        let primary_lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
+        let resolved = resolver
+            .resolve(&primary_lookup)
+            .map_err(|err| format!("storage provider route failed for {model:?}: {err}"))?;
+        let primary_max = attempt_config
+            .get("maxTokens")
+            .or_else(|| attempt_config.get("max_tokens"))
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .or(resolved.max_output_tokens)
+            .unwrap_or(default_max_tokens);
+        routes.insert(
+            model.to_owned(),
+            ResolvedWireTarget {
+                wire_model_id: resolved.wire_model_id,
+                base_url: resolved.base_url,
+                api_key: resolved.api_key,
+                protocol: resolved.dialect.to_protocol(),
+                extra_headers: resolved.extra_headers,
+                inference_profile: resolved.inference_profile,
+                max_tokens: primary_max,
+            },
+        );
+        if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
+            let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
+            if let Ok(fb_resolved) = resolver.resolve(&fb_lookup) {
+                routes.insert(
+                    fb.to_owned(),
+                    ResolvedWireTarget {
+                        wire_model_id: fb_resolved.wire_model_id,
+                        base_url: fb_resolved.base_url,
+                        api_key: fb_resolved.api_key,
+                        protocol: fb_resolved.dialect.to_protocol(),
+                        extra_headers: fb_resolved.extra_headers,
+                        inference_profile: fb_resolved.inference_profile,
+                        max_tokens: fb_resolved.max_output_tokens.unwrap_or(default_max_tokens),
+                    },
+                );
+            }
+        }
     }
+
     Ok(ResidentStreamingProvider {
-        allowed_models,
-        base_url,
-        api_key,
-        protocol,
-        max_tokens,
+        routes,
         temperature,
         tools,
         reasoning,
@@ -1722,11 +2010,13 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    let tools = ResidentToolPort {
-        workspace: ctx.data_root.clone(),
-        registry: Arc::clone(&ctx.registry),
-        task_id: task_id.to_owned(),
-    };
+    let tools = ProductionToolPort::new(
+        ctx.data_root.clone(),
+        ctx.owner_user_id,
+        task_id,
+        Some(Arc::clone(&ctx.registry)),
+        ctx.mcp_client.clone(),
+    );
     let pause_cancel = cancel.clone();
     let pause = move |seconds: f64| {
         if seconds <= 0.0 || pause_cancel.is_cancelled() {
@@ -1986,8 +2276,62 @@ fn propagate_cancel_hints(client: &StorageV2Client, registry: &ActiveTurnRegistr
     let _ = client;
 }
 
-/// Run the resident `tofu-engine serve` execution host until `SIGTERM`/`SIGINT`.
+/// Coordinates waking an in-flight `worker_watch` call without permanently
+/// cancelling subsequent watches (used by `wake` RPC as well as shutdown).
+struct WatchWake {
+    current: Mutex<Option<Arc<Cancellation>>>,
+    wake_state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl WatchWake {
+    fn new(wake_state: Arc<(Mutex<bool>, Condvar)>) -> Arc<Self> {
+        Arc::new(Self {
+            current: Mutex::new(None),
+            wake_state,
+        })
+    }
+
+    fn begin_watch(&self) -> Arc<Cancellation> {
+        let token = Arc::new(Cancellation::new());
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&token));
+        token
+    }
+
+    fn end_watch(&self) {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn wake(&self) {
+        if let Some(token) = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            token.cancel();
+        }
+        let (lock, cv) = &*self.wake_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        cv.notify_all();
+    }
+
+    fn reset_sleep_flag(&self) {
+        let (lock, _) = &*self.wake_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+}
+
+/// Run the resident `tofu-engine serve` execution host until `SIGTERM`/`SIGINT`,
+/// `--manager-fd` pipe EOF, or `command_control_v1` `shutdown` RPC.
 pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
+    // 1. Validate & hold manager-inherited singleton lease fd for the ENTIRE lifetime.
+    #[cfg(unix)]
+    let _lease_guard = match config.lease_fd {
+        Some(fd) => Some(LeaseFdGuard::acquire(fd)?),
+        None => None,
+    };
+
     fs::create_dir_all(&config.data_root).map_err(|err| {
         format!(
             "failed creating data root {}: {err}",
@@ -1995,14 +2339,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         )
     })?;
 
-    let authority = load_storage_config(&config.storage_config)?;
-    let transport = Arc::new(
-        HttpStreamingTransport::new()
-            .map_err(|err| format!("failed initializing TLS transport: {err:?}"))?,
-    );
-    let redactor = build_redactor(&config.data_root);
-
     let pid = std::process::id();
+    let started_at_ms = now_unix_ms();
     let worker_id = config
         .worker_id
         .clone()
@@ -2014,8 +2352,57 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("svc-engine-{pid}-{}", random_hex(6)));
 
+    // Inspect any manager-prepublished `tofu.execution-service/v1` state file
+    // so managerControl/plan/projectPath fields are verified and preserved.
+    let prepublished_record = config
+        .state_file
+        .as_deref()
+        .and_then(|p| read_prepublished_state_record(p, &service_id, pid));
+    let manager_prepublished = prepublished_record
+        .as_ref()
+        .is_some_and(|rec| rec.get("managerControl").is_some_and(Value::is_object));
+
+    if let Some(ref pre) = prepublished_record {
+        if let Some(want_pid) = config.manager_pid {
+            if pre.get("managerPid").and_then(Value::as_u64) != Some(u64::from(want_pid)) {
+                return Err("published state file managerPid does not match --manager-pid".into());
+            }
+        }
+        if let Some(want_start) = config.manager_start {
+            if pre.get("managerStartTime").and_then(Value::as_u64) != Some(want_start) {
+                return Err(
+                    "published state file managerStartTime does not match --manager-start".into(),
+                );
+            }
+        }
+    }
+
+    let authority = load_storage_config(&config.storage_config)?;
+    let mut transport = HttpStreamingTransport::new()
+        .map_err(|err| format!("failed initializing TLS transport: {err:?}"))?;
+    if let Some(ref proxy_url) = config.proxy_url {
+        transport = transport
+            .with_http_proxy(proxy_url)
+            .map_err(|err| format!("invalid --proxy-url {proxy_url:?}: {err:?}"))?;
+    }
+    let transport = Arc::new(transport);
+    let redactor = install_redactor(&authority.client, &config.data_root);
+    let mcp_client = McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), None)
+        .map(McpHostClient::new);
+
     let registry = ActiveTurnRegistry::new();
-    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    let handler = match compute_self_binary_fingerprint() {
+        Some(fp) => ResidentControlHandler::with_source_fingerprint(Arc::clone(&registry), fp),
+        None => ResidentControlHandler::new(Arc::clone(&registry)),
+    };
+    handler.bind_storage_client(Arc::clone(&authority.client));
+    if let Some(ref mcp) = mcp_client {
+        let mcp_bg = Arc::clone(mcp);
+        handler.set_mcp_reconcile_hook(Arc::new(move |owner, server, action| {
+            let _ = mcp_bg.reconcile_server(owner, &server, &action);
+        }));
+    }
+
     let control_server = CommandControlServer::start(
         service_id.clone(),
         handler.clone(),
@@ -2025,64 +2412,165 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let endpoint = control_server.endpoint().clone();
     handler.bind_endpoint(endpoint.clone());
 
-    let control_record = json!({
-        "format": CONTROL_FORMAT,
-        "protocol": CONTROL_FORMAT,
-        "serviceId": endpoint.service_id,
-        "workerId": worker_id,
-        "host": endpoint.host,
-        "port": endpoint.port,
-        "token": endpoint.token,
-        "pid": pid,
-    });
-    write_control_file_atomic(&config.control_file, &control_record).map_err(|err| {
-        format!(
-            "failed publishing control file {}: {err}",
-            config.control_file.display()
-        )
-    })?;
-    let _control_file_guard = ControlFileGuard {
-        path: config.control_file.clone(),
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let manager_eof = Arc::new(AtomicBool::new(false));
+    let wake_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let watch_wake = WatchWake::new(Arc::clone(&wake_state));
+
+    let trigger_shutdown: Arc<dyn Fn(&str) + Send + Sync> = {
+        let stop_flag = Arc::clone(&shutdown);
+        let stop_watch = Arc::clone(&watch_wake);
+        let stop_registry = Arc::clone(&registry);
+        let stop_swarms = Arc::clone(&handler.swarms);
+        Arc::new(move |reason: &str| {
+            stop_flag.store(true, Ordering::SeqCst);
+            stop_watch.wake();
+            stop_registry.cancel_all(reason);
+            stop_swarms.cancel_all(reason);
+        })
     };
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let wake_state = Arc::new((Mutex::new(false), Condvar::new()));
-    let watch_cancel = Arc::new(Cancellation::new());
+    {
+        let wake_ref = Arc::clone(&watch_wake);
+        handler.bind_wake_hook(Arc::new(move || wake_ref.wake()));
+    }
+    handler.bind_shutdown_hook(Arc::clone(&trigger_shutdown));
 
+    // 2. Install async-signal-safe SIGTERM/SIGINT self-pipe handler.
     #[cfg(unix)]
     let _signal_guard = {
-        let stop_flag = Arc::clone(&shutdown);
-        let stop_wake = Arc::clone(&wake_state);
-        let stop_watch = Arc::clone(&watch_cancel);
-        let stop_registry = Arc::clone(&registry);
+        let stop_fn = Arc::clone(&trigger_shutdown);
         signals::SignalGuard::install(move || {
-            stop_flag.store(true, Ordering::SeqCst);
-            stop_watch.cancel();
-            stop_registry.cancel_all("server_shutdown");
-            let (lock, cv) = &*stop_wake;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = true;
-            cv.notify_all();
+            stop_fn("server_shutdown");
         })
         .map_err(|err| format!("failed installing signal handlers: {err}"))?
     };
 
+    // 3. Start dedicated `--manager-fd` EOF watcher thread (if supervised).
+    #[cfg(unix)]
+    let _manager_watcher = match config.manager_fd {
+        Some(fd) => {
+            let expected_ctrl = prepublished_record
+                .as_ref()
+                .and_then(|r| r.get("managerControl"))
+                .and_then(Value::as_object);
+            let eof_flag = Arc::clone(&manager_eof);
+            let stop_fn = Arc::clone(&trigger_shutdown);
+            Some(ManagerFdWatcher::start(fd, expected_ctrl, move || {
+                eof_flag.store(true, Ordering::SeqCst);
+                stop_fn("server_shutdown");
+            })?)
+        }
+        None => None,
+    };
+
+    // 4. Verify live manager identity before publishing readiness / claiming work.
+    if let Some(mpid) = config.manager_pid {
+        if !manager_process_alive(mpid, config.manager_start) {
+            manager_eof.store(true, Ordering::SeqCst);
+            trigger_shutdown("server_shutdown");
+        }
+    }
+
+    // 5. Atomically publish `--control-file` (if requested) and `--state-file`
+    //    (`format = "tofu.execution-service/v1"`, mode `0600`).
+    let _control_file_guard = if let Some(ref ctrl_path) = config.control_file {
+        let control_record = json!({
+            "format": CONTROL_FORMAT,
+            "protocol": CONTROL_FORMAT,
+            "serviceId": endpoint.service_id,
+            "workerId": worker_id,
+            "host": endpoint.host,
+            "port": endpoint.port,
+            "token": endpoint.token,
+            "pid": pid,
+        });
+        write_control_file_atomic(ctrl_path, &control_record).map_err(|err| {
+            format!(
+                "failed publishing control file {}: {err}",
+                ctrl_path.display()
+            )
+        })?;
+        Some(ControlFileGuard {
+            path: ctrl_path.clone(),
+        })
+    } else {
+        None
+    };
+
+    let mut state_record: Option<Map<String, Value>> = if let Some(ref state_path) =
+        config.state_file
+    {
+        let mut record = prepublished_record.unwrap_or_default();
+        let ready_at_ms = now_unix_ms();
+        record.insert("format".into(), json!(EXECUTION_SERVICE_FORMAT));
+        record.insert("serviceId".into(), json!(service_id));
+        record.insert("pid".into(), json!(pid));
+        record
+            .entry("host".to_owned())
+            .or_insert_with(|| json!(current_hostname()));
+        if let Some(ticks) = read_proc_start_ticks(pid) {
+            record.insert("processStartTime".into(), json!(ticks));
+        }
+        if let Some(mpid) = config.manager_pid {
+            record
+                .entry("managerPid".to_owned())
+                .or_insert_with(|| json!(mpid));
+        }
+        if let Some(mstart) = config.manager_start {
+            record
+                .entry("managerStartTime".to_owned())
+                .or_insert_with(|| json!(mstart));
+        }
+        record.insert("startedAt".into(), json!(started_at_ms));
+        record.insert("workerId".into(), json!(worker_id));
+        record.insert("implementation".into(), json!("rust"));
+        record.insert("state".into(), json!("ready"));
+        record.insert("error".into(), json!(""));
+        record.insert(
+            "readiness".into(),
+            json!({
+                "state": "ready",
+                "error": "",
+                "readyAt": ready_at_ms,
+            }),
+        );
+        record.insert("commandControl".into(), endpoint.to_json());
+        if let Some(owner) = current_worker_process() {
+            record.insert("processOwner".into(), owner);
+        }
+        write_control_file_atomic(state_path, &Value::Object(record.clone())).map_err(|err| {
+            format!(
+                "failed publishing state file {}: {err}",
+                state_path.display()
+            )
+        })?;
+        Some(record)
+    } else {
+        None
+    };
+
     // Emit single structured readiness JSON line on stdout and flush immediately.
-    let readiness = json!({
+    let mut readiness = json!({
         "event": "execution.ready",
         "pid": pid,
         "serviceId": service_id,
         "workerId": worker_id,
-        "controlFile": config.control_file.to_string_lossy(),
         "host": endpoint.host,
         "port": endpoint.port,
+        "implementation": "rust",
     });
+    if let Some(ref ctrl_path) = config.control_file {
+        readiness["controlFile"] = json!(ctrl_path.to_string_lossy());
+    }
+    if let Some(ref state_path) = config.state_file {
+        readiness["stateFile"] = json!(state_path.to_string_lossy());
+    }
     {
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        writeln!(out, "{readiness}").map_err(|err| format!("failed writing readiness: {err}"))?;
-        out.flush()
-            .map_err(|err| format!("failed flushing readiness: {err}"))?;
+        let _ = writeln!(out, "{readiness}");
+        let _ = out.flush();
     }
 
     let ctx = Arc::new(ServeContext {
@@ -2094,6 +2582,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         registry: Arc::clone(&registry),
         transport,
         redactor,
+        mcp_client: mcp_client.clone(),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -2103,21 +2592,24 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     // Seed initial commit-watch cursor so no enqueue racing our first horizon probe is missed.
     if !shutdown.load(Ordering::SeqCst) {
-        if let Ok(reply) = authority.client.worker_watch(
-            Value::Null,
-            now_unix_ms() + ACTION_WAIT_MS,
-            Some(&watch_cancel),
-        ) {
+        let token = watch_wake.begin_watch();
+        if let Ok(reply) =
+            authority
+                .client
+                .worker_watch(Value::Null, now_unix_ms() + ACTION_WAIT_MS, Some(&token))
+        {
             if let Some(cursor) = reply.get("cursor") {
                 watch_cursor = cursor.clone();
             }
         }
+        watch_wake.end_watch();
     }
 
     // Demand-driven claim loop: read-only `claim_horizon`, exclusive `claim_next`
     // only when `claimableInMs == 0`, thread-per-claimed-job (`std::thread::spawn`
     // with zero concurrency caps), and event-driven `worker_watch` sleep when idle.
     while !shutdown.load(Ordering::SeqCst) {
+        watch_wake.reset_sleep_flag();
         // Opportunistically reap finished worker threads.
         let mut still_running = Vec::with_capacity(worker_threads.len());
         for handle in worker_threads.drain(..) {
@@ -2171,11 +2663,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                     .map(|d| d.clamp(1, HORIZON_REANCHOR_MS))
                     .unwrap_or(HORIZON_REANCHOR_MS);
                 let deadline = now_unix_ms().saturating_add(wait_ms);
-                match authority.client.worker_watch(
-                    watch_cursor.clone(),
-                    deadline,
-                    Some(&watch_cancel),
-                ) {
+                let token = watch_wake.begin_watch();
+                let watch_res =
+                    authority
+                        .client
+                        .worker_watch(watch_cursor.clone(), deadline, Some(&token));
+                watch_wake.end_watch();
+                match watch_res {
                     Ok(reply) => {
                         if let Some(cursor) = reply.get("cursor") {
                             watch_cursor = cursor.clone();
@@ -2185,6 +2679,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                     Err(err) => {
                         if shutdown.load(Ordering::SeqCst) {
                             break;
+                        }
+                        // A `wake` RPC intentionally cancelled this watch; re-probe horizon right away.
+                        if token.is_cancelled() {
+                            continue;
                         }
                         if err.code != "database_timeout" {
                             watch_cursor = Value::Null;
@@ -2209,13 +2707,44 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
     }
 
-    // Graceful shutdown: cancel any still-active turns, join every worker thread,
-    // close the command control server, drop control file guard, close storage.
+    // Graceful shutdown: cancel any still-active turns & swarms, join every worker
+    // thread, reap background commands, close MCP host, close command control server,
+    // publish/clean state & control files, close storage, then release lease fd.
     registry.cancel_all("server_shutdown");
+    handler.swarms.cancel_all("server_shutdown");
     for handle in worker_threads {
         let _ = handle.join();
     }
+    registry.shutdown_background_commands();
+    if let Some(ref mcp) = mcp_client {
+        mcp.close();
+    }
     control_server.close();
+
+    if let Some(ref state_path) = config.state_file {
+        let hit_eof = manager_eof.load(Ordering::SeqCst);
+        if manager_prepublished && !hit_eof {
+            // Manager explicitly stopped us via SIGTERM while holding `managerControl`:
+            // confirm clean `stopped` state so `tofu-manager`'s `stop()` records exit
+            // evidence and unlinks the state file.
+            if let Some(ref mut rec) = state_record {
+                rec.insert("state".into(), json!("stopped"));
+                rec.insert("error".into(), json!(""));
+                rec.insert(
+                    "readiness".into(),
+                    json!({
+                        "state": "stopped",
+                        "error": "",
+                    }),
+                );
+                let _ = write_control_file_atomic(state_path, &Value::Object(rec.clone()));
+            }
+        } else {
+            // Manager-fd pipe EOF or standalone shutdown: remove state file cleanly.
+            let _ = fs::remove_file(state_path);
+        }
+    }
+
     authority.client.close();
     Ok(())
 }

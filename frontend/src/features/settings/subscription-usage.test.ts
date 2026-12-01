@@ -608,4 +608,31 @@ describe('subscription usage projection', () => {
     await retired;
     expect(subscriptionUsage.quotaReading('opencode_go').quota).not.toBeNull();
   });
+
+  it('resolves Antigravity display name and brand icon from oauthDetailAntigravity', async () => {
+    const agySection = document.createElement('section');
+    agySection.id = 'oauthDetailAntigravity';
+    agySection.dataset.subscriptionBrand = 'antigravity';
+    const heading = document.createElement('h3');
+    heading.className = 'oauth-provider-name';
+    heading.textContent = 'Antigravity';
+    agySection.append(heading);
+    document.body.append(agySection);
+
+    const withAgy = summary();
+    withAgy.subscriptionPricing!.providers.antigravity = {
+      status: 'unknown', tiers: [], accountCount: 1, missing: 'not_published',
+    };
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return withAgy;
+      if (path === QUOTAS_PATH) return quotasFixture();
+      throw new Error(`unexpected path ${path}`);
+    });
+    await subscriptionUsage.refresh();
+    const row = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList [data-provider="antigravity"]');
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain('Antigravity');
+    expect(row!.querySelector('.stg-brand-icon svg path')?.getAttribute('d')).toMatch(/^M21\.751/);
+  });
 });

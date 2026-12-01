@@ -163,18 +163,41 @@ def _model_routing_commit(session: Session, payload: Mapping[str, Any]) -> Any:
     for account in accounts:
         if not isinstance(account, dict):
             raise StorageError('database_protocol_error', 'Invalid subscription account')
-        if account.get('method') == 'api_key':
-            # A plan-key account owns no token generation; its routing
-            # credential owns the key and must exist in the same commit.
-            if account.get('secret_reference'):
+        method = account.get('method')
+        if method is not None and not isinstance(method, str):
+            raise StorageError('database_protocol_error', 'Invalid subscription account method')
+        if method in {'api_key', 'api_credit'}:
+            # Plan-key and companion API-credit accounts own no token
+            # generation; their routing credential owns the key and must exist
+            # in the same commit.
+            kind = 'API-credit' if method == 'api_credit' else 'Plan-key'
+            secret_ref = account.get('secret_reference')
+            if secret_ref is not None and (not isinstance(secret_ref, str) or secret_ref):
                 raise StorageError(
                     'database_protocol_error',
-                    'Plan-key subscription account must not carry a secret reference')
+                    f'{kind} subscription account must not carry a secret reference')
             credential_id = _required_text(account, 'credential_id', 256)
             if credential_id not in credential_ids:
                 raise StorageError(
-                    'database_conflict', 'Plan-key subscription credential unavailable')
+                    'database_conflict', f'{kind} subscription credential unavailable')
             continue
+        if method == 'local_cli':
+            # The vendor CLI owns the credential; Tofu records only the
+            # verified host-profile binding without a secret or routing
+            # credential.
+            secret_ref = account.get('secret_reference')
+            if secret_ref is not None and (not isinstance(secret_ref, str) or secret_ref):
+                raise StorageError(
+                    'database_protocol_error',
+                    'Local-CLI subscription account must not carry a secret reference')
+            cred_id = account.get('credential_id')
+            if cred_id is not None and (not isinstance(cred_id, str) or cred_id):
+                raise StorageError(
+                    'database_protocol_error',
+                    'Local-CLI subscription account must not carry a credential id')
+            continue
+        if method not in {None, 'browser', 'device'}:
+            raise StorageError('database_protocol_error', 'Invalid subscription account method')
         reference = _required_text(account, 'secret_reference', 256)
         if not reference.startswith('oauth_') or session.fetch_one(
                 'SELECT secret_reference FROM storage_model_routing_secrets '

@@ -210,7 +210,12 @@ export function computeSubscriptionValues(
 }
 
 function metaForProvider(provider: string): SubscriptionValueMeta {
-  const ids: Record<string, string> = {claude: 'oauthClaudeCard', codex: 'oauthCodexCard', kimi: 'oauthKimiCard'};
+  const ids: Record<string, string> = {
+    claude: 'oauthClaudeCard',
+    codex: 'oauthCodexCard',
+    kimi: 'oauthKimiCard',
+    antigravity: 'oauthDetailAntigravity',
+  };
   const card = document.getElementById(ids[provider] ?? `oauthPlanDetail-${provider}`);
   const holder = card?.closest<HTMLElement>('[data-subscription-brand]') ?? card;
   return {

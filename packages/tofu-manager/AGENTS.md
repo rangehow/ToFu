@@ -3,7 +3,8 @@
 Rust lifecycle manager, Phase 2 of `docs/RUST_REWRITE_EVIDENCE.md` ("Phase 2
 progress"). It replaces `supervisor.py` + `server_manager.LifecycleManager`
 behind the same HTTP protocol, state file and `logs/server-manager.log` layout;
-the Python manager stays the default until the owner sets `TOFU_MANAGER_BINARY`.
+`supervisor.sh` auto-selects a compiled `tofu-manager` binary by default (set
+`TOFU_MANAGER_BINARY=python` to force `supervisor.py`, or a path to override).
 
 - Behaviour parity is defined by the Python owner. Change both, or change the
   Python one first and port it; never let the two drift silently.

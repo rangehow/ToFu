@@ -14,8 +14,11 @@ differential tests.
 - `link.rs` (core side) and `serve.rs` (adapter side) use std threads only:
   reader, dispatcher, stderr drain and exit waiter per child, never a pool.
 - `src/bin/tofu-channel-stdio-link.rs` serves `lib/channels/protocol/rust_stdio.py`
-  (`RustStdioLink`, binary from `TOFU_CHANNEL_STDIO_LINK_BIN`); its `$/close`,
-  `$/status` and `$/exit` controls are defined in that module header.
+  (`RustStdioLink`, binary discovered via `link_binary()`: `TOFU_CHANNEL_STDIO_LINK_BIN`
+  (fail-closed if invalid) > `PATH` > `packages/tofu-channel-stdio/target/release/tofu-channel-stdio-link`,
+  selected by default through `lib/channels/protocol/stdio.py::stdio_link` and
+  `AdapterHost.from_stdio`); its `$/close`, `$/status` and `$/exit` controls are
+  defined in that module header.
 - Known differences from Python: `NaN`/`Infinity` tokens and nesting deeper
   than 128 are not JSON here; an error `code` beyond i64 fails its request
   as a malformed error response (Python keeps the big integer); `repr` escapes only

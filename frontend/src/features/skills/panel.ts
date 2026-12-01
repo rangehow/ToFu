@@ -286,15 +286,29 @@ export async function populateSkillsTab(): Promise<void> {
   try {
     let nextProjects: SkillProject[] = [];
     let warning = '';
-    try { nextProjects = await skillProjects(); }
-    catch (error) { warning = errorMessage(error); }
-    if (lifecycle.signal.aborted || generation !== populateGeneration) return;
-    const paths = ['', ...nextProjects.map((row) => row.path)];
-    const [catalogData, responses] = await Promise.all([
+    // Fetch recent project roots, the skill catalog, and global installed skills
+    // concurrently instead of blocking catalog + global skills behind project/recent.
+    const [projectsOutcome, catalogData, globalResponse] = await Promise.all([
+      skillProjects().then(
+        (rows) => ({ ok: true as const, rows }),
+        (error) => ({ ok: false as const, error }),
+      ),
       api().catalog(),
-      Promise.allSettled(paths.map((path) => api().list('all', path))),
+      api().list('all', '').then(
+        (value) => ({ status: 'fulfilled' as const, value }),
+        (reason) => ({ status: 'rejected' as const, reason }),
+      ),
     ]);
     if (lifecycle.signal.aborted || generation !== populateGeneration) return;
+    if (projectsOutcome.ok) nextProjects = projectsOutcome.rows;
+    else warning = errorMessage(projectsOutcome.error);
+    const projectPaths = nextProjects.map((row) => row.path);
+    const projectResponses = projectPaths.length
+      ? await Promise.allSettled(projectPaths.map((path) => api().list('all', path)))
+      : [];
+    if (lifecycle.signal.aborted || generation !== populateGeneration) return;
+    const paths = ['', ...projectPaths];
+    const responses = [globalResponse, ...projectResponses];
     const nextCatalog = Array.isArray(catalogData?.catalog) ? catalogData.catalog : [];
     const bySource = new Map<string, InstalledSkill>();
     const nextDirectories = new Map<string, string>();

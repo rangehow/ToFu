@@ -15,13 +15,17 @@
 //! sized here; the runtime is created by the caller.
 
 use bytes::Bytes;
-use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use http::header::{
+    HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_LENGTH,
+    CONTENT_TYPE,
+};
 pub mod auth;
 pub mod auth_mode;
 pub mod authz;
 pub mod credential;
 pub mod proxy_identity;
 pub mod storage_auth;
+use crate::auth::AuthContext;
 use crate::storage_auth::{AuthGate, GateDecision};
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
@@ -32,11 +36,27 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
 use std::error::Error;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tofu_front_push::PushFrontDoor;
 use tokio::net::TcpListener;
+
+/// Embedded SVG favicon matching `routes/common.py:FAVICON_SVG` byte-for-byte.
+const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<defs><linearGradient id="t" x1="0" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#fef8ec"/><stop offset="100%" stop-color="#fdf2d7"/></linearGradient>
+<linearGradient id="f" x1="0" y1="0" x2=".2" y2="1"><stop offset="0%" stop-color="#fdf4dc"/><stop offset="100%" stop-color="#f5e8c8"/></linearGradient>
+<linearGradient id="r" x1="0" y1="0" x2="1" y2=".7"><stop offset="0%" stop-color="#ecdcc0"/><stop offset="100%" stop-color="#dcc8a4"/></linearGradient></defs>
+<path d="M15.3 4.6 L6.4 9.6 L16.3 16 L26.2 10.5Z" fill="url(#t)"/>
+<path d="M6.4 9.6 L6.1 21.1 L17.2 27.2 L16.3 16Z" fill="url(#f)"/>
+<path d="M16.3 16 L17.2 27.2 L25.9 22.3 L26.2 10.5Z" fill="url(#r)"/>
+<path d="M15.3 4.6 L6.4 9.6 L6.1 21.1 L17.2 27.2 L25.9 22.3 L26.2 10.5Z" stroke="#1a1520" stroke-width=".6" stroke-linejoin="round" fill="none"/>
+<rect x="7.8" y="14.2" width="2.6" height="3.3" rx=".3" fill="#1a1520"/><rect x="9.2" y="14.5" width=".9" height="1.2" rx=".2" fill="white" opacity=".9"/>
+<rect x="13.1" y="16.5" width="2.6" height="3.8" rx=".3" fill="#1a1520"/><rect x="14.5" y="16.9" width=".9" height="1.3" rx=".2" fill="white" opacity=".9"/>
+<path d="M10.1 20.1 Q12 21.6 13.9 20.1" stroke="#1a1520" stroke-width=".5" fill="none" stroke-linecap="round" opacity=".45"/>
+<ellipse cx="8" cy="18.4" rx="1" ry=".7" fill="#ffaaa2" opacity=".5"/><ellipse cx="15" cy="21.3" rx="1.1" ry=".7" fill="#feaca5" opacity=".5"/>
+</svg>"##;
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
@@ -159,6 +179,7 @@ impl FrontHost {
                 return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
             }
         }
+        let mut principal: Option<AuthContext> = None;
         if let Some(auth) = &self.auth {
             let path = request.uri().path();
             // Match Python's `_API_PREFIXES`; an Upgrade header is not an
@@ -172,7 +193,7 @@ impl FrontHost {
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or_default()
                     .to_string();
-                let decision = auth
+                match auth
                     .authorize(
                         request.headers(),
                         request.method().as_str(),
@@ -181,61 +202,276 @@ impl FrontHost {
                         peer,
                         &host,
                     )
-                    .await;
-                if decision != GateDecision::Allow {
-                    return Ok(gate_response(decision));
+                    .await
+                {
+                    GateDecision::Allow(context) => principal = context,
+                    decision => return Ok(gate_response(decision)),
                 }
             }
         }
-        if request.method() == Method::GET && matches!(request.uri().path(), "/" | "/index.html") {
-            if let Some(response) = self.index().await {
-                return Ok(response);
+        if matches!(request.method(), &Method::GET | &Method::HEAD) {
+            let method = request.method();
+            let path = request.uri().path();
+            let query = request.uri().query();
+            match path {
+                "/healthz" => return Ok(self.health(method)),
+                "/" | "/index.html" => {
+                    if let Some(response) = self
+                        .serve_optional_file(
+                            method,
+                            &self.index_file,
+                            Some(HeaderValue::from_static("text/html; charset=utf-8")),
+                            "no-store",
+                            false,
+                        )
+                        .await
+                    {
+                        return Ok(response);
+                    }
+                }
+                "/login" | "/login/" | "/signup" | "/signup/" => {
+                    if let Some(response) = self
+                        .serve_optional_file(
+                            method,
+                            &self.static_root.join("login.html"),
+                            Some(HeaderValue::from_static("text/html; charset=utf-8")),
+                            "no-store",
+                            false,
+                        )
+                        .await
+                    {
+                        return Ok(response);
+                    }
+                }
+                "/dashboard" | "/dashboard/" => {
+                    if let Some(response) = self
+                        .serve_optional_file(
+                            method,
+                            &self.static_root.join("dashboard.html"),
+                            Some(HeaderValue::from_static("text/html; charset=utf-8")),
+                            "no-store",
+                            false,
+                        )
+                        .await
+                    {
+                        return Ok(response);
+                    }
+                }
+                "/favicon.ico" | "/favicon.svg" => {
+                    return Ok(self.favicon(method, path).await);
+                }
+                "/sw.js" => {
+                    return Ok(self
+                        .root_static_file(
+                            method,
+                            "sw.js",
+                            HeaderValue::from_static("text/javascript; charset=utf-8"),
+                            "no-cache",
+                        )
+                        .await);
+                }
+                "/manifest.json" => {
+                    return Ok(self
+                        .root_static_file(
+                            method,
+                            "manifest.json",
+                            HeaderValue::from_static("application/json; charset=utf-8"),
+                            "public, max-age=86400",
+                        )
+                        .await);
+                }
+                "/robots.txt" => {
+                    return Ok(self
+                        .root_static_file(
+                            method,
+                            "robots.txt",
+                            HeaderValue::from_static("text/plain; charset=utf-8"),
+                            "public, max-age=86400",
+                        )
+                        .await);
+                }
+                _ if path.starts_with("/static/") => {
+                    return Ok(self.static_file(method, path, query).await);
+                }
+                _ => {}
             }
         }
-        let response = match (request.method(), request.uri().path()) {
-            (&Method::GET, "/healthz") => self.health(),
-            (&Method::GET, path) if path.starts_with("/static/") => self.static_file(path).await,
-            _ => self.proxy(request, peer).await,
-        };
-        Ok(response)
+        Ok(self.proxy(request, peer, principal.as_ref()).await)
     }
 
-    fn health(&self) -> Response<BoxBody> {
-        json_response(
-            StatusCode::OK,
-            serde_json::json!({"ok": true, "service": "tofu-front-host"}),
+    fn health(&self, method: &Method) -> Response<BoxBody> {
+        let value = serde_json::json!({"ok": true, "service": "tofu-front-host"});
+        let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        let len = bytes.len();
+        let body = if method == Method::HEAD {
+            full_body(Bytes::new())
+        } else {
+            full_body(Bytes::from(bytes))
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = StatusCode::OK;
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(len));
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }
+
+    async fn favicon(&self, method: &Method, path: &str) -> Response<BoxBody> {
+        let file = self.static_root.join(&path[1..]);
+        if let Some(response) = self
+            .serve_optional_file(
+                method,
+                &file,
+                content_type(&file),
+                "public, max-age=86400",
+                false,
+            )
+            .await
+        {
+            return response;
+        }
+        static_bytes_response(
+            method,
+            Bytes::from_static(FAVICON_SVG.as_bytes()),
+            Some(HeaderValue::from_static("image/svg+xml")),
+            "public, max-age=86400",
+            false,
         )
     }
 
-    async fn index(&self) -> Option<Response<BoxBody>> {
-        let bytes = tokio::fs::read(&self.index_file).await.ok()?;
-        let mut response = Response::new(full_body(Bytes::from(bytes)));
-        response.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        );
-        Some(response)
+    async fn root_static_file(
+        &self,
+        method: &Method,
+        filename: &str,
+        content_type_header: HeaderValue,
+        cache_control: &'static str,
+    ) -> Response<BoxBody> {
+        let file = self.static_root.join(filename);
+        self.serve_file(
+            method,
+            &file,
+            Some(content_type_header),
+            cache_control,
+            false,
+        )
+        .await
     }
 
-    async fn static_file(&self, path: &str) -> Response<BoxBody> {
-        let relative = match safe_relative(&path["/static/".len()..]) {
-            Some(relative) => relative,
-            None => return text_response(StatusCode::NOT_FOUND, "not found"),
-        };
-        let file = self.static_root.join(relative);
-        match tokio::fs::read(&file).await {
-            Ok(bytes) => {
-                let mut response = Response::new(full_body(Bytes::from(bytes)));
-                if let Some(content_type) = content_type(&file) {
-                    response.headers_mut().insert(CONTENT_TYPE, content_type);
-                }
-                response
+    async fn serve_optional_file(
+        &self,
+        method: &Method,
+        file: &Path,
+        content_type_header: Option<HeaderValue>,
+        cache_control: &'static str,
+        is_font: bool,
+    ) -> Option<Response<BoxBody>> {
+        let meta = tokio::fs::metadata(file).await.ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        if method == Method::HEAD {
+            return Some(static_head_response(
+                meta.len(),
+                content_type_header,
+                cache_control,
+                is_font,
+            ));
+        }
+        let bytes = tokio::fs::read(file).await.ok()?;
+        Some(static_bytes_response(
+            method,
+            Bytes::from(bytes),
+            content_type_header,
+            cache_control,
+            is_font,
+        ))
+    }
+
+    async fn serve_file(
+        &self,
+        method: &Method,
+        file: &Path,
+        content_type_header: Option<HeaderValue>,
+        cache_control: &'static str,
+        is_font: bool,
+    ) -> Response<BoxBody> {
+        let meta = match tokio::fs::metadata(file).await {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return static_error_response(method, StatusCode::NOT_FOUND, "not found");
             }
-            Err(_) => text_response(StatusCode::NOT_FOUND, "not found"),
+            Err(_) => {
+                return static_error_response(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal server error",
+                );
+            }
+        };
+        if !meta.is_file() {
+            return static_error_response(method, StatusCode::NOT_FOUND, "not found");
+        }
+        if method == Method::HEAD {
+            return static_head_response(meta.len(), content_type_header, cache_control, is_font);
+        }
+        match tokio::fs::read(file).await {
+            Ok(bytes) => static_bytes_response(
+                method,
+                Bytes::from(bytes),
+                content_type_header,
+                cache_control,
+                is_font,
+            ),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                static_error_response(method, StatusCode::NOT_FOUND, "not found")
+            }
+            Err(_) => static_error_response(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error",
+            ),
         }
     }
 
-    async fn proxy(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<BoxBody> {
+    async fn static_file(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+    ) -> Response<BoxBody> {
+        let decoded = match decode_static_subpath(&path["/static/".len()..]) {
+            Some(decoded) => decoded,
+            None => return static_error_response(method, StatusCode::NOT_FOUND, "not found"),
+        };
+        let relative = match safe_relative(&decoded) {
+            Some(relative) => relative,
+            None => return static_error_response(method, StatusCode::NOT_FOUND, "not found"),
+        };
+        let file = self.static_root.join(&relative);
+        let normalized_path = format!("/static/{}", relative.to_string_lossy());
+        let cache_control = static_cache_control(&normalized_path, query);
+        let is_font = is_public_font(&file);
+        self.serve_file(method, &file, content_type(&file), cache_control, is_font)
+            .await
+    }
+
+    async fn proxy(
+        &self,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+        principal: Option<&AuthContext>,
+    ) -> Response<BoxBody> {
         let (parts, body) = request.into_parts();
         let path_and_query = parts
             .uri
@@ -264,12 +500,19 @@ impl FrontHost {
             }
         }
         if let Some(secret) = &self.proxy_secret {
-            for (name, value) in proxy_identity::signed_headers(
-                secret,
-                &peer.ip().to_string(),
-                proxy_identity::now_seconds(),
-            ) {
+            let now = proxy_identity::now_seconds();
+            for (name, value) in proxy_identity::signed_headers(secret, &peer.ip().to_string(), now)
+            {
                 upstream = upstream.header(name, value);
+            }
+            // Only forward signed principal claims for real, storage-validated
+            // credentials. Synthetic open-mode grants continue to be governed
+            // by the signed peer claim and Python's loopback/CSRF boundary.
+            if let Some(context) = principal.filter(|context| !context.via_open_mode) {
+                for (name, value) in proxy_identity::signed_principal_headers(secret, context, now)
+                {
+                    upstream = upstream.header(name, value);
+                }
             }
         }
         let body = body.map_err(BoxError::from).boxed();
@@ -332,7 +575,163 @@ pub async fn serve(
 fn gate_response(decision: GateDecision) -> Response<BoxBody> {
     let status = decision.status();
     let body = decision.body();
-    json_response(status, body)
+    let mut response = json_response(status, body);
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn static_head_response(
+    len: u64,
+    content_type_header: Option<HeaderValue>,
+    cache_control: &'static str,
+    is_font: bool,
+) -> Response<BoxBody> {
+    let mut response = Response::new(full_body(Bytes::new()));
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    if let Some(content_type_header) = content_type_header {
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, content_type_header);
+    }
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if is_font {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    response
+}
+
+fn static_bytes_response(
+    method: &Method,
+    bytes: Bytes,
+    content_type_header: Option<HeaderValue>,
+    cache_control: &'static str,
+    is_font: bool,
+) -> Response<BoxBody> {
+    let len = bytes.len() as u64;
+    if method == Method::HEAD {
+        return static_head_response(len, content_type_header, cache_control, is_font);
+    }
+    let mut response = Response::new(full_body(bytes));
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    if let Some(content_type_header) = content_type_header {
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, content_type_header);
+    }
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if is_font {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    response
+}
+
+/// Static error responses MUST NEVER inherit immutable cache headers or be
+/// retyped as JS/CSS (mirrors commit `f4fe7c6f` and `compat_middleware.py`).
+fn static_error_response(method: &Method, status: StatusCode, message: &str) -> Response<BoxBody> {
+    let len = message.len();
+    let body = if method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(message.to_owned()))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Match `lib/http_transport/compat_middleware.py:add_static_cache_headers`
+/// for 200 OK `/static/*` responses.
+fn static_cache_control(path: &str, query: Option<&str>) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower == "/static/vite/manifest.json" {
+        "no-store"
+    } else if lower.starts_with("/static/vite/assets/") {
+        "public, max-age=31536000, immutable"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "no-store"
+    } else if lower.contains("/vendor/") {
+        "public, max-age=31536000, immutable"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".css") {
+        if query.is_some_and(|value| value.contains("v=")) {
+            "public, max-age=604800, immutable"
+        } else {
+            "public, max-age=300, must-revalidate"
+        }
+    } else {
+        "public, max-age=86400"
+    }
+}
+
+fn is_public_font(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("woff2")
+                || ext.eq_ignore_ascii_case("woff")
+                || ext.eq_ignore_ascii_case("ttf")
+        })
+}
+
+/// Percent-decode a `/static/*` subpath while rejecting invalid escapes,
+/// NUL bytes, and Windows-style backslashes before [`safe_relative`] runs.
+fn decode_static_subpath(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[index + 1])?;
+            let lo = hex_nibble(bytes[index + 2])?;
+            decoded.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    if text.contains('\0') || text.contains('\\') {
+        return None;
+    }
+    Some(text)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn safe_relative(path: &str) -> Option<PathBuf> {
@@ -401,7 +800,9 @@ fn content_type(path: &Path) -> Option<HeaderValue> {
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "json" => "application/json; charset=utf-8",
-        "html" => "text/html; charset=utf-8",
+        "webmanifest" => "application/manifest+json; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -429,6 +830,62 @@ mod tests {
         assert_eq!(safe_relative("a/../../b"), None);
         assert_eq!(safe_relative("/etc/passwd"), None);
         assert_eq!(safe_relative(""), None);
+    }
+
+    #[test]
+    fn percent_encoded_subpaths_reject_traversal_backslash_and_nul() {
+        assert_eq!(
+            decode_static_subpath("vite/assets/main-1234.js"),
+            Some("vite/assets/main-1234.js".to_string())
+        );
+        assert_eq!(
+            decode_static_subpath("hello%20world.txt"),
+            Some("hello world.txt".to_string())
+        );
+        assert_eq!(
+            decode_static_subpath("..%2f..%2fetc%2fpasswd")
+                .as_deref()
+                .and_then(safe_relative),
+            None
+        );
+        assert_eq!(
+            decode_static_subpath("%2e%2e/Cargo.toml")
+                .as_deref()
+                .and_then(safe_relative),
+            None
+        );
+        assert_eq!(decode_static_subpath("a%5cb"), None);
+        assert_eq!(decode_static_subpath("a%00b"), None);
+        assert_eq!(decode_static_subpath("bad%ZZescape"), None);
+    }
+
+    #[test]
+    fn static_cache_control_matches_compat_middleware_contract() {
+        assert_eq!(
+            static_cache_control("/static/vite/manifest.json", None),
+            "no-store"
+        );
+        assert_eq!(
+            static_cache_control("/static/vite/assets/main-1234abcd.js", None),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            static_cache_control("/static/vendor/katex/katex.min.css", None),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(static_cache_control("/static/login.html", None), "no-store");
+        assert_eq!(
+            static_cache_control("/static/app.js", Some("v=0.19.3")),
+            "public, max-age=604800, immutable"
+        );
+        assert_eq!(
+            static_cache_control("/static/app.js", None),
+            "public, max-age=300, must-revalidate"
+        );
+        assert_eq!(
+            static_cache_control("/static/icons/logo.png", None),
+            "public, max-age=86400"
+        );
     }
 
     #[test]

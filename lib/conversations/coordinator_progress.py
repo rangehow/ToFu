@@ -55,8 +55,14 @@ from functools import lru_cache
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
 
 from lib.conversations.coordinator_reports import CONTRACT
 from lib.conversations.project_coordination import ProjectCoordinationRepository
@@ -123,13 +129,65 @@ def _validator(definition):
                                  '$ref': '#/$defs/' + definition})
 
 
-def validate_progress(value, definition):
+# Schema validity is a pure function of (definition, exact JSON content).
+# Record only digests proven valid under the pinned CONTRACT; a fixed-size
+# bounded set prevents unbounded growth while skipping repeated 70-100ms
+# jsonschema walks over unchanged committed task boards on hot reads.
+_VALID_PROGRESS_DIGESTS_LOCK = threading.Lock()
+_VALID_PROGRESS_DIGESTS: dict[tuple[str, bytes], None] = {}
+_VALID_PROGRESS_DIGESTS_LIMIT = 512
+
+
+def _progress_canonical_digest(value) -> bytes | None:
+    if _orjson is None:
+        return None
+    try:
+        raw = _orjson.dumps(value, option=_orjson.OPT_SORT_KEYS)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.blake2b(raw, digest_size=16).digest()
+
+
+def _is_plain_json_value(value) -> bool:
+    """Confirm value contains no tuples or non-str dict keys that jsonschema treats differently."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        t = type(current)
+        if t is str or t is int or t is float or t is bool or current is None:
+            continue
+        if t is list:
+            stack.extend(current)
+            continue
+        if t is dict:
+            for k, v in current.items():
+                if type(k) is not str:
+                    return False
+                stack.append(v)
+            continue
+        return False
+    return True
+
+
+def validate_progress(value, definition, *, decoded: bool = False):
+    digest = _progress_canonical_digest(value) if (decoded or _is_plain_json_value(value)) else None
+    if digest is not None:
+        key = (definition, digest)
+        if key in _VALID_PROGRESS_DIGESTS:
+            return value
     error = next(_validator(definition).iter_errors(value), None)
     if error is not None:
         where = '/'.join(str(part) for part in error.absolute_path)
         raise ValueError('Invalid task board' + (' at ' + where if where else '') + ': ' + error.message)
     # The exact strings must also be valid UTF-8 for durable storage.
-    json.dumps(value, ensure_ascii=False).encode('utf-8')
+    if digest is None:
+        json.dumps(value, ensure_ascii=False).encode('utf-8')
+    else:
+        key = (definition, digest)
+        with _VALID_PROGRESS_DIGESTS_LOCK:
+            if len(_VALID_PROGRESS_DIGESTS) >= _VALID_PROGRESS_DIGESTS_LIMIT:
+                _VALID_PROGRESS_DIGESTS.pop(next(iter(_VALID_PROGRESS_DIGESTS)))
+            _VALID_PROGRESS_DIGESTS[key] = None
     return value
 
 
@@ -514,7 +572,7 @@ class CoordinatorTaskProgress:
         if row is None:
             return None
         try:
-            validate_progress(row['value'], 'progressHead')
+            validate_progress(row['value'], 'progressHead', decoded=True)
             scope = row['value']['scope']
             if scope['owner'] != self.owner or scope['projectPath'] != self.project:
                 raise ValueError('Wrong task board owner/project')

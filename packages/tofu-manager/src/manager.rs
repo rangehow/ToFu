@@ -633,10 +633,7 @@ impl LifecycleManager {
     }
 
     fn record_lead_audit(&self, kind: &str, fields: &Object) {
-        let _ = self.bridge.call(json!({
-            "operation": "lead-audit", "kind": kind, "fields": fields,
-            "logsDir": self.logs_dir.to_string_lossy(),
-        }));
+        let _ = crate::lead_audit::record(kind, fields, &self.logs_dir);
     }
 
     /// Record the outcome of the restart in progress; other spawns leave it alone.
@@ -791,18 +788,8 @@ impl LifecycleManager {
             return;
         }
         s.last_log_maintenance = Some(Instant::now());
-        if let Ok(reply) = self
-            .bridge
-            .call(json!({"operation": "maintain-logs", "logsDir": self.logs_dir.to_string_lossy()}))
-        {
-            for failure in reply
-                .get("failures")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                mlog!(Warning, "{}", failure.as_str().unwrap_or(""));
-            }
+        for failure in crate::log_retention::maintain_manager_logs(&self.logs_dir) {
+            mlog!(Warning, "{failure}");
         }
     }
 
@@ -1786,7 +1773,7 @@ impl LifecycleManager {
         if storage_changes || execution_changes {
             let retired = self
                 .execution
-                .stop(NATIVE_SERVICE_STOP_SECONDS, reset_failed, &self.bridge)
+                .stop(NATIVE_SERVICE_STOP_SECONDS, reset_failed)
                 .map_err(|error| {
                     SpawnError::Failed(format!("execution shutdown failed: {error}"))
                 })?;
@@ -1798,7 +1785,7 @@ impl LifecycleManager {
         if storage_changes {
             let retired = self
                 .storage
-                .stop(NATIVE_SERVICE_STOP_SECONDS, reset_failed, &self.bridge)
+                .stop(NATIVE_SERVICE_STOP_SECONDS, reset_failed)
                 .map_err(failed)?;
             if !retired.is_empty() {
                 mlog!(
@@ -1825,10 +1812,10 @@ impl LifecycleManager {
 
     fn stop_resident_services(&self, s: &mut Inner) -> Result<(), String> {
         self.execution
-            .stop(NATIVE_SERVICE_STOP_SECONDS, false, &self.bridge)
+            .stop(NATIVE_SERVICE_STOP_SECONDS, false)
             .map_err(|e| e.to_string())?;
         self.storage
-            .stop(NATIVE_SERVICE_STOP_SECONDS, false, &self.bridge)
+            .stop(NATIVE_SERVICE_STOP_SECONDS, false)
             .map_err(|e| e.to_string())?;
         s.state.insert("storageRetention".into(), json!({}));
         Ok(())
@@ -3624,11 +3611,7 @@ impl LifecycleManager {
             let original = record.get("plan").cloned().unwrap_or(json!({}));
             let unentered_source_change = record.str_of("state") == "failed"
                 && record.str_of("failureKind") == SOURCE_CHANGED_BEFORE_BOOT
-                && self
-                    .bridge
-                    .call(json!({"operation": "source-only-change", "expected": original, "actual": plan}))
-                    .map(|reply| reply.truthy("sourceOnly"))
-                    .unwrap_or(false);
+                && crate::execution_plan::source_only_change(&original, &plan);
             if original != plan && !unentered_source_change {
                 let (a, b) = (
                     original.as_object().cloned().unwrap_or_default(),
@@ -3656,8 +3639,7 @@ impl LifecycleManager {
                     ));
                 }
             }
-            self.execution
-                .stop(NATIVE_SERVICE_STOP_SECONDS, false, &self.bridge)?;
+            self.execution.stop(NATIVE_SERVICE_STOP_SECONDS, false)?;
             self.execution.ensure(&plan, &environment)?;
             Ok(())
         })();

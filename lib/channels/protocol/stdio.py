@@ -11,7 +11,11 @@ request fails (an in-flight send is then unknown); the protocol adds no
 timeout. Handlers must not wait on a call to the other side from the
 dispatcher thread; an adapter delivers events from its own thread.
 
-Core side, ``StdioLink``: spawns the adapter in its own process group with the
+Core side: ``stdio_link`` is the default factory, selecting ``RustStdioLink``
+whenever ``lib.channels.protocol.rust_stdio.link_binary()`` finds the compiled
+``tofu-channel-stdio-link`` binary and falling back to Python ``StdioLink``
+only when none is present. ``StdioLink`` itself stays the pure-Python oracle
+and fallback: it spawns the adapter in its own process group with the
 environment it is given (credentials reach it there, never through argv or a
 protocol message), answers its ``events`` requests and ``health``
 notifications through the bound ``AdapterHost``, keeps stderr as diagnostics
@@ -20,7 +24,8 @@ signals the process group and reaps it (docs/DEFENSIVE_PATTERNS.md, Dispose
 must reach quiescence). Adapter side, ``serve``: runs a ``ProtocolAdapter`` on
 stdin/stdout until stdin closes.
 
-Entry points: ``StdioLink``, ``serve``. Dependencies: ``contract`` only.
+Entry points: ``stdio_link``, ``StdioLink``, ``serve``. Dependencies: ``contract``
+(and ``rust_stdio`` lazily inside ``stdio_link``).
 """
 from __future__ import annotations
 
@@ -32,7 +37,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from typing import Any, BinaryIO
 
@@ -44,8 +49,10 @@ _CLOSED = 'The channel adapter binding closed'
 class _Peer:
     """One JSON-RPC 2.0 endpoint over a pair of byte streams."""
 
-    def __init__(self, reader: BinaryIO, writer: BinaryIO, handler: Callable[[str, dict], Any], *, name: str):
+    def __init__(self, reader: BinaryIO, writer: BinaryIO, handler: Callable[[str, dict], Any], *, name: str,
+                 reader_hook: Callable[[dict[str, Any]], bool] | None = None):
         self._reader, self._writer, self._handler = reader, writer, handler
+        self._reader_hook = reader_hook
         self._pending: dict[int, Future] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
@@ -58,6 +65,19 @@ class _Peer:
     def start(self) -> None:
         for thread in self._threads:
             thread.start()
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def join_reader(self, timeout: float | None = None) -> None:
+        reader = self._threads[0]
+        if reader is not threading.current_thread():
+            reader.join(timeout)
+
+    def reader_alive(self) -> bool:
+        return self._threads[0].is_alive()
 
     def join(self, timeout: float | None = None) -> None:
         for thread in self._threads:
@@ -115,7 +135,8 @@ class _Peer:
                 if not isinstance(message, dict) or message.get('jsonrpc') != '2.0':
                     self._answer(None, error=ProtocolError(ERRORS['invalidRequest'], 'Not a JSON-RPC 2.0 object'))
                 elif 'method' in message:
-                    self._inbox.put(message)
+                    if self._reader_hook is None or not self._reader_hook(message):
+                        self._inbox.put(message)
                 else:
                     request_id = message.get('id')
                     if type(request_id) is not int:
@@ -267,4 +288,25 @@ def serve(adapter, *, stdin: BinaryIO | None = None, stdout: BinaryIO | None = N
     return 0
 
 
-__all__ = ['StdioLink', 'serve']
+def stdio_link(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+) -> Any:
+    """Default core-side stdio binding: ``RustStdioLink`` when available, else Python ``StdioLink``.
+
+    Selection follows ``lib.channels.protocol.rust_stdio.link_binary()``:
+    ``TOFU_CHANNEL_STDIO_LINK_BIN`` (fail-closed if invalid) > ``PATH`` >
+    the repository's compiled release binary. Falls back to Python ``StdioLink``
+    only when no binary is present.
+    """
+    from lib.channels.protocol.rust_stdio import RustStdioLink, link_binary
+    binary = link_binary()
+    argv_list = list(argv)
+    if binary is not None:
+        return RustStdioLink(argv_list, env=env, cwd=cwd, binary=binary)
+    return StdioLink(argv_list, env=env, cwd=cwd)
+
+
+__all__ = ['StdioLink', 'serve', 'stdio_link']

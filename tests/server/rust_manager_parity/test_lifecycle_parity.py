@@ -48,6 +48,21 @@ def test_restart_replaces_the_worker(manager):
     assert restart['source'] == 'parity'
     assert restart.get('workerPid') == current['pid']
     assert 'worker restart replacement spawned' in manager.log_text()
+    # Both managers enforce 0700/0600 on logs and append settled restart outcomes
+    # to logs/lead-audit/lead-audit-YYYY-MM-DD.jsonl.
+    assert (manager.project / 'logs').stat().st_mode & 0o777 == 0o700
+    for name in ('server-console.log', 'server-manager.log'):
+        assert (manager.project / 'logs' / name).stat().st_mode & 0o777 == 0o600
+    audit_dir = manager.project / 'logs' / 'lead-audit'
+    assert audit_dir.stat().st_mode & 0o777 == 0o700
+    audit_files = sorted(audit_dir.glob('lead-audit-*.jsonl'))
+    assert audit_files, 'settled restart did not write lead-audit JSONL'
+    assert audit_files[-1].stat().st_mode & 0o777 == 0o600
+    rows = [json.loads(line) for path in audit_files
+            for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    assert any(row.get('kind') == 'restart_outcome' and row.get('outcome') == 'spawned'
+               and row.get('source') == 'parity' and isinstance(row.get('ts'), int)
+               for row in rows), rows
 
 
 def test_frontend_preparation_failure_refuses_before_stop(manager):

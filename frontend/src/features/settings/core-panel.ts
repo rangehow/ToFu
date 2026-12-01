@@ -59,6 +59,7 @@ type CorePanelGlobals = Window & ModelRoutingAuthorityPorts & {
   _populatePreferencesTab?: () => void;
   _refreshSttStatus?: () => void;
   _deactivateKnowledgeSettingsTab?: (tabId: string) => void;
+  _preloadKnowledgeTab?: () => void;
   _populateDatabaseTab?: () => void;
   _populateSpeechTab?: (cfg?: unknown) => void;
   _beginSpeechTabLoad?: () => {complete(cfg?: unknown): void; fail(): void};
@@ -225,10 +226,28 @@ async function refreshSubscriptionCatalogs(session: SettingsReadSession): Promis
   }
 }
 
+// Track which #settingsModal elements already have hover/focus chunk preloading bound.
+const preloadedModals = new WeakSet<HTMLElement>();
+
+function bindSettingsTabIntentPreload(): void {
+  const modal = document.getElementById('settingsModal');
+  if (!(modal instanceof HTMLElement) || preloadedModals.has(modal)) return;
+  preloadedModals.add(modal);
+  const onIntent = (event: Event) => {
+    const raw = event.target as { closest?: (selector: string) => Element | null } | null;
+    const target = typeof raw?.closest === 'function' ? raw.closest('.settings-tab[data-tab]') : null;
+    if (target instanceof HTMLElement && target.dataset.tab === 'knowledge') {
+      globals()._preloadKnowledgeTab?.();
+    }
+  };
+  modal.addEventListener('pointerover', onIntent, {passive: true});
+  modal.addEventListener('focusin', onIntent, {passive: true});
+}
+
 function refreshSubscriptionModelCatalog(session = currentSettingsReadSession()): Promise<CoreServerConfig | null> {
   const bridge = globals();
   return Promise.all([
-    loadServerConfig(session),
+    loadServerConfig(session, {force: true}),
     refreshCommittedModelRouting(),
   ]).then((results) => {
     const cfg = results[0];
@@ -305,33 +324,45 @@ function openSettings(): void {
   if (typeof bridge.applySectionRequirements === 'function') bridge.applySectionRequirements();
   const speechLoad = bridge._beginSpeechTabLoad?.();
   document.getElementById('settingsModal')?.classList.add('open');
-  void bridge._openCatpawSettings?.();
+  bindSettingsTabIntentPreload();
   const statusHint = document.getElementById('settingsStatusHint');
   if (statusHint) statusHint.textContent = t('settings.loadingConfig');
 
-  // Load OAuth status
-  bridge._loadOAuthStatus?.();
-
-  renderSettingsClientInfo(session);
-
-  renderSettingsDesktopCard(session);
-
-  // Show loading states
+  // Show loading states only on cold first load (when no prior routing authority
+  // has been staged yet). On reopen, immediately repaint cached routing views
+  // while the fresh authoritative read reconciles in place.
   const provList = document.getElementById('stgProviderList');
-  if (provList) provList.innerHTML = '<p class="stg-loading">' + t('settings.loadingConfig') + '</p>';
   const modelCatalog = document.getElementById('stgModelCatalog');
-  if (modelCatalog) modelCatalog.innerHTML = '<p class="stg-loading">' + t('settings.loadingConfig') + '</p>';
   const presetTable = document.getElementById('stgPresetTable');
-  if (presetTable) presetTable.innerHTML = '<p class="stg-loading">' + t('settings.loading') + '</p>';
+  if (bridge._stgModelRouting && typeof bridge._renderModelRoutingTabs === 'function') {
+    bridge._renderModelRoutingTabs();
+  } else {
+    if (provList) provList.innerHTML = '<p class="stg-loading">' + t('settings.loadingConfig') + '</p>';
+    if (modelCatalog) modelCatalog.innerHTML = '<p class="stg-loading">' + t('settings.loadingConfig') + '</p>';
+  }
+  if (presetTable && (!bridge._stgModelRouting || !presetTable.children.length || presetTable.querySelector('.stg-loading, .stg-empty'))) {
+    presetTable.innerHTML = '<p class="stg-loading">' + t('settings.loading') + '</p>';
+  }
 
-  // Load the owner model-routing authority independently from miscellaneous
-  // server settings.  The two reads may run together, but only v2 is allowed
-  // to populate the provider/model editor.
+  // Prioritize critical-path config and routing reads ahead of secondary OAuth
+  // usage/quota and client-download reads so HTTP/1.1 connection slots serve
+  // interactive editor tabs first. Deferring secondary panel loads by one
+  // microtask lets loadServerConfig's own microtask dispatch its fetch first.
+  const serverConfigPromise = loadServerConfig(session);
   let modelRoutingSettled = false;
   const modelRoutingLoad = refreshSubscriptionCatalogs(session)
     .then(() => loadModelRoutingAuthority())
     .finally(() => { modelRoutingSettled = true; });
-  void loadServerConfig(session).then(async (cfg) => {
+
+  renderSettingsClientInfo(session);
+  renderSettingsDesktopCard(session);
+  void Promise.resolve().then(() => {
+    if (!session.isCurrent()) return;
+    bridge._loadOAuthStatus?.();
+    void bridge._openCatpawSettings?.();
+  });
+
+  void serverConfigPromise.then(async (cfg) => {
     if (!session.isCurrent()) return;
     if (!cfg) {
       await modelRoutingLoad;

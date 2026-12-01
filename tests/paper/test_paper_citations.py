@@ -317,6 +317,29 @@ class TestVerifyEntries:
         assert rows[0]['status'] == 'skipped'
         assert 'unavailable' in rows[0]['note']
 
+    def test_falls_back_to_crossref_and_arxiv_when_openalex_rate_limited(self, monkeypatch):
+        arxiv_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<feed xmlns='http://www.w3.org/2005/Atom'>"
+            "<entry>"
+            "<id>http://arxiv.org/abs/1905.12322v1</id>"
+            "<published>2019-05-29T00:00:00Z</published>"
+            "<title>A Study of BFLOAT16 for Deep Learning Training</title>"
+            "<author><name>Dhiraj Kalamkar</name></author>"
+            "</entry></feed>"
+        )
+        _router(monkeypatch, [
+            ('api.openalex.org/', _Resp(429, {'error': 'Rate limit exceeded'})),
+            ('api.crossref.org/works', _Resp(200, {'message': {'items': []}})),
+            ('export.arxiv.org/api/query', _Resp(200, text=arxiv_xml)),
+        ])
+        rows = citations.verify_entries([{
+            'key': 'kalamkar2019study', 'doi': '',
+            'title': 'A Study of BFLOAT16 for Deep Learning Training',
+            'author': 'Kalamkar, Dhiraj', 'year': '2019'}])
+        assert rows[0]['status'] == 'verified'
+        assert rows[0]['evidence']['matched_venue'] == 'arXiv'
+
     def test_entry_budget_marks_extras_skipped(self, monkeypatch):
         self._routes(monkeypatch, {
             '10.1%2Fx': _Resp(200, _work(doi='https://doi.org/10.1/x'))})

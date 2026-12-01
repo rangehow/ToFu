@@ -47,7 +47,10 @@ _SOURCE_MARKER_RE = re.compile(r'\[[SMH]\d{1,4}\]', re.IGNORECASE)
 #: or screen-shared (10.5 pt); scaled to the deck width.
 _MIN_LEGIBLE_TEXT_PX = 14
 _INLINE_SIZE_RE = re.compile(r'font-size:\s*(\d+(?:\.\d+)?)px')
-_TAG_RE = re.compile(r'<[^>]+>')
+# HTML5 / HTMLParser only enter tag state after '<' followed by an ASCII letter,
+# '/', '!', or '?'. Plain math inequalities like '< 0.01' or '<0.5%' are literal
+# text in both HTML preview and PPTX export, never tags to flag or strip.
+_TAG_RE = re.compile(r'<(?:[A-Za-z]|/[A-Za-z]|[!?])[^>]*>')
 _CJK_RE = re.compile(r'[\u4e00-\u9fff]')
 _CJK_RUN_RE = re.compile(r'[\u4e00-\u9fff]+')
 _LATIN_LABEL_RE = re.compile(r'^[A-Z][A-Z&/·\- ]{3,}$')

@@ -18,15 +18,14 @@ names the tool, the error code and the required action
 
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-import lib.mcp.client as mc
-from lib.mcp.client import MCPBridge
+from lib.mcp.documents import encode_document
+from lib.mcp.result_content import MCPToolResult
 from lib.tasks_pkg.handlers.mcp import handle_mcp_tool, handle_progressive_mcp_tool
 from lib.tasks_pkg.orchestrator import _root_agent_loop as root_loop
 from lib.tasks_pkg.orchestrator._finalize import _settle_post_loop_finish_reason
@@ -64,35 +63,60 @@ class Server:
     def __init__(self, answer):
         self.answer, self.calls = answer, []
 
-    async def call_tool(self, name, arguments=None, read_timeout_seconds=None):
+    def call_tool(self, name, arguments=None):
         self.calls.append((name, dict(arguments or {})))
-        payload = self.answer(name, arguments or {})
-        return SimpleNamespace(
-            content=[SimpleNamespace(type='text', text=json.dumps(payload, ensure_ascii=False))],
-            structuredContent=payload, isError=payload.get('ok') is False)
+        return self.answer(name, arguments or {})
+
+
+class _FakeMCPBridge:
+    """In-process bridge fake implementing the public MCP bridge surface."""
+
+    def __init__(self):
+        self._servers: dict[str, Server] = {}
+        self._tools: dict[str, dict] = {}
+
+    @property
+    def connected(self) -> bool:
+        return bool(self._servers)
+
+    def connect(self, name: str, answer) -> Server:
+        server = self._servers[name] = Server(answer)
+        for tool, read_only in (('create_doc', False), ('read_doc', True)):
+            namespaced = f'mcp__{name}__{tool}'
+            self._tools[namespaced] = {
+                'server_name': name, 'tool_name': tool, 'namespaced_name': namespaced,
+                'description': '', 'input_schema': {}, 'openai_def': {},
+                'read_only_hint': read_only,
+            }
+        return server
+
+    def get_tool_info(self, namespaced_name: str):
+        return self._tools.get(namespaced_name)
+
+    def get_tool_safety(self) -> dict[str, bool]:
+        return {name: bool(info.get('read_only_hint')) for name, info in self._tools.items()}
+
+    def list_servers(self) -> list[dict]:
+        return [{'name': name, 'connected': True} for name in sorted(self._servers)]
+
+    def call_tool(self, namespaced_name: str, arguments: dict | None = None, **_options):
+        info = self._tools[namespaced_name]
+        payload = self._servers[info['server_name']].call_tool(info['tool_name'], arguments or {})
+        text = json.dumps(payload, ensure_ascii=False)
+        is_error = payload.get('ok') is False
+        return MCPToolResult(
+            ('MCP Error: ' if is_error else '') + text,
+            structured_json=encode_document(payload),
+            is_error=is_error,
+        )
 
 
 @pytest.fixture
 def servers(monkeypatch):
-    """xuecheng and hope behind the real bridge and MCP handlers."""
-    bridge = MCPBridge()
-    connected = {}
-
-    def connect(name, answer):
-        handle = mc._MCPServerHandle(name, {'timeout': 60})
-        handle.session = connected[name] = Server(answer)
-        bridge._servers[name] = handle
-        for tool, read_only in (('create_doc', False), ('read_doc', True)):
-            namespaced = f'mcp__{name}__{tool}'
-            bridge._tool_index[namespaced] = {
-                'server_name': name, 'tool_name': tool, 'namespaced_name': namespaced,
-                'description': '', 'input_schema': {}, 'openai_def': {},
-                'read_only_hint': read_only}
-        return connected[name]
-
-    monkeypatch.setattr(bridge, '_run_async', lambda coro, timeout=None, **_: asyncio.run(coro))
+    """xuecheng and hope behind an in-process bridge and the real MCP handlers."""
+    bridge = _FakeMCPBridge()
     monkeypatch.setattr('lib.mcp.get_bridge', lambda _owner: bridge)
-    return connect
+    return bridge.connect
 
 
 def call(index, name, arguments):

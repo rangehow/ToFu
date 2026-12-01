@@ -28,6 +28,18 @@ Usage::
     result = bridge.call_tool('mcp__github__list_issues', {'repo': 'org/repo'})
 """
 
-from lib.mcp.client import MCPBridge, get_bridge
+from lib.mcp.client import get_bridge
 
 __all__ = ['MCPBridge', 'get_bridge']
+
+
+def __getattr__(name: str):
+    if name == 'MCPBridge':
+        from lib.mcp.client import MCPBridge
+        globals()[name] = MCPBridge
+        return MCPBridge
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

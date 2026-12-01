@@ -348,7 +348,7 @@ def test_foreign_terminal_and_aborted_tasks_cannot_receive_facts_or_lose_them_at
 
 
 def test_real_stdio_direct_and_progressive_writes_reach_canonical_receipts(git_writer, host, tmp_path, monkeypatch):
-    from lib.mcp.client import MCPBridge
+    from lib.mcp.client import disconnect_all_bridges, get_bridge
     from lib.tasks_pkg.handlers import mcp as handler
     import lib.mcp
     _, local, remote = git_writer
@@ -371,7 +371,9 @@ upstream.git_client._PUSH_RETRIES = 0
 upstream.get_project = lambda project: SimpleNamespace(project_id=project)
 upstream._auto_setup_guard = lambda name: None
 ''' + f'upstream._tofu_git_operations = GitOperations(command={command!r}, temporary_root={str(tmp_path / "stdio-jobs")!r})\nmain()\n')
-    bridge = MCPBridge()
+    monkeypatch.setenv('TOFU_MCP_CACHE_DIR', str(tmp_path / 'mcp-cache'))
+    disconnect_all_bridges()
+    bridge = get_bridge(task['_userId'])
     monkeypatch.setattr(lib.mcp, 'get_bridge', lambda owner: bridge)
     try:
         bridge.connect_server(SERVER, {'command': sys.executable,
@@ -389,4 +391,4 @@ upstream._auto_setup_guard = lambda name: None
         assert all(row[:4] == ('task-a', 7, SERVER, PROJECT) for row in projected)
         assert projected[0][4][0]['changeId'] != projected[1][4][0]['changeId']
     finally:
-        bridge.disconnect_all()
+        disconnect_all_bridges()

@@ -12196,6 +12196,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "read_ui_language",
@@ -12211,6 +12212,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "initialize_ui_language",
@@ -12226,6 +12228,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "set_ui_language",
@@ -26403,6 +26406,9 @@ pub type ApiV1UsersV4ReadUiLanguage9GetResponseN500 = Problem;
 /// `409` JSON response of `GET /api/v4/users/me/ui-language`.
 pub type ApiV1UsersV4ReadUiLanguage9GetResponseN409 = Problem;
 
+/// `503` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN503 = Problem;
+
 /// JSON request body of `POST /api/v4/users/me/ui-language`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26454,6 +26460,9 @@ pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN500 = Problem;
 
 /// `409` JSON response of `POST /api/v4/users/me/ui-language`.
 pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN409 = Problem;
+
+/// `503` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN503 = Problem;
 
 /// JSON request body of `PUT /api/v4/users/me/ui-language`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26508,6 +26517,9 @@ pub type ApiV1UsersV4SetUiLanguage11PutResponseN500 = Problem;
 
 /// `409` JSON response of `PUT /api/v4/users/me/ui-language`.
 pub type ApiV1UsersV4SetUiLanguage11PutResponseN409 = Problem;
+
+/// `503` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/users/me`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

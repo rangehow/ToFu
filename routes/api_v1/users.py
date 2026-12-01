@@ -419,6 +419,8 @@ def _ui_language_responses():
         'application/json': {'schema': _UI_LANGUAGE_DATA}}}
     responses['409'] = {'description': 'Conflict', 'content': {
         'application/json': {'schema': {'$ref': '#/components/schemas/ErrorEnvelope'}}}}
+    responses['503'] = {'description': 'Service Unavailable', 'content': {
+        'application/json': {'schema': {'$ref': '#/components/schemas/ErrorEnvelope'}}}}
     return responses
 
 

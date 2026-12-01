@@ -1,6 +1,7 @@
 """Portable Python wheelhouse admission, reuse and release packaging.
 
-Entrypoints: identity, reuse, publish, import_bundle, package, release_bundle.
+Entrypoints: identity, target, compatible, reuse, publish, import_bundle,
+package, release_bundle.
 Dependencies: stdlib; target pip supplies wheel tags. No application imports.
 Only complete, hash-verified wheelhouses are published; failed staging leaves
 the previous cache intact. The installer directory lock owns cache writers.
@@ -74,7 +75,7 @@ def _source_root(requirements: Path) -> Path | None:
                  if (p / 'VERSION').is_file() and (p / 'install.sh').is_file()), None)
 
 
-def _target(runtime: dict) -> dict:
+def target(runtime: dict) -> dict:
     return {name: runtime[name] for name in ('python', 'platform', 'machine')}
 
 
@@ -84,7 +85,8 @@ def asset_name(version: str, runtime: dict) -> str:
     return f"python-wheels-{version}-{runtime['python']}-{runtime['platform']}-{runtime['machine']}.tar.gz"
 
 
-def _compatible(filename: str, runtime: dict) -> bool:
+def compatible(filename: str, runtime: dict) -> bool:
+    """Whether a wheel filename's tags are accepted by the target runtime."""
     # Wheel filename tags may be compressed, e.g. cp312.cp313-manylinux_2_17.
     parts = filename[:-4].rsplit('-', 3)
     if len(parts) != 4:
@@ -105,7 +107,7 @@ def reuse(house: Path, requirements: Path, runtime: dict) -> Path | None:
     if record.get('schema') != 1:
         raise ValueError('Unsupported Python artifact manifest')
     if (record['requirements_sha256'] != requirements_digest(requirements)
-            or record['target'] != _target(runtime)):
+            or record['target'] != target(runtime)):
         return None
     files = record['wheels']
     if not isinstance(files, dict) or len(files) > MAX_MEMBERS:
@@ -116,7 +118,7 @@ def reuse(house: Path, requirements: Path, runtime: dict) -> Path | None:
         artifact = house / filename
         if artifact.is_symlink() or not artifact.is_file() or digest(artifact) != expected:
             raise ValueError('Python artifact hash mismatch; cache preserved for diagnosis')
-        if not _compatible(filename, runtime):
+        if not compatible(filename, runtime):
             return None
     lock = house / 'install.lock'
     if lock.is_symlink() or not lock.is_file() or digest(lock) != record['lock_sha256']:
@@ -129,7 +131,7 @@ def reuse(house: Path, requirements: Path, runtime: dict) -> Path | None:
 
 def publish(stage: Path, house: Path, requirements: Path, runtime: dict) -> Path:
     record = {'schema': 1, 'requirements_sha256': requirements_digest(requirements),
-              'target': _target(runtime), 'lock_sha256': digest(stage / 'install.lock'),
+              'target': target(runtime), 'lock_sha256': digest(stage / 'install.lock'),
               'wheels': {p.name: digest(p) for p in sorted(stage.glob('*.whl'))}}
     (stage / 'manifest.json').write_text(json.dumps(record, sort_keys=True) + '\n')
     if reuse(stage, requirements, runtime) is None:

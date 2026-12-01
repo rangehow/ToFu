@@ -13,6 +13,13 @@ from bootstrap_pkg import install_transaction as transaction
 
 pytestmark = pytest.mark.unit
 
+RUNTIME = {'python': 'cpython-312', 'platform': 'linux', 'machine': 'x86_64',
+           'tags': ['py3-none-any', 'cp312-cp312-manylinux_2_34_x86_64',
+                    'cp310-abi3-manylinux_2_34_x86_64']}
+MACOS_RUNTIME = {'python': 'cpython-312', 'platform': 'darwin', 'machine': 'aarch64',
+                 'tags': ['py3-none-any', 'cp312-cp312-macosx_14_0_arm64',
+                          'cp310-abi3-macosx_14_0_arm64']}
+
 
 def wheel(path, version='0.10.4'):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -26,22 +33,22 @@ def test_required_artifact_absence_is_a_consistency_error(tmp_path):
     (tmp_path / 'requirements.txt').write_text('tofu-search>=0.10.4\n')
     (tmp_path / '.tofu_env.json').write_text('old environment')
     with pytest.raises(ValueError, match='RELEASE CONSISTENCY ERROR'):
-        artifacts.prepare_search_wheel(tmp_path, 'unused-python')
+        artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=RUNTIME)
     assert (tmp_path / '.tofu_env.json').read_text() == 'old environment'
 
 
 def test_bundled_artifact_is_cached_exactly_and_corruption_fails_closed(tmp_path):
     (tmp_path / 'requirements.txt').write_text('tofu-search>=0.10.4\n')
     original = wheel(tmp_path / 'vendor/tofu_search-0.10.4-py3-none-any.whl')
-    cached = artifacts.prepare_search_wheel(tmp_path, 'unused-python')
+    cached = artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=RUNTIME)
     assert cached.read_bytes() == original.read_bytes()
     receipt = json.loads((cached.parent / 'manifest.json').read_text())
     assert receipt['version'] == '0.10.4'
     assert receipt['sha256'] == hashlib.sha256(cached.read_bytes()).hexdigest()
-    assert artifacts.prepare_search_wheel(tmp_path, 'unused-python') == cached
+    assert artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=RUNTIME) == cached
     cached.write_bytes(b'corrupt')
     with pytest.raises(ValueError, match='hash mismatch'):
-        artifacts.prepare_search_wheel(tmp_path, 'unused-python')
+        artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=RUNTIME)
 
 
 def candidate(root):
@@ -232,7 +239,42 @@ def test_release_manifest_requires_exact_version_and_hash(tmp_path):
         'filename': artifact.name, 'version': '0.10.4', 'sha256': 'a' * 64}}}
     (artifact.parent / 'install-manifest.json').write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match='hash/version mismatch'):
-        artifacts.prepare_search_wheel(tmp_path, 'unused-python')
+        artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=RUNTIME)
     manifest['artifacts']['tofu_search']['sha256'] = hashlib.sha256(artifact.read_bytes()).hexdigest()
     (artifact.parent / 'install-manifest.json').write_text(json.dumps(manifest))
-    assert artifacts.prepare_search_wheel(tmp_path, 'unused-python').name == artifact.name
+    assert artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=RUNTIME).name == artifact.name
+
+
+def test_manifest_wheel_is_rejected_for_a_foreign_target(tmp_path):
+    (tmp_path / 'requirements.txt').write_text('tofu-search>=0.12.28\n')
+    artifact = wheel(tmp_path / 'vendor/tofu_search-0.12.28-cp310-abi3-manylinux_2_34_x86_64.whl',
+                     version='0.12.28')
+    manifest = {'schema': 1, 'artifacts': {'tofu_search': {
+        'filename': artifact.name, 'version': '0.12.28',
+        'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest()}}}
+    (artifact.parent / 'install-manifest.json').write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match='incompatible with target'):
+        artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=MACOS_RUNTIME)
+    assert not (tmp_path / '.tofu-install-cache').exists()
+    assert artifacts.prepare_search_wheel(
+        tmp_path, 'unused-python', runtime=RUNTIME).name == artifact.name
+
+
+def test_bundled_selection_skips_foreign_platform_wheels(tmp_path):
+    (tmp_path / 'requirements.txt').write_text('tofu-search>=0.12.28\n')
+    pure = wheel(tmp_path / 'vendor/tofu_search-0.12.28-py3-none-any.whl', version='0.12.28')
+    native = wheel(tmp_path / 'vendor/tofu_search-0.12.29-cp310-abi3-manylinux_2_34_x86_64.whl',
+                   version='0.12.29')
+    assert artifacts.prepare_search_wheel(
+        tmp_path, 'unused-python', runtime=MACOS_RUNTIME).name == pure.name
+    assert artifacts.prepare_search_wheel(
+        tmp_path, 'unused-python', runtime=RUNTIME).name == native.name
+
+
+def test_search_cache_is_scoped_by_target(tmp_path):
+    (tmp_path / 'requirements.txt').write_text('tofu-search>=0.12.28\n')
+    wheel(tmp_path / 'vendor/tofu_search-0.12.28-py3-none-any.whl', version='0.12.28')
+    linux = artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=RUNTIME)
+    macos = artifacts.prepare_search_wheel(tmp_path, 'unused-python', runtime=MACOS_RUNTIME)
+    assert linux.name == macos.name
+    assert linux.parent != macos.parent

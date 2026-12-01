@@ -461,6 +461,31 @@ commands to keep the single-command slots (forfeits command overlap). Writes
 without a declared target (`run_command`, MCP tools) are not target-ordered:
 their targets are unknowable, and the owner asked for them to overlap.
 
+### Read-only qualification and the serial rollback (Python peer)
+
+The Python pipeline exposes the same conservative selector the native
+scheduler already has. `parallel_tool_names` is read from the task config by
+`execute_tool_pipeline` before admission:
+
+- absent: the owner-decided all-call scheduler above; no change to existing
+tasks;
+- an explicit list: only those side-effect-free reads may overlap. Writes,
+ordered-state tools, execution gateways and confirmation-gated calls are
+barriers: each waits for every earlier call and holds every later call, so a
+read never observes a write issued before it and a write never races a read
+issued after it. Qualified reads may overlap each other;
+- `[]`: the full serial rollback, one call at a time in provider order.
+
+`tool_dispatch._pipeline._declared_parallel_names` validates the list before
+any handler can take an effect (a write/ordered/gateway/confirmation name or a
+duplicate is refused), and `_qualified_call_predecessors` adds only
+earlier-pointing waits, so ordering stays acyclic and Stop still releases a
+waiting call. This is an explicit safety/rollback selector, not a tuning knob:
+it does not cap normal overlap and it does not change the default policy.
+`tests/tools/test_parallel_dispatch_overlap.py` pins the serial rollback,
+the read-only qualification, invalid-selector refusal, per-call failure
+reporting and identical final state between the two modes.
+
 Known limits: native-application rounds follow these rules through the
 settled call order ("Native application rounds" below), where a sibling counts
 as admitted once it is approved, because Rust decides a round's approvals

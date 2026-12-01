@@ -87,9 +87,19 @@ def _python_wake_notice_subject(text: str) -> str | None:
 
 
 def _occurrence(task: dict) -> str:
-    schedule = str(task.get('schedule') or '')
-    # A one-time row has one occurrence; a cron row claims at most once a minute.
-    return schedule if schedule.startswith('once:') else datetime.now().strftime('%Y-%m-%dT%H:%M')
+    """The scheduler occurrence this wake belongs to.
+
+    The scheduler attaches ``_occurrence`` to every claimed task: the latest
+    cron slot, a ``once:`` schedule, or a manual trigger. Legacy or direct
+    calls derive the same value from the schedule and the current clock. A
+    retry of one occurrence therefore names one slot while the next cron point
+    names another.
+    """
+    attached = str(task.get('_occurrence') or '')
+    if attached:
+        return attached
+    from lib.scheduler.cron import scheduled_occurrence
+    return scheduled_occurrence(task.get('schedule'), datetime.now())
 
 
 def _retire(task: dict, owner: int, reason: str, scheduler) -> tuple[bool, str]:

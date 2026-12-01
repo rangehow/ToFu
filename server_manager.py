@@ -672,10 +672,14 @@ def _legacy_storage_lease_owner(cmdline: str | None) -> tuple[str, str]:
         tokens = shlex.split(command)
     except ValueError:
         tokens = command.split()
-    if (len(tokens) >= 2
-            and os.path.basename(tokens[0]).lower() in ('tofu-db', 'tofu-db.exe')
-            and tokens[1] == 'serve'):
-        return 'storage_authority_sql', 'Storage sidecar'
+    if len(tokens) >= 2:
+        base = os.path.basename(tokens[0]).lower()
+        if base in ('tofu-db', 'tofu-db.exe') and tokens[1] == 'serve':
+            return 'storage_authority_sql', 'Storage sidecar'
+        if (base in ('tofu-sql-authority', 'tofu-sql-authority.exe')
+                and (tokens[1] == 'serve' or tokens[1] == '--root'
+                     or tokens[1].startswith('--root='))):
+            return 'storage_authority_sql', 'Storage sidecar'
     return 'unknown', 'Storage operation'
 
 

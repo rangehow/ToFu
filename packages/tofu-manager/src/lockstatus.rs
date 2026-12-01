@@ -140,6 +140,11 @@ pub fn legacy_storage_lease_owner(cmdline: &str) -> (&'static str, String) {
         if (base == "tofu-db" || base == "tofu-db.exe") && tokens[1] == "serve" {
             return ("storage_authority_sql", "Storage sidecar".to_owned());
         }
+        if (base == "tofu-sql-authority" || base == "tofu-sql-authority.exe")
+            && (tokens[1] == "serve" || tokens[1] == "--root" || tokens[1].starts_with("--root="))
+        {
+            return ("storage_authority_sql", "Storage sidecar".to_owned());
+        }
     }
     ("unknown", "Storage operation".to_owned())
 }

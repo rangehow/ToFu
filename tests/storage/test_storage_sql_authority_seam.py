@@ -1,15 +1,26 @@
-"""Replacement SQL authorities require explicit, test-root-scoped injection."""
+"""Replacement SQL authorities require explicit injection; SQLite auto-selects Rust when built."""
 
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import sys
 
 import pytest
 
 from lib.storage import StorageSupervisor
+import lib.storage.supervisor as supervisor_mod
 from lib.storage_authority_sql.cli import main
 
 pytestmark = pytest.mark.unit
+
+
+def _make_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    path.chmod(0o755)
+    return path
 
 
 @pytest.mark.parametrize('backend', ['sqlite', 'postgres', None])
@@ -45,3 +56,102 @@ def test_explicit_replacement_requires_a_sqlite_test_root(tmp_path, monkeypatch)
         project_root=tmp_path, backend='sqlite', sql_authority_command=command)
     command[0] = '/opt/changed'
     assert selected._sql_authority_command == ('/opt/x', 'serve')
+
+
+def test_default_sqlite_authority_selects_release_binary_when_present(tmp_path, monkeypatch):
+    checkout = tmp_path / 'checkout'
+    release_binary = _make_executable(
+        checkout / 'packages/tofu-sql-authority/target/release'
+        / supervisor_mod._sql_authority_binary_name()
+    )
+    decoy_test_binary = _make_executable(tmp_path / 'decoy-test-authority')
+    monkeypatch.setattr(supervisor_mod, '_sql_authority_checkout_root', lambda: checkout)
+    monkeypatch.setattr(supervisor_mod.shutil, 'which', lambda _name: None)
+    monkeypatch.setenv('TOFU_TEST_SQL_AUTHORITY_BIN', str(decoy_test_binary))
+    monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
+
+    project = tmp_path / 'project'
+    project.mkdir()
+    supervisor = StorageSupervisor(project_root=project, backend='sqlite', connection_file='')
+    assert supervisor._resolve_sql_authority_command('sqlite') == [
+        str(release_binary.resolve()), '--root', str(project.resolve()),
+    ]
+
+    # Production launch (project_root=None) passes the resolved runtime authority root.
+    production = StorageSupervisor(backend='sqlite', connection_file='')
+    assert production._resolve_sql_authority_command('sqlite') == [
+        str(release_binary.resolve()), '--root', str(production._native_data_directory().parent),
+    ]
+
+
+def test_default_sqlite_authority_falls_back_to_path_then_python(tmp_path, monkeypatch):
+    checkout = tmp_path / 'empty-checkout'
+    checkout.mkdir()
+    decoy_test_binary = _make_executable(tmp_path / 'decoy-test-authority')
+    monkeypatch.setattr(supervisor_mod, '_sql_authority_checkout_root', lambda: checkout)
+    monkeypatch.setenv('TOFU_TEST_SQL_AUTHORITY_BIN', str(decoy_test_binary))
+    monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
+
+    path_binary = _make_executable(tmp_path / 'bin' / supervisor_mod._sql_authority_binary_name())
+    monkeypatch.setattr(supervisor_mod.shutil, 'which', lambda _name: str(path_binary))
+
+    supervisor = StorageSupervisor(project_root=tmp_path, backend='sqlite', connection_file='')
+    assert supervisor._resolve_sql_authority_command('sqlite') == [
+        str(path_binary.resolve()), '--root', str(tmp_path.resolve()),
+    ]
+
+    # Without checkout release build or PATH binary, fall back to Python (never TOFU_TEST_SQL_AUTHORITY_BIN).
+    monkeypatch.setattr(supervisor_mod.shutil, 'which', lambda _name: None)
+    assert supervisor._resolve_sql_authority_command('sqlite') == [
+        sys.executable, '-m', 'lib.storage_authority_sql',
+    ]
+
+
+def test_explicit_sql_authority_command_overrides_default_rust_binary(tmp_path, monkeypatch):
+    checkout = tmp_path / 'checkout'
+    _make_executable(
+        checkout / 'packages/tofu-sql-authority/target/release'
+        / supervisor_mod._sql_authority_binary_name()
+    )
+    monkeypatch.setattr(supervisor_mod, '_sql_authority_checkout_root', lambda: checkout)
+    monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
+
+    python_oracle = (sys.executable, '-m', 'lib.storage_authority_sql')
+    supervisor = StorageSupervisor(
+        project_root=tmp_path,
+        backend='sqlite',
+        connection_file='',
+        sql_authority_command=python_oracle,
+    )
+    assert supervisor._resolve_sql_authority_command('sqlite') == list(python_oracle)
+
+
+def test_postgres_and_configured_native_checkpoint_route_to_python_authority(tmp_path, monkeypatch):
+    checkout = tmp_path / 'checkout'
+    release_binary = _make_executable(
+        checkout / 'packages/tofu-sql-authority/target/release'
+        / supervisor_mod._sql_authority_binary_name()
+    )
+    monkeypatch.setattr(supervisor_mod, '_sql_authority_checkout_root', lambda: checkout)
+    monkeypatch.setattr(supervisor_mod.shutil, 'which', lambda _name: None)
+    monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
+
+    pg_supervisor = StorageSupervisor(project_root=tmp_path, backend='postgres', connection_file='')
+    assert pg_supervisor._resolve_sql_authority_command('postgres') == [
+        sys.executable, '-m', 'lib.storage_authority_sql',
+    ]
+
+    sqlite_supervisor = StorageSupervisor(project_root=tmp_path, backend='sqlite', connection_file='')
+    assert sqlite_supervisor._resolve_sql_authority_command('sqlite') == [
+        str(release_binary.resolve()), '--root', str(tmp_path.resolve()),
+    ]
+
+    monkeypatch.setenv('TOFU_STORAGE_NATIVE_CHECKPOINT', '{}')
+    assert sqlite_supervisor._resolve_sql_authority_command('sqlite') == [
+        sys.executable, '-m', 'lib.storage_authority_sql',
+    ]
+
+    monkeypatch.setenv('TOFU_STORAGE_NATIVE_CHECKPOINT', '')
+    assert sqlite_supervisor._resolve_sql_authority_command('sqlite') == [
+        str(release_binary.resolve()), '--root', str(tmp_path.resolve()),
+    ]

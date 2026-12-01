@@ -6,11 +6,16 @@ This crate is the Rust port of `lib/storage_authority_sql` (Rust rewrite P3b,
 `docs/RUST_REWRITE_EVIDENCE.md`): the same `storage.v1` wire contract, the
 same SQLite schema (`contracts/sql_authority_schema_v1.json`, generated from
 `schema.py` by `scripts/gen_sql_authority_schema.py`) and the same semantics
-per catalog operation (`contracts/storage_operations_v1.json`). The Python
-authority stays the oracle and the only one any product launch selects; the
-Rust binary runs only under a test project root via explicit
-`StorageSupervisor(..., sql_authority_command=...)`. Only test fixtures read
-`TOFU_TEST_SQL_AUTHORITY_BIN`; product and maintenance launchers ignore it.
+per catalog operation (`contracts/storage_operations_v1.json`). When the
+release binary (`packages/tofu-sql-authority/target/release/tofu-sql-authority`
+or `tofu-sql-authority` on `PATH`) is present, `StorageSupervisor` selects it
+by default for SQLite launches (when `sql_authority_command` is not explicitly
+overridden and `TOFU_STORAGE_NATIVE_CHECKPOINT` is unset), falling back to
+`python -m lib.storage_authority_sql` when absent or for PostgreSQL /
+configured native-checkpoint mode. Explicit `StorageSupervisor(...,
+sql_authority_command=...)` always wins (preserving Python-vs-Rust isolation
+in differential tests). Only test fixtures read `TOFU_TEST_SQL_AUTHORITY_BIN`;
+product and maintenance launchers ignore it.
 
 ## Porting rules
 

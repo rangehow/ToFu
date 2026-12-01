@@ -1243,25 +1243,43 @@ fn scan_block_header(
     if version > supported {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            UnsupportedBlockFormat {
-                authority: authority.to_path_buf(),
-                block: path.to_path_buf(),
-                found_version: version,
-                supported_version: supported,
-            },
+            UnsupportedBlockFormat::loose_block(
+                authority.to_path_buf(),
+                path.to_path_buf(),
+                version,
+                supported,
+            ),
         ));
     }
     Ok(1)
 }
 
-/// A loose block written by an engine that knows a newer block format than
-/// this one. Opening the authority is refused before any payload is read, so
-/// an old engine never half-reads a newer store and then reports a generic
-/// integrity failure.
+/// The kind of file that carries a newer format, so one refusal type can
+/// describe loose blocks and payload segments without a second taxonomy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnsupportedFormatFile {
+    LooseBlock,
+    PayloadSegment,
+}
+
+impl UnsupportedFormatFile {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::LooseBlock => "block",
+            Self::PayloadSegment => "payload segment",
+        }
+    }
+}
+
+/// A loose block or payload segment written by an engine that knows a newer
+/// format than this one. Opening the authority is refused before any payload
+/// is read, so an old engine never half-reads a newer store and then reports a
+/// generic integrity failure.
 #[derive(Debug)]
 pub struct UnsupportedBlockFormat {
     authority: PathBuf,
     block: PathBuf,
+    file: UnsupportedFormatFile,
     found_version: u32,
     supported_version: u32,
 }
@@ -1276,10 +1294,41 @@ impl UnsupportedBlockFormat {
         Self::CODE
     }
 
+    fn loose_block(
+        authority: PathBuf,
+        block: PathBuf,
+        found_version: u32,
+        supported_version: u32,
+    ) -> Self {
+        Self {
+            authority,
+            block,
+            file: UnsupportedFormatFile::LooseBlock,
+            found_version,
+            supported_version,
+        }
+    }
+
+    pub(crate) fn payload_segment(
+        authority: PathBuf,
+        segment: PathBuf,
+        found_version: u32,
+        supported_version: u32,
+    ) -> Self {
+        Self {
+            authority,
+            block: segment,
+            file: UnsupportedFormatFile::PayloadSegment,
+            found_version,
+            supported_version,
+        }
+    }
+
     pub fn authority(&self) -> &Path {
         &self.authority
     }
 
+    /// The loose block or payload segment file holding the newer format.
     pub fn block_path(&self) -> &Path {
         &self.block
     }
@@ -1295,11 +1344,12 @@ impl UnsupportedBlockFormat {
 
 impl fmt::Display for UnsupportedBlockFormat {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let noun = self.file.noun();
         write!(
             formatter,
-            "authority {} contains block {} written with format version {}, but this engine \
-             supports block formats up to version {}; upgrade the engine to one that supports \
-             this block format, or restore the authority from a backup written by this engine \
+            "authority {} contains {noun} {} written with format version {}, but this engine \
+             supports {noun} formats up to version {}; upgrade the engine to one that supports \
+             this {noun} format, or restore the authority from a backup written by this engine \
              version",
             self.authority.display(),
             self.block.display(),

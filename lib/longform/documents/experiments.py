@@ -299,7 +299,8 @@ def direction_from_research(
             pinned = [ed for ed in reg.editions(venue) if ed.get('status') == 'pinned' and ed.get('year')]
             if pinned:
                 resolved_year = max(int(ed['year']) for ed in pinned)
-        except Exception:
+        except (ImportError, KeyError, TypeError, ValueError) as exc:
+            logger.debug('venue_registry pinned year lookup failed for %r: %s', venue, exc)
             resolved_year = None
     brief = {
         'type': 'paper',

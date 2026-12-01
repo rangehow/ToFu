@@ -1047,7 +1047,8 @@ def _run_novelty(ctx: dict) -> dict:
                       if row.get('source') == 'draft']
     digest = [{'cid': c['cid'], 'title': c.get('title'), 'year': c['year'],
                'authors': _record_authors_list(c)[:4],
-               'venue': c.get('venue') or '', 'abstract': c.get('abstract') or ''}
+               'venue': c.get('venue') or '',
+               'abstract': str(c.get('abstract') or c.get('summary') or '').strip()[:1200]}
               for c in candidates]
     rows = []
     used_keys = set((ctx['artifacts'].get('dossier') or {}).get('bib_keys') or ())
@@ -1505,12 +1506,21 @@ _LEADING_SECTION_RE = re.compile(
     r'^\s*\\(?:section|chapter)\*?\{[^{}]*\}\s*(?:\\label\{[^{}]*\}\s*)?',
     re.DOTALL,
 )
+_OUTER_ABSTRACT_RE = re.compile(
+    r'^\s*\\begin\{abstract\}\s*(.*?)\s*\\end\{abstract\}\s*$',
+    re.DOTALL,
+)
 
 
 def _strip_leading_section_heading(text: str) -> str:
-    """Drop an accidental single leading \\section{...} wrapper when the model
-    was asked for only the section body; mid-body \\section commands remain refused."""
-    return _LEADING_SECTION_RE.sub('', text or '', count=1).strip()
+    """Drop an accidental single leading \\section{...} or outer \\begin{abstract}
+    wrapper when the model was asked for only the section body; mid-body \\section
+    commands remain refused."""
+    cleaned = _LEADING_SECTION_RE.sub('', text or '', count=1).strip()
+    m = _OUTER_ABSTRACT_RE.match(cleaned)
+    if m:
+        cleaned = m.group(1).strip()
+    return cleaned
 
 
 def _draft_one_section(ctx: dict, prefix: str, row: dict, own_feedback: list[str]) -> str:

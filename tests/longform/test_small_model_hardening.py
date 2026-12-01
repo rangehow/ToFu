@@ -53,6 +53,14 @@ def test_resilient_json_and_latex_parsers_handle_small_model_quirks():
     fenced = 'Here is the section:\n```latex\nWe reduce memory by 33.3\\%.\n```\n'
     assert pl._latex_blocks(fenced) == [('', 'We reduce memory by 33.3\\%.')]
 
+    # Outer \begin{abstract}...\end{abstract} and leading \section are unwrapped cleanly.
+    assert pl._strip_leading_section_heading(
+        '\\begin{abstract}\nCore result here.\n\\end{abstract}'
+    ) == 'Core result here.'
+    assert pl._strip_leading_section_heading(
+        '\\section{Introduction}\\label{sec:intro}\nBody text.'
+    ) == 'Body text.'
+
 
 def test_canonical_bib_key_and_submission_references_block(tmp_path):
     used = {'zhang2025stochastic'}

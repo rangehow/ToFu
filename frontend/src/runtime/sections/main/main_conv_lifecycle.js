@@ -73,7 +73,7 @@ function newChat() {
 
   composerTranslationStatus.refresh();
   renderComposerModelNotice(document.getElementById('composerModelNotice'), null);
-  runtimeScope.updateBackgroundActivity?.();
+  runtimeScope.updateBackgroundActivity?.({ refresh: false });
   sessionStorage.removeItem('tofu_activeConvId');
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id,
@@ -199,7 +199,7 @@ function loadConversation(id) {
     delete draftOwner._unsentComposerDraft;
     _restoreCapturedComposerDraft(draft);
   }
-  runtimeScope.updateBackgroundActivity?.();
+  runtimeScope.updateBackgroundActivity?.({ refresh: false });
   sessionStorage.setItem('tofu_activeConvId', id);
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id, id,

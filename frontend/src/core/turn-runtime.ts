@@ -563,7 +563,10 @@ export function createConversationTurnRuntime(
     resumeOptions: resumeTurnOptions,
     hydrateConversation,
     wakeConversation,
-    roundDirectoryKey(conversationId: string) { return coordinators.get(conversationId)?.roundDirectoryRevision ?? ''; },
+    roundDirectoryKey(conversationId: string) {
+      const coordinator = coordinators.get(conversationId);
+      return coordinator?.hasRoundDirectoryOwner ? coordinator.roundDirectoryRevision : '';
+    },
     async loadConversationRoundDirectory(conversation: RuntimeConversation, laneId: string, offset = 0, limit = 50, anchorTurnId?: string) {
       if (!conversation?.id) throw new Error('Conversation is required.');
       if (conversation._localOnly) throw new Error('Local draft has no round directory.');

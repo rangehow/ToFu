@@ -151,9 +151,17 @@ export function mountRequestNameEditors(root: HTMLElement, ports: {
   render: () => void;
 }): void {
   const document = ports.document();
+  const modelsByKey = new Map(
+    document.models.map(row => [`${row.creator_id}::${row.model_id}`, row] as const),
+  );
+  const deploymentsById = new Map(
+    document.deployments.map(row => [row.deployment_id, row] as const),
+  );
   for (const header of root.querySelectorAll<HTMLElement>('.is-logical[data-offering]')) {
     const offering = document.offerings[Number(header.dataset.offering)];
-    const model = document.models.find(row => row.creator_id === offering?.model?.creator_id && row.model_id === offering?.model?.model_id);
+    const model = offering?.model
+      ? modelsByKey.get(`${offering.model.creator_id}::${offering.model.model_id}`)
+      : undefined;
     if (model?.registration_state && model.registration_state !== 'ready') {
       const chip = root.ownerDocument.createElement('span');
       chip.className = 'stg-mx-chip pending';
@@ -164,7 +172,7 @@ export function mountRequestNameEditors(root: HTMLElement, ports: {
   }
   for (const host of root.querySelectorAll<HTMLElement>('[data-request-deployment]')) {
     const id = host.dataset.requestDeployment!;
-    const row = ports.document().deployments.find(row => row.deployment_id === id);
+    const row = deploymentsById.get(id);
     if (!row) continue;
     const button = createButton({ label: row.wire_model_id, title: t('settings.requestNameEditHeaders'), variant: 'ghost', size: 'sm',
       onClick: async () => {

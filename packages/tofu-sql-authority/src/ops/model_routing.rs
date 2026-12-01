@@ -133,11 +133,12 @@ WHERE owner_user_id = ? AND tenant_id = ?",
     };
     let empty = Value::Array(Vec::new());
     let credentials = document.get("credentials").unwrap_or(&empty);
-    let Value::Array(credentials) = credentials else {
+    let accounts = document.get("subscription_accounts").unwrap_or(&empty);
+    let (Value::Array(credentials), Value::Array(accounts)) = (credentials, accounts) else {
         return fail("database_integrity", "Stored model-routing credentials are invalid");
     };
     let mut references = HashSet::new();
-    for credential in credentials {
+    for credential in credentials.iter().chain(accounts.iter()) {
         let Value::Object(credential) = credential else {
             return fail("database_integrity", "Stored model-routing credential is invalid");
         };
@@ -153,6 +154,14 @@ WHERE owner_user_id = ? AND tenant_id = ?",
         }
     }
     Ok(references)
+}
+
+fn has_unexpected_account_field(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    }
 }
 
 fn model_routing_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -210,6 +219,67 @@ WHERE owner_user_id = ? AND tenant_id = ?",
             format!("Model-routing revision changed from {expected_revision} to {current_revision}"),
         );
     }
+
+    let empty_accounts = Value::Array(Vec::new());
+    let accounts = document.get("subscription_accounts").unwrap_or(&empty_accounts);
+    let Value::Array(accounts) = accounts else {
+        return protocol("Invalid subscription accounts");
+    };
+    let credential_ids: HashSet<&str> = document
+        .get("credentials")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.as_object())
+        .filter_map(|row| row.get("credential_id").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .collect();
+    for account in accounts {
+        let Some(account) = account.as_object() else {
+            return protocol("Invalid subscription account");
+        };
+        let method = match account.get("method") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.as_str()),
+            Some(_) => return protocol("Invalid subscription account method"),
+        };
+        match method {
+            Some("api_key") | Some("api_credit") => {
+                let kind = if method == Some("api_credit") { "API-credit" } else { "Plan-key" };
+                if has_unexpected_account_field(account.get("secret_reference")) {
+                    return protocol(format!("{kind} subscription account must not carry a secret reference"));
+                }
+                let credential_id = required_text(account, "credential_id", 256)?;
+                if !credential_ids.contains(credential_id.as_str()) {
+                    return fail("database_conflict", format!("{kind} subscription credential unavailable"));
+                }
+            }
+            Some("local_cli") => {
+                if has_unexpected_account_field(account.get("secret_reference")) {
+                    return protocol("Local-CLI subscription account must not carry a secret reference");
+                }
+                if has_unexpected_account_field(account.get("credential_id")) {
+                    return protocol("Local-CLI subscription account must not carry a credential id");
+                }
+            }
+            Some("browser") | Some("device") | None => {
+                let reference = required_text(account, "secret_reference", 256)?;
+                if !reference.starts_with("oauth_")
+                    || session
+                        .fetch_one(
+                            "SELECT secret_reference FROM storage_model_routing_secrets \
+WHERE owner_user_id = ? AND tenant_id = ? AND secret_reference = ?",
+                            &params![owner_user_id, &tenant_id, &reference],
+                        )?
+                        .is_none()
+                {
+                    return fail("database_conflict", "Subscription account secret unavailable");
+                }
+            }
+            Some(_) => return protocol("Invalid subscription account method"),
+        }
+    }
+
     let Some(next_revision) = next_revision_value.as_i64() else {
         return crate::error::internal("OverflowError: Python int too large to convert to SQLite INTEGER");
     };

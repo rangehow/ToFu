@@ -349,7 +349,10 @@ function _renderMcpCatalog() {
     var toolsOpen = connected && !pending && !!_mcpToolsOpen[e.id];
     if (toolsOpen) stateClass += ' tools-open';
     html += '<div class="mcp-app-card' + stateClass + '">';
-    html += '<div class="mcp-app-icon">' + (e.icon || Icon('plug', 26)) + '</div>';
+    var iconHtml = e.icon
+      ? String(e.icon).replace(/<img\s/gi, '<img loading="lazy" decoding="async" ')
+      : Icon('plug', 26);
+    html += '<div class="mcp-app-icon">' + iconHtml + '</div>';
     html += '<div class="mcp-app-name"><span class="mcp-app-name-text">' + escapeHtml(e.name) + '</span>';
     if (pending) {
       html += '<span class="mcp-app-status pending">' + escapeHtml(

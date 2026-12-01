@@ -12,6 +12,7 @@ export function createTaskTimePresentations(ports: {
   let conversationId = '';
   let lifetime = new AbortController();
   const values = new Map<string, ReadonlyArray<AutomationManagementPresentation>>();
+  const settledByConv = new Map<string, Map<string, ReadonlyArray<AutomationManagementPresentation>>>();
   const pending = new Map<string, { refresh: boolean; abort: AbortController }>();
   const readAt = new Map<string, number>();
 
@@ -25,6 +26,9 @@ export function createTaskTimePresentations(ports: {
       if (page.items.some((item) => item.conversationId !== target || item.attemptId !== attemptId)) {
         throw new Error('Task presentation escaped its owned target');
       }
+      let cached = settledByConv.get(target);
+      if (!cached) { cached = new Map(); settledByConv.set(target, cached); }
+      cached.set(attemptId, page.items);
       const previous = values.get(attemptId);
       if (JSON.stringify(previous ?? []) !== JSON.stringify(page.items)) {
         values.set(attemptId, page.items);
@@ -43,7 +47,8 @@ export function createTaskTimePresentations(ports: {
   return {
     values,
     refresh(target: string, attempts: ReadonlyArray<string>, force = false) {
-      if (conversationId !== target) {
+      const switched = conversationId !== target;
+      if (switched) {
         lifetime.abort();
         for (const state of pending.values()) state.abort.abort();
         lifetime = new AbortController();
@@ -51,11 +56,24 @@ export function createTaskTimePresentations(ports: {
         values.clear(); pending.clear(); readAt.clear();
       }
       const wanted = new Set(attempts);
+      const cached = settledByConv.get(target);
+      if (switched && cached) {
+        const now = performance.now();
+        for (const id of wanted) {
+          if (cached.has(id)) {
+            values.set(id, cached.get(id)!);
+            readAt.set(id, now);
+          }
+        }
+      }
       for (const [id, state] of pending) {
         if (!wanted.has(id)) { state.abort.abort(); pending.delete(id); }
       }
       for (const id of values.keys()) if (!wanted.has(id)) values.delete(id);
       for (const id of readAt.keys()) if (!wanted.has(id)) readAt.delete(id);
+      if (cached) {
+        for (const id of cached.keys()) if (!wanted.has(id)) cached.delete(id);
+      }
       for (const id of wanted) {
         const existing = pending.get(id);
         if (existing) { if (force) existing.refresh = true; continue; }
@@ -65,7 +83,7 @@ export function createTaskTimePresentations(ports: {
     dispose() {
       lifetime.abort(); conversationId = '';
       for (const state of pending.values()) state.abort.abort();
-      values.clear(); pending.clear(); readAt.clear();
+      values.clear(); settledByConv.clear(); pending.clear(); readAt.clear();
     },
   };
 }

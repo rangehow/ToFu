@@ -155,7 +155,6 @@ import { createExplicitFallbackRecovery } from '../conversation/application/expl
 import { configuredFallbackPhaseOffer } from '../conversation/presentation/live-phase';
 
 import { createComposerTranslationStatus } from '../conversation/application/composer-translation-status';
-import { createPreferenceActionsController } from '../features/memory/preference-actions';
 import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
 import { createGlobalRouterEntry } from '../features/global-router';
 import { createRouterWatchdogEntry } from '../features/router-watchdog';
@@ -940,40 +939,51 @@ function _removeTranslatingBubble(conversationId) {
   sendPreparationOverlay.remove(conversationId);
 }
 
-const preferenceActionsController = createPreferenceActionsController({
-  resolvePendingPreference: async (pendingId, accept) => {
-    await Api.profile.resolvePending(pendingId, accept);
-  },
-  undoContextChange: async (changeId) => {
-    await Api.userContext.undo(changeId);
-  },
-  translate: (key) => t(key),
-  iconHtml: (name, size) => Icon(name, size),
-  reportResolveFailure: (error) => {
-    console.warn('[resolvePreference] failed', error);
-    if (typeof showToast === 'function') {
-      showToast('⚠️', 'Error', String(error), 4000);
-    }
-  },
-  reportUndoFailure: (error) => {
-    const detail = error && typeof error === 'object' && 'message' in error
-      ? error.message : error;
-    if (typeof showToast === 'function') {
-      showToast('⚠️', t('context.undoFailed'), String(detail), 4000);
-    }
-  },
-});
+let _preferenceActionsPromise = null;
+function _getPreferenceActionsController() {
+  if (!_preferenceActionsPromise) {
+    _preferenceActionsPromise = loadLazyFeature(
+      'preferenceActions', () => import('../features/memory/preference-actions'),
+    ).then(({ createPreferenceActionsController }) => createPreferenceActionsController({
+      resolvePendingPreference: async (pendingId, accept) => {
+        await Api.profile.resolvePending(pendingId, accept);
+      },
+      undoContextChange: async (changeId) => {
+        await Api.userContext.undo(changeId);
+      },
+      translate: (key) => t(key),
+      iconHtml: (name, size) => Icon(name, size),
+      reportResolveFailure: (error) => {
+        console.warn('[resolvePreference] failed', error);
+        if (typeof showToast === 'function') {
+          showToast('⚠️', 'Error', String(error), 4000);
+        }
+      },
+      reportUndoFailure: (error) => {
+        const detail = error && typeof error === 'object' && 'message' in error
+          ? error.message : error;
+        if (typeof showToast === 'function') {
+          showToast('⚠️', t('context.undoFailed'), String(detail), 4000);
+        }
+      },
+    })).catch((error) => {
+      _preferenceActionsPromise = null;
+      throw error;
+    });
+  }
+  return _preferenceActionsPromise;
+}
 
 /** @param {Element|null} button @param {string} pendingId @param {boolean} accept */
 async function resolvePreference(button, pendingId, accept) {
-  await preferenceActionsController.resolvePreference(
-    button, pendingId, Boolean(accept),
-  );
+  const controller = await _getPreferenceActionsController();
+  await controller.resolvePreference(button, pendingId, Boolean(accept));
 }
 
 /** @param {HTMLButtonElement|null} button @param {string} changeId */
 async function undoContextChange(button, changeId) {
-  await preferenceActionsController.undoContextChange(button, changeId);
+  const controller = await _getPreferenceActionsController();
+  await controller.undoContextChange(button, changeId);
 }
 
 /** @param {any} conversation */

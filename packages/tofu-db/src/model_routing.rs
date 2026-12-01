@@ -307,6 +307,14 @@ pub(crate) fn get(
     .map_err(|_| invalid_data("model-routing authority response cannot be encoded"))
 }
 
+fn has_unexpected_account_field(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    }
+}
+
 pub(crate) fn commit(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -345,35 +353,72 @@ pub(crate) fn commit(
             .filter_map(|row| row.get("credential_id").and_then(Value::as_str))
             .collect();
         for account in accounts {
-            if account.get("method").and_then(Value::as_str) == Some("api_key") {
-                // A plan-key account owns no token generation; its routing
-                // credential owns the key and must exist in the same commit.
-                if account
-                    .get("secret_reference")
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| !value.is_empty())
-                {
-                    return Err(invalid_input(
-                        "plan-key subscription account must not carry a secret reference",
-                    ));
+            let Some(account) = account.as_object() else {
+                return Err(invalid_input("invalid subscription account"));
+            };
+            let method = match account.get("method") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => return Err(invalid_input("invalid subscription account method")),
+            };
+            match method {
+                Some("api_key") | Some("api_credit") => {
+                    // Plan-key and companion API-credit accounts own no token
+                    // generation; their routing credential owns the key and
+                    // must exist in the same commit.
+                    let kind = if method == Some("api_credit") {
+                        "api-credit"
+                    } else {
+                        "plan-key"
+                    };
+                    if has_unexpected_account_field(account.get("secret_reference")) {
+                        return Err(invalid_input(&format!(
+                            "{kind} subscription account must not carry a secret reference"
+                        )));
+                    }
+                    let credential_id = account
+                        .get("credential_id")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty() && value.chars().count() <= 256)
+                        .ok_or_else(|| {
+                            invalid_input(&format!("invalid {kind} subscription credential"))
+                        })?;
+                    if !credential_ids.contains(credential_id) {
+                        return Err(conflict(&format!(
+                            "{kind} subscription credential unavailable"
+                        )));
+                    }
                 }
-                let credential_id = account
-                    .get("credential_id")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| invalid_input("invalid plan-key subscription credential"))?;
-                if !credential_ids.contains(credential_id) {
-                    return Err(conflict("plan-key subscription credential unavailable"));
+                Some("local_cli") => {
+                    // The vendor CLI owns the credential; Tofu records only the
+                    // verified host-profile binding without a secret or routing
+                    // credential.
+                    if has_unexpected_account_field(account.get("secret_reference")) {
+                        return Err(invalid_input(
+                            "local-cli subscription account must not carry a secret reference",
+                        ));
+                    }
+                    if has_unexpected_account_field(account.get("credential_id")) {
+                        return Err(invalid_input(
+                            "local-cli subscription account must not carry a credential id",
+                        ));
+                    }
                 }
-                continue;
-            }
-            let reference = account
-                .get("secret_reference")
-                .and_then(Value::as_str)
-                .filter(|value| value.starts_with("oauth_"))
-                .ok_or_else(|| invalid_input("invalid subscription secret reference"))?;
-            if read_secret(database, transaction, &request.tenant_label, reference)?.is_none() {
-                return Err(conflict("subscription account secret unavailable"));
+                Some("browser") | Some("device") | None => {
+                    let reference = account
+                        .get("secret_reference")
+                        .and_then(Value::as_str)
+                        .filter(|value| value.starts_with("oauth_"))
+                        .ok_or_else(|| invalid_input("invalid subscription secret reference"))?;
+                    if read_secret(database, transaction, &request.tenant_label, reference)?
+                        .is_none()
+                    {
+                        return Err(conflict("subscription account secret unavailable"));
+                    }
+                }
+                Some(_) => {
+                    return Err(invalid_input("invalid subscription account method"));
+                }
             }
         }
     }
@@ -1148,6 +1193,210 @@ mod tests {
         assert!(error
             .to_string()
             .contains("plan-key subscription credential unavailable"));
+    }
+
+    #[test]
+    fn local_cli_account_commits_without_secret_or_credential() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let base_account = json!({
+            "provider": "antigravity",
+            "account_id": format!("oa_{}", "a".repeat(32)),
+            "subject_fingerprint": "f".repeat(64),
+            "secret_reference": "",
+            "alias": "",
+            "is_default": true,
+            "expires_at": 1_800_000_000,
+            "method": "local_cli",
+            "credential_id": "",
+        });
+        let mut create = database.begin(7, 11).unwrap();
+        commit(
+            &database,
+            &mut create,
+            CommitRequest {
+                tenant_label: "workspace".to_owned(),
+                expected_revision: 0,
+                document: json!({
+                    "contract_version": "tofu.model-routing/v2",
+                    "revision": 1,
+                    "credentials": [],
+                    "subscription_accounts": [base_account],
+                }),
+                migration_receipt: None,
+                updated_at: 1.0,
+            },
+        )
+        .unwrap();
+        database.commit(create).unwrap();
+
+        let mut leaked_secret = database.begin(7, 11).unwrap();
+        let err = commit(
+            &database,
+            &mut leaked_secret,
+            CommitRequest {
+                tenant_label: "workspace".to_owned(),
+                expected_revision: 1,
+                document: json!({
+                    "contract_version": "tofu.model-routing/v2",
+                    "revision": 2,
+                    "credentials": [],
+                    "subscription_accounts": [{
+                        "provider": "antigravity",
+                        "account_id": format!("oa_{}", "a".repeat(32)),
+                        "subject_fingerprint": "f".repeat(64),
+                        "secret_reference": format!("oauth_{}", "1".repeat(32)),
+                        "alias": "",
+                        "is_default": true,
+                        "expires_at": 1_800_000_000,
+                        "method": "local_cli",
+                        "credential_id": "",
+                    }],
+                }),
+                migration_receipt: None,
+                updated_at: 2.0,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("local-cli subscription account must not carry a secret reference"));
+
+        let mut leaked_cred = database.begin(7, 11).unwrap();
+        let err = commit(
+            &database,
+            &mut leaked_cred,
+            CommitRequest {
+                tenant_label: "workspace".to_owned(),
+                expected_revision: 1,
+                document: json!({
+                    "contract_version": "tofu.model-routing/v2",
+                    "revision": 2,
+                    "credentials": [{"credential_id": "cred-a"}],
+                    "subscription_accounts": [{
+                        "provider": "antigravity",
+                        "account_id": format!("oa_{}", "a".repeat(32)),
+                        "subject_fingerprint": "f".repeat(64),
+                        "secret_reference": "",
+                        "alias": "",
+                        "is_default": true,
+                        "expires_at": 1_800_000_000,
+                        "method": "local_cli",
+                        "credential_id": "cred-a",
+                    }],
+                }),
+                migration_receipt: None,
+                updated_at: 2.0,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("local-cli subscription account must not carry a credential id"));
+    }
+
+    #[test]
+    fn api_credit_account_links_credential_and_unknown_method_refuses() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let credit_account = json!({
+            "provider": "antigravity",
+            "account_id": format!("oa_{}", "c".repeat(32)),
+            "subject_fingerprint": "d".repeat(64),
+            "secret_reference": "",
+            "alias": "Gemini API",
+            "is_default": true,
+            "expires_at": 0,
+            "method": "api_credit",
+            "credential_id": "cred-credit-1",
+        });
+        let mut create = database.begin(7, 11).unwrap();
+        commit(
+            &database,
+            &mut create,
+            CommitRequest {
+                tenant_label: "workspace".to_owned(),
+                expected_revision: 0,
+                document: json!({
+                    "contract_version": "tofu.model-routing/v2",
+                    "revision": 1,
+                    "credentials": [{"credential_id": "cred-credit-1"}],
+                    "subscription_accounts": [credit_account],
+                }),
+                migration_receipt: None,
+                updated_at: 1.0,
+            },
+        )
+        .unwrap();
+        database.commit(create).unwrap();
+
+        let mut missing = database.begin(7, 11).unwrap();
+        let err = commit(
+            &database,
+            &mut missing,
+            CommitRequest {
+                tenant_label: "workspace".to_owned(),
+                expected_revision: 1,
+                document: json!({
+                    "contract_version": "tofu.model-routing/v2",
+                    "revision": 2,
+                    "credentials": [],
+                    "subscription_accounts": [{
+                        "provider": "antigravity",
+                        "account_id": format!("oa_{}", "c".repeat(32)),
+                        "subject_fingerprint": "d".repeat(64),
+                        "secret_reference": "",
+                        "alias": "Gemini API",
+                        "is_default": true,
+                        "expires_at": 0,
+                        "method": "api_credit",
+                        "credential_id": "cred-credit-1",
+                    }],
+                }),
+                migration_receipt: None,
+                updated_at: 2.0,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(err
+            .to_string()
+            .contains("api-credit subscription credential unavailable"));
+
+        let mut unknown = database.begin(7, 11).unwrap();
+        let err = commit(
+            &database,
+            &mut unknown,
+            CommitRequest {
+                tenant_label: "workspace".to_owned(),
+                expected_revision: 1,
+                document: json!({
+                    "contract_version": "tofu.model-routing/v2",
+                    "revision": 2,
+                    "credentials": [],
+                    "subscription_accounts": [{
+                        "provider": "antigravity",
+                        "account_id": format!("oa_{}", "e".repeat(32)),
+                        "subject_fingerprint": "e".repeat(64),
+                        "secret_reference": "",
+                        "alias": "",
+                        "is_default": true,
+                        "expires_at": 0,
+                        "method": "bogus",
+                        "credential_id": "",
+                    }],
+                }),
+                migration_receipt: None,
+                updated_at: 2.0,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("invalid subscription account method"));
     }
 
     #[test]

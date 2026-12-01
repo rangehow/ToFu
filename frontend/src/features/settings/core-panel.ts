@@ -327,12 +327,15 @@ function openSettings(): void {
   // Load the owner model-routing authority independently from miscellaneous
   // server settings.  The two reads may run together, but only v2 is allowed
   // to populate the provider/model editor.
-  const modelRoutingLoad = refreshSubscriptionCatalogs(session).then(
-    () => loadModelRoutingAuthority());
+  let modelRoutingSettled = false;
+  const modelRoutingLoad = refreshSubscriptionCatalogs(session)
+    .then(() => loadModelRoutingAuthority())
+    .finally(() => { modelRoutingSettled = true; });
   void loadServerConfig(session).then(async (cfg) => {
-    await modelRoutingLoad;
     if (!session.isCurrent()) return;
     if (!cfg) {
+      await modelRoutingLoad;
+      if (!session.isCurrent()) return;
       session.completeLoading(false);
       speechLoad?.fail();
       const hint = document.getElementById('settingsStatusHint');
@@ -344,8 +347,28 @@ function openSettings(): void {
       return;
     }
     bridge._stgPresets = JSON.parse(JSON.stringify(cfg.presets || {}));
+    // Non-routing config tabs (Search, Network, Advanced, Feishu, Translate)
+    // depend only on server config. Populate and unlock them as soon as server
+    // config arrives rather than blocking on upstream subscription discovery.
+    let populatedNonRouting = false;
+    if (!modelRoutingSettled) {
+      for (const [tab, populate] of configSections) {
+        if (tab === 'preset') continue;
+        if (!session.isCurrent()) return;
+        bridge[populate]?.(cfg);
+        const panel = document.getElementById('settingsTab_' + tab);
+        if (panel) {
+          panel.setAttribute('aria-busy', 'false');
+          panel.removeAttribute('inert');
+        }
+      }
+      populatedNonRouting = true;
+    }
+    await modelRoutingLoad;
+    if (!session.isCurrent()) return;
     if (typeof bridge._renderModelRoutingTabs === 'function') bridge._renderModelRoutingTabs();
-    for (const [, populate] of configSections) {
+    for (const [tab, populate] of configSections) {
+      if (populatedNonRouting && tab !== 'preset') continue;
       if (!session.isCurrent()) return;
       bridge[populate]?.(cfg);
     }

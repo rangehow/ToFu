@@ -98,14 +98,15 @@ test('temporary code DOM is reused but empty after success and highlighting fail
 });
 
 test('lazy grammar upgrades mounted terminal code, preserves current text and ignores unrelated nodes', async t => {
-  let ready = false, release, loads = 0;
+  let ready = false, release, loads = 0, autoCalls = 0;
   const pending = new Promise(resolve => { release = resolve; });
   const f = fixture(t, { ensureHighlightLanguage: () => { loads++; return pending; } });
-  f.environment.highlighter = { getLanguage: () => ready, highlight: text => ({ value: `<span class="fresh">${text}</span>` }), highlightAuto: text => ({ value: text }) };
+  f.environment.highlighter = { getLanguage: () => ready, highlight: text => ({ value: `<span class="fresh">${text}</span>` }), highlightAuto: text => { autoCalls++; return { value: text }; } };
   const source = '```python-repl\noriginal\n```';
   const root = f.environment.document.querySelector('main');
   root.innerHTML = f.renderer.render(source) + '<pre><code class="language-python-repl">unrelated</code></pre>';
   f.renderer.render(source);
+  assert.equal(autoCalls, 0);
   await Promise.resolve(); assert.equal(loads, 1);
   root.querySelector('code').textContent = 'current';
   ready = true; release(true); await new Promise(resolve => setImmediate(resolve));

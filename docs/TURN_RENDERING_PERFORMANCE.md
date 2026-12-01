@@ -763,4 +763,101 @@ this is not a whole-system cost or latency speedup claim. Source/build identitie
 counts and scope are retained in the
 `tofu_conversation_event_retirement_20261016.json`.
 
+## Interaction smoothness across chat, settings and world
+
+Problem: live Chromium profiles and client `browser.main_thread_stall` logs
+showed five recurring interaction bottlenecks on the main thread:
+1. CSS keyframes and transitions animated layout properties (`width` on
+   `.toast-progress` and `.w-loader i::before`, `left`/`margin-left` on
+   sheen/progress animations), forcing up to 60 full-page layouts/second even
+   while idle or typing.
+2. Synchronous Read/Write interleaving triggered forced layouts on chat resize
+   (`chrome-geometry.ts` reading scroll state after mutating `--input-area-h`),
+   typing (`composer-input.ts` unconditionally setting `height: auto` on every
+   keystroke), info-rail tracking (`info-rail.js`), toolbar reflow (`main.js`),
+   instant viewport scrolling (`conversation-viewport.ts` toggling inline
+   `scroll-behavior`), visibility checks (`turn-render-observations.ts`,
+   `mcp-settings-reads.ts`), and `#/world` mount (`world/app.ts` synchronous
+   `onResize()` / `syncInsets()`).
+3. Opening Settings blocked non-routing tabs (`search`, `network`, `advanced`,
+   `feishu`, `translate`) as `inert` for 5–7 s behind upstream subscription
+   catalog discovery, eagerly mounted all collapsed provider cards and hidden
+   model catalog rows (+4,859 DOM nodes), and left them attached after closing.
+4. Conversation switching repeated project-level coordination reads
+   (`coordination`, `reports`, `progress`), duplicate cold `project/status`
+   enrichment, premature un-anchored `turns/rounds` reads before
+   `roundOwner > 0`, warm-revisit `turns/rounds` and task-presentation reads,
+   background-activity polls, and synchronous `hljs.highlightAuto()` scans for
+   code blocks whose explicit grammar was already being lazy-loaded.
+5. Non-startup utilities (`export-images.ts`, `preference-actions.ts`) sat in
+   the eager startup bundle, and lazy feature chunks began downloading only on
+   `click` rather than on pointer/focus intent.
+
+Decision: structural fixes only (no tuning parameters, TTLs, or debounce
+intervals):
+- Replace layout-animating keyframes/transitions with GPU-composited
+  `transform: scaleX / translateX` (`14-toasts.css`, `01-message-surfaces.css`,
+  `05-paper-report-media.css`, `03-paper-reader-responsive.css`,
+  `27-world-office.css`) and migrate `14-toasts.css` to strict design tokens.
+- Enforce Read-before-Write and skip no-op writes in `chrome-geometry.ts`,
+  `composer-input.ts`, `conversation-viewport.ts` (native
+  `scrollTo({ behavior: 'instant' })`), `info-rail.js`, `main.js`
+  (`_reflowToolbar` signature gate), `turn-render-observations.ts`,
+  `mcp-settings-reads.ts` (DOM class check instead of `offsetParent`),
+  `world/app.ts` (initial `ResizeObserver` delivery + hidden-panel inset
+  short-circuit), and `office-game/engine/stage.ts`.
+- Unlock non-routing Settings panels as soon as `loadServerConfig` resolves
+  while preserving `subscription_discovery_first` and save readiness gates
+  (`core-panel.ts`), skip hidden Models tab DOM builds (`model-catalog-tab.ts`),
+  lazily hydrate collapsed `<details class="stg-provider-card-v2">` bodies on
+  `toggle` (`provider_render.js`, `reasoning-editor.ts`), use O(1) maps in
+  `provider-request-names.ts`, lazy-load MCP icon images (`settings/mcp.js`),
+  and clear heavy provider/model DOM trees in `closeSettings()`
+  (`save-export.ts`).
+- Reuse push-epoch-validated project coordination reads for non-Coordinator
+  same-project switches (`presence.js`), deduplicate unchanged cold
+  `project/status` enrichment (`project_state.js`), gate `roundDirectoryKey()`
+  on `hasRoundDirectoryOwner` (`conversation-sync.ts`, `turn-runtime.ts`) and
+  retain revision-matched directory snapshots (`round-directory-navigation.ts`)
+  and settled task presentations (`task-time-presentations.ts`), refresh
+  background activity view without polling on conversation switch
+  (`background-activity.js`, `main_conv_lifecycle.js`), and skip synchronous
+  `highlightAuto()` when an explicit grammar is being lazy-loaded
+  (`markdown/code-blocks.ts`).
+- Lazy-load `export-images.ts` and `preference-actions.ts` off the startup
+  bundle (`main.ts` stays at 626.1 KiB gzip under the 628 KiB ceiling) and warm
+  lazy domain chunks on explicit `pointerenter` / `focusin` intent without
+  blanket idle preloading (`application.ts`).
+
+Alternatives rejected: timed caches or debounce intervals (add tuning
+hyperparameters and stale windows); skipping Coordinator chat fresh reads on
+entry (breaks messaging-app unread semantics); bypassing `subscription_discovery_first`
+for routing reads (violates Settings load lifecycle).
+
+Paired read-only live A/B comparison on 2026-12-01 (headless Chromium against
+live `127.0.0.1:15000` via `readonly_proxy.mjs`, baseline `main` `1e8baa0a` vs
+candidate `--frontend-dir` + `static/styles.css` overlay):
+
+| Scenario / Metric | Baseline (`main`) | Candidate | Delta |
+|---|---:|---:|---:|
+| Idle `#/chat` (3 s) — layouts / style recalcs | 165 / 177 | 7 / 43 | -95.8% / -75.7% |
+| Composer typing (43 chars) — layouts / layout ms / script ms | 197 / 26.5 / 844 | 49 / 15.4 / 556 | -75.1% / -41.8% / -34.1% |
+| Cold conv switch (3× ToFu project) — avg layouts / API reqs | 51.7 / 42 | 30.3 / 28 | -41.4% / -33.3% |
+| Warm conv switch (3× ToFu project) — avg layouts / layout ms / API reqs | 33.3 / 20.1 / 21 | 10.3 / 12.4 / 12 | -69.1% / -38.3% / -42.9% |
+| Settings open — Search/Config interactive time | 7,224 ms | 441 ms | -93.9% (16.4×) |
+| Settings open — DOM nodes added / retained after close | +4,859 / 10,768 | +507 / 6,564 | -89.6% / -39.0% |
+| Settings `api` (Providers) tab — layout ms (count) | 187.1 ms (7) | 37.5 ms (2) | -79.9% (5.0×) |
+| Settings `advanced` / `preferences` tab — layouts | 14 / 10 | 3 / 4 | -78.6% / -60.0% |
+| `#/world` cold boot — layouts / style recalcs / script ms | 39 / 102 / 368 | 19 / 55 / 229 | -51.3% / -46.1% / -37.7% |
+| `#/world` 2 s idle — layouts / layout ms | 64 / 17.8 ms | 26 / 7.5 ms | -59.4% / -58.1% |
+
+Specs: `conversation-viewport.test.ts`, `round-directory-navigation.test.ts`,
+`task-time-presentations.test.ts`, `project-coordination-surface.test.ts`,
+`project-coordination-entry.test.ts`, `world/app.test.ts`,
+`tests/application_interactions.test.cjs`, `tests/markdown-rendering.test.cjs`,
+`tests/frontend/test_settings_load_lifecycle.py`,
+`tests/frontend/test_settings_mcp_reads.py`,
+`tests/model_routing/test_model_catalog_tab.py`, and provider/visual browser
+regression suites.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

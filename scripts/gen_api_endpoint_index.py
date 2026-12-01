@@ -41,9 +41,28 @@ def route_app():
     return app
 
 
+def _runtime_public(path: str) -> bool:
+    """The route-auth public policy without needing a live app context.
+
+    ``routes.api_v1.auth._is_public`` additionally checks the local-kernel
+    extension and the v4 enable latch at request time; those remain runtime
+    conditions, while the contract records the static allowlist and its v4
+    mirror. The desktop-pair local-kernel exception is enforced by the handler.
+    """
+    from routes.api_v1.auth import _PUBLIC_EXACT, _PUBLIC_PREFIXES
+    if path in _PUBLIC_EXACT:
+        return True
+    if any(path.startswith(prefix) for prefix in _PUBLIC_PREFIXES):
+        return True
+    if path.startswith('/api/v4'):
+        return _runtime_public('/api/v1' + path[len('/api/v4'):])
+    return False
+
+
 def generate(app=None) -> dict:
     from lib.api_v4 import NativeContractBlueprint
     from lib.generated_api_v4_constants import API_MAJOR
+    from routes.api_v1.auth import _is_bridge_path
 
     app = route_app() if app is None else app
     endpoints = []
@@ -66,6 +85,8 @@ def generate(app=None) -> dict:
                        if isinstance(blueprint, NativeContractBlueprint)
                        else 'tofu.api/v4' if getattr(blueprint, 'tofu_v4_success_envelope', False)
                        else None)
+        public = _runtime_public(rule.rule)
+        bridge = bool(_is_bridge_path(rule.rule))
         for method in sorted(set(rule.methods or ()) - {'HEAD', 'OPTIONS'}):
             endpoints.append({
                 'method': method, 'path': rule.rule,
@@ -73,7 +94,8 @@ def generate(app=None) -> dict:
                 'responseContract': contract_id,
                 **({'rawSuccess': True} if getattr(view, 'tofu_raw_success_response', False) else {}),
                 'summary': meta.get('summary', ''), 'tags': meta.get('tags', []),
-                'scope': meta.get('scope'), 'public': meta.get('public'),
+                'scope': meta.get('scope'), 'public': public,
+                **({'bridge': True} if bridge else {}),
                 'requiredScopes': getattr(view, '_required_scopes', None),
                 'documented': bool(meta),
                 'owner': str(Path(filename).relative_to(ROOT)),

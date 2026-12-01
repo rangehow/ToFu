@@ -409,11 +409,13 @@ async fn auth_gate_decides_before_proxy() {
     let (upstream, server) = upstream().await;
     let root = std::env::temp_dir().join(format!("tofu-front-auth-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let gate = std::sync::Arc::new(tofu_front_host::storage_auth::AuthGate::new(
+    let gate = std::sync::Arc::new(tofu_front_host::storage_auth::AuthGate::with_policy(
         std::sync::Arc::new(FakeValidator {
             token: "tofu_live_valid",
             context: auth_context(&["usage"]),
         }),
+        tofu_front_host::auth_mode::AuthMode::Private,
+        false,
     ));
     let address = host_with_auth(upstream, root, gate).await;
 
@@ -445,5 +447,34 @@ async fn auth_gate_decides_before_proxy() {
     )
     .await;
     assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+    let v1_unauthorized = request(
+        address,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: front\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        v1_unauthorized.starts_with("HTTP/1.1 401"),
+        "{v1_unauthorized}"
+    );
+
+    let metrics_forbidden = request(
+        address,
+        "GET /metrics HTTP/1.1\r\nHost: front\r\nAuthorization: Bearer tofu_live_valid\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        metrics_forbidden.starts_with("HTTP/1.1 403"),
+        "{metrics_forbidden}"
+    );
+
+    let upgrade_not_a_bypass = request(
+        address,
+        "GET /api/v4/usage HTTP/1.1\r\nHost: front\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        upgrade_not_a_bypass.starts_with("HTTP/1.1 401"),
+        "{upgrade_not_a_bypass}"
+    );
     server.abort();
 }

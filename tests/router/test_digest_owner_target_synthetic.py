@@ -95,6 +95,11 @@ class _Reports:
         return {'conversationId': scope['coordinatorId'], 'published': True}
 
 
+def _native_available():
+    from lib.router.proactive import digest
+    return digest._native is not None
+
+
 def _run(monkeypatch, authority, now, *, router=None):
     import lib.channels.outbox as outbox
     import lib.router.proactive.digest as digest
@@ -220,6 +225,38 @@ class _Bindings:
 
     def read(self, path):
         return dict(self.view)
+
+
+@pytest.mark.skipif(not _native_available(), reason='native scheduler extension absent')
+def test_native_digest_refuses_the_superseded_thread(monkeypatch):
+    import lib.channels.outbox as outbox
+    from lib.router.proactive import digest
+
+    authority = SyntheticAuthority()
+    store = ChannelStore(OWNER, client=authority)
+    _enable(store, OLD)
+    store.update_thread(ThreadKey.parse(OLD),
+                        lambda row: {**row, 'replyPolicy': 'auto'})
+    account_key = ('channels.v1', f'u{OWNER}/account/dx')
+    snapshot = deepcopy(authority.rows[account_key])
+    rebounded = deepcopy(snapshot)
+    rebounded['value']['commandChat'] = NEW
+    authority.script[account_key] = [deepcopy(snapshot), rebounded]
+
+    monkeypatch.setattr('lib.storage.get_storage_client', authority)
+    monkeypatch.setattr(outbox, 'kick', lambda *args, **kwargs: None)
+    monkeypatch.setattr(digest, 'assemble_digest',
+                        lambda *args, **kwargs: (BODY, {'language': 'en'}))
+    monkeypatch.setattr('lib.router.binding.global_router',
+                        lambda *args, **kwargs: {'availability': 'unavailable'})
+
+    deps = digest._digest_dependencies({'user_id': OWNER}, client=authority, now=DAY_1)
+    ok, result = digest._native.run_digest_task({'user_id': OWNER}, deps)
+
+    assert _item(store, OLD, '2031-02-03') is None
+    assert _item(store, NEW, '2031-02-03') is None
+    assert ok is False
+    assert 'Global Router unavailable' in result
 
 
 def test_report_fallback_revalidates_the_current_binding(monkeypatch):

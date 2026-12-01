@@ -668,6 +668,8 @@ def _running_workers(task, scope):
         result = {'workers': shown, 'instruction': instruction + (
             f' {len(running) - len(shown)} more running or starting Workers did not fit this result; '
             'get_project_workers pages all of them.')}
+        if loops:
+            result['review_loops'] = loops
     return result
 
 

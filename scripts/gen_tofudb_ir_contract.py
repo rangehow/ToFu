@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Generate storage contract outputs, or check them without writing.
+"""Validate storage contracts and delegate artifact rendering to tofu-xtask.
 
-Entry: main / --check. tofudb_contract_codegen owns input capture, validation
-and projection. Publication starts only after every output has been built.
+Entry: main / --check. tofudb_contract_codegen owns input capture and contract
+validation and delegates all output rendering (Rust, Python, C) to
+``tofu-xtask tofudb-ir`` (packages/tofu-xtask; ``make contracts`` writes them,
+``make contracts-check`` checks them). Publication starts only after every
+output has been built.
 """
 from __future__ import annotations
 

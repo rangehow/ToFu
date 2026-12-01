@@ -6,15 +6,32 @@
 //! (that selects the crate's toolchain override and any `rustfmt.toml`) with
 //! the edition its `Cargo.toml` declares.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub struct Output {
-    /// Repository-relative path.
-    pub path: &'static str,
+    /// Repository-relative (or explicit override) path.
+    pub path: Cow<'static, str>,
     pub text: String,
+}
+
+impl Output {
+    pub fn borrowed(path: &'static str, text: String) -> Self {
+        Self {
+            path: Cow::Borrowed(path),
+            text,
+        }
+    }
+
+    pub fn owned(path: String, text: String) -> Self {
+        Self {
+            path: Cow::Owned(path),
+            text,
+        }
+    }
 }
 
 pub fn rustfmt(root: &Path, relative: &str, source: String) -> Result<String, String> {
@@ -91,7 +108,7 @@ fn crate_edition(manifest: &Path) -> Result<String, String> {
 pub fn publish(root: &Path, outputs: &[Output], check: bool) -> Result<Vec<String>, String> {
     let mut changed = Vec::new();
     for output in outputs {
-        let path = root.join(output.path);
+        let path = root.join(output.path.as_ref());
         let current = fs::read(&path).ok();
         if current.as_deref() == Some(output.text.as_bytes()) {
             continue;
@@ -99,6 +116,9 @@ pub fn publish(root: &Path, outputs: &[Output], check: bool) -> Result<Vec<Strin
         changed.push(output.path.to_string());
         if check {
             continue;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", output.path))?;
         }
         let temporary = path.with_file_name(format!(
             ".{}.publish-{}",

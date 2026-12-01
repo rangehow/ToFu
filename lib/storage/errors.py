@@ -5,7 +5,7 @@ refusal, and StorageStartDeferred, a start waiting for the previous engine's
 reap; StorageRuntime keeps both out of its crash breaker.
 """
 
-from lib.agent_core.storage_errors import (
+from lib.storage_contracts.errors import (
     COMMAND_ID_REUSED_MESSAGE,
     ERROR_CODES,
     TRANSIENT_STORAGE_CODES,

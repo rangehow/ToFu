@@ -32,7 +32,7 @@ from lib.mcp.declarations import (
     MAX_DECLARATIONS as MAX_DECLARATIONS,
     validate_definitions,
 )
-from lib.agent_core.tool_errors import MCPDeclarationError
+from lib.storage_contracts.tool_errors import MCPDeclarationError
 from lib.log import get_logger
 
 logger = get_logger(__name__)

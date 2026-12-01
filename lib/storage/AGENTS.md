@@ -21,10 +21,10 @@ process owns durable state and transactions. Read `docs/STORAGE.md` and
   attachment validates scope, project, admitted engine and PID/start identity;
   client detach never stops the external owner. See
   `docs/NATIVE_STORAGE_LIFECYCLE.md` and native connection/supervision tests.
-- `lib/agent_core/storage_json.py` owns finite-number admission, mapping
-  materialization and command-value encoding; `protocol.py` re-exports them for
-  framing and native request adaptation, and storage-free runs size values with
-  the same bytes. Exact built-ins may use direct dispatch; subclasses/views
+- `lib/storage_contracts/json.py` owns finite-number admission, mapping
+  materialization and command-value encoding; `protocol.py` and the historical
+  `lib.agent_core.storage_json` path re-export them for framing and native
+  request adaptation, and storage-free runs size values with the same bytes. Exact built-ins may use direct dispatch; subclasses/views
   retain generic checks. Verify `tests/storage/test_storage_protocol_json.py`
   and `tests/agent_core/test_storage_json.py`.
 - Keep transport queues, in-flight requests, retries, buffers, and child-process

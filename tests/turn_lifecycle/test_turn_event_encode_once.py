@@ -29,7 +29,7 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def encodes(monkeypatch):
     """Encode-count instrument: encodings per value object (kept alive)."""
-    from lib.agent_core import storage_json
+    from lib.storage_contracts import json as storage_json
     counts, held = Counter(), []
     original = storage_json.json_value_bytes
 

@@ -32,7 +32,7 @@
 //! | `contracts/working_facts_v1.schema.json` | `frontend/src/api/working-facts.generated.ts` |
 //! | `contracts/paper_build_v1.schema.json` (+ file_receipts) | `frontend/src/api/paper-build.generated.ts`, `packages/tofu-overleaf-mcp/tofu_overleaf_mcp/paper_build.generated.json`, `packages/tofu-overleaf-mcp/tofu_overleaf_mcp/file_receipts.generated.json` |
 //! | `contracts/model_context_v1.schema.json` | `lib/storage/generated_model_context_projection.py`, `packages/tofu-db/src/generated_model_context_projection.rs` |
-//! | `contracts/task_event_delivery_v1.json` | `lib/storage/generated_task_event_delivery_profile.py`, `lib/storage/generated_task_event_delivery_contract.py`, `lib/agent_core/generated_task_event_delivery_profile.py`, `lib/agent_core/generated_task_event_delivery_contract.py`, `packages/tofu-db/src/generated_task_event_delivery.rs` |
+//! | `contracts/task_event_delivery_v1.json` | `lib/storage_contracts/generated_task_event_delivery_profile.py`, `lib/storage_contracts/generated_task_event_delivery_contract.py`, `lib/storage/generated_task_event_delivery_profile.py`, `lib/storage/generated_task_event_delivery_contract.py`, `lib/agent_core/generated_task_event_delivery_profile.py`, `lib/agent_core/generated_task_event_delivery_contract.py`, `packages/tofu-db/src/generated_task_event_delivery.rs` |
 //! | `contracts/worker_control_v1.json` (+ conversation_control) | `lib/storage/generated_worker_control.py`, `packages/tofu-db/src/generated_worker_control.rs`, `tofu_db/generated_commit_watch.py`, `contracts/native_commit_watch_abi_v1.h` |
 //! | `contracts/request_inspector_projection_v1.json` | `lib/task_replay/generated_request_inspector_projection.py`, `packages/tofu-db/src/generated_request_inspector_projection.rs` |
 //! | `contracts/native_checkpoint_control_v1.schema.json` (+ IR, goal claim, cost, handoff) | `tofu_db/generated_checkpoint_control.py`, `packages/tofu-db/src/generated_checkpoint_transport.rs`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json` |
@@ -386,6 +386,14 @@ fn task_event_delivery_outputs(root: &Path) -> Result<Vec<Output>, String> {
         storage_and_replay::DELIVERY_CONTRACT,
     )?)?;
     Ok(vec![
+        Output::borrowed(
+            storage_and_replay::DELIVERY_NEUTRAL_PROFILE_OUTPUT,
+            del.neutral_profile,
+        ),
+        Output::borrowed(
+            storage_and_replay::DELIVERY_NEUTRAL_CONTRACT_OUTPUT,
+            del.neutral_contract,
+        ),
         Output::borrowed(
             storage_and_replay::DELIVERY_STORAGE_PROFILE_OUTPUT,
             del.storage_profile,

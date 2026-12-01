@@ -213,7 +213,7 @@ def _archive_create(session: Session, payload: Mapping[str, Any]) -> Any:
                 "database_conflict", "Archive id has a conflicting payload"
             )
     if inserted:
-        from ._turns_core import _mark_conversation_search_projection_dirty
+        from ._turn_search_outbox import _mark_conversation_search_projection_dirty
         _mark_conversation_search_projection_dirty(session, conversation_id, user_id)
     return {"created": bool(inserted), "archiveId": archive_id}
 
@@ -392,7 +392,7 @@ def _archive_delete_conversation(
         (conversation_id, user_id, scope),
     )
     if deleted:
-        from ._turns_core import _mark_conversation_search_projection_dirty
+        from ._turn_search_outbox import _mark_conversation_search_projection_dirty
         _mark_conversation_search_projection_dirty(session, conversation_id, user_id)
     return {"deleted": int(deleted or 0)}
 
@@ -415,7 +415,7 @@ def _archive_prune(session: Session, payload: Mapping[str, Any]) -> Any:
             (archive_id, conversation_id, user_id, scope),
         )
     if stale_ids:
-        from ._turns_core import _mark_conversation_search_projection_dirty
+        from ._turn_search_outbox import _mark_conversation_search_projection_dirty
         _mark_conversation_search_projection_dirty(session, conversation_id, user_id)
     return {"deleted": len(stale_ids)}
 

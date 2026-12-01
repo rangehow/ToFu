@@ -9,7 +9,12 @@ export function planModelPicker(models: readonly PickerModel[], ports: ModelPick
   for (const model of visible) {
     if (!firstById.has(model.model_id)) firstById.set(model.model_id, model);
     const policyKey = ports.groupKey(model);
-    const key = JSON.stringify([model.routing_v2 ? (model.pending_identity ? 'pending' : 'creator') : 'legacy', policyKey]);
+    const key = JSON.stringify([
+      model.external_runtime
+        ? 'external_runtime'
+        : (model.routing_v2 ? (model.pending_identity ? 'pending' : 'creator') : 'legacy'),
+      policyKey,
+    ]);
     let group = groups.get(key);
     if (!group) { group = { key, name: ports.groupLabel(policyKey, model), models: [], units: [] }; groups.set(key, group); }
     group.models.push(model);
@@ -18,7 +23,7 @@ export function planModelPicker(models: readonly PickerModel[], ports: ModelPick
   if (ports.compare) ordered.sort((a, b) => ports.compare!(a.name || a.key, b.name || b.key));
   for (const group of ordered) {
     if (ports.compare) group.models.sort(ports.compare);
-    group.units = ports.fold && !group.models.some(model => model.routing_v2)
+    group.units = ports.fold && !group.models.some(model => model.routing_v2 || model.external_runtime)
       ? ports.fold(group.models) : group.models.map(model => ({ kind: 'single', face: model, members: [model] }));
   }
   const recents = ports.fold && visible.length > 8

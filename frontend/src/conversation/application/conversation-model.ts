@@ -18,6 +18,7 @@ export function captureComposerModel(config: any) {
     model: config._modelIsProvisional ? undefined : config.model,
     modelRef: config.modelRef ? { ...config.modelRef } : null,
     preferredProviderId: config.preferredProviderId || '',
+    externalRuntime: config.externalRuntime ? { ...config.externalRuntime } : null,
     thinkingDepth: config.thinkingDepth,
   };
 }

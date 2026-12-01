@@ -15,6 +15,7 @@ export const MODEL_GROUP_BRAND_NAMES: Readonly<Record<string, string>> =
     claude: 'Claude',
     openai: 'OpenAI',
     gemini: 'Gemini',
+    antigravity: 'Antigravity',
     qwen: 'Qwen',
     doubao: 'Doubao',
     minimax: 'MiniMax',

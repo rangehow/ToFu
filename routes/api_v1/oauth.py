@@ -439,9 +439,16 @@ def _antigravity_account_service():
 @api_meta(summary='Check the local Antigravity CLI session', tags=['capabilities'], scope='admin',
           description='Checks ACP session readiness without sending a prompt or returning credentials.')
 async def oauth_antigravity_status():
-    from lib.oauth.antigravity import antigravity_for_owner
+    from lib.oauth.antigravity import (
+        antigravity_for_owner, save_cached_antigravity_models,
+    )
 
-    return api_ok(await antigravity_for_owner(request_principal()))
+    principal = request_principal()
+    result = await antigravity_for_owner(principal)
+    if (result.get('state') == 'ready' and result.get('models')
+            and principal.owner_user_id is not None):
+        save_cached_antigravity_models(principal.owner_user_id, result['models'])
+    return api_ok(result)
 
 
 @api_v1_oauth_bp.route('/api/v1/oauth/antigravity', methods=['POST'])
@@ -479,7 +486,10 @@ async def oauth_antigravity_prompt():
                  'reports the CLI model catalog. The Google credential never enters Tofu.'),
 )
 async def oauth_antigravity_verify():
-    from lib.oauth.antigravity import antigravity_for_owner
+    from lib.oauth.antigravity import (
+        antigravity_for_owner, clear_cached_antigravity_models,
+        save_cached_antigravity_models,
+    )
 
     try:
         human_ui_provenance()
@@ -487,7 +497,8 @@ async def oauth_antigravity_verify():
         return api_forbidden('Verify Antigravity from the signed-in Tofu browser.')
     if await request.get_data():
         return api_bad_request('This operation takes no request body.')
-    result = await antigravity_for_owner(request_principal())
+    principal = request_principal()
+    result = await antigravity_for_owner(principal)
     service, boundary, subject = _antigravity_account_service()
     if result['state'] == 'ready':
         import time
@@ -496,6 +507,8 @@ async def oauth_antigravity_verify():
         account_id = service.bind_local_cli(
             boundary, 'antigravity', verified_subject=subject,
             verified_at=verified_at)
+        if result.get('models') and principal.owner_user_id is not None:
+            save_cached_antigravity_models(principal.owner_user_id, result['models'])
         result['account'] = {'account_id': account_id, 'verified_at': verified_at}
         # The official product exposes quota only in the interactive
         # `agy /usage` panel; there is no supported read API to call.
@@ -503,6 +516,8 @@ async def oauth_antigravity_verify():
                            'reason': 'cli_usage_only'}
     elif result['state'] in {'login_required', 'missing_cli'}:
         service.clear_local_cli(boundary, 'antigravity')
+        if principal.owner_user_id is not None:
+            clear_cached_antigravity_models(principal.owner_user_id)
     return api_ok(result)
 
 
@@ -515,7 +530,9 @@ async def oauth_antigravity_verify():
                  'to purge the official CLI credential, then forgets the Tofu binding.'),
 )
 async def oauth_antigravity_logout():
-    from lib.oauth.antigravity import antigravity_for_owner
+    from lib.oauth.antigravity import (
+        antigravity_for_owner, clear_cached_antigravity_models,
+    )
 
     try:
         human_ui_provenance()
@@ -523,10 +540,13 @@ async def oauth_antigravity_logout():
         return api_forbidden('Sign out of Antigravity from the signed-in Tofu browser.')
     if await request.get_data():
         return api_bad_request('This operation takes no request body.')
-    result = await antigravity_for_owner(request_principal(), logout=True)
+    principal = request_principal()
+    result = await antigravity_for_owner(principal, logout=True)
     if result['state'] == 'login_required':
         service, boundary, _ = _antigravity_account_service()
         service.clear_local_cli(boundary, 'antigravity')
+        if principal.owner_user_id is not None:
+            clear_cached_antigravity_models(principal.owner_user_id)
     return api_ok(result)
 
 

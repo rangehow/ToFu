@@ -318,11 +318,34 @@ def _create_chat_task(
             chat_task_runtime.discard(task_id)
             raise
     mark_task(task, execution_profile)
+    # External local-CLI agent runtimes (e.g. Antigravity ACP) execute whole
+    # agent turns via Rust packages/tofu-agent-runtime, never HTTP model-routing
+    # v2 slot groups. Validate owner verification and interactive-only admission
+    # before launching any durable worker.
+    _ext_runtime = config.get('externalRuntime')
+    if isinstance(_ext_runtime, dict):
+        try:
+            from lib.tasks_pkg.external_runtime_bridge import (
+                validate_external_runtime_task,
+            )
+            _validated_ext = validate_external_runtime_task(
+                config,
+                principal=principal,
+                model_routing_repository=model_routing_repository,
+                is_child=bool(config.get('_parentTaskId') or task.get('_parentTaskId')),
+                transient=bool(transient),
+            )
+            task['_externalRuntime'] = _validated_ext
+            task['model'] = _validated_ext['model']
+            task['config']['model'] = _validated_ext['model']
+        except Exception:
+            chat_task_runtime.discard(task_id)
+            raise
     # Turn-native browser commands carry the same structured model reference
     # as the native API. Bind one owner-scoped v2 candidate group before any
     # durable-at-birth write or worker launch; ordinary chat cannot pin a
     # Connection/Deployment directly.
-    _model_ref = config.get('modelRef')
+    _model_ref = None if task.get('_externalRuntime') else config.get('modelRef')
     if isinstance(_model_ref, dict):
         _route_group = None
         _route_bound = False

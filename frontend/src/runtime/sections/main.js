@@ -43,6 +43,15 @@ const _DEPTH_ICON_FALLBACK = '';
 let _reasoningControls; // undefined only for rolling-upgrade backends without controls
 /* Controls for one route selection ({model, modelRef, preferredProviderId}). */
 function _reasoningOptionsFor(selection) {
+  if (selection?.externalRuntime && typeof selection.externalRuntime === 'object') {
+    return {
+      levels: ['default'],
+      visible: false,
+      defaultDepth: 'default',
+      available: true,
+      notice: '',
+    };
+  }
   const ref = selection.modelRef;
   return projectReasoningControl(_reasoningControls,
     ref?.model_id && ref.model_id !== selection.model ? null : ref,
@@ -99,6 +108,8 @@ var _hiddenIgModels = new Set();  // shared with image-gen.js
 /* Track what _applyModelUI last applied so we can skip redundant work */
 let _lastAppliedModelId = null;
 let _lastAppliedIsThinking = null;
+let _lastAppliedExternalRuntimeKey = '';
+let _lastAppliedShortName = '';
 
 const _conversationModelController = createConversationModelController({
   hasDraft: () => _hasProjectComposerDraft(),
@@ -132,10 +143,19 @@ function _applyModelUI(modelId) {
   }
   config.model = modelId;
   config._modelIsProvisional = _provisional;
-  const brand = typeof _modelBrand === 'function'
-    ? _modelBrand(modelId)
-    : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic');
-  const shortName = _modelShortName(modelId);
+  const _extRuntime = !_provisional && config.externalRuntime && typeof config.externalRuntime === 'object'
+    ? config.externalRuntime : null;
+  const _extRuntimeKey = _extRuntime ? `${_extRuntime.runtime || ''}:${_extRuntime.subscription || ''}` : '';
+  const _matchedRow = _registeredModels.find(m => m.model_id === modelId
+    && Boolean(m.external_runtime) === Boolean(_extRuntime));
+  const brand = _extRuntime
+    ? (_matchedRow?.brand || _extRuntime.subscription || 'antigravity')
+    : (typeof _modelBrand === 'function'
+      ? _modelBrand(modelId)
+      : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic'));
+  const shortName = (_matchedRow && _matchedRow.display_name && _matchedRow.display_name !== _matchedRow.model_id)
+    ? _matchedRow.display_name
+    : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
   /* Ensure thinkingDepth is always set for thinking models, null for non-thinking.
    * This prevents the || "medium" fallback from leaking depth to non-thinking models. */
@@ -153,7 +173,9 @@ function _applyModelUI(modelId) {
    *   - depth bar show/hide DOM manipulation
    * Still update config.model / config.thinkingDepth above so state is correct. */
   const thinkingChanged = _lastAppliedIsThinking !== isThinking;
-  if (_lastAppliedModelId === modelId && !thinkingChanged) {
+  const runtimeChanged = _lastAppliedExternalRuntimeKey !== _extRuntimeKey;
+  const labelChanged = _lastAppliedShortName !== shortName;
+  if (_lastAppliedModelId === modelId && !thinkingChanged && !runtimeChanged && !labelChanged) {
     /* Model unchanged, but depth might have changed — just update badges */
     _updateDepthButtons(depth);
     const modelBadge = document.getElementById("modelBadge");
@@ -169,6 +191,8 @@ function _applyModelUI(modelId) {
   }
   _lastAppliedModelId = modelId;
   _lastAppliedIsThinking = isThinking;
+  _lastAppliedExternalRuntimeKey = _extRuntimeKey;
+  _lastAppliedShortName = shortName;
 
   // Update model badge
   const modelBadge = document.getElementById("modelBadge");
@@ -763,6 +787,8 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   config.modelRef = (conv.modelRef && typeof conv.modelRef === 'object')
     ? Object.assign({}, conv.modelRef) : null;
   config.preferredProviderId = conv.preferredProviderId || '';
+  config.externalRuntime = (conv.externalRuntime && typeof conv.externalRuntime === 'object')
+    ? Object.assign({}, conv.externalRuntime) : null;
   config.routing = config.preferredProviderId
     ? { preferred_provider_id: config.preferredProviderId } : {};
   /* Pass the conversation's OWN value only — no `|| serverModel` here. A conv
@@ -832,6 +858,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
 }
 function _resetToolsToDefaults() {
   config.thinkingDepth = config.defaultThinkingDepth;   // ← reset to default depth BEFORE applying model UI (let _applyModelUI normalize)
+  config.externalRuntime = null;
   /* A brand-new chat has stored nothing — pass nothing, so the default is
    * painted as provisional rather than immediately owned. */
   _applyModelUI();

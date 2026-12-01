@@ -369,6 +369,20 @@ def get_server_config():
         logger.debug('[ServerConfig] feature flags unavailable: %s', e)
         feature_flags = {}
 
+    # Verified external-CLI agent runtimes (e.g. Antigravity ACP). Reads only
+    # owner binding authority + reconstructible model cache; never spawns a CLI.
+    external_runtimes = []
+    try:
+        from routes.api_v1.auth import current_auth, request_principal
+        from lib.oauth.antigravity import verified_antigravity_runtime_catalog
+        if current_auth() is not None:
+            antigravity_runtime = verified_antigravity_runtime_catalog(
+                request_principal())
+            if antigravity_runtime is not None:
+                external_runtimes.append(antigravity_runtime)
+    except Exception as e:
+        logger.debug('[ServerConfig] external runtimes unavailable: %s', e)
+
     return api_ok({
         'providers': providers, 'presets': presets,
         'models': models, 'search': search_info,
@@ -376,6 +390,7 @@ def get_server_config():
         'feishu': feishu_info,
         'mcp_tool_summary': mcp_tool_summary,
         'feature_flags': feature_flags,
+        'external_runtimes': external_runtimes,
         'dropdown_models': dropdown_models,
         'model_folds': model_folds,
         'hidden_models': hidden_models,

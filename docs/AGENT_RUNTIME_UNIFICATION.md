@@ -209,20 +209,30 @@ runtime.
 
 Implemented and tested: contracts and capability gates, context projection and
 one-shot handoff delivery with session-binding receipts, Codex app-server,
-Antigravity ACP and OpenCode ACP stdio adapters, local stdio service with
-concurrent Stop/steer/approval resolution, typed failure/status mapping, and a
-capability audit that binds every true flag to adapter behavior. Real
-installed-CLI probes verify Codex, Antigravity and OpenCode handshakes and model
-catalogs without a login or model turn.
+Antigravity ACP (including `session/set_model` and streamed `agent_thought_chunk`
+reasoning deltas) and OpenCode ACP stdio adapters, local stdio service with
+concurrent Stop/steer/approval resolution and per-turn `purpose` capability
+enforcement, typed failure/status mapping, and a capability audit that binds
+every true flag to adapter behavior. Interactive personal Antigravity chat turns
+are wired through the composer model picker (`externalRuntime: {runtime: "acp",
+subscription: "antigravity"}` in `contracts/conversation_settings_v1.json`) and
+a thin Python stdio client glue (`lib/tasks_pkg/external_runtime_bridge.py`) to
+the compiled Rust `tofu-agent-runtime` binary. Verified Antigravity model IDs
+are served from a reconstructible owner-scoped disk cache written on
+`/api/v4/oauth/antigravity/verify` and `/status` (never spawning `agy` on
+`GET /api/v4/server-config`).
 
 Not yet wired in this change:
 
-* Python task/Turn invocation still uses the existing ToFu model loop. The
-  owner deferred Python adaptation; the Rust crates are the target path.
-* Durable runtime-session binding persistence must be implemented by the Rust
-  conversation/storage owner; this crate intentionally has no storage authority
-  and only exposes the record codec plus the stdio service's process-local
-  binding map.
+* Non-Antigravity external runtimes (Codex app-server, OpenCode ACP) are not
+  yet wired into the interactive composer selector; the Python thin glue
+  explicitly admits only verified personal Antigravity ACP interactive chat
+  turns and refuses Flow, Goal Mode, background/scheduled, and child-worker
+  tasks.
+* Durable runtime-session binding persistence across process restarts must be
+  implemented by the Rust conversation/storage owner; `tofu-agent-runtime`
+  retains warm sessions in process and rebuilds lost sessions from a bounded
+  one-shot `HandoffSummary`.
 * ToFu MCP tool bridge depends on the Rust tool-authorization owner. Until that
   owner exists, this crate only passes caller-configured MCP servers through and
   does not claim ToFu tool authorization.

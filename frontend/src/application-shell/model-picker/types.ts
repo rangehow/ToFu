@@ -2,16 +2,28 @@
 import type { FoldableModelEntry, ModelDisplayUnit } from '../../core/model-display-fold';
 import type { ReasoningControls } from '../../api/api-v1-model-routing.generated';
 type ChatAvailability = ReasoningControls['availability'];
+export interface ExternalRuntimeSelection { runtime: string; subscription: string }
+export interface ExternalRuntimeCatalogEntry {
+  runtime: string;
+  subscription: string;
+  label?: string;
+  brand?: string;
+  connected?: boolean;
+  refreshing?: boolean;
+  models?: ReadonlyArray<{ id: string; name?: string }>;
+}
 export interface ProviderOption { provider_id: string; provider_name: string; offering_id?: string; brand?: string; availability?: ChatAvailability }
 export interface PickerModel extends FoldableModelEntry {
   model_id: string; display_name?: string; creator_id?: string; creator_name?: string; provider_id?: string; provider_name?: string;
   offering_id?: string; brand?: string; routing_v2?: boolean; pending_identity?: boolean;
+  external_runtime?: ExternalRuntimeSelection;
   capabilities?: readonly string[]; thinking_default?: boolean; provider_options?: ProviderOption[];
   availability?: ChatAvailability;
 }
 export interface PickerSelection {
   modelId: string; preferredProviderId: string;
   modelRef?: { creator_id?: string; model_id?: string; provider_id?: string; offering_id?: string } | null;
+  externalRuntime?: ExternalRuntimeSelection | null;
 }
 export interface ModelPickerPorts {
   document: Document; window: Window; list: HTMLElement;
@@ -26,6 +38,11 @@ export interface ModelPickerPorts {
 }
 export function isCurrentModel(model: PickerModel, selection: PickerSelection): boolean {
   if (model.model_id !== selection.modelId) return false;
+  if (model.external_runtime) {
+    return selection.externalRuntime?.runtime === model.external_runtime.runtime
+      && selection.externalRuntime?.subscription === model.external_runtime.subscription;
+  }
+  if (selection.externalRuntime) return false;
   if (!model.routing_v2) return true;
   const ref = selection.modelRef;
   if (model.pending_identity) return (model.provider_id || '') === selection.preferredProviderId

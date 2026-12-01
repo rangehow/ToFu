@@ -224,6 +224,47 @@ def _execute_task_invocation(
         _prep_aborted = handle_abort_during_prep(task, rs, stage='startup',
                                                  tid=tid)
 
+        # External local-CLI agent runtime (e.g. Antigravity ACP): Rust
+        # packages/tofu-agent-runtime owns the agent loop, session handoff,
+        # model selection and cancellation. Never enter Tofu's HTTP model/tool
+        # loop or assemble Tofu HTTP tool schemas for an external runtime turn.
+        if task.get('_externalRuntime'):
+            round_num = -1
+            if not _prep_aborted:
+                from lib.tasks_pkg.external_runtime_bridge import (
+                    run_external_runtime_turn,
+                )
+                round_num = run_external_runtime_turn(
+                    task=task,
+                    rs=rs,
+                    messages=messages,
+                    cfg=cfg,
+                    model=model,
+                    project_path=project_path,
+                    project_enabled=project_enabled,
+                    tid=tid,
+                )
+            finalize_after_loop(
+                task,
+                cfg=cfg, tid=tid,
+                model=rs.model, preset=rs.preset,
+                thinking_depth=thinking_depth,
+                thinking_enabled=rs.thinking_enabled,
+                temperature=temperature, max_tokens=max_tokens,
+                messages=messages, original_messages=original_messages,
+                tool_list=None, assistant_msg=rs.assistant_msg,
+                round_num=round_num,
+                accumulated_usage=rs.accumulated_usage, api_rounds=rs.api_rounds,
+                last_finish_reason=rs.last_finish_reason, last_usage=rs.last_usage,
+                last_stream_result=rs.last_stream_result,
+                tool_call_happened=False,
+                all_search_results_text=all_search_results_text,
+                project_path=project_path, project_enabled=project_enabled,
+                loop_exit_reason=rs.exit_reason,
+                abort_detected_phase=rs.abort_phase,
+            )
+            return
+
         # Validate every Continue/checkpoint authority before project setup,
         # prefetch, context mutation, or provider dispatch. Keep the detached
         # result so the hydration seam does not parse/copy a large snapshot a
@@ -403,9 +444,16 @@ def _execute_task_invocation(
         if native_invocation is not None and task.get('status') in {'done','error','aborted'}:
             raise  # Preserve native terminal/commit evidence without a second finalizer.
         retain_failure_messages(task, messages)
+        from lib.tasks_pkg.external_runtime_bridge import ExternalRuntimeError
+        if isinstance(e, ExternalRuntimeError):
+            _ext_envelope = e.to_envelope(model=str(task.get('model') or ''))
+            e._user_message = _ext_envelope
+            if not task.get('error'):
+                task['error'] = _ext_envelope
         # FATAL-path handling (slice 6 → _post_loop.handle_task_fatal;
         # True → return early).
-        fatal = handle_task_fatal(task,e,allow_retry=False) if native_invocation is not None else handle_task_fatal(task,e)
+        _no_auto_retry = native_invocation is not None or bool(task.get('_externalRuntime'))
+        fatal = handle_task_fatal(task, e, allow_retry=False) if _no_auto_retry else handle_task_fatal(task, e)
         if fatal:
             return
     except BaseException as be:

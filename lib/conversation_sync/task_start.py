@@ -172,6 +172,16 @@ def _prepare_unbound_task_dispatch(
     # None means the caller uses the normal-task lane.
     from lib.orchestration.chat_flow_runner import resolve_chat_flow_entry
     flow_entry = resolve_chat_flow_entry(config)
+    if task.get('_externalRuntime') and flow_entry is not None:
+        from lib.tasks_pkg.external_runtime_bridge import ExternalRuntimeError
+        raise ExternalRuntimeError(
+            'external_runtime_interactive_only',
+            'Antigravity (本机 CLI) 仅支持交互式普通对话，不支持工作流或 Goal Mode。',
+            hint=(
+                '请切换为标准对话模式，或改选模型路由中的 API 模型。\n'
+                'Antigravity local CLI supports interactive standard chat turns only.'
+            ),
+        )
     return config, flow_entry, flow_selected
 
 
@@ -308,10 +318,11 @@ def start_conversation_attempt_executor(
                     abort_after_ts,
                 )
             )
-            from lib.tasks_pkg.native_application import bind_application_native_task
-            with measure_task_startup('preparation_native'):
-                bind_application_native_task(
-                    task, flow=_flow_entry is not None, application=application)
+            if not task.get('_externalRuntime'):
+                from lib.tasks_pkg.native_application import bind_application_native_task
+                with measure_task_startup('preparation_native'):
+                    bind_application_native_task(
+                        task, flow=_flow_entry is not None, application=application)
         if on_task_registered is not None:
             with measure_task_startup('binding', identity=timing_identity):
                 on_task_registered(task_id)

@@ -232,22 +232,34 @@ if (typeof window !== 'undefined') runtimeScope._deriveChatModeFromFlags = _deri
 /* Temporary picker seam; delete when toolbar model actions migrate. Display,
  * search and popup resources belong to one typed owner; persistence stays here. */
 let _modelPickerUi = null;
+let _externalRuntimes = [];
+let _externalRuntimeWarmupAttempted = false;
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
   _modelPickerUi = createModelPicker({
     window, document, list,
-    selection: () => ({ modelId: config.model || serverModel, preferredProviderId: config.preferredProviderId || '', modelRef: config.modelRef }),
+    selection: () => ({
+      modelId: config.model || serverModel,
+      preferredProviderId: config.preferredProviderId || '',
+      modelRef: config.modelRef,
+      externalRuntime: config.externalRuntime || null,
+    }),
     hiddenModels: () => _hiddenModels,
     isChatModel: model => { if (typeof runtimeScope.isChatModel === 'function') return runtimeScope.isChatModel(model); _warnModelCapsMissing(); return true; },
-    groupKey: model => model.routing_v2 ? (model.pending_identity ? '__pending_identity__' : (model.creator_id || '__models__'))
-      : runtimeScope.modelGroupKey({ brand: model.brand, name: model.provider_name }, model),
-    groupLabel: (key, model) => model.routing_v2 ? (model.pending_identity ? t('settings.matrixProviderModels')
-      : runtimeScope.modelCreatorLabel(model.creator_id || '', model.creator_name || '', model.model_id || '')) : runtimeScope.modelGroupLabel(key, model.provider_name),
+    groupKey: model => model.external_runtime
+      ? (model.external_runtime.subscription || 'antigravity')
+      : model.routing_v2 ? (model.pending_identity ? '__pending_identity__' : (model.creator_id || '__models__'))
+        : runtimeScope.modelGroupKey({ brand: model.brand, name: model.provider_name }, model),
+    groupLabel: (key, model) => model.external_runtime
+      ? (model.provider_name || runtimeScope.modelGroupLabel(key, 'Antigravity (CLI)'))
+      : model.routing_v2 ? (model.pending_identity ? t('settings.matrixProviderModels')
+        : runtimeScope.modelCreatorLabel(model.creator_id || '', model.creator_name || '', model.model_id || '')) : runtimeScope.modelGroupLabel(key, model.provider_name),
     compare: typeof _compareModelsByDisplayName === 'function' ? _compareModelsByDisplayName : undefined,
     fold: typeof runtimeScope.modelDisplayUnits === 'function' ? runtimeScope.modelDisplayUnits : undefined,
     recentIds: () => typeof runtimeScope.recentModels === 'function' ? runtimeScope.recentModels() : [],
     shortName: id => typeof _modelShortName === 'function' ? _modelShortName(id) : id,
     brand: model => {
+      if (model.external_runtime) return model.brand || model.external_runtime.subscription || 'antigravity';
       const brand = (model.brand || '').trim(), credential = brand === 'oauth' || brand === 'adapter';
       if (!(model.routing_v2 && !model.pending_identity) && brand && !credential) return brand;
       if (!(model.routing_v2 && !model.pending_identity) && credential) return runtimeScope.modelGroupKey({ brand: model.brand, name: model.provider_name }, model);
@@ -255,13 +267,63 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
         : (typeof _detectBrand === 'function' ? _detectBrand(model.model_id) : 'generic');
     },
     icon: (brand, size) => typeof _brandSvg === 'function' ? _brandSvg(brand, size) : '', text: t,
-    select: model => model.routing_v2 ? selectModelRoute(model) : selectModel(model.model_id),
+    select: model => model.external_runtime
+      ? selectExternalRuntimeModel(model)
+      : (model.routing_v2 ? selectModelRoute(model) : selectModel(model.model_id)),
     openSettings: () => { if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings(); if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('preset'); },
   });
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => _modelPickerUi?.destroy());
   return _modelPickerUi;
 }
-function _modelRoutingDropdownModels(documentValue) { return projectModelPickerCatalog(documentValue, _reasoningControls); }
+function _modelRoutingDropdownModels(documentValue) {
+  const v2 = documentValue ? projectModelPickerCatalog(documentValue, _reasoningControls) : [];
+  const external = typeof projectExternalRuntimeCatalog === 'function'
+    ? projectExternalRuntimeCatalog(_externalRuntimes) : [];
+  return external.length ? v2.concat(external) : v2;
+}
+function _mergeExternalRuntimeEntry(entry) {
+  if (!entry || !entry.subscription) return;
+  const rest = _externalRuntimes.filter(item => item?.subscription !== entry.subscription);
+  _externalRuntimes = entry.connected ? rest.concat([entry]) : rest;
+  const combined = _modelRoutingDropdownModels(_modelPickerLastRouting);
+  _populateModelDropdown(combined, Boolean(_modelPickerLastRouting || combined.length));
+  _applyModelUI(config._modelIsProvisional ? null : config.model);
+}
+function _maybeWarmExternalRuntimeCatalog() {
+  if (_externalRuntimeWarmupAttempted) return;
+  const pendingAgy = _externalRuntimes.find(
+    entry => entry?.subscription === 'antigravity' && entry.connected && entry.refreshing && !(entry.models || []).length,
+  );
+  if (!pendingAgy || typeof Api === 'undefined' || typeof Api.oauth?.antigravityStatus !== 'function') return;
+  _externalRuntimeWarmupAttempted = true;
+  Api.oauth.antigravityStatus({}).then(result => {
+    if (result && result.state === 'ready' && Array.isArray(result.models) && result.models.length) {
+      _mergeExternalRuntimeEntry({
+        runtime: pendingAgy.runtime || 'acp',
+        subscription: 'antigravity',
+        label: pendingAgy.label || 'Antigravity (CLI)',
+        brand: pendingAgy.brand || 'antigravity',
+        connected: true,
+        refreshing: false,
+        models: result.models,
+      });
+    }
+  }).catch(() => { /* Background warmup is best-effort; manual verify retries. */ });
+}
+if (typeof window !== 'undefined') {
+  const _onExternalRuntimeModelsChanged = event => {
+    const detail = event?.detail;
+    if (detail && typeof detail === 'object' && detail.subscription) {
+      _mergeExternalRuntimeEntry(detail);
+    } else if (typeof _refreshServerConfigAfterSave === 'function') {
+      void _refreshServerConfigAfterSave();
+    }
+  };
+  window.addEventListener('tofu:external-runtime-models-changed', _onExternalRuntimeModelsChanged);
+  if (typeof retainedCompositionLifecycle !== 'undefined') {
+    retainedCompositionLifecycle.add(() => window.removeEventListener('tofu:external-runtime-models-changed', _onExternalRuntimeModelsChanged));
+  }
+}
 function _refreshModelPickerSelection() { _modelPickerUi?.refreshSelection(); }
 /* `authoritative`: the list comes from accepted routing (current or last-good).
  * The config phase can populate before any routing has arrived; that
@@ -417,10 +479,15 @@ const _modelPickerStartup = createModelPickerStartup({
       _configuredFallbackModelId = String(
         data.model_defaults?.fallback_model || '',
       ).trim();
+      /* Verified external-CLI runtimes (e.g. Antigravity ACP). */
+      if (Array.isArray(data.external_runtimes)) {
+        _externalRuntimes = data.external_runtimes;
+        _maybeWarmExternalRuntimeCatalog();
+      }
       // Re-filter last-good authority under the new policy during refresh.
       // The retired dropdown_models shim is never selectable authority.
-      _populateModelDropdown(_modelPickerLastRouting
-        ? _modelRoutingDropdownModels(_modelPickerLastRouting) : [], !!_modelPickerLastRouting);
+      const _configModels = _modelRoutingDropdownModels(_modelPickerLastRouting);
+      _populateModelDropdown(_configModels, Boolean(_modelPickerLastRouting || _configModels.length));
 
       /* The routing GET was launched in parallel; the coordinator applies
        * it only after hidden-model and capability policies above are ready. */
@@ -505,8 +572,11 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   const fromBootstrap = params.get('setup') === '1';
   const accesses = modelRoutingDocument?.provider_accesses || [];
   const credentials = modelRoutingDocument?.credentials || [];
-  const noKeys = !accesses.some(access => access.enabled)
-    || !credentials.some(credential => credential.enabled);
+  const hasExternalRuntime = _externalRuntimes.some(entry => entry?.connected);
+  const noKeys = !hasExternalRuntime && (
+    !accesses.some(access => access.enabled)
+    || !credentials.some(credential => credential.enabled)
+  );
 
   if (fromBootstrap || noKeys) {
     // Clean up the URL so ?setup=1 doesn't persist on reload
@@ -552,11 +622,15 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
 function togglePresetDropdown(event) { _getModelPickerUi().toggle(event); }
 function selectModel(modelId) {
   const registered = _registeredModels.find(m => m.model_id === modelId);
+  if (registered && registered.external_runtime) {
+    return selectExternalRuntimeModel(registered);
+  }
   if (registered && registered.routing_v2) {
     return selectModelRoute(registered);
   }
   config.modelRef = null;
   config.preferredProviderId = '';
+  config.externalRuntime = null;
   config.routing = {};
   _applyModelUI(modelId);
   /* Record the pick through the bounded recent-model controller. An isolated
@@ -574,8 +648,28 @@ function selectModel(modelId) {
   debugLog(`Model: ${config.model}${depthSuffix}`, "success");
 }
 
+function selectExternalRuntimeModel(modelRow) {
+  if (!modelRow || !modelRow.model_id || !modelRow.external_runtime) return false;
+  config.modelRef = null;
+  config.preferredProviderId = '';
+  config.routing = {};
+  config.externalRuntime = Object.assign({}, modelRow.external_runtime);
+  _applyModelUI(modelRow.model_id);
+  _refreshModelPickerSelection();
+  commitComposerModel(getActiveConv(), captureComposerModel(config));
+  if (typeof runtimeScope.pushRecentModel === 'function') {
+    runtimeScope.pushRecentModel(modelRow.model_id);
+  }
+  try { localStorage.setItem('claude_client_config', JSON.stringify(_configForPersist())); }
+  catch (error) { debugLog(`[selectExternalRuntimeModel] localStorage save failed: ${error.message}`, 'error'); }
+  captureActiveConversationSettings();
+  debugLog(`本机 CLI: ${modelRow.provider_name || 'Antigravity'} · 模型: ${modelRow.model_id}`, 'success');
+  return true;
+}
+
 function selectModelRoute(modelRow) {
   if (!modelRow || !modelRow.model_id) return false;
+  config.externalRuntime = null;
   if (modelRow.pending_identity) {
     config.modelRef = {
       provider_id: modelRow.provider_id,
@@ -614,6 +708,7 @@ function _captureFallbackSelectionEffects() {
       model: config.model,
       modelRef: config.modelRef ? { ...config.modelRef } : null,
       preferredProviderId: config.preferredProviderId || '',
+      externalRuntime: config.externalRuntime ? { ...config.externalRuntime } : null,
       routing: { ...(config.routing || {}) },
       provisional: config._modelIsProvisional,
     },
@@ -622,6 +717,7 @@ function _captureFallbackSelectionEffects() {
       model: conv.model,
       modelRef: conv.modelRef ? { ...conv.modelRef } : null,
       preferredProviderId: conv.preferredProviderId || '',
+      externalRuntime: conv.externalRuntime ? { ...conv.externalRuntime } : null,
       thinkingDepth: conv.thinkingDepth,
     } : null,
     recentStored: (() => { try { return localStorage.getItem('tofu_recent_models'); }
@@ -635,6 +731,7 @@ function _restoreFallbackSelectionEffects(snapshot) {
     model: snapshot.config.model,
     modelRef: snapshot.config.modelRef,
     preferredProviderId: snapshot.config.preferredProviderId,
+    externalRuntime: snapshot.config.externalRuntime,
     routing: snapshot.config.routing,
     _modelIsProvisional: snapshot.config.provisional,
   });
@@ -643,6 +740,7 @@ function _restoreFallbackSelectionEffects(snapshot) {
       model: snapshot.conv.model,
       modelRef: snapshot.conv.modelRef,
       preferredProviderId: snapshot.conv.preferredProviderId,
+      externalRuntime: snapshot.conv.externalRuntime,
       thinkingDepth: snapshot.conv.thinkingDepth,
     });
   }

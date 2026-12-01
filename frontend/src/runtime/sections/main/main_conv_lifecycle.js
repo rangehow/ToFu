@@ -744,6 +744,9 @@ function _buildToolbarOverrides() {
     modelRef: config._modelIsProvisional
       ? null
       : (config.modelRef ? Object.assign({}, config.modelRef) : null),
+    externalRuntime: config._modelIsProvisional
+      ? null
+      : (config.externalRuntime ? Object.assign({}, config.externalRuntime) : null),
     routing: config._modelIsProvisional
       ? {}
       : (config.preferredProviderId

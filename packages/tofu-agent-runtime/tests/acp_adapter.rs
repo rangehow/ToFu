@@ -127,3 +127,68 @@ fn acp_probe_prompt_denial_and_resume() {
         .iter()
         .any(|row| { row.get("cancelled").and_then(Value::as_str) == Some("acp-session-1") }));
 }
+
+#[test]
+fn acp_run_turn_selects_requested_model_and_streams_reasoning_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = script(tmp.path());
+    let binding = binding(&script, tmp.path());
+    let mut runtime = AcpRuntime::new(binding).unwrap();
+
+    let workspace = tmp.path().join("workspace");
+    let session = runtime
+        .open_session("conv-model", &workspace.to_string_lossy(), &BTreeMap::new())
+        .unwrap();
+
+    let mut first_events: Vec<RuntimeEvent> = Vec::new();
+    let first = runtime
+        .run_turn(
+            &session,
+            &TurnRequest {
+                text: "turn 1".to_string(),
+                model: "claude-opus-5-5-high".to_string(),
+                workspace: String::new(),
+                approval_policy: "never".to_string(),
+                metadata: BTreeMap::new(),
+            },
+            &mut |event| first_events.push(event.clone()),
+        )
+        .unwrap();
+    assert_eq!(first.status, TurnStatus::Completed);
+    assert!(first_events.iter().any(|event| {
+        event.kind == EventKind::Reasoning
+            && event.payload.get("text").and_then(Value::as_str) == Some("plan step")
+    }));
+
+    // Repeating the same model must not send a redundant session/set_model RPC.
+    let second = runtime
+        .run_turn(
+            &session,
+            &TurnRequest {
+                text: "turn 2".to_string(),
+                model: "claude-opus-5-5-high".to_string(),
+                workspace: String::new(),
+                approval_policy: "never".to_string(),
+                metadata: BTreeMap::new(),
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(second.status, TurnStatus::Completed);
+    runtime.close();
+
+    let rows: Vec<Value> = fs::read_to_string(tmp.path().join("trace.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let set_model_calls: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row.get("method").and_then(Value::as_str) == Some("session/set_model"))
+        .collect();
+    assert_eq!(set_model_calls.len(), 1);
+    assert_eq!(
+        set_model_calls[0]["params"]["modelId"].as_str(),
+        Some("claude-opus-5-5-high")
+    );
+}

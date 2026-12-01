@@ -91,6 +91,7 @@ pub struct AcpRuntime {
     initialized: bool,
     handshake: Handshake,
     models: Vec<RuntimeModel>,
+    current_model: BTreeMap<String, String>,
     sequence: u64,
 }
 
@@ -106,6 +107,7 @@ impl AcpRuntime {
             initialized: false,
             handshake: Handshake::default(),
             models: Vec::new(),
+            current_model: BTreeMap::new(),
             sequence: 0,
         })
     }
@@ -464,6 +466,9 @@ impl AcpRuntime {
             .ok_or_else(|| RuntimeError::protocol("ACP agent did not create a session"))?
             .to_string();
         self.models = parse_models(&result);
+        if let Some(current) = parse_current_model(&result) {
+            self.current_model.insert(session_id.clone(), current);
+        }
         let session = RuntimeSession {
             runtime_instance_id: self.binding.runtime_instance_id.clone(),
             external_session_id: session_id,
@@ -474,6 +479,41 @@ impl AcpRuntime {
             metadata: BTreeMap::from([("cwd".to_string(), Value::String(cwd))]),
         };
         Ok(session)
+    }
+
+    fn select_model_if_needed(
+        &mut self,
+        session_id: &str,
+        requested_model: &str,
+    ) -> Result<(), RuntimeError> {
+        let model_id = requested_model.trim();
+        if model_id.is_empty() {
+            return Ok(());
+        }
+        if self.current_model.get(session_id).map(String::as_str) == Some(model_id) {
+            return Ok(());
+        }
+        if self.binding.driver == OPENCODE_DRIVER {
+            self.request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": "model",
+                    "value": model_id,
+                }),
+            )?;
+        } else {
+            self.request(
+                "session/set_model",
+                json!({
+                    "sessionId": session_id,
+                    "modelId": model_id,
+                }),
+            )?;
+        }
+        self.current_model
+            .insert(session_id.to_string(), model_id.to_string());
+        Ok(())
     }
 
     pub fn run_turn(
@@ -493,6 +533,7 @@ impl AcpRuntime {
             .as_ref()
             .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
             .clear_cancel();
+        self.select_model_if_needed(&session.external_session_id, &request.model)?;
         self.sequence = 0;
         let turn_id = format!("{}:{}", session.external_session_id, self.sequence + 1);
         let mut text = String::new();
@@ -621,6 +662,9 @@ impl AcpRuntime {
             .unwrap_or(&session.external_session_id)
             .to_string();
         self.models = parse_models(&result);
+        if let Some(current) = parse_current_model(&result) {
+            self.current_model.insert(session_id.clone(), current);
+        }
         Ok(RuntimeSession {
             external_session_id: session_id,
             ..session.clone()
@@ -679,6 +723,7 @@ impl AcpRuntime {
     }
 
     pub fn close_session(&mut self, session: &RuntimeSession) -> Result<(), RuntimeError> {
+        self.current_model.remove(&session.external_session_id);
         if self.process.is_none() {
             return Ok(());
         }
@@ -691,6 +736,7 @@ impl AcpRuntime {
 
     pub fn close(&mut self) {
         self.initialized = false;
+        self.current_model.clear();
         if let Some(mut process) = self.process.take() {
             process.close();
         }
@@ -766,7 +812,17 @@ fn notification(
             }
         }
         Some("agent_thought_chunk") => {
-            events(&RuntimeEvent::new(EventKind::Reasoning, turn_id, *sequence));
+            let chunk = update
+                .get("content")
+                .and_then(|content| content.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let event = RuntimeEvent::new(EventKind::Reasoning, turn_id, *sequence);
+            if chunk.is_empty() {
+                events(&event);
+            } else {
+                events(&event.with_payload(json!({"text": chunk})));
+            }
         }
         Some("tool_call" | "tool_call_update") => {
             events(
@@ -788,6 +844,34 @@ fn notification(
         }
         _ => {}
     }
+}
+
+fn parse_current_model(result: &Value) -> Option<String> {
+    if let Some(current) = result
+        .get("models")
+        .and_then(|models| models.get("currentModelId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(current.to_string());
+    }
+    if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
+        for option in options {
+            let is_model = option.get("id").and_then(Value::as_str) == Some("model")
+                || option.get("category").and_then(Value::as_str) == Some("model");
+            if !is_model {
+                continue;
+            }
+            if let Some(current) = option
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(current.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn parse_models(result: &Value) -> Vec<RuntimeModel> {

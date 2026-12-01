@@ -15,7 +15,7 @@ import requests
 
 from tofu_search.config import get_config
 from tofu_search.log import get_logger
-from tofu_search.network_transport import request
+from tofu_search.network_transport import NetworkAdapter, NetworkSession
 
 logger = get_logger(__name__)
 
@@ -24,6 +24,42 @@ __all__ = ['http_get', 'http_post']
 _DEFAULT_TIMEOUT = 30
 _DEFAULT_UA = ('Mozilla/5.0 (compatible; TofuSearch/1.0; +https://github.com/rangehow/tofu-search)')
 _SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+def _refuse_banned_url(url):
+    """Apply the canonical operator ban before any HTTP request is built.
+
+    ``http_client`` serves API readers and search verticals, which can target
+    a host different from the caller's URL. The same call-bound/deployment
+    policy and fail-closed semantics as the fetch adapter apply here.
+    """
+    from tofu_search.fetch.cache import current_blocked_url
+    entry = current_blocked_url(url)
+    if entry:
+        from tofu_search.fetch.utils import FetchDomainBlocked
+        raise FetchDomainBlocked(entry)
+
+
+class _BanGuardAdapter(NetworkAdapter):
+    """Check every prepared hop, including redirects, before transport."""
+
+    def send(self, request, **options):
+        _refuse_banned_url(request.url)
+        return super().send(request, **options)
+
+
+class _GuardedNetworkSession(NetworkSession):
+    def __init__(self):
+        super().__init__()
+        adapter = _BanGuardAdapter()
+        self.mount('http://', adapter)
+        self.mount('https://', adapter)
+
+
+def _guarded_request(method, url, **options):
+    _refuse_banned_url(url)
+    with _GuardedNetworkSession() as session:
+        return session.request(method, url, **options)
 
 
 def _search_http2_get(url, *, params, headers, timeout, proxies=None, deadline):
@@ -35,6 +71,7 @@ def _search_http2_get(url, *, params, headers, timeout, proxies=None, deadline):
     """
     import httpx
 
+    _refuse_banned_url(url)
     remaining = min(float(timeout), deadline - time.monotonic())
     if remaining <= 0:
         raise requests.Timeout('Search HTTP request budget exhausted')
@@ -123,6 +160,7 @@ def http_get(url: str, *, timeout: float = _DEFAULT_TIMEOUT,
     Returns:
         The ``requests.Response`` (caller checks ``.ok``).
     """
+    _refuse_banned_url(url)
     final_headers = {'User-Agent': _DEFAULT_UA}
     if headers:
         final_headers.update(headers)
@@ -130,7 +168,8 @@ def http_get(url: str, *, timeout: float = _DEFAULT_TIMEOUT,
         extra['params'] = params
     if not use_proxy:
         extra['proxies'] = {'no_proxy': '*'}
-    return request('GET', url, timeout=timeout, headers=final_headers, **extra)
+    return _guarded_request('GET', url, timeout=timeout,
+                            headers=final_headers, **extra)
 
 
 def http_post(url: str, *, json: Optional[Any] = None,
@@ -151,10 +190,11 @@ def http_post(url: str, *, json: Optional[Any] = None,
     Returns:
         The ``requests.Response`` (caller checks ``.ok``).
     """
+    _refuse_banned_url(url)
     final_headers = {'User-Agent': _DEFAULT_UA}
     if headers:
         final_headers.update(headers)
     if not use_proxy:
         extra['proxies'] = {'no_proxy': '*'}
-    return request('POST', url, timeout=timeout, headers=final_headers,
-                         json=json, **extra)
+    return _guarded_request('POST', url, timeout=timeout,
+                            headers=final_headers, json=json, **extra)

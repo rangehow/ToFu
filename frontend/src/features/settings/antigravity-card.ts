@@ -197,6 +197,19 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
       models = Array.isArray(result.models) ? result.models : [];
       if (action === 'login' && state === 'ready') next = 'verify';
       if (action === 'logout' && state === 'login_required') models = [];
+      if (action === 'verify' || action === 'logout' || (action === 'status' && state === 'ready' && models.length > 0)) {
+        window.dispatchEvent(new CustomEvent('tofu:external-runtime-models-changed', {
+          detail: {
+            runtime: 'acp',
+            subscription: 'antigravity',
+            label: 'Antigravity (CLI)',
+            brand: 'antigravity',
+            connected: state === 'ready',
+            refreshing: false,
+            models,
+          },
+        }));
+      }
     } catch {
       if (!current() || request?.signal.aborted) return;
       state = 'unavailable';

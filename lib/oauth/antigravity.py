@@ -11,7 +11,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+import time
 from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 import anyio
@@ -346,3 +347,125 @@ async def antigravity_for_owner(principal: PrincipalContext,
     if outcome.text is not None:
         content['text'] = outcome.text
     return content
+
+
+def _catalog_cache_path(owner_user_id: int) -> Path:
+    from lib.runtime.runtime_paths import data_root
+
+    return Path(data_root()) / 'runtime-catalog-cache' / f'antigravity_u{int(owner_user_id)}.json'
+
+
+def _normalize_models(models) -> list[dict[str, str]]:
+    clean: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in models if isinstance(models, list) else ():
+        if not isinstance(row, dict):
+            continue
+        model_id = str(row.get('id') or '').strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        name = str(row.get('name') or model_id).strip() or model_id
+        clean.append({'id': model_id, 'name': name})
+    return clean
+
+
+def save_cached_antigravity_models(owner_user_id: int, models) -> list[dict[str, str]]:
+    """Persist a reconstructible owner-scoped cache of verified ACP model IDs."""
+    clean = _normalize_models(models)
+    if not clean:
+        return []
+    path = _catalog_cache_path(owner_user_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({
+        'runtime': 'acp',
+        'subscription': 'antigravity',
+        'updated_at': int(time.time()),
+        'models': clean,
+    }, ensure_ascii=False)
+    tmp_path = None
+    try:
+        with NamedTemporaryFile(
+            'w', encoding='utf-8', dir=str(path.parent),
+            prefix='.antigravity-catalog-', suffix='.tmp', delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            os.chmod(tmp_path, 0o600)
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return clean
+
+
+def clear_cached_antigravity_models(owner_user_id: int) -> None:
+    """Remove the reconstructible verified-model cache for an owner."""
+    try:
+        _catalog_cache_path(owner_user_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def load_cached_antigravity_models(owner_user_id: int) -> list[dict[str, str]]:
+    """Read the reconstructible verified-model cache without spawning any CLI."""
+    path = _catalog_cache_path(owner_user_id)
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict) or raw.get('subscription') != 'antigravity':
+        return []
+    return _normalize_models(raw.get('models'))
+
+
+def has_verified_antigravity_binding(principal: PrincipalContext, *, repository=None) -> bool:
+    """Return True iff the personal owner has a verified local_cli Antigravity binding."""
+    if not antigravity_owner_supported(principal):
+        return False
+    from lib.model_routing import ModelRoutingRepository, OwnerBoundary
+    from lib.model_routing.subscription_accounts import ACCOUNT_FIELD
+
+    repo = repository if repository is not None else ModelRoutingRepository()
+    boundary = OwnerBoundary.create(
+        principal.require_owner(context='antigravity binding check'),
+        principal.tenant_id,
+    )
+    authority = repo.get(boundary)
+    for row in authority.document.get(ACCOUNT_FIELD, ()):
+        if (isinstance(row, dict)
+                and row.get('provider') == 'antigravity'
+                and row.get('method') == 'local_cli'
+                and int(row.get('expires_at') or 0) > 0):
+            return True
+    return False
+
+
+def verified_antigravity_runtime_catalog(
+    principal: PrincipalContext, *, repository=None,
+) -> dict | None:
+    """Fast projection of verified Antigravity CLI models for the composer picker.
+
+    Reads only durable binding authority + reconstructible disk cache; never
+    spawns ``agy`` synchronously on a config request. When connected with an
+    empty cache (e.g. first load after upgrade), ``refreshing: True`` tells the
+    browser to warm the catalog asynchronously via ``GET /api/v4/oauth/antigravity``.
+    """
+    if not has_verified_antigravity_binding(principal, repository=repository):
+        return None
+    owner_user_id = principal.require_owner(context='antigravity runtime catalog')
+    models = load_cached_antigravity_models(owner_user_id)
+    return {
+        'runtime': 'acp',
+        'subscription': 'antigravity',
+        'label': 'Antigravity (CLI)',
+        'brand': 'antigravity',
+        'connected': True,
+        'refreshing': not bool(models),
+        'models': models,
+    }

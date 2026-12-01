@@ -17,6 +17,7 @@ export interface ConversationSettingsSource extends UnknownRecord {
   readonly model?: unknown;
   readonly modelRef?: unknown;
   readonly preferredProviderId?: unknown;
+  readonly externalRuntime?: unknown;
   readonly thinkingDepth?: unknown;
   readonly searchMode?: unknown;
   readonly fetchEnabled?: unknown;
@@ -118,6 +119,7 @@ export function buildConversationSettingsSnapshot(
     model: source.model,
     modelRef: source.modelRef,
     preferredProviderId: source.preferredProviderId,
+    externalRuntime: source.externalRuntime,
     thinkingDepth: source.thinkingDepth,
     searchMode: source.searchMode,
     fetchEnabled: source.fetchEnabled,

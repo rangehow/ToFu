@@ -118,3 +118,88 @@ fn stdio_service_cancels_a_running_turn() {
     send(json!({"id": 5, "method": "shutdown", "params": {}}));
     let _ = child.wait();
 }
+
+#[test]
+fn stdio_service_refuses_support_and_model_round_purpose_on_acp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("fake_acp.py");
+    fs::copy(fixture("fake_acp.py"), &target).unwrap();
+    let mut permissions = fs::metadata(&target).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&target, permissions).unwrap();
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let trace = tmp.path().join("trace.jsonl");
+    let binding = json!({
+        "runtime_instance_id": "acp-purpose",
+        "driver": "acp",
+        "environment_id": "local",
+        "executable": target.to_string_lossy(),
+        "cwd": workspace.to_string_lossy(),
+        "options": {
+            "home": home.to_string_lossy(),
+            "env": {"FAKE_ACP_TRACE": trace.to_string_lossy()},
+        }
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-agent-runtime"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for value in stdout.lines().map_while(Result::ok) {
+            let _ = sender.send(value);
+        }
+    });
+    let mut send = |value: Value| {
+        stdin.write_all(format!("{value}\n").as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    send(json!({"id": 1, "method": "probe", "params": {"binding": binding}}));
+    let probe: Value =
+        serde_json::from_str(&receiver.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+    assert_eq!(probe["result"]["state"].as_str(), Some("ready"));
+
+    send(json!({
+        "id": 2,
+        "method": "open",
+        "params": {
+            "runtime_instance_id": "acp-purpose",
+            "conversation_id": "conv-purpose",
+            "workspace": workspace.to_string_lossy(),
+        }
+    }));
+    let opened: Value =
+        serde_json::from_str(&receiver.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+    let session = opened["result"]["session"].clone();
+
+    for (req_id, purpose) in [
+        (3, "support_task"),
+        (4, "model_round"),
+        (5, "multi_agent_worker"),
+    ] {
+        send(json!({
+            "id": req_id,
+            "method": "run_turn",
+            "params": {
+                "runtime_instance_id": "acp-purpose",
+                "session": session,
+                "purpose": purpose,
+                "request": {"text": "title", "model": "claude-opus-5-5-high", "approval_policy": "never"},
+            }
+        }));
+        let reply: Value =
+            serde_json::from_str(&receiver.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert_eq!(reply["id"], req_id);
+        assert_eq!(reply["error"]["kind"].as_str(), Some("runtime_unsupported"));
+    }
+
+    send(json!({"id": 6, "method": "shutdown", "params": {}}));
+    let _ = child.wait();
+}

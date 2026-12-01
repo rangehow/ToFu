@@ -22,6 +22,9 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
       ? Object.assign({}, settings.modelRef) : null;
   if (settings.preferredProviderId !== undefined)
     conv.preferredProviderId = settings.preferredProviderId || '';
+  if (settings.externalRuntime !== undefined)
+    conv.externalRuntime = settings.externalRuntime && typeof settings.externalRuntime === 'object'
+      ? Object.assign({}, settings.externalRuntime) : null;
   /* The provider that actually served this conv (stamped server-side at
    * task persist). The context gauge's limit lookup keys on
    * provider::model — without this mapping the gauge could never resolve

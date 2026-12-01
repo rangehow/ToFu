@@ -48,8 +48,14 @@ for line in sys.stdin:
     elif method == 'session/new':
         send({'jsonrpc': '2.0', 'id': message['id'], 'result': {
             'sessionId': session_id,
-            'models': {'availableModels': [
-                {'modelId': 'gemini-x', 'name': 'Gemini X'}]}}})
+            'models': {
+                'currentModelId': 'gemini-x',
+                'availableModels': [
+                    {'modelId': 'gemini-x', 'name': 'Gemini X'},
+                    {'modelId': 'claude-opus-5-5-high', 'name': 'Claude Opus 5.5 High'},
+                ]}}})
+    elif method == 'session/set_model':
+        send({'jsonrpc': '2.0', 'id': message['id'], 'result': {}})
     elif method == 'session/resume':
         send({'jsonrpc': '2.0', 'id': message['id'], 'result': {
             'sessionId': params.get('sessionId', session_id)}})
@@ -67,6 +73,10 @@ for line in sys.stdin:
                                       'kind': 'reject_once',
                                       'name': 'Reject'}]}})
         await_reply(700)
+        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+            'sessionId': session_id,
+            'update': {'sessionUpdate': 'agent_thought_chunk',
+                       'content': {'type': 'text', 'text': 'plan step'}}}})
         send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
             'sessionId': session_id,
             'update': {'sessionUpdate': 'agent_message_chunk',

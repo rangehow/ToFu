@@ -208,7 +208,7 @@ let config = _safeJsonParse(
 function _configForPersist() {
   if (!config || !config._modelIsProvisional) return config;
   return Object.assign({}, config, {
-    model: '', modelRef: null, preferredProviderId: '', routing: {},
+    model: '', modelRef: null, preferredProviderId: '', externalRuntime: null, routing: {},
   });
 }
 

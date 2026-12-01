@@ -20,6 +20,20 @@ from lib.conv_config._util import _coerce_bool, _first_defined, _pick
 
 logger = get_logger(__name__)
 
+_ALLOWED_EXTERNAL_RUNTIMES = frozenset({
+    ('acp', 'antigravity'),
+})
+
+
+def _normalize_external_runtime(raw: object) -> Optional[dict[str, str]]:
+    if not isinstance(raw, Mapping):
+        return None
+    runtime = str(raw.get('runtime') or '').strip()
+    subscription = str(raw.get('subscription') or '').strip()
+    if (runtime, subscription) not in _ALLOWED_EXTERNAL_RUNTIMES:
+        return None
+    return {'runtime': runtime, 'subscription': subscription}
+
 
 def resolve_conv_config(
     conv_settings: Optional[Mapping] = None,
@@ -70,6 +84,16 @@ def resolve_conv_config(
         conv.get('preferredProviderId'),
         is_active=is_active,
     ) or '').strip()
+    external_runtime = _normalize_external_runtime(_pick(
+        ov.get('externalRuntime'),
+        conv.get('externalRuntime'),
+        is_active=is_active,
+    ))
+    if external_runtime is not None:
+        # External CLI runtimes execute through tofu-agent-runtime, never HTTP
+        # model-routing v2 slots. Never carry both identities on one turn.
+        model_ref = None
+        preferred_provider_id = ''
     # Extract a depth from the same value when it was a compound preset
     # (matches JS: `if (['medium','high','xhigh','max'].includes(config.preset)
     # && !config.thinkingDepth) config.thinkingDepth = config.preset`).
@@ -113,6 +137,7 @@ def resolve_conv_config(
         'preset': model,
         'modelRef': model_ref,
         'preferredProviderId': preferred_provider_id,
+        'externalRuntime': external_runtime,
         'routing': ({'preferred_provider_id': preferred_provider_id}
                     if preferred_provider_id else {}),
         'systemPrompt': ov.get('systemPrompt') or defaults.get('systemPrompt') or '',
@@ -337,11 +362,14 @@ def resolve_conv_settings(
     # independently glued another conversation's routed reference onto this
     # conversation's model name when the browser persisted it with a
     # different composer state.
-    choice = conv if (conv.get('model') or conv.get('modelRef')) else ov
+    choice = conv if (
+        conv.get('model') or conv.get('modelRef') or conv.get('externalRuntime')
+    ) else ov
     raw_model = choice.get('model') or server_model
+    external_runtime = _normalize_external_runtime(choice.get('externalRuntime'))
     model_ref_raw = choice.get('modelRef')
     model_ref = None
-    if isinstance(model_ref_raw, Mapping):
+    if external_runtime is None and isinstance(model_ref_raw, Mapping):
         candidate = dict(model_ref_raw)
         if set(candidate) in (
                 {'creator_id', 'model_id'}, {'provider_id', 'offering_id'}):
@@ -355,7 +383,10 @@ def resolve_conv_settings(
         # registration aligns the runtime name the same way).
         raw_model = model_ref['model_id']
     model = canonicalise_model_id(raw_model)
-    preferred_provider_id = str(choice.get('preferredProviderId') or '').strip()
+    preferred_provider_id = (
+        '' if external_runtime is not None
+        else str(choice.get('preferredProviderId') or '').strip()
+    )
     legacy_depth = extract_legacy_thinking_depth(raw_model)
     raw_image_count = conv.get('imageGenCount', ov.get('imageGenCount', 1))
     try:
@@ -378,6 +409,7 @@ def resolve_conv_settings(
         'preset': model,
         'modelRef': model_ref,
         'preferredProviderId': preferred_provider_id,
+        'externalRuntime': external_runtime,
         'thinkingDepth': (conv.get('thinkingDepth')
                           or ov.get('thinkingDepth')
                           or legacy_depth),

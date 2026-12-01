@@ -7,8 +7,11 @@ import { createProviderMenu } from './provider-menu';
 import { renderModelRow, type ModelRowView } from './row';
 import { renderModelUnit } from './unit';
 import type { ModelPickerPorts, PickerModel } from './types';
-export { projectModelPickerCatalog } from './catalog';
-export type { ModelPickerPorts, PickerModel, PickerSelection } from './types';
+export { projectExternalRuntimeCatalog, projectModelPickerCatalog } from './catalog';
+export type {
+  ExternalRuntimeCatalogEntry, ExternalRuntimeSelection,
+  ModelPickerPorts, PickerModel, PickerSelection,
+} from './types';
 export function createModelPicker(ports: ModelPickerPorts) {
   const document = ports.document, scope = createLifecycleScope(ports.window);
   const wrapper = document.getElementById('presetWrapper');

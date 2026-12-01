@@ -8,7 +8,7 @@ import { createSelectionBranch } from '../selection-branch';
 import { renderRichResponse, disposeRichResponse } from '../rich-response/renderer';
 
 // Temporary toolbar seam; delete with retained model action composition.
-import { createModelPicker, projectModelPickerCatalog } from '../application-shell/model-picker';
+import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker';
 
 // Temporary boot seam; remove when retained application initialization migrates.
 import { installApplicationInteractions, installViewportHeightGuard } from '../application-shell/interactions';

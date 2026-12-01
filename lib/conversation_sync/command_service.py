@@ -390,6 +390,13 @@ def _refuse_scheduled_execution_identity(config: Mapping[str, Any]) -> None:
 def executor_start_error_envelope(exc, config):
     """One actionable startup cause for local and durable execution owners."""
     from lib.model_routing.domain import ModelRoutingError
+    from lib.tasks_pkg.external_runtime_bridge import ExternalRuntimeError
+
+    if isinstance(exc, ExternalRuntimeError):
+        return exc.to_envelope(
+            model=str(config.get("model") or ""),
+            context="turn-start",
+        )
 
     if isinstance(exc, ModelRoutingError):
         model_ref = config.get("modelRef")

@@ -25,6 +25,7 @@ use tofu_agent_runtime::contracts::{
     TurnRequest,
 };
 use tofu_agent_runtime::process::CancelHandle;
+use tofu_agent_runtime::routing::{require_runtime_for_purpose, ExecutionPurpose};
 use tofu_agent_runtime::session::RuntimeSessionBinding;
 
 type SharedRuntime = Arc<Mutex<Runtime>>;
@@ -480,6 +481,19 @@ impl Service {
                 return;
             }
         };
+        let purpose = match execution_purpose(params.get("purpose")) {
+            Ok(purpose) => purpose,
+            Err(error) => {
+                self.write(error_response(id, error));
+                return;
+            }
+        };
+        if let Some(capabilities) = &entry.capabilities {
+            if let Err(error) = require_runtime_for_purpose(capabilities, purpose) {
+                self.write(error_response(id, error));
+                return;
+            }
+        }
         let runtime = Arc::clone(&entry.runtime);
         let session = match session_param(params) {
             Ok(session) => session,
@@ -669,6 +683,18 @@ fn approval_decision(value: Option<&Value>) -> Result<ApprovalDecision, RuntimeE
             Ok(ApprovalDecision::Select(option_id.to_string()))
         }
         _ => Err(RuntimeError::invalid("approval decision is required")),
+    }
+}
+
+fn execution_purpose(value: Option<&Value>) -> Result<ExecutionPurpose, RuntimeError> {
+    match value.and_then(Value::as_str) {
+        None | Some("") | Some("agent_turn") => Ok(ExecutionPurpose::AgentTurn),
+        Some("model_round") => Ok(ExecutionPurpose::ModelRound),
+        Some("support_task") => Ok(ExecutionPurpose::SupportTask),
+        Some("multi_agent_worker") => Ok(ExecutionPurpose::MultiAgentWorker),
+        Some(other) => Err(RuntimeError::invalid(&format!(
+            "unknown execution purpose: {other}"
+        ))),
     }
 }
 

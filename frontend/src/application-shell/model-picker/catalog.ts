@@ -2,7 +2,40 @@
 import type { ModelRoutingDocument, ReasoningControls } from '../../api/api-v1-model-routing.generated';
 import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
 import { t } from '../../i18n';
-import type { PickerModel } from './types';
+import type { ExternalRuntimeCatalogEntry, PickerModel } from './types';
+export function projectExternalRuntimeCatalog(
+  runtimes: readonly ExternalRuntimeCatalogEntry[] | null | undefined,
+): PickerModel[] {
+  if (!Array.isArray(runtimes) || !runtimes.length) return [];
+  const rows: PickerModel[] = [];
+  for (const entry of runtimes) {
+    if (!entry || entry.connected === false || !entry.runtime || !entry.subscription) continue;
+    const label = (entry.label || '').trim() || `${entry.subscription} (CLI)`;
+    const brand = (entry.brand || entry.subscription).trim();
+    const seen = new Set<string>();
+    for (const model of entry.models || []) {
+      const id = (model?.id || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      rows.push({
+        model_id: id,
+        display_name: (model.name || '').trim() || id,
+        creator_id: '',
+        creator_name: label,
+        offering_id: '',
+        provider_id: `local_cli:${entry.subscription}`,
+        provider_name: label,
+        brand,
+        routing_v2: false,
+        pending_identity: false,
+        external_runtime: { runtime: entry.runtime, subscription: entry.subscription },
+        capabilities: ['text', 'thinking'],
+        thinking_default: false,
+      });
+    }
+  }
+  return rows;
+}
 export function projectModelPickerCatalog(value: ModelRoutingDocument | null | undefined,
   controls: readonly ReasoningControls[] = []): PickerModel[] {
   if (!value || value.contract_version !== 'tofu.model-routing/v2') return [];

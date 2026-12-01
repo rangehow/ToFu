@@ -199,6 +199,10 @@ class SubscriptionAccounts:
                      if row['is_default']), None)
                 provider_ids = [credit_pid] if credit_creds else []
                 model_count = _confirmed_model_count_many(current.document, provider_ids)
+                if (spec.provider_id == 'antigravity' and ready > 0
+                        and boundary.tenant_id is None):
+                    from lib.oauth.antigravity import load_cached_antigravity_models
+                    model_count += len(load_cached_antigravity_models(boundary.owner_user_id))
                 account_count = len(primary_accounts)
             elif spec.is_plan_key:
                 credentials = plan_credentials(current.document, spec.provider_id)

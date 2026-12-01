@@ -36,28 +36,83 @@
 .w-empty {
   position: absolute;
   left: 50%;
-  top: 40%;
-  max-width: 28em;
+  top: 46%;
+  width: min(30em, calc(100% - var(--space-8)));
   margin: 0;
-  padding: var(--space-3) var(--space-4);
-  border-radius: 0.8em;
-  background: var(--world-glass-strong);
+  padding: var(--space-6) var(--space-7);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--studio-brass) 28%, var(--world-hairline));
+  border-radius: var(--s-radius-lg);
+  background: var(--studio-walnut-glass);
+  box-shadow: var(--studio-shadow), var(--studio-bevel);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   color: var(--studio-cream);
   text-align: center;
-  line-height: 1.5;
+  line-height: 1.55;
   transform: translate(-50%, -50%);
 }
 .w-empty[hidden] { display: none; }
-.w-empty > button { margin-top: var(--space-2); pointer-events: auto; }
+.w-empty-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--studio-brass) 35%, transparent);
+  background: color-mix(in srgb, var(--studio-brass) 14%, transparent);
+  color: var(--studio-brass-bright);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.04em;
+}
+.w-empty-title {
+  margin: 0;
+  font-size: var(--font-size-2xl);
+  font-weight: var(--weight-bold);
+  letter-spacing: -0.015em;
+  color: var(--studio-cream);
+}
+.w-empty-copy {
+  margin: 0;
+  max-width: 34ch;
+  font-size: var(--font-size-md);
+  color: var(--studio-cream-muted);
+}
 .w-empty-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  margin-top: var(--space-3);
+  margin-top: var(--space-2);
   pointer-events: auto;
 }
 .w-empty-actions[hidden] { display: none; }
+.w-empty-primary {
+  background: var(--studio-brass-bright);
+  border-color: var(--studio-brass);
+  color: var(--studio-ink);
+  font-weight: var(--weight-semibold);
+}
+.w-empty-primary:hover {
+  background: var(--studio-cream);
+  border-color: var(--studio-brass-bright);
+  color: var(--studio-ink);
+}
+.w-empty-retry {
+  background: var(--studio-walnut-raised);
+  border-color: var(--world-hairline);
+  color: var(--studio-cream);
+}
+.w-empty-retry:hover {
+  background: var(--world-glass-strong);
+  border-color: var(--studio-brass);
+  color: var(--studio-brass-bright);
+}
+.w-empty-retry[hidden] { display: none; }
 
 /* Loading card: floats over the painted floor while the first reads answer, with their real progress. */
 .w-loader {
@@ -133,7 +188,17 @@
 .w-chip[data-tone="loading"] { background: var(--world-glass-strong); color: var(--studio-cream); }
 /* Digits stay in the interface font: the pixel face makes 2/8 and 5/9 ambiguous at HUD size. */
 .w-clock { margin-left: auto; color: var(--studio-cream-muted); font: 700 var(--font-size-md)/1 var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.w-classic { flex: none; }
+.w-classic {
+  flex: none;
+  background: var(--studio-walnut-raised);
+  border-color: var(--world-hairline);
+  color: var(--studio-cream);
+}
+.w-classic:hover {
+  background: var(--world-glass-strong);
+  border-color: var(--studio-brass);
+  color: var(--studio-brass-bright);
+}
 @media (max-width: 1023px) {
   .w-hud { gap: var(--space-2); padding: var(--space-2) var(--space-3); }
   .w-digest { flex-wrap: nowrap; overflow: hidden; }

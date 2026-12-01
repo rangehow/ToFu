@@ -64,31 +64,27 @@ def test_tofu_footer_resets_uppercase_legacy_of_all_theme_base():
     ), 'tofu settings-footer buttons lost the text-transform:none reset'
 
 
-def test_tofu_card_buttons_use_standard_block_language():
-    """stg-btn-balance and the oauth btn-small family are component classes the
-    global .btn-primary/.btn-secondary rules cannot reach; their tofu overrides
-    must keep the same flat-fill + ink-border blocks (no gradient breads)."""
+def test_tofu_card_buttons_use_unified_token_language():
+    """stg-btn-balance and the oauth btn-small family consume semantic design
+    tokens across every theme instead of raised gradient breads or thick 2px
+    neo-brutalist ink borders."""
     css = _read(TOFU_CONTROLS_CSS)
     expected = {
-        # Flat gold fill with a 2px ink border; the ink hex follows each owner's
-        # palette (#3B2E1E in project controls, #1a1814 in core panels).
-        r'\.settings-panel\s+\.stg-btn-balance\{[^}]*background:#C9993F[^}]*'
-        r'border:2px solid #[0-9A-Fa-f]{6}': 'stg-btn-balance gold block',
-        r'\.oauth-provider-actions\s+\.btn-small\.btn-danger[^}]*\{\s*background:#C0392B':
-            'oauth danger red block',
-        r'\.oauth-provider-actions\s+\.btn-small\.btn-primary[^}]*\{\s*background:#C9993F':
-            'oauth primary gold block',
+        r'\.settings-panel\s+\.stg-btn-balance\{[^}]*background:var\(--accent\)':
+            'stg-btn-balance accent token',
+        r'\.oauth-provider-actions\s+\.btn-primary[^{]*\{[^}]*background:\s*var\(--accent\)':
+            'oauth primary accent token',
+        r'\.oauth-provider-actions\s+\.btn-danger[^{]*\{[^}]*background:\s*var\(--error-bg\)':
+            'oauth danger semantic token',
     }
     for pattern, label in expected.items():
-        assert re.search(pattern, css), label + ' missing from tofu controls'
+        assert re.search(pattern, css, re.S), label + ' missing from settings controls'
     for label, selector in (
-        ('stg-btn-balance', r'\[data-theme="tofu"\]\s+\.settings-panel\s+'
-         r'\.stg-btn-balance\{(?P<body>[^}]*)\}'),
-        ('oauth btn-small', r'\[data-theme="tofu"\]\s+\.settings-panel\s+'
-         r'\.oauth-provider-actions\s+\.btn-small[^}]*\{(?P<body>[^}]*)\}'),
+        ('stg-btn-balance', r'\.settings-panel\s+\.stg-btn-balance\{(?P<body>[^}]*)\}'),
+        ('oauth btn-small', r'\.oauth-provider-actions\s+\.btn-small[^{]*\{(?P<body>[^}]*)\}'),
     ):
-        match = re.search(selector, css)
-        assert match, label + ' tofu override missing'
+        match = re.search(selector, css, re.S)
+        assert match, label + ' rule missing'
         assert 'linear-gradient' not in match.group('body'), (
             label + ' regressed to a gradient bread.'
         )

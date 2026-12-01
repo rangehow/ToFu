@@ -246,18 +246,14 @@
 </script>
 </head>
 <body>
-<aside class="sidebar" id="sidebar">
-  <div class="sidebar-header">
+<aside class="sidebar" id="sidebar" data-surface="sidebar" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
+  <div class="sidebar-header" data-part="header">
     <h1><img class="sidebar-tofu-icon" src="static/icons/tofu-welcome.svg?v=0.19.3" data-brand-logo="1" alt="Tofu" width="22" height="22"><span class="sidebar-brand"><span class="sidebar-brand-t">T</span><span class="sidebar-brand-o">o</span><span class="sidebar-brand-f">f</span><span class="sidebar-brand-u">u</span></span></h1>
     <div class="sidebar-header-actions">
-      <!-- Feature launchers (Paper / My Day / Trading / Studio) live in the
-           topbar as labeled buttons. Search, Settings and debug toggle live
-           here. Theme switching moved into Settings (theme picker). -->
+      <!-- Calm sidebar header: Search and Settings only. Debug mode lives inside
+           the Topbar System Status popover so everyday chrome stays quiet. -->
       <button class="action-btn" id="sidebarSearchToggle" data-tofu-action="toggleSidebarSearch()" title="搜索对话" data-i18n-title="sidebar.search">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
-      </button>
-      <button class="action-btn" id="debugToggle" data-tofu-action="toggleDebug()" title="Debug">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9V8a3 3 0 0 1 6 0v1"/><path d="M8 9h8a1 1 0 0 1 1 1v5a5 5 0 0 1-10 0v-5a1 1 0 0 1 1-1"/><path d="M12 14v6"/><path d="M3 13h4M17 13h4M4 19l3.35-2M20 19l-3.35-2M4 7l3.75 2.4M20 7l-3.75 2.4"/></svg>
       </button>
       <button class="action-btn" data-tofu-action="openSettings()" title="设置" data-i18n-title="sidebar.settings">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -324,14 +320,14 @@
   </a>
 </aside>
 <main class="main">
-  <div class="topbar">
+  <div class="topbar" data-surface="topbar" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
     <button class="toggle-sidebar-btn" data-tofu-action="toggleSidebar()" aria-label="Toggle sidebar">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
     </button>
-    <span class="topbar-title" id="topbarTitle" data-i18n="chat.newConversation" data-i18n-once>New Chat</span>
+    <span class="topbar-title" id="topbarTitle" data-part="title" data-i18n="chat.newConversation" data-i18n-once>New Chat</span>
     <!-- ── Feature launchers (relocated from the sidebar header) ──
          Labeled icon+text buttons so each tool's purpose is self-evident. -->
-    <div class="topbar-tools" id="topbarTools">
+    <div class="topbar-tools" id="topbarTools" data-part="workspaces">
       <!-- The one way back to the office world; opening it makes the office the landing view again. -->
       <a class="topbar-tool-btn" id="worldBtn" href="#/world" data-workspace-link="world" data-i18n-title="world.switch.title" title="Back to the office">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10M15 10v10"/><circle cx="6" cy="7" r="0.6"/></svg>
@@ -372,24 +368,37 @@
           <div id="timerPanelContent"><div class="timer-panel-empty" data-i18n="timer.empty">No timers. The AI can create one with timer_create during a task.</div></div>
         </div>
       </span>
-      <!-- Real-time network latency signal indicator (driven by push.js RTT probe) -->
-      <span class="net-latency-badge" id="netLatencyBadge" data-state="unknown" title="网络延迟">
-        <span class="net-bars"></span>
-        <span class="net-ms">—</span>
-      </span>
     </div>
-    <!-- Tool-status badges (SEARCH/PROJECT/CODE EXEC/BROWSER/MEMORY) removed:
-         redundant with the input-box toggles, which already show enabled state. -->
-    <span class="optimizer-badge" id="optimizerBadge" data-tofu-action="toggleOptimizerPanel(event)" data-i18n-title="optimizer.badgeTitle" title="Daily Optimizer — autonomous improvement proposals"><span class="opt-dot"></span>OPTIMIZER<span class="optimizer-count" id="optimizerCount" style="display:none">0</span>
-      <div class="optimizer-panel" id="optimizerPanel">
-        <div class="optimizer-panel-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px"><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/></svg> <span data-i18n="optimizer.panelTitle">Daily Optimizer</span></div>
-        <div id="optimizerPanelContent"><div class="optimizer-panel-empty" data-i18n="optimizer.loading">Loading…</div></div>
+    <!-- Quiet system status popover: consolidates network latency, Daily Optimizer,
+         and Debug mode behind one calm status dot so topbar chrome stays focused. -->
+    <details class="topbar-status-menu" id="systemStatusMenu" data-surface="system-status" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
+      <summary class="topbar-status-trigger" data-part="trigger" aria-label="System status" title="System status">
+        <span class="topbar-status-dot" aria-hidden="true"></span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      </summary>
+      <div class="topbar-status-popover" data-part="popover">
+        <div class="topbar-status-row">
+          <span class="net-latency-badge" id="netLatencyBadge" data-state="unknown" title="网络延迟">
+            <span class="net-bars"></span>
+            <span class="net-ms">—</span>
+          </span>
+        </div>
+        <div class="topbar-status-row">
+          <span class="optimizer-badge" id="optimizerBadge" data-tofu-action="toggleOptimizerPanel(event)" data-i18n-title="optimizer.badgeTitle" title="Daily Optimizer — autonomous improvement proposals"><span class="opt-dot"></span>OPTIMIZER<span class="optimizer-count" id="optimizerCount" style="display:none">0</span>
+            <div class="optimizer-panel" id="optimizerPanel">
+              <div class="optimizer-panel-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px"><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/></svg> <span data-i18n="optimizer.panelTitle">Daily Optimizer</span></div>
+              <div id="optimizerPanelContent"><div class="optimizer-panel-empty" data-i18n="optimizer.loading">Loading…</div></div>
+            </div>
+          </span>
+        </div>
+        <div class="topbar-status-row">
+          <button class="action-btn topbar-status-debug-btn" id="debugToggle" data-tofu-action="toggleDebug()" title="Debug">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9V8a3 3 0 0 1 6 0v1"/><path d="M8 9h8a1 1 0 0 1 1 1v5a5 5 0 0 1-10 0v-5a1 1 0 0 1 1-1"/><path d="M12 14v6"/><path d="M3 13h4M17 13h4M4 19l3.35-2M20 19l-3.35-2M4 7l3.75 2.4M20 7l-3.75 2.4"/></svg>
+            <span>Debug</span>
+          </button>
+        </div>
       </div>
-    </span>
-
-    <!-- model-badge removed (redundant — the model picker in the input bar is
-         the single source of truth). Theme cycle, and
-         debug toggle relocated to the sidebar header. -->
+    </details>
   </div>
   <!-- APPLICATION_SHELL_FRAGMENT:paper_workspace -->
   <!-- Project Collaboration Bar — a slim line under the top bar (project mode
@@ -480,7 +489,7 @@
     </div>
     <div class="chat-container" id="chatContainer">
       <div class="chat-inner" id="chatInner">
-        <div class="welcome" id="welcome">
+        <div class="welcome" id="welcome" data-surface="welcome" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
           <div class="welcome-icon"><img src="static/icons/tofu-welcome.svg?v=0.19.3" data-brand-logo="1" alt="Tofu" width="64" height="64"></div>
           <h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2>
           <div class="feature-pills"><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg><span data-i18n="welcome.extendedThinking">深度思考</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg><span data-i18n="welcome.search">搜索</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg><span data-i18n="welcome.urlFetch">URL 抓取</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg><span data-i18n="welcome.imageInput">图片输入</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg><span data-i18n="welcome.coPilot">副驾驶</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/></svg><span data-i18n="welcome.browser">浏览器</span></span></div>
@@ -579,10 +588,10 @@
         <div id="composerModelNotice" class="composer-model-notice" hidden></div>
         <div id="pendingQueueContainer"></div>
         <input type="file" id="fileInput" accept="image/*,video/*,.pdf,application/pdf,.docx,.doc,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation,.xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,.ppt,application/vnd.ms-powerpoint,.txt,.md,.csv,.json,.xml,.html,.yaml,.yml,.toml,.py,.js,.ts,.java,.c,.cpp,.go,.rs,.rb,.sh,.sql,.tex,.log,.rst,.ini,.cfg,.zip,.tar,.tgz,.gz,.tar.gz,.tar.bz2,.tar.xz,application/zip,application/x-zip-compressed,application/x-tar,application/gzip" multiple data-tofu-action-change="handleFileUpload(event)" style="display:none">
-        <div class="input-box">
+        <div class="input-box" data-surface="composer" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
           <!-- The conversation line is the composer card's own top band —
                project, context and reading position, set off by a hairline. -->
-          <div class="conv-status-strip" id="convStatusStrip" role="group" data-i18n-aria-label="conversationBar.label" aria-label="Conversation controls">
+          <div class="conv-status-strip" id="convStatusStrip" data-part="status-strip" role="group" data-i18n-aria-label="conversationBar.label" aria-label="Conversation controls">
             <div class="project-bar" id="projectBar" data-active="false">
               <button type="button" class="project-location" id="projectBarFolders" aria-label="Attach a project" data-i18n-aria-label="conversationBar.attachProject">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v1"/><path d="M3 7h5l2 2h12l-3 11H2L3 7Z"/></svg>
@@ -595,7 +604,7 @@
                 <span class="autoapply-label">Auto</span>
               </button>
             </div>
-            <nav class="turn-nav" id="turnNav" data-i18n-aria-label="conversationBar.turns" aria-label="Turns"></nav>
+            <nav class="turn-nav" id="turnNav" data-empty="true" data-i18n-aria-label="conversationBar.turns" aria-label="Turns"></nav>
           </div>
           <div class="input-row">
             <textarea id="userInput" placeholder="Type your message..." data-i18n-placeholder="chat.messagePlaceholder" rows="1" data-tofu-action-keydown="handleKeyDown(event)"></textarea>

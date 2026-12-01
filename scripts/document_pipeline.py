@@ -19,6 +19,8 @@ Usage:
   scripts/document_pipeline.py venue-freshness [edition …]
   scripts/document_pipeline.py venue-pin <archive URL> --sample <sample.tex>
                                    [--kit-dir D] [--suffix .sty] [--workdir DIR]
+  scripts/document_pipeline.py simulate-review <paper_dir_or_pdf> [--venue V]
+                                   [--models M1,M2] [--output DIR] [--endpoint URL] [--json]
 
 <doc_dir> holds ``document_brief.json`` (and ``dossier.json``; optional when
 revising an existing draft). ``--draft main.tex`` revises the LaTeX draft
@@ -305,6 +307,88 @@ def _run(args) -> int:
     return exit_status(record)
 
 
+def _simulate_review(args) -> int:
+    from lib.longform.documents.render import pdf_text
+    from lib.longform.documents.review import committee_review, format_committee_review_md
+    from lib.longform.documents.types import document_type
+
+    target = Path(args.target).resolve()
+    title = ''
+    venue = args.venue or ''
+    pdf_path: Path | None = None
+    text = ''
+    out_dir: Path
+
+    if target.is_file() and target.suffix.lower() == '.pdf':
+        pdf_path = target
+        text = pdf_text(pdf_path)
+        title = target.stem
+        out_dir = Path(args.output).resolve() if args.output else target.parent
+    elif target.is_dir():
+        delivered = target / 'delivered' if (target / 'delivered').is_dir() else target
+        manifest_path = delivered / 'manifest.json'
+        brief_path = target / 'document_brief.json'
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            title = str(manifest.get('title') or '')
+            if not venue:
+                venue = str((manifest.get('template') or {}).get('conference')
+                            or (manifest.get('template') or {}).get('edition') or '')
+            cand_pdf = delivered / str(manifest.get('pdf') or '')
+            if cand_pdf.is_file():
+                pdf_path = cand_pdf
+        if brief_path.is_file():
+            brief = json.loads(brief_path.read_text(encoding='utf-8'))
+            title = title or str(brief.get('title') or '')
+            venue = venue or str(brief.get('venue') or '')
+        if pdf_path is None:
+            for probe in (delivered.glob('*.pdf'),
+                          (target / '.pipeline' / 'build').glob('*.pdf')):
+                pdfs = sorted(probe)
+                if pdfs:
+                    pdf_path = pdfs[0]
+                    break
+        if pdf_path is not None:
+            text = pdf_text(pdf_path)
+        else:
+            revise_art = target / '.pipeline' / 'artifacts' / '08-revise.json'
+            if revise_art.is_file():
+                secs = json.loads(revise_art.read_text(encoding='utf-8')).get('sections') or {}
+                text = '\n\n'.join(f'### {k}\n{v}' for k, v in secs.items())
+        out_dir = Path(args.output).resolve() if args.output else delivered
+    else:
+        print(f'target not found: {target}', file=sys.stderr)
+        return 1
+
+    if not text.strip():
+        print(f'no readable paper text or PDF found under {target}', file=sys.stderr)
+        return 1
+
+    models = [m.strip() for m in str(args.models).split(',') if m.strip()]
+    if not models:
+        print('at least one judge model is required (--models)', file=sys.stderr)
+        return 1
+    _install_model_route({'endpoint': args.endpoint, 'name': models[0]})
+    report = committee_review(
+        title=title or target.name,
+        venue=venue or 'ACL',
+        text=text,
+        rubric=document_type('paper').rubric,
+        models=models,
+        pdf_path=pdf_path,
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / 'simulated_pc_review.json').write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    md = format_committee_review_md(report)
+    (out_dir / 'simulated_pc_review.md').write_text(md, encoding='utf-8')
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(md)
+    return 0 if report.get('decision') in ('accept', 'borderline_accept') else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(description=__doc__,
                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -350,6 +434,14 @@ def build_parser() -> argparse.ArgumentParser:
     pin.add_argument('--kit-dir', default='')
     pin.add_argument('--suffix', action='append')
     pin.add_argument('--workdir')
+    sim = sub.add_parser('simulate-review')
+    sim.add_argument('target', help='paper directory, delivered directory, or compiled PDF')
+    sim.add_argument('--venue', default='', help='target CCF-A conference (e.g. ACL 2026, NeurIPS 2026)')
+    sim.add_argument('--models', default='gpt-5.5,gpt-6.1-sol',
+                     help='comma-separated frontier judge models for the 3-reviewer PC + AC')
+    sim.add_argument('--output', default='', help='output directory for simulated_pc_review.{json,md}')
+    sim.add_argument('--endpoint', default='http://127.0.0.1:15000/v1/chat/completions')
+    sim.add_argument('--json', action='store_true')
     return parser
 
 
@@ -380,6 +472,8 @@ def main(argv=None) -> int:
             return _venue_freshness(args.editions)
         if args.command == 'venue-pin':
             return _venue_pin(args)
+        if args.command == 'simulate-review':
+            return _simulate_review(args)
         return _run(args)
     except BrokenPipeError:
         # A consumer such as `head` closed the pipe; not a failure of the check.

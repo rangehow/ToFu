@@ -1498,6 +1498,18 @@ def _draft_prompt(ctx: dict, prefix: str, row: dict) -> str:
             'with \\ref{sec:<id>}. Reply with the body inside <latex>...</latex>.')
 
 
+_LEADING_SECTION_RE = re.compile(
+    r'^\s*\\(?:section|chapter)\*?\{[^{}]*\}\s*(?:\\label\{[^{}]*\}\s*)?',
+    re.DOTALL,
+)
+
+
+def _strip_leading_section_heading(text: str) -> str:
+    """Drop an accidental single leading \\section{...} wrapper when the model
+    was asked for only the section body; mid-body \\section commands remain refused."""
+    return _LEADING_SECTION_RE.sub('', text or '', count=1).strip()
+
+
 def _draft_one_section(ctx: dict, prefix: str, row: dict, own_feedback: list[str]) -> str:
     """Draft one section and immediately micro-repair deterministic gate errors."""
     sid = row['id']
@@ -1507,19 +1519,20 @@ def _draft_one_section(ctx: dict, prefix: str, row: dict, own_feedback: list[str
                    + '\n'.join(f'- {item}' for item in own_feedback))
     blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
                                  f'draft:{sid}'))
-    body = blocks[0][1] if blocks else ''
+    body = _strip_leading_section_heading(blocks[0][1]) if blocks else ''
     problems = _section_check(ctx, sid, body) if body.strip() else [f'section {sid!r} is empty']
     if problems and body.strip():
         fix_prompt = (
             prefix + f'\n\nYou just drafted section "{sid}" ({row["title"]}):\n'
             f'<latex>\n{body}\n</latex>\n\n'
             'Fix ONLY these deterministic gate errors while preserving all valid '
-            'prose and numbers:\n' + '\n'.join(f'- {item}' for item in problems)
+            'prose and numbers (do NOT emit any \\section{...} heading):\n'
+            + '\n'.join(f'- {item}' for item in problems)
             + '\n\nReply with the corrected full section body inside <latex>...</latex>.'
         )
         repaired_blocks = _latex_blocks(
             _chat(ctx, 'writer', [{'role': 'user', 'content': fix_prompt}], f'draft-fix:{sid}'))
-        repaired = repaired_blocks[0][1] if repaired_blocks else ''
+        repaired = _strip_leading_section_heading(repaired_blocks[0][1]) if repaired_blocks else ''
         if repaired.strip():
             repaired_problems = _section_check(ctx, sid, repaired)
             if len(repaired_problems) < len(problems):
@@ -1650,20 +1663,40 @@ def _submission_text(ctx: dict, sections: dict) -> str:
     return body + _references_block(ctx, sections)
 
 
-def _run_critique(ctx: dict) -> dict:
+def _critique_sections(ctx: dict, sections: dict, *,
+                       label: str = 'critique') -> tuple[dict, list[str], dict]:
+    """Run the independent venue-rubric reviewer over ``sections``."""
     from .review import parse_review, prompt_digest, review_messages, review_verdict
     doc_type = ctx['doc_type']
-    sections = _art(ctx, 'draft')['sections']
     checklist = _checklist(ctx)
     venue = ctx['brief'].get('venue') or doc_type.name
     messages = review_messages(doc_type, venue=venue,
                                text=_submission_text(ctx, sections),
                                checklist=checklist, section_ids=tuple(sections))
-    review, errors = parse_review(_chat(ctx, 'judge', messages, 'critique'), doc_type,
+    review, errors = parse_review(_chat(ctx, 'judge', messages, label), doc_type,
                                   checklist=checklist, section_ids=tuple(sections))
     verdict = (review_verdict(review['overall'], judge_model=ctx['brief']['judge_model'],
                               digest=prompt_digest(doc_type, checklist))
                if not errors else {})
+    return review, errors, verdict
+
+
+def _review_badness(review: dict) -> tuple[int, int, int, int]:
+    """Finite-lattice badness for monotonic critique -> revise convergence.
+
+    Lower is strictly improved: fewer failed checklist items first, then higher
+    overall score, higher rubric total, and fewer open findings.
+    """
+    failed = sum(1 for row in (review.get('checklist') or []) if row.get('pass') is False)
+    overall = int(review.get('overall') or 0)
+    rubric_sum = sum(v for v in (review.get('scores') or {}).values() if isinstance(v, int))
+    findings = len(review.get('findings') or [])
+    return (failed, -overall, -rubric_sum, findings)
+
+
+def _run_critique(ctx: dict) -> dict:
+    sections = _art(ctx, 'draft')['sections']
+    review, errors, verdict = _critique_sections(ctx, sections, label='critique')
     artifact = {'review': review, 'structural_errors': errors, 'verdict': verdict,
                 'judge_model': ctx['brief']['judge_model']}
     md = ['# Independent review', '', f'Judge: {ctx["brief"]["judge_model"]}', '',
@@ -1914,57 +1947,232 @@ def _adoption_line(comparison, adopted: bool, dropped, changes: int) -> str:
             + ('revision adopted' if adopted else f'draft kept; {changes} edits not adopted'))
 
 
+_CHECKLIST_SECTION_HINTS = {
+    'paper.story': ('introduction',),
+    'paper.real-novelty': ('introduction', 'related_work'),
+    'paper.style.intro-findings-first-person': ('introduction',),
+    'paper.style.caption-takeaway': ('experiments',),
+    'paper.style.concrete-title': ('abstract', 'introduction'),
+}
+
+
+def _revise_one_section(ctx: dict, prefix: str, sid: str, current_text: str,
+                        rows: list[dict], failed_items: list[dict]) -> tuple[str, list[str]]:
+    """Rewrite one section for reviewer findings with leading-\\section stripping
+    and one immediate deterministic gate micro-repair."""
+    prompt = (
+        prefix + '\n\nCurrent section "' + sid + '":\n<latex>\n' + current_text
+        + '\n</latex>\n\nAn independent reviewer found:\n'
+        + ('\n'.join(f'- {row.get("issue")} → fix: {row.get("fix")}' for row in rows)
+           if rows else '- Address the failed checklist item(s) affecting this section below.')
+        + ('\nFailed checklist items:\n' + '\n'.join(
+            f'- {row.get("rule")}: {row.get("quote")}' for row in failed_items)
+           if failed_items else '')
+        + '\n\nRevise ONLY what the findings require; keep everything else valid. '
+        'Do NOT include a \\section{...} heading (the pipeline wraps sections automatically). '
+        'Always escape percent signs as \\% and prose underscores as \\_. '
+        'Reply with the full revised body inside <latex>...</latex>.'
+    )
+    blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
+                                 f'revise:{sid}'))
+    candidate = _strip_leading_section_heading(blocks[0][1]) if blocks else ''
+    problems = _section_check(ctx, sid, candidate) if candidate.strip() else ['empty']
+    if problems and candidate.strip():
+        fix_prompt = (
+            prefix + f'\n\nYour revised section "{sid}" failed deterministic gate checks:\n'
+            f'<latex>\n{candidate}\n</latex>\n\nFix ONLY these errors (keep all improvements '
+            'and do NOT emit any \\section{...} heading):\n'
+            + '\n'.join(f'- {item}' for item in problems)
+            + '\n\nReply with the corrected full section body inside <latex>...</latex>.'
+        )
+        fix_blocks = _latex_blocks(
+            _chat(ctx, 'writer', [{'role': 'user', 'content': fix_prompt}], f'revise-fix:{sid}'))
+        repaired = _strip_leading_section_heading(fix_blocks[0][1]) if fix_blocks else ''
+        if repaired.strip():
+            repaired_problems = _section_check(ctx, sid, repaired)
+            if len(repaired_problems) < len(problems):
+                candidate, problems = repaired, repaired_problems
+    return candidate, problems
+
+
 def _run_revise(ctx: dict) -> dict:
+    """Monotonic targeted revision loop over independent venue critiques.
+
+    Each round revises only sections with open findings or implied failed
+    checklist items (concurrently after warming the shared prefix), enforces
+    deterministic section/reference gates, and adopts a round ONLY when the
+    style-blind two-order judge prefers it over the current best. After an
+    adopted round, a fresh independent critique measures the new review state;
+    subsequent rounds continue strictly while lexicographic ``_review_badness``
+    falls and open issues remain (no arbitrary round-count hyperparameter).
+    """
     if _draft_mode(ctx):
         return _run_revise_existing(ctx)
     from lib.production.critic import blind_pairwise
     draft = dict(_art(ctx, 'draft')['sections'])
-    review = _art(ctx, 'critique')['review']
-    findings = {}
-    for row in review.get('findings') or []:
-        findings.setdefault(row.get('section'), []).append(row)
-    failed_items = [row for row in review.get('checklist') or [] if row.get('pass') is False]
+    initial_critique = _art(ctx, 'critique')
+    current = dict(draft)
+    current_review = initial_critique['review']
+    current_verdict = initial_critique.get('verdict') or {}
     prefix = _writer_context(ctx)
-    revised, rejected = dict(draft), {}
-    for sid, rows in findings.items():
-        if sid not in draft:
-            continue
-        prompt = (prefix + '\n\nCurrent section "' + sid + '":\n<latex>\n' + draft[sid]
-                  + '\n</latex>\n\nAn independent reviewer found:\n'
-                  + '\n'.join(f'- {row.get("issue")} → fix: {row.get("fix")}' for row in rows)
-                  + ('\nFailed checklist items:\n' + '\n'.join(
-                      f'- {row.get("rule")}: {row.get("quote")}' for row in failed_items)
-                     if failed_items else '')
-                  + '\n\nRevise ONLY what the findings require; keep everything else. '
-                  'Reply with the full revised body inside <latex>...</latex>.')
-        blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
-                                     f'revise:{sid}'))
-        candidate = blocks[0][1] if blocks else ''
-        problems = _section_check(ctx, sid, candidate) if candidate.strip() else ['empty']
-        if problems:
-            rejected[sid] = problems
-            continue
-        revised[sid] = candidate
-    changed = sorted(sid for sid in revised if revised[sid] != draft[sid])
-    comparison, adopted, dropped = None, False, None
-    reference_errors = _reference_check(ctx, revised) if changed else []
-    if reference_errors:
-        dropped = {'count': len(changed), 'reason': 'reference check',
-                   'errors': reference_errors}
-    elif changed:
-        comparison = blind_pairwise(
-            _judge_pair(ctx, 'revise-ab'),
-            {'text': _submission_text(ctx, revised)},
-            {'text': _submission_text(ctx, draft)},
-            seed=_digest(revised))
-        adopted = comparison['preferred']
-    final = revised if adopted else draft
-    artifact = {'changed_sections': changed, 'rejected_rewrites': rejected,
-                'comparison': comparison, 'adopted': adopted, 'dropped': dropped,
-                'sections': final}
-    md = ['# Targeted revision', '', f'Rewritten sections: {changed or "none"}',
-          f'Rewrites refused by the lint gate: {rejected or "none"}',
-          _adoption_line(comparison, adopted, dropped, len(changed))]
+
+    rounds: list[dict] = []
+    all_rejected: dict[str, list[str]] = {}
+    first_comparison = None
+    last_adopted_comparison = None
+    last_dropped = None
+    any_adopted = False
+
+    while True:
+        findings: dict[str, list[dict]] = {}
+        for row in current_review.get('findings') or []:
+            sec = row.get('section')
+            if sec in current:
+                findings.setdefault(sec, []).append(row)
+        failed_items = [row for row in current_review.get('checklist') or []
+                        if row.get('pass') is False]
+        for item in failed_items:
+            for hint_sec in _CHECKLIST_SECTION_HINTS.get(str(item.get('rule') or ''), ()):
+                if hint_sec in current and hint_sec not in findings:
+                    findings[hint_sec] = []
+        target_sids = [sid for sid in current if sid in findings]
+        if not target_sids:
+            break
+
+        # Warm prompt prefix on first target section, then run remaining sections concurrently.
+        revised = dict(current)
+        round_rejected: dict[str, list[str]] = {}
+        results: dict[str, tuple[str, list[str]]] = {}
+        first_sid = target_sids[0]
+        results[first_sid] = _revise_one_section(
+            ctx, prefix, first_sid, current[first_sid], findings[first_sid], failed_items)
+        rest_sids = target_sids[1:]
+        if len(rest_sids) == 1:
+            sid = rest_sids[0]
+            results[sid] = _revise_one_section(
+                ctx, prefix, sid, current[sid], findings[sid], failed_items)
+        elif rest_sids:
+            _provenance_pool(ctx)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(rest_sids)) as pool:
+                futs = {
+                    sid: pool.submit(
+                        _revise_one_section, ctx, prefix, sid, current[sid],
+                        findings[sid], failed_items)
+                    for sid in rest_sids
+                }
+                for sid in rest_sids:
+                    results[sid] = futs[sid].result()
+
+        for sid in target_sids:
+            candidate, problems = results[sid]
+            if problems:
+                round_rejected[sid] = problems
+            else:
+                revised[sid] = candidate
+        all_rejected.update(round_rejected)
+
+        round_changed = sorted(sid for sid in revised if revised[sid] != current[sid])
+        comparison, adopted, dropped = None, False, None
+        reference_errors = _reference_check(ctx, revised) if round_changed else []
+        if reference_errors:
+            dropped = {'count': len(round_changed), 'reason': 'reference check',
+                       'errors': reference_errors}
+            last_dropped = dropped
+        elif round_changed:
+            comparison = blind_pairwise(
+                _judge_pair(ctx, 'revise-ab'),
+                {'text': _submission_text(ctx, revised)},
+                {'text': _submission_text(ctx, current)},
+                seed=_digest(revised))
+            if first_comparison is None:
+                first_comparison = comparison
+            adopted = comparison['preferred']
+
+        round_record: dict = {
+            'round': len(rounds) + 1,
+            'target_sections': target_sids,
+            'changed_sections': round_changed,
+            'rejected_rewrites': round_rejected,
+            'comparison': comparison,
+            'adopted': adopted,
+            'dropped': dropped,
+            'before_overall': current_review.get('overall'),
+            'before_failed_checklist': sum(1 for r in (current_review.get('checklist') or [])
+                                           if r.get('pass') is False),
+        }
+        if not adopted:
+            rounds.append(round_record)
+            break
+
+        # Evaluate the adopted revision with an independent critique to measure
+        # whether badness strictly fell and whether another round is warranted.
+        prev_badness = _review_badness(current_review)
+        post_review, post_errors, post_verdict = _critique_sections(
+            ctx, revised, label='critique')
+        round_record['after_review_errors'] = post_errors
+        if not post_errors:
+            new_badness = _review_badness(post_review)
+            round_record['after_overall'] = post_review.get('overall')
+            round_record['after_scores'] = post_review.get('scores')
+            round_record['after_failed_checklist'] = new_badness[0]
+        else:
+            new_badness = prev_badness
+
+        # Round 1 is already blind-pairwise verified against the initial draft;
+        # rounds 2+ require BOTH blind-pairwise win AND strict review-badness drop.
+        if len(rounds) >= 1 and (post_errors or new_badness >= prev_badness):
+            round_record['adopted'] = False
+            round_record['stopped_reason'] = 'review badness did not strictly improve'
+            rounds.append(round_record)
+            break
+
+        current = revised
+        any_adopted = True
+        last_adopted_comparison = comparison
+        if not post_errors:
+            current_review = post_review
+            current_verdict = post_verdict
+        rounds.append(round_record)
+
+        # Continue only while badness strictly dropped and unresolved issues remain.
+        remaining_failed = new_badness[0]
+        remaining_findings = len(current_review.get('findings') or [])
+        if post_errors or new_badness >= prev_badness or (remaining_failed == 0 and remaining_findings == 0):
+            break
+
+    changed = sorted(sid for sid in current if current[sid] != draft[sid])
+    final_comparison = last_adopted_comparison or first_comparison
+    artifact = {
+        'changed_sections': changed,
+        'rejected_rewrites': all_rejected,
+        'comparison': final_comparison,
+        'adopted': any_adopted,
+        'dropped': last_dropped if not any_adopted else None,
+        'sections': current,
+        'rounds': rounds,
+        'final_review': current_review,
+        'final_verdict': current_verdict,
+    }
+    md = [
+        '# Targeted revision',
+        '',
+        f'Convergence rounds executed: {len(rounds)}',
+        f'Rewritten sections: {changed or "none"}',
+        f'Rewrites refused by the lint gate: {all_rejected or "none"}',
+        _adoption_line(final_comparison, any_adopted,
+                       artifact['dropped'], len(changed)),
+        '',
+        '## Round progression',
+        '',
+        '| round | changed | adopted | overall (before → after) | failed checklist (before → after) |',
+        '|---|---|---|---|---|',
+    ]
+    for r in rounds:
+        md.append(
+            f'| {r["round"]} | {", ".join(r["changed_sections"]) or "none"} | '
+            f'{r["adopted"]} | {r.get("before_overall")} → {r.get("after_overall", "-")} | '
+            f'{r.get("before_failed_checklist")} → {r.get("after_failed_checklist", "-")} |'
+        )
     return _persist(ctx, 'revise', artifact, markdown='\n'.join(md) + '\n')
 
 
@@ -2450,6 +2658,9 @@ def _run_deliver(ctx: dict) -> dict:
         if (artifacts_dir / name).is_file():
             shutil.copy2(artifacts_dir / name, out / name)
     critique = _art(ctx, 'critique')
+    revise = _art(ctx, 'revise')
+    final_review = revise.get('final_review') or critique['review']
+    final_verdict = revise.get('final_verdict') or critique['verdict']
     manifest = {
         'title': brief['title'], 'type': brief['type'],
         'pdf': pdf_target.name,
@@ -2469,9 +2680,13 @@ def _run_deliver(ctx: dict) -> dict:
         'models_by_call': json.loads((Path(ctx['workdir']) / 'artifacts' / 'models.json')
                                      .read_text(encoding='utf-8'))
         if (Path(ctx['workdir']) / 'artifacts' / 'models.json').is_file() else [],
-        'review': {'scores': critique['review'].get('scores'),
-                   'overall': critique['review'].get('overall'),
-                   'verdict': critique['verdict']},
+        'review': {'scores': final_review.get('scores'),
+                   'overall': final_review.get('overall'),
+                   'verdict': final_verdict},
+        'initial_review': {'scores': critique['review'].get('scores'),
+                           'overall': critique['review'].get('overall'),
+                           'verdict': critique['verdict']},
+        'revision_rounds': len(revise.get('rounds') or []),
         'blind': {'verdict': _art(ctx, 'blind')['verdict'],
                   'rounds': _art(ctx, 'blind')['rounds']},
         'render': {key: render.get(key) for key in ('pages', 'body_pages', 'page_limit')},

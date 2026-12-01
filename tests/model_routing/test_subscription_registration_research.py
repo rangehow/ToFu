@@ -81,6 +81,59 @@ def run(repo, owner, search, proposal, **kwargs):
         search=search, extract=lambda *a, **k: deepcopy(proposal), **kwargs)
 
 
+def google_pending_supply(monkeypatch, model_id):
+    repo, owner, search, proposal = pending_supply(monkeypatch)
+    current = repo.get(owner)
+    doc = current.document
+    doc['creators'] = [{'creator_id': 'google', 'name': 'Google'}]
+    doc['connections'][0]['base_url'] = 'https://generativelanguage.googleapis.com/v1beta/openai'
+    doc['offerings'][0]['pending_model_id'] = 'models/' + model_id
+    doc['deployments'][0]['wire_model_id'] = 'models/' + model_id
+    repo.compare_and_swap(owner, doc, expected_revision=current.revision)
+    url = 'https://official.example/models/' + model_id
+    proposal['api_face'] = 'chat_completions'
+    proposal['citations'][0]['url'] = url
+    proposal['citations'][0]['fields'].append('api_face')
+    search = lambda *a, **k: [{'url': url, 'full_content': proposal['citations'][0]['quote']}]
+    return repo, owner, search, proposal, url
+
+
+def test_provider_official_endpoint_canonicalizes_resource_ids_and_creator(monkeypatch):
+    model_id = 'deep-research-future-test'
+    repo, owner, search, proposal, _url = google_pending_supply(monkeypatch, model_id)
+    candidate = research._pending_supply_models(repo.get(owner).document)[0]
+    assert candidate['creator_id'] == 'google'
+    assert candidate['model_id'] == model_id
+    assert candidate['_provider_inferred'] is True
+    report = run(repo, owner, search, proposal)
+    doc = repo.get(owner).document
+    assert report['ready'] == 1
+    assert doc['models'][0]['creator_id'] == 'google'
+    assert doc['models'][0]['model_id'] == model_id
+    assert doc['offerings'][0]['model'] == {'creator_id': 'google', 'model_id': model_id}
+    assert doc['deployments'][0]['wire_model_id'] == 'models/' + model_id
+
+
+def test_provider_inferred_identity_needs_an_official_page_naming_the_id(monkeypatch):
+    repo, owner, _search, proposal, _url = google_pending_supply(monkeypatch, 'auto')
+    # ``auto`` is a routing alias, not a model: a similar page must not lend it facts.
+    proposal['citations'][0]['url'] = 'https://official.example/docs/models/automatic'
+    search = lambda *a, **k: [{'url': 'https://official.example/docs/models/automatic',
+                               'full_content': proposal['citations'][0]['quote']}]
+    report = run(repo, owner, search, proposal)
+    assert report['ready'] == 0 and report['unresolved'] == 1
+    assert repo.get(owner).document['models'] == []
+
+
+def test_provider_inferred_managed_agent_is_not_registered_as_chat(monkeypatch):
+    model_id = 'antigravity-preview-09-2026'
+    repo, owner, search, proposal, _url = google_pending_supply(monkeypatch, model_id)
+    proposal['api_face'] = 'interactions'
+    report = run(repo, owner, search, proposal)
+    assert report['ready'] == 0 and report['unresolved'] == 1
+    assert repo.get(owner).document['models'] == []
+
+
 def test_pending_supply_is_researched_registered_bound_and_routable(monkeypatch):
     repo, owner, search, proposal = pending_supply(monkeypatch)
     before = repo.get(owner).document

@@ -168,6 +168,21 @@ def test_discovery_with_only_a_name_inherits_public_metadata():
     assert bundle['deployments'][0]['probe_status'] == 'unprobed'
 
 
+def test_discovered_resource_spelling_inherits_public_metadata_and_keeps_wire():
+    from lib.model_routing.discovered_provider import build_discovered_provider_bundle
+    model = {'creator_id': 'google', 'model_id': 'gemini-4-argon', 'display_name': 'Gemini 4 Argon',
+        'capabilities': ['text', 'vision', 'thinking'], 'context_window': 1_048_576, 'quality_rank': 90}
+    apply_model_defaults(model)
+    bundle = build_discovered_provider_bundle(provider_id='gemini', display_name='Google Gemini',
+        brand='gemini', base_url='https://generativelanguage.googleapis.com/v1beta/openai',
+        models=[{'model_id': 'models/gemini-4-argon'}], official_directory=[model])
+    offering = bundle['offerings'][0]
+    assert offering['identity_state'] == 'confirmed'
+    assert offering['model'] == {'creator_id': 'google', 'model_id': 'gemini-4-argon'}
+    assert offering['capabilities'] == sorted(model['capabilities'])
+    assert bundle['deployments'][0]['wire_model_id'] == 'models/gemini-4-argon'
+
+
 @pytest.mark.parametrize('wire_name', ['kimi-k3', 'gpt-6-astra', 'grok-4.6', 'claude-opus-5'])
 def test_empty_v2_profile_never_invokes_name_heuristics(monkeypatch, wire_name):
     import lib.llm._reasoning_legacy as legacy
@@ -206,6 +221,19 @@ def test_saved_exact_identity_binding_preserves_probe_ids_and_authority():
     assert doc['credentials'][0]['authorization']['models'] == [{'creator_id': 'xai', 'model_id': 'grok-4.6'}]
     assert denied['authorization']['models'] == []
     assert reconcile_catalog_identities(doc) == 0
+    normalize_document(doc)
+
+
+@pytest.mark.parametrize('wire_id', ['models/grok-4.6', 'x-ai/grok-4.6'])
+def test_known_provider_decoration_binds_to_the_canonical_model(wire_id):
+    doc = pending_document()
+    doc['offerings'][0]['pending_model_id'] = wire_id
+    doc['deployments'][0]['wire_model_id'] = wire_id
+    assert reconcile_catalog_identities(doc) == 1
+    assert doc['offerings'][0]['identity_state'] == 'confirmed'
+    assert doc['offerings'][0]['model'] == {'creator_id': 'xai', 'model_id': 'grok-4.6'}
+    # The wire keeps the provider's exact request name.
+    assert doc['deployments'][0]['wire_model_id'] == wire_id
     normalize_document(doc)
 
 

@@ -1,7 +1,9 @@
 //! Immutable payload-segment framing, bounded index admission, and random reads.
 //!
 //! This module owns physical pack files; `payload_manifest` and `CONTROL` own
-//! membership publication. Normal engine open never scans this directory.
+//! membership publication. Normal engine open reads only each segment's fixed
+//! 48-byte header to refuse a format newer than this engine; it never reads a
+//! payload or index.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
@@ -11,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use uuid::Uuid;
 
-use crate::block::{BlockId, MAX_BLOCK_BYTES};
+use crate::block::{BlockId, UnsupportedBlockFormat, MAX_BLOCK_BYTES};
 use crate::generated_tofudb_ir::{
     MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED, MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS,
     MAX_PAYLOAD_SEGMENT_CACHE_SEGMENTS, MAX_PAYLOAD_SEGMENT_FILTER_BYTES,
@@ -31,6 +33,10 @@ const TRAILER_MAGIC: &[u8; 8] = b"TDBSGEND";
 /// (`FORMAT_VERSION`) remains accepted and is still emitted when every block
 /// in a segment stays raw.
 const COMPRESSED_SEGMENT_VERSION: u32 = 2;
+/// The newest payload-segment format this engine reads. Opening an authority
+/// that holds a newer segment fails at open, before any payload is read,
+/// instead of failing part-way through a lookup with an integrity error.
+pub const MAX_SUPPORTED_SEGMENT_VERSION: u32 = COMPRESSED_SEGMENT_VERSION;
 const COMPRESSED_LEN_FLAG: u32 = 1 << 31;
 const STORED_LEN_MASK: u32 = !COMPRESSED_LEN_FLAG;
 const COMPRESSED_ENTRY_HEADER_BYTES: usize = 4;
@@ -792,6 +798,112 @@ impl DeferredRetirement {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SUPPORTED_SEGMENT_VERSION: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn supported_segment_version() -> u32 {
+    #[cfg(test)]
+    if let Some(version) = TEST_SUPPORTED_SEGMENT_VERSION.with(std::cell::Cell::get) {
+        return version;
+    }
+    MAX_SUPPORTED_SEGMENT_VERSION
+}
+
+/// Runs `run` as an engine whose newest readable payload-segment format is
+/// `version`, so a specification can prove the open guard an engine that
+/// predates a newer format would apply. Restores the previous value even when
+/// the specification panics.
+#[cfg(test)]
+pub(crate) fn with_supported_segment_version_for_test<T>(
+    version: u32,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SUPPORTED_SEGMENT_VERSION.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = TEST_SUPPORTED_SEGMENT_VERSION.with(|cell| cell.replace(Some(version)));
+    let _restore = Restore(previous);
+    run()
+}
+
+/// Refuses an authority whose payload segments use a format newer than
+/// `supported`. Each segment contributes one read of its 48-byte header
+/// (magic, version, identity and layout) and no payload byte; the scan stops
+/// at the first newer segment. Staging files (`.new-*`) are not segments yet
+/// and are skipped. Returns how many segment headers it read.
+fn scan_segment_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::Result<u64> {
+    let root = data_dir.join("payload-segments");
+    let mut scanned = 0_u64;
+    for entry in vfs.read_directory_entries(&root)? {
+        let Some(name) = entry.path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".pseg") || name.starts_with(".new-") {
+            continue;
+        }
+        let kind = match entry.kind {
+            Some(kind) => kind,
+            None => vfs.metadata(&entry.path)?,
+        };
+        if kind != FileKind::File {
+            continue;
+        }
+        scanned += scan_segment_header(vfs, &entry.path, data_dir, supported)?;
+    }
+    Ok(scanned)
+}
+
+fn scan_segment_header(
+    vfs: &dyn Vfs,
+    path: &Path,
+    authority: &Path,
+    supported: u32,
+) -> io::Result<u64> {
+    let mut file = match vfs.open(
+        path,
+        OpenRequest {
+            read: true,
+            ..OpenRequest::default()
+        },
+    ) {
+        Ok(file) => file,
+        // A listing and the open are separate VFS calls; a segment that
+        // vanished between them is simply not part of this store.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut header = [0_u8; HEADER_BYTES];
+    match file.read_exact_at(0, &mut header) {
+        Ok(()) => {}
+        // A file shorter than one header is not a complete segment; the
+        // verified-open path reports that corruption if the catalog names it.
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+        Err(error) => return Err(error),
+    }
+    if &header[..8] != HEADER_MAGIC {
+        return Ok(0);
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    if version > supported {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            UnsupportedBlockFormat::payload_segment(
+                authority.to_path_buf(),
+                path.to_path_buf(),
+                version,
+                supported,
+            ),
+        ));
+    }
+    Ok(1)
+}
+
 pub struct PayloadSegmentStore {
     root: PathBuf,
     vfs: Arc<dyn Vfs>,
@@ -827,6 +939,11 @@ impl PayloadSegmentStore {
         if vfs.metadata(&root)? != FileKind::Directory {
             return Err(invalid_data("payload segment root is not a real directory"));
         }
+        // Declarative format refusal before the store value exists: a segment
+        // written by a newer engine fails the open as one typed error instead
+        // of a mid-read integrity failure. The scan reads only fixed-size
+        // headers; no payload, index or catalog is touched.
+        scan_segment_headers(data_dir, vfs.as_ref(), supported_segment_version())?;
         Ok(Self {
             root,
             vfs,
@@ -2480,6 +2597,9 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block::{
+        count_read_io_for_test, unsupported_block_format, BlockStore, UnsupportedBlockFormat,
+    };
     use crate::vfs::{DeterministicVfs, FaultAction, FaultRule, Operation};
     use std::collections::BTreeMap;
     use std::fs::OpenOptions;
@@ -2499,6 +2619,176 @@ mod tests {
             .map(|payload| (BlockId::for_payload(payload), payload.to_vec()))
             .collect();
         (segment_id, by_id.keys().copied().collect(), by_id)
+    }
+
+    /// The guard must not narrow what this engine reads: a v1 segment opens
+    /// and serves its blocks.
+    #[test]
+    fn an_authority_with_v1_segments_opens_and_serves_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlockStore::initialize(directory.path()).unwrap();
+        let (segment_id, ids, payloads) = fixture();
+        store
+            .payload_segment_store()
+            .unwrap()
+            .create(segment_id, ids.clone(), |id| Ok(payloads[&id].clone()))
+            .unwrap();
+        drop(store);
+        let path = directory
+            .path()
+            .join("payload-segments")
+            .join(format!("{}.pseg", segment_id.simple()));
+        let encoded = std::fs::read(&path).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            FORMAT_VERSION
+        );
+
+        let reopened = BlockStore::open(directory.path()).unwrap();
+        let segment = reopened
+            .payload_segment_store()
+            .unwrap()
+            .open_segment(segment_id)
+            .unwrap();
+        for id in ids {
+            assert_eq!(segment.get(id).unwrap().unwrap(), payloads[&id]);
+        }
+    }
+
+    /// A store with a v2 segment, opened as an engine that predates the v2
+    /// format, must answer one typed refusal before any payload is read. The
+    /// compressed payload is corrupted so a payload read would fail its CRC;
+    /// the guard's answer can only come from the 48-byte header.
+    #[test]
+    fn an_engine_that_predates_the_segment_format_refuses_at_open_before_reading_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlockStore::initialize(directory.path()).unwrap();
+        let payload = vec![b'z'; 4096];
+        let id = BlockId::for_payload(&payload);
+        let segment_id = Uuid::from_bytes([42; 16]);
+        store
+            .payload_segment_store()
+            .unwrap()
+            .create(segment_id, vec![id], |_| Ok(payload.clone()))
+            .unwrap();
+        drop(store);
+        let path = directory
+            .path()
+            .join("payload-segments")
+            .join(format!("{}.pseg", segment_id.simple()));
+        let mut encoded = std::fs::read(&path).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            COMPRESSED_SEGMENT_VERSION
+        );
+        encoded[HEADER_BYTES] ^= 0x5a;
+        std::fs::write(&path, &encoded).unwrap();
+
+        let error =
+            with_supported_segment_version_for_test(1, || BlockStore::open(directory.path()))
+                .err()
+                .expect("the older engine refuses the v2 store");
+        let refusal = unsupported_block_format(&error).expect("typed open refusal");
+        assert_eq!(refusal.code(), UnsupportedBlockFormat::CODE);
+        assert_eq!(refusal.found_version(), COMPRESSED_SEGMENT_VERSION);
+        assert_eq!(refusal.supported_version(), 1);
+        assert_eq!(refusal.authority(), directory.path());
+        assert_eq!(refusal.block_path(), path.as_path());
+        let message = error.to_string();
+        assert!(message.contains("payload segment"), "{message}");
+        assert!(message.contains("upgrade the engine"), "{message}");
+        assert!(
+            message.contains("restore the authority from a backup"),
+            "{message}"
+        );
+    }
+
+    /// A refused open holds no lease, cache or partial reader: the same
+    /// authority opens at its real supported version and serves the segment.
+    #[test]
+    fn a_refused_segment_open_leaves_no_partial_authority_behind() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlockStore::initialize(directory.path()).unwrap();
+        let payload = vec![b'r'; 4096];
+        let id = BlockId::for_payload(&payload);
+        let segment_id = Uuid::from_bytes([43; 16]);
+        store
+            .payload_segment_store()
+            .unwrap()
+            .create(segment_id, vec![id], |_| Ok(payload.clone()))
+            .unwrap();
+        drop(store);
+
+        let error =
+            with_supported_segment_version_for_test(1, || BlockStore::open(directory.path()))
+                .err()
+                .expect("the older engine refuses the v2 store");
+        assert!(unsupported_block_format(&error).is_some(), "{error}");
+
+        let reopened = BlockStore::open(directory.path()).unwrap();
+        let segment = reopened
+            .payload_segment_store()
+            .unwrap()
+            .open_segment(segment_id)
+            .unwrap();
+        assert_eq!(segment.get(id).unwrap().unwrap(), payload);
+    }
+
+    /// The scan pays one 48-byte header read per segment and reads no payload:
+    /// three segments cost exactly three Open/Read operations, and only
+    /// `payload-segments/` is listed, never the data root.
+    #[test]
+    fn the_segment_open_guard_reads_one_header_per_segment_and_no_payload() {
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let store = BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        let segments = store.payload_segment_store().unwrap();
+        for seed in 0..3_u8 {
+            let payload = vec![b'0' + seed; 4096];
+            let id = BlockId::for_payload(&payload);
+            segments
+                .create(Uuid::from_bytes([seed + 10; 16]), vec![id], |_| {
+                    Ok(payload.clone())
+                })
+                .unwrap();
+        }
+        drop(store);
+
+        let (scanned, (opens, reads)) = count_read_io_for_test(&vfs, || {
+            scan_segment_headers(
+                Path::new("/data"),
+                vfs.as_ref(),
+                MAX_SUPPORTED_SEGMENT_VERSION,
+            )
+        });
+        assert_eq!(scanned.unwrap(), 3);
+        assert_eq!((opens, reads), (3, 3));
+
+        let (error, (opens, reads)) = count_read_io_for_test(&vfs, || {
+            with_supported_segment_version_for_test(1, || {
+                PayloadSegmentStore::open_with_vfs(Path::new("/data"), vfs.clone())
+            })
+        });
+        let error = error
+            .err()
+            .expect("the older engine refuses the v2 segments");
+        assert!(unsupported_block_format(&error).is_some());
+        assert_eq!(
+            (opens, reads),
+            (1, 1),
+            "the refused open must stop at the first segment header"
+        );
+        let directory_reads = vfs.directory_reads().unwrap();
+        assert!(directory_reads
+            .iter()
+            .any(|path| path == Path::new("/data/payload-segments")));
+        assert!(
+            !directory_reads
+                .iter()
+                .any(|path| path == Path::new("/data")),
+            "the open guard scanned the data root"
+        );
     }
 
     #[test]
@@ -3892,5 +4182,39 @@ mod segment_read_bench {
         );
         drop(store);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Open-time segment header scan cost: `files` one-block segments on the
+    /// volume under study, then one timed scan. Run with
+    /// `--ignored --nocapture`; `TOFU_DB_SEGMENT_SCAN_BENCH_FILES` sets the
+    /// file count. Figures live in `docs/TOFUDB_BLOCK_READ_PATH.md`.
+    #[test]
+    #[ignore]
+    fn segment_open_header_scan_bench() {
+        let files = env_usize("TOFU_DB_SEGMENT_SCAN_BENCH_FILES", 2_000);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("payload-segments");
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..files {
+            let segment_id = Uuid::from_u128(index as u128 + 1);
+            let mut header = [0_u8; HEADER_BYTES];
+            header[..8].copy_from_slice(HEADER_MAGIC);
+            header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+            header[12..16].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
+            header[16..32].copy_from_slice(segment_id.as_bytes());
+            std::fs::write(root.join(format!("{}.pseg", segment_id.simple())), header).unwrap();
+        }
+        let started = Instant::now();
+        let scanned =
+            scan_segment_headers(directory.path(), &RealVfs, MAX_SUPPORTED_SEGMENT_VERSION)
+                .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "segment_open_scan files={} scanned={} total_ms={:.3} per_file_us={:.2}",
+            files,
+            scanned,
+            elapsed.as_secs_f64() * 1e3,
+            elapsed.as_secs_f64() * 1e6 / scanned as f64,
+        );
     }
 }

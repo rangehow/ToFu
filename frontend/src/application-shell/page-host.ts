@@ -8,15 +8,15 @@ let disposePage: (() => void) | undefined;
 let routePage: ((path: string) => void) | undefined;
 let navigate: ((page: Workspace) => Promise<void>) | undefined;
 let workspaceChanged: ((page: Workspace) => void) | undefined;
+let syncNavigation: (() => void) | undefined;
 
 export function workspacePath(): string {
   return window.location.hash.startsWith('#/') ? window.location.hash.slice(2) : '';
 }
 
-export function showWorkspace(page: Workspace, updateAddress = true): void {
-  if (active !== page) { disposePage?.(); disposePage = undefined; routePage = undefined; }
-  active = page;
-  workspaceChanged?.(page);
+function applyWorkspaceChrome(page: Workspace): void {
+  // Release pre-paint landing camouflage once the shell names a workspace.
+  document.documentElement.removeAttribute('data-landing');
   document.body.dataset.workspace = page;
   const paper = document.getElementById('paperModeContainer');
   if (paper) paper.style.display = page === 'paper' ? 'flex' : 'none';
@@ -29,6 +29,13 @@ export function showWorkspace(page: Workspace, updateAddress = true): void {
     if (link.dataset.workspaceLink === page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
+}
+
+export function showWorkspace(page: Workspace, updateAddress = true): void {
+  if (active !== page) { disposePage?.(); disposePage = undefined; routePage = undefined; }
+  active = page;
+  workspaceChanged?.(page);
+  applyWorkspaceChrome(page);
   const addressedWorkspace = workspacePath().split('/')[0] || 'chat';
   if (updateAddress && addressedWorkspace !== page) {
     // Direct reader commands retain their arguments; do not re-enter on a hash event.
@@ -52,7 +59,12 @@ export function hasMountedWorkspace(page: Workspace): boolean {
 }
 
 export function goToWorkspace(path: string): void {
-  if (workspacePath() === path) return;
+  if (workspacePath() === path) {
+    const name = path.split('/')[0] || 'chat';
+    if (name === active && document.body.dataset.workspace === active) return;
+    syncNavigation?.();
+    return;
+  }
   window.location.hash = `/${path}`;
 }
 
@@ -71,22 +83,42 @@ export function installWorkspaceNavigation(
     if (!['chat', 'paper', 'world', 'devices'].includes(name)) return;
     // Release hidden-workspace resources before lazy imports compete for sockets.
     workspaceChanged?.(name as Workspace);
-    if (name === active) { routePage?.(path); return; }
+    if (name === active) {
+      pendingPath = undefined;
+      if (document.body.dataset.workspace !== active
+          || document.documentElement.hasAttribute('data-landing')) {
+        applyWorkspaceChrome(active);
+      }
+      routePage?.(path);
+      return;
+    }
     if (pendingPath === path) return;
     pendingPath = path;
+    const previous = active;
     void navigate?.(name as Workspace).catch(error => {
-      if (pendingPath === path) workspaceChanged?.(active);
+      if (pendingPath === path) {
+        pendingPath = undefined;
+        // If the loader switched `active` before throwing (without mounting),
+        // roll back to the previous workspace; otherwise reveal `active` so
+        // pre-paint html[data-landing="world"] never strands the viewport blank.
+        const fallback = active === name && !hasMountedWorkspace(name as Workspace)
+          ? previous
+          : active;
+        showWorkspace(fallback, false);
+      }
       onError(error);
     }).finally(() => {
       if (pendingPath === path) pendingPath = undefined;
     });
   };
+  syncNavigation = changed;
   window.addEventListener('hashchange', changed);
   window.addEventListener('popstate', changed);
   changed();
   return () => {
     window.removeEventListener('hashchange', changed);
     window.removeEventListener('popstate', changed);
+    if (syncNavigation === changed) syncNavigation = undefined;
     disposePage?.(); disposePage = undefined; routePage = undefined; navigate = undefined;
     workspaceChanged = undefined;
   };

@@ -55,16 +55,20 @@ async def add_static_cache_headers(response: Any) -> Any:
     """Apply MIME and cache policy to the explicit offloaded static route."""
     if not request.path.startswith('/static/'):
         return response
-    # A stale-asset self-heal target changes on every build and is never safe
-    # to freeze as immutable.
-    if 300 <= response.status_code < 400:
+    # Redirects and error responses must never inherit immutable static cache
+    # headers or have their error Content-Type rewritten as JS/CSS.
+    status = response.status_code
+    if status < 200:
+        return response
+    if status >= 400 or (300 <= status < 400 and status != 304):
         response.headers['Cache-Control'] = 'no-store'
         return response
 
-    if request.path.endswith(('.js', '.mjs')):
-        response.content_type = 'text/javascript; charset=utf-8'
-    elif request.path.endswith('.css'):
-        response.content_type = 'text/css; charset=utf-8'
+    if 200 <= status < 300:
+        if request.path.endswith(('.js', '.mjs')):
+            response.content_type = 'text/javascript; charset=utf-8'
+        elif request.path.endswith('.css'):
+            response.content_type = 'text/css; charset=utf-8'
 
     if request.path == '/static/vite/manifest.json':
         response.headers['Cache-Control'] = 'no-store'

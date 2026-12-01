@@ -93,6 +93,8 @@ def test_missing_file_is_404(client):
     async def go():
         resp = await client.get('/static/vite/assets/does-not-exist-xyz.js')
         assert resp.status_code == 404
+        assert resp.headers.get('Cache-Control') == 'no-store'
+        assert 'javascript' not in (resp.content_type or '').lower()
     _run_async(go())
 
 
@@ -124,6 +126,8 @@ def test_read_timeout_is_503(client, monkeypatch):
         resp = await client.get('/static/vite/assets/entry.js')
         elapsed = time.monotonic() - t0
         assert resp.status_code == 503, 'expected 503, got %d' % resp.status_code
+        assert resp.headers.get('Cache-Control') == 'no-store'
+        assert 'javascript' not in (resp.content_type or '').lower()
         assert elapsed < 2.0, 'timeout did not fire fast (%.2fs) — loop blocked?' % elapsed
     _run_async(go())
 

@@ -84,22 +84,43 @@ function syncLanguageCookie(language: UiLanguage): void {
   }
 }
 
+async function fetchCatalog(
+  language: UiLanguage,
+  url: string,
+  init: RequestInit,
+): Promise<Messages> {
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    throw new Error(`Locale catalog request failed (${language}): ${response.status}`);
+  }
+  return decodeMessages(language, await response.json());
+}
+
 async function loadLanguage(language: UiLanguage): Promise<Messages> {
   const current = loaded.get(language);
   if (current) return current;
   const pending = loading.get(language);
   if (pending) return pending;
-  const request = fetch(descriptors.get(language)!.catalogUrl, {
-    cache: 'force-cache',
-    credentials: 'same-origin',
-  }).then(async (response) => {
-    if (!response.ok) {
-      throw new Error(`Locale catalog request failed (${language}): ${response.status}`);
+  const url = descriptors.get(language)!.catalogUrl;
+  const request = (async () => {
+    let messages: Messages;
+    try {
+      // Valid hashed catalogs carry immutable HTTP cache headers; avoid
+      // force-cache so stale or error entries are never pinned across reloads.
+      messages = await fetchCatalog(language, url, {
+        credentials: 'same-origin',
+      });
+    } catch {
+      // Recover once from a poisoned HTTP cache entry without requiring a
+      // manual hard refresh.
+      messages = await fetchCatalog(language, url, {
+        cache: 'reload',
+        credentials: 'same-origin',
+      });
     }
-    const messages = decodeMessages(language, await response.json());
     loaded.set(language, messages);
     return messages;
-  });
+  })();
   loading.set(language, request);
   try {
     return await request;

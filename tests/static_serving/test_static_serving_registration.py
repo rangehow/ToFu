@@ -61,6 +61,19 @@ def test_static_route_registration_is_idempotent_and_instance_local(tmp_path):
             assert manifest.status_code == 200
             assert manifest.headers['Cache-Control'] == 'no-store'
 
+            missing = await app.test_client().get('/static/vite/assets/missing.js')
+            assert missing.status_code == 404
+            assert missing.headers['Cache-Control'] == 'no-store'
+            assert 'javascript' not in (missing.content_type or '').lower()
+
+            revalidated = await app.test_client().get(
+                '/static/vite/assets/chunk.mjs',
+                headers={'If-None-Match': chunk.headers['ETag']},
+            )
+            assert revalidated.status_code == 304
+            assert revalidated.headers['Cache-Control'] == (
+                'public, max-age=31536000, immutable')
+
     asyncio.run(exercise())
 
 

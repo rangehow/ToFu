@@ -111,8 +111,11 @@ def _quoted_subjects(query):
 def _subject_anchors(query):
     # Preserve quoted phrases before syntax removal; operator operands never
     # become identifiers. Hyphen/underscore/space variants share normalization.
+    # Use the same identifier grammar as query_identifiers: dropping camel-case
+    # names here made vLLM/macOS/JAX invisible in an observed body, so a
+    # translated page that names the requested product stayed weak_match.
     phrases = _quoted_subjects(query)
-    identifiers = _IDENTIFIER.findall(query_subject(query))
+    identifiers = _DISTINCTIVE_IDENTIFIER.findall(query_subject(query))
     return [s for s in phrases + identifiers if query_terms('"' + s + '"')]
 
 
@@ -280,10 +283,17 @@ def _classify_source(query, text):
 
 
 def _script_families(text):
+    """Script families precise enough to distinguish Han, Kana and Hangul.
+
+    One shared ``east_asian`` family made a Chinese query and a Japanese page
+    look same-language, so the fetched-body uncertainty path never applied.
+    """
     families = set()
     for pattern, family in (
         (r'[A-Za-z]', 'latin'),
-        (r'[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]', 'east_asian'),
+        (r'[\u3400-\u4dbf\u4e00-\u9fff]', 'han'),
+        (r'[\u3040-\u309f\u30a0-\u30ff]', 'kana'),
+        (r'[\uac00-\ud7af]', 'hangul'),
         (r'[\u0400-\u052f]', 'cyrillic'),
         (r'[\u0600-\u06ff]', 'arabic'),
         (r'[\u0900-\u097f]', 'devanagari'),
@@ -367,18 +377,25 @@ def is_established_evidence(result):
 
     Weak or absent lexical evidence leaves a result an unverified candidate.
     For unquoted, non-identifier queries the existing cross-language fetched-body
-    path keeps uncertain material readable; structured subjects and quotations
-    require actual lexical evidence.
+    path keeps uncertain material readable; a quotation requires its literal,
+    and a structured subject requires that identifier in the observed body.
     """
     if result.get('relevance') not in ('weak_match', 'unverified'):
         return True
     evidence = result.get('relevance_evidence') or {}
-    # Neither a different script nor fetching establishes a quoted literal or
-    # technical subject. In a mixed batch, a useful row must not promote a
-    # completely unrelated cross-script page to the primary result pool.
+    # Neither a different script nor fetching establishes a quoted literal.
+    # In a mixed batch, a useful row must not promote a completely unrelated
+    # cross-script page to the primary result pool.
     query = evidence.get('query')
-    if _quoted_subjects(query) or query_identifiers(query):
+    if _quoted_subjects(query):
         return False
+    identifiers = query_identifiers(query)
+    if identifiers:
+        # A translated page can name the requested model/product while sharing
+        # none of the query's other terms. Require that identifier in the
+        # observed body; every other structured subject stays a candidate.
+        body = fetched_body(result)
+        return any(_contains_subject(identifier, body) for identifier in identifiers)
     return bool(result.get('full_content') and evidence.get('cross_language'))
 
 

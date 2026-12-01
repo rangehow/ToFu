@@ -88,17 +88,12 @@ class Slot:
     capabilities: set       # {'text', 'vision', 'thinking', 'cheap'}
 
     def __post_init__(self):
-        # Model-routing v2 may store a provider-face spelling
-        # (``openai_chat`` / ``anthropic_messages`` / ``openai_responses``);
-        # transport and slot policy use canonical wire protocols. Normalize at
-        # the shared construction boundary so pooled and request-scoped slots
-        # cannot choose different wire endpoints for the same Connection.
-        # An unknown spelling stays untouched and is rejected at preparation.
-        if self.protocol:
-            from lib.llm.request import canonical_wire_protocol
-            canonical = canonical_wire_protocol(self.protocol)
-            if canonical is not None:
-                self.protocol = canonical
+        # Model-routing v2 stores ``openai_responses``; transport and slot
+        # policy use ``responses``. Normalize at the shared construction
+        # boundary so pooled and request-scoped slots cannot choose different
+        # wire endpoints for the same Connection.
+        if self.protocol == 'openai_responses':
+            self.protocol = 'responses'
         # Defensive copy — prevent shared-reference bugs when
         # multiple Slots are built from the same caps set.
         self.capabilities = set(self.capabilities)

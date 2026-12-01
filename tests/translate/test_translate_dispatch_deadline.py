@@ -437,42 +437,6 @@ def test_deterministic_dispatch_rejection_has_no_outer_retry(
     assert sleeps == []
 
 
-def test_unsupported_wire_protocol_fails_fast_without_outer_backoff(monkeypatch):
-    """An unsendable local request must not burn the 1+2+4+8+16s retry ladder."""
-    from lib.llm.llm_errors import LocalRequestPreparationError
-    from lib.translate.engine import _engine
-
-    calls = {'n': 0}
-    sleeps = []
-    monkeypatch.setattr('lib.mt_provider.is_mt_configured', lambda: False)
-    monkeypatch.setattr(
-        'lib.llm_dispatch.factory.get_dispatcher', lambda: object())
-    monkeypatch.setattr(
-        _engine._TranslationDeadline, 'sleep',
-        lambda _deadline, seconds: sleeps.append(seconds))
-
-    def reject(*_args, **_kwargs):
-        calls['n'] += 1
-        raise LocalRequestPreparationError(
-            'unsupported_wire_protocol', stage='wire_projection')
-
-    monkeypatch.setattr('lib.llm_dispatch.smart_chat', reject)
-
-    with pytest.raises(LocalRequestPreparationError,
-                       match='unsupported_wire_protocol'):
-        _engine._translate_one_chunk(
-            'This sentence needs a Chinese translation.',
-            'Translate faithfully.',
-            source='English',
-            target='Chinese',
-            overall_deadline=600,
-            use_cache=False,
-        )
-
-    assert calls['n'] == 1
-    assert sleeps == []
-
-
 def test_translation_dispatch_drops_conversation_affinity(monkeypatch):
     """Stateless translation never waits on / rebinds a conv's sticky key."""
     from lib.llm_dispatch import conv_affinity

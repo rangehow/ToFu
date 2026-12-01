@@ -464,7 +464,9 @@ their targets are unknowable, and the owner asked for them to overlap.
 ### Read-only qualification and the serial rollback (Python peer)
 
 The Python pipeline exposes the same conservative selector the native
-scheduler already has. `parallel_tool_names` is read from the task config by
+scheduler already has (same field name and qualification rule; the defaults
+differ because the application's Python root loop already selected all-call
+dispatch). `parallel_tool_names` is read from the task config by
 `execute_tool_pipeline` before admission:
 
 - absent: the owner-decided all-call scheduler above; no change to existing

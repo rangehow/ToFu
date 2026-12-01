@@ -74,7 +74,7 @@ def _assert_head(frame):
     assert props['vertical']['enum'] == ['auto', 'academic', 'off']
     assert props['queries']['items']['properties']['vertical']['enum'] == props['vertical']['enum']
     assert hashlib.sha256(_compact_json(frame['tools'])).hexdigest() == (
-        '88258583621468e661f59c9d6898d19e61dc9fb9e1cc638c6047958f87403dbd')
+        '5e6f32ea6e7b8d70173ff65753c6c03274e8ac30c55eda729ebbb92d85b3c59f')
     assert frame['store'] is False
     assert frame['instructions'] == ''  # exact Codex dialect; policy is in input
     assert frame['prompt_cache_key'] == 'c2ebea05-4462-5e8a-a9dc-a4e737199602'

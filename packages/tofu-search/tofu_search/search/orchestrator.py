@@ -288,6 +288,36 @@ def _accept_engine_batch(tag, batch, query, elapsed, engine_counts,
     return True
 
 
+def _default_web_engines():
+    return [
+        ('DDG-HTML', search_ddg_html, 20),
+        ('Brave', search_brave, 20),
+        ('Bing', search_bing, 20),
+        ('DDG-API', search_ddg_api, 6),
+        ('SearXNG', search_searxng, 6),
+        ('Marginalia', search_marginalia, 6),
+    ]
+
+
+def _deferred_wave_label(deferred_engines):
+    return (
+        'api-providers'
+        if all(str(name).startswith(GATEWAY_TAG_PREFIX) for name in deferred_engines)
+        else 'free-engines'
+    )
+
+
+def _build_engine_breakdown(all_results):
+    breakdown = {}
+    for row in all_results:
+        eng = row.get('source', 'Unknown')
+        breakdown.setdefault(eng, []).append({
+            'url': row['url'],
+            'title': row.get('title', '')[:100],
+        })
+    return breakdown
+
+
 @with_bound_optional_providers
 def _perform_web_search_impl(query, max_results=None, user_question='', freshness='',
                              *, fetch_pages=True, filter_pages=True, rerank=True,
@@ -367,14 +397,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
             'The query is %d characters; search engines accept at most %d, so '
             'no engine was queried.' % (query_chars, MAX_QUERY_CHARS))
 
-    web_engines = [
-        ('DDG-HTML', search_ddg_html, 20),
-        ('Brave',    search_brave,    20),
-        ('Bing',     search_bing,     20),
-        ('DDG-API',  search_ddg_api,   6),
-        ('SearXNG',  search_searxng,   6),
-        ('Marginalia', search_marginalia, 6),
-    ]
+    web_engines = _default_web_engines()
     try:
         selection = select_engines(
             query, engines, freshness, web_engines=web_engines,
@@ -544,19 +567,11 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
                                  cancel_futures=True)
 
     _run_engine_wave(engine_allow)
-    # Deferred engines run only when the initial wave produced no query-relevant
-    # candidate (paid APIs -> free engines under 'fallback', or free -> paid
-    # APIs under 'free_first').
     _left = _budget_left()
     if (deferred_engines and not _has_useful_candidates() and not _deadline_hit
             and (_left is None or _left > 5)):
-        deferred_label = (
-            'api-providers'
-            if all(str(name).startswith(GATEWAY_TAG_PREFIX) for name in deferred_engines)
-            else 'free-engines'
-        )
-        logger.info('[Search] No useful first-wave evidence, running %s: %r',
-                    deferred_label, query[:80])
+        deferred_label = _deferred_wave_label(deferred_engines)
+        logger.info('[Search] No useful first-wave evidence, running %s: %r', deferred_label, query[:80])
         fallback_attempts.append(deferred_label)
         _run_engine_wave(deferred_engines)
 
@@ -628,14 +643,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
                                  engine_counts, engine_unrelated, engine_timings,
                                  engine_blocklist_rejected, _submit_fetches_for_batch)
 
-    # ── Build engine breakdown for diagnostics (before dedup) ──
-    engine_breakdown = {}
-    for r in all_results:
-        eng = r.get('source', 'Unknown')
-        engine_breakdown.setdefault(eng, []).append({
-            'url': r['url'],
-            'title': r.get('title', '')[:100],
-        })
+    engine_breakdown = _build_engine_breakdown(all_results)
 
     url_dedup_count = len(unique_results)
     step_timings['step2_url_dedup'] = 0.0

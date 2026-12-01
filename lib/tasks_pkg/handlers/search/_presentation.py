@@ -102,6 +102,65 @@ def search_observation(query, results, diagnostics=None, engine_breakdown=None,
             'deadline_hit': bool(getattr(results, '_deadline_hit', False))}
 
 
+def format_focused_fetch_passages(target_url, focus_query, raw_source, *,
+                                  unknown_note='',
+                                  max_chars=SEARCH_PREVIEW_CONTENT_CHARS):
+    """Select exact query-relevant passages locally via Rust/lexical passages."""
+    from tofu_search.passages import select_relevant_passages
+    excerpt = select_relevant_passages(raw_source, focus_query, max_chars)
+    trimmed = len(excerpt) < len(raw_source)
+    text = (
+        f'Focused passages from {target_url} for "{focus_query}" '
+        f'({len(excerpt):,} / {len(raw_source):,} chars):\n\n'
+        f'{excerpt}{unknown_note}'
+    )
+    return text, trimmed
+
+
+class _ProjectedResults(list):
+    """Shallow result-list view preserving SearchResultList sidecar attributes."""
+
+
+def _dedup_batch_result_bodies(results, query_index, seen_body_urls, per_query_budget):
+    """Avoid repeating identical verbatim page bodies across queries in one batch.
+
+    Only deduplicates when an earlier query had room to render the page body in
+    full (never hides query-2 passages from a long document that query 1 only
+    sliced around query 1's terms), and preserves result-list sidecars such as
+    ``_deadline_hit`` and ``_unverified_candidates``.
+    """
+    if not results:
+        return results
+    try:
+        from tofu_search.search.dedup import canonical_url_key
+    except Exception:
+        canonical_url_key = lambda u: (u or '').strip().lower()
+    per_row_cap = max(1, per_query_budget // max(1, len(results)))
+    projected = _ProjectedResults()
+    for attr in ('_deadline_hit', '_unverified_candidates', '_search_diag', '_engine_breakdown'):
+        if hasattr(results, attr):
+            setattr(projected, attr, getattr(results, attr))
+    for row in results:
+        if not isinstance(row, dict):
+            projected.append(row)
+            continue
+        url = row.get('url') or ''
+        body = row.get('full_content') or ''
+        key = canonical_url_key(url) if url else ''
+        if key and body and len(body) <= per_row_cap:
+            first_seen = seen_body_urls.get(key)
+            if first_seen is not None and first_seen != query_index:
+                copy_row = dict(row)
+                copy_row['full_content'] = (
+                    f'[Same page body already shown in Search {first_seen} above]'
+                )
+                projected.append(copy_row)
+                continue
+            seen_body_urls.setdefault(key, query_index)
+        projected.append(row)
+    return projected
+
+
 def format_search_observations(observations, formatter):
     """Capture first; budget body text across queries, never trim diagnostics.
 
@@ -117,12 +176,17 @@ def format_search_observations(observations, formatter):
     parts = []
     count = len(observations)
     budget = SEARCH_PREVIEW_CONTENT_CHARS // max(1, count)
-    for item in observations:
+    seen_body_urls: dict[str, int] = {}
+    for idx, item in enumerate(observations, 1):
         query = item['query']
         if item.get('failure'):
             text = item['failure']
         else:
-            text = formatter(item['results'], search_diag=item['diagnostics'],
+            rendered_results = (
+                _dedup_batch_result_bodies(item['results'], idx, seen_body_urls, budget)
+                if count > 1 else item['results']
+            )
+            text = formatter(rendered_results, search_diag=item['diagnostics'],
                              query=query, max_total_content_chars=budget)
             if item['vertical']:
                 text = _vertical_header_for_llm(item['vertical']) + text

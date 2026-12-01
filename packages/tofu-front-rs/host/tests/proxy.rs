@@ -823,3 +823,178 @@ async fn does_not_forward_principal_on_reject_public_without_token_or_open_mode_
     let _ = std::fs::remove_dir_all(root);
     server.abort();
 }
+
+#[tokio::test]
+async fn auth_gate_v4_rfc7807_head_fallback_405_and_retired_prefix_parity() {
+    let (upstream, server) = upstream().await;
+    let root = std::env::temp_dir().join(format!("tofu-front-v4parity-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let open_gate = std::sync::Arc::new(tofu_front_host::storage_auth::AuthGate::with_policy(
+        std::sync::Arc::new(FakeValidator {
+            token: "tofu_live_valid",
+            context: auth_context(&["usage"]),
+        }),
+        tofu_front_host::auth_mode::AuthMode::Open,
+        false,
+    ));
+    let address = host_with_auth(upstream, root.clone(), open_gate).await;
+
+    // 1. HEAD falls back to GET operation in authz (public GET /api/v4/meta -> allowed).
+    let head_meta = request(
+        address,
+        "HEAD /api/v4/meta HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head_meta.starts_with("HTTP/1.1 201"), "{head_meta}");
+
+    // 2. Wrong method on known v4 route -> 405 RFC 7807 problem+json.
+    let bad_method = request(
+        address,
+        "POST /api/v4/auth/mode HTTP/1.1\r\nHost: front\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(bad_method.starts_with("HTTP/1.1 405"), "{bad_method}");
+    assert!(
+        bad_method
+            .to_ascii_lowercase()
+            .contains("content-type: application/problem+json"),
+        "{bad_method}"
+    );
+    assert!(
+        bad_method
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{bad_method}"
+    );
+
+    // 3. Unknown /api/v4/* route -> 404 RFC 7807 problem+json.
+    let not_found = request(
+        address,
+        "GET /api/v4/not-a-real-route HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(not_found.starts_with("HTTP/1.1 404"), "{not_found}");
+    assert!(
+        not_found
+            .to_ascii_lowercase()
+            .contains("content-type: application/problem+json"),
+        "{not_found}"
+    );
+
+    // 4. Cross-site unauthenticated POST in open mode -> 401 RFC 7807 with code=permission.
+    let cross_site = request(
+        address,
+        "POST /api/v4/messages/cost HTTP/1.1\r\n\
+         Host: front\r\n\
+         Origin: https://evil.example\r\n\
+         Sec-Fetch-Site: cross-site\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert!(cross_site.starts_with("HTTP/1.1 401"), "{cross_site}");
+    assert!(
+        cross_site
+            .to_ascii_lowercase()
+            .contains("content-type: application/problem+json"),
+        "{cross_site}"
+    );
+    assert!(
+        cross_site.contains("\"code\":\"permission\""),
+        "{cross_site}"
+    );
+
+    // 5. Retired /api/v1/* and /api/v3/* bypass AuthGate so upstream can return 426.
+    for retired in ["/api/v1/conversations", "/api/v3/conversations"] {
+        let reply = request(
+            address,
+            &format!("GET {retired} HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            reply.starts_with("HTTP/1.1 201"),
+            "retired prefix {retired} should reach upstream: {reply}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn proxies_websocket_upgrade_bidirectionally_when_push_is_unconfigured() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            req_buf.extend_from_slice(&chunk[..n]);
+            if find(&req_buf, b"\r\n\r\n").is_some() {
+                break;
+            }
+        }
+        let req_text = String::from_utf8_lossy(&req_buf).to_ascii_lowercase();
+        assert!(req_text.contains("upgrade: websocket"), "{req_text}");
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\
+                  Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        // Echo one upgraded payload back to prove bidirectional tunneling.
+        let mut payload = [0u8; 4];
+        stream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"ping");
+        stream.write_all(b"pong").await.unwrap();
+        let _ = stream.shutdown().await;
+    });
+
+    let root = std::env::temp_dir().join(format!("tofu-front-wsproxy-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let address = host(upstream, root.clone()).await;
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            b"GET /api/push HTTP/1.1\r\n\
+              Host: front\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = client.read(&mut byte).await.unwrap();
+        assert!(n > 0, "closed before 101 headers");
+        head.push(byte[0]);
+    }
+    let head_text = String::from_utf8_lossy(&head);
+    assert!(
+        head_text.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {head_text}"
+    );
+    client.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.read_exact(&mut reply),
+    )
+    .await
+    .expect("timed out reading tunneled bytes")
+    .unwrap();
+    assert_eq!(&reply, b"pong");
+
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}

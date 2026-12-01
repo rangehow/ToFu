@@ -2,21 +2,44 @@
 
 ## Scope
 
-`packages/tofu-front-rs/host/` owns the Rust front-door host foundation:
+`packages/tofu-front-rs/host/` owns the Rust front-door host:
 listener bind, local `/healthz`, checkout static assets (`GET`/`HEAD`,
 contract `Cache-Control`, public root static routes, non-blocking `tokio::fs`,
-and fail-closed `no-store` errors), streaming reverse proxy to the retained
-application, the optional native `/api/push` path, signed client-peer and
-principal proxy claims, credential transport selection (`credential.rs`) and
-resolved auth state / scope vocabulary (`auth.rs`).
+conditional `ETag`/`Last-Modified` (`304 Not Modified`), single byte-range
+`Accept-Ranges`/`Range`/`If-Range` (`206 Partial Content` / `416 Range Not
+Satisfiable` with `no-store`) via `static_http.rs`, and fail-closed `no-store`
+errors), native storage-backed conversation SSE ownership
+(`/api/v4/conversation-events` and `/api/v4/conversations/{id}/events` via
+`conversation_sse.rs`), streaming reverse proxy with transparent HTTP/1.1
+WebSocket upgrade tunneling to the retained application, the optional native
+`/api/push` path, signed client-peer and principal proxy claims, credential
+transport selection (`credential.rs`), resolved auth state / scope vocabulary
+(`auth.rs`), and RFC 7807 `application/problem+json` v4 gate errors.
 
 `packages/tofu-front-rs/push/` owns the standalone push socket library.
 
 ## Boundaries
 
-- This is not a selected production front door. Conversation SSE ownership
-  (`/api/v4/conversation-events`) and the default WS push multiplex selection
-  remain with their Python owners until their Phase 1 parity gates pass.
+- `FrontHost` owns `/api/v4/conversation-events` and
+  `/api/v4/conversations/{id}/events` natively whenever
+  `TOFU_STORAGE_CONNECTION_FILE` attaches a `StorageV2Client` (sharing one
+  storage client pool with `StorageAuth`); without a storage connection those
+  routes stay transparently proxied to the upstream application. Production
+  front-door selection and cutover wiring remain a separate wave decision.
+- `static_http.rs` implements deterministic strong Adler-32 `ETag`
+  (`"<mtime>-<size>-<adler32>"`, matching `lib/static_serving.py`), RFC 9110
+  HTTP-date parsing/formatting, `If-None-Match`/`If-Modified-Since` -> `304`,
+  and single byte-range `Range`/`If-Range` -> `206`/`416` using streaming file
+  reads (never buffering full assets for `HEAD`/`304`/`416` or large slices).
+  Unrendered `index.html` templates containing `<!-- TOFU_APP_ASSETS -->` fall
+  through to the upstream renderer.
+- `conversation_sse.rs` owns `GET /api/v4/conversation-events` and
+  `GET /api/v4/conversations/{id}/events` directly over `StorageV2Client`
+  (`turn.sync.changes`, `event.list`, `conversation_watch`) via `spawn_blocking`
+  with an explicit `ConversationSyncStore` port trait, explicit `owner_user_id`
+  isolation from validated `AuthContext`, `Last-Event-ID` > `after` precedence,
+  zero-buffered SSE frame streaming, and immediate cancellation of subscriptions
+  and in-flight storage calls on downstream disconnect.
 - `auth.rs` owns identity/scope state only. It does not authenticate a token,
   read storage, allocate owners or coerce an account subject into a repository
   owner. `owner_user_id` is the only repository identity. Owner ids accept
@@ -24,8 +47,9 @@ resolved auth state / scope vocabulary (`auth.rs`).
   decimal blocks; other Unicode Nd blocks and values above `i64` are an
   intentional narrowing recorded here, not silent parity.
 - `authz.rs` reads `public` / `required_scopes` from the generated
-  `tofu_contracts::generated_api_v1::OPERATIONS`; never add a second route-scope
-  table. `files`, `capabilities`, `agents:bridge`, `agents:mcp`,
+  `tofu_contracts::generated_api_v1::OPERATIONS` (with `HEAD` falling back to
+  `GET` and known-path wrong-method returning `405`); never add a second
+  route-scope table. `files`, `capabilities`, `agents:bridge`, `agents:mcp`,
   `agents:trading`, `conversation.execute`, `skills:read` and `skills:install`
   are capability/below-route scopes, not HTTP route scopes.
 - `storage_auth.rs` is the enforcing credential path: it validates through the
@@ -49,12 +73,12 @@ resolved auth state / scope vocabulary (`auth.rs`).
 
 ```sh
 cd packages/tofu-front-rs/host
-cargo test --offline
-cargo test --offline --test proxy
-cargo clippy --offline --all-targets -- -D warnings
+cargo test --offline --locked
+cargo clippy --offline --locked --all-targets -- -D warnings
 cargo fmt --check
 ```
 
 The auth-state tests mirror `lib/api_keys/_context.py` and
-`lib/identity.require_user_id`. They are a Rust owner port, not a credential
-authority and not a front-door cutover.
+`lib/identity.require_user_id`. Static and SSE integration suites
+(`tests/static_serving.rs`, `tests/conversation_sse.rs`, `tests/proxy.rs`) pin
+wire parity alongside the live `tests/blackbox` differential gate.

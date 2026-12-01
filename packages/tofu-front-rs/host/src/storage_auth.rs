@@ -107,52 +107,64 @@ pub struct StorageAuth {
     touches: Mutex<BTreeMap<String, Instant>>,
 }
 
+/// Open one loopback-only `StorageV2Client` from a `TOFU_STORAGE_CONNECTION_FILE`.
+///
+/// Shared between `StorageAuth` (`credential.validate`/`credential.touch`) and
+/// `ConversationSse` (read-only `turn.sync.changes`/`event.list`/`conversation_watch`)
+/// so the front door holds one session pool per host.
+pub fn open_storage_client(path: &Path, owner_id: u64) -> Result<Arc<StorageV2Client>, AuthError> {
+    if path.as_os_str().is_empty() {
+        return Err(AuthError::Connection("empty path".to_string()));
+    }
+    if owner_id == 0 {
+        return Err(AuthError::Connection(
+            "TOFUDB_OWNER_ID must be positive".to_string(),
+        ));
+    }
+    let document: Value = serde_json::from_slice(
+        &std::fs::read(path).map_err(|error| AuthError::Connection(error.to_string()))?,
+    )
+    .map_err(|error| AuthError::Connection(error.to_string()))?;
+    let host = document
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1");
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err(AuthError::Connection(
+            "storage endpoint must be loopback-only".to_string(),
+        ));
+    }
+    let port = document
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .ok_or_else(|| AuthError::Connection("missing port".to_string()))?;
+    let token = document
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|token| (32..=256).contains(&token.len()))
+        .ok_or_else(|| AuthError::Connection("invalid token".to_string()))?;
+    let tenant = document.get("tenantId").and_then(Value::as_u64);
+    let mut config = ClientConfig::new(host, port, token.as_bytes(), owner_id, tenant);
+    config.timeout = Duration::from_secs(5);
+    let client =
+        StorageV2Client::new(config).map_err(|error| AuthError::Storage(error.code.clone()))?;
+    client.set_write_redactor(Arc::new(AuditTouchRedactor));
+    Ok(Arc::new(client))
+}
+
 impl StorageAuth {
-    pub fn from_connection_file(path: &Path, owner_id: u64) -> Result<Self, AuthError> {
-        if path.as_os_str().is_empty() {
-            return Err(AuthError::Connection("empty path".to_string()));
-        }
-        if owner_id == 0 {
-            return Err(AuthError::Connection(
-                "TOFUDB_OWNER_ID must be positive".to_string(),
-            ));
-        }
-        let document: Value = serde_json::from_slice(
-            &std::fs::read(path).map_err(|error| AuthError::Connection(error.to_string()))?,
-        )
-        .map_err(|error| AuthError::Connection(error.to_string()))?;
-        let host = document
-            .get("host")
-            .and_then(Value::as_str)
-            .unwrap_or("127.0.0.1");
-        if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
-            return Err(AuthError::Connection(
-                "storage endpoint must be loopback-only".to_string(),
-            ));
-        }
-        let port = document
-            .get("port")
-            .and_then(Value::as_u64)
-            .and_then(|port| u16::try_from(port).ok())
-            .ok_or_else(|| AuthError::Connection("missing port".to_string()))?;
-        let token = document
-            .get("token")
-            .and_then(Value::as_str)
-            .filter(|token| (32..=256).contains(&token.len()))
-            .ok_or_else(|| AuthError::Connection("invalid token".to_string()))?;
-        let tenant = document.get("tenantId").and_then(Value::as_u64);
-        let mut config = ClientConfig::new(host, port, token.as_bytes(), owner_id, tenant);
-        config.timeout = Duration::from_secs(5);
-        let client =
-            StorageV2Client::new(config).map_err(|error| AuthError::Storage(error.code.clone()))?;
-        client.set_write_redactor(Arc::new(AuditTouchRedactor));
-        Ok(Self {
-            store: Arc::new(StorageClientStore {
-                client: Arc::new(client),
-            }),
+    pub fn from_client(client: Arc<StorageV2Client>, owner_id: u64) -> Self {
+        Self {
+            store: Arc::new(StorageClientStore { client }),
             owner_id,
             touches: Mutex::new(BTreeMap::new()),
-        })
+        }
+    }
+
+    pub fn from_connection_file(path: &Path, owner_id: u64) -> Result<Self, AuthError> {
+        let client = open_storage_client(path, owner_id)?;
+        Ok(Self::from_client(client, owner_id))
     }
 
     #[cfg(test)]
@@ -257,6 +269,7 @@ pub enum GateDecision {
     Unauthorized,
     Forbidden { missing_scope: String },
     ForbiddenCrossSite,
+    MethodNotAllowed,
     NotFound,
     Unavailable { code: String },
 }
@@ -267,6 +280,7 @@ impl GateDecision {
             Self::Allow(_) => http::StatusCode::OK,
             Self::Unauthorized => http::StatusCode::UNAUTHORIZED,
             Self::Forbidden { .. } | Self::ForbiddenCrossSite => http::StatusCode::FORBIDDEN,
+            Self::MethodNotAllowed => http::StatusCode::METHOD_NOT_ALLOWED,
             Self::NotFound => http::StatusCode::NOT_FOUND,
             Self::Unavailable { .. } => http::StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -285,6 +299,7 @@ impl GateDecision {
             Self::ForbiddenCrossSite => serde_json::json!({
                 "error": "Cross-site request refused",
             }),
+            Self::MethodNotAllowed => serde_json::json!({"error": "Method not allowed"}),
             Self::NotFound => serde_json::json!({"error": "Not found"}),
             Self::Unavailable { code } => serde_json::json!({
                 "error": "Storage authority unavailable",
@@ -366,7 +381,11 @@ impl AuthGate {
         host: &str,
     ) -> GateDecision {
         let Some(operation) = authz::operation_for(method, path) else {
-            return GateDecision::NotFound;
+            return if authz::path_has_any_operation(path) {
+                GateDecision::MethodNotAllowed
+            } else {
+                GateDecision::NotFound
+            };
         };
         if operation.bridge {
             return self.authorize_bridge(headers, method, path).await;

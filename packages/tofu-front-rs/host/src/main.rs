@@ -8,7 +8,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use tofu_front_host::storage_auth::{default_owner_id, AuthGate, StorageAuth};
+use tofu_front_host::conversation_sse::ConversationSse;
+use tofu_front_host::storage_auth::{default_owner_id, open_storage_client, AuthGate, StorageAuth};
 use tofu_front_host::{serve, Config, FrontHost};
 use tokio::net::TcpListener;
 
@@ -19,16 +20,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let static_root = config.static_root.clone();
     let host = FrontHost::new(config).map_err(std::io::Error::other)?;
     // The storage connection file is the enforcing switch: when present the
-    // host validates credentials and applies generated route scopes before
-    // proxying. Without it the foundation keeps the legacy proxy-only behavior.
+    // host validates credentials, applies generated route scopes, and serves
+    // conversation SSE streams directly against storage. Without it the
+    // foundation keeps the legacy proxy-only behavior.
     let host = match std::env::var("TOFU_STORAGE_CONNECTION_FILE")
         .ok()
         .filter(|path| !path.trim().is_empty())
     {
         Some(path) => {
-            let auth = StorageAuth::from_connection_file(Path::new(&path), default_owner_id())
-                .map_err(std::io::Error::other)?;
+            let owner_id = default_owner_id();
+            let client =
+                open_storage_client(Path::new(&path), owner_id).map_err(std::io::Error::other)?;
+            let auth = StorageAuth::from_client(Arc::clone(&client), owner_id);
+            let sse = ConversationSse::with_storage_client(client);
             host.with_auth(Arc::new(AuthGate::new(Arc::new(auth))))
+                .with_conversation_sse(sse)
         }
         None => host,
     };

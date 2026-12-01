@@ -1,55 +1,39 @@
+"""Desktop Agent — permission policy derived from contracts/desktop_node_v1.schema.json.
+
+Single source of truth: tier order, canonical ``allow_*`` keys, and the
+deny-by-default baseline come directly from ``contracts/desktop_node_v1.schema.json``
+via :func:`lib.desktop_wire.node_protocol.node_contract` (never duplicated here).
 """
-Desktop Agent — permission policy (pure, no I/O).
+from __future__ import annotations
 
-Computer-control is powerful: with everything on, the local bridge can run
-arbitrary shell commands, move the mouse and delete files on the user's own
-machine with no per-action confirmation. The safety posture is therefore
-**deny by default** — enabling computer control grants only READ-ONLY tools
-(list/read files inside the declared shared folders, screenshot-less system
-overview); the write / exec / GUI (screen, input and clipboard) tiers must
-each be turned on EXPLICITLY (via the tray toggles or the CLI --allow-* flags).
-File listing and reading stay inside the shared folders on every tier.
-
-This module is pure data + a builder so the policy can be unit-tested without
-starting the agent:
-
-  * ``SAFE_DEFAULT`` — the deny-all baseline (read-only).
-  * ``build_permissions(...)`` — normalise CLI/tray inputs into the dict shape
-    ``dispatch_command`` consumes, with ``allow_all`` as the master override.
-  * ``PERMISSION_KEYS`` — the canonical tier names.
-"""
-
-PERMISSION_KEYS = ('allow_write', 'allow_exec', 'allow_gui', 'allow_egress', 'allow_codex_login')
-
-# Deny-by-default: enabling the agent alone grants ONLY read-only tools.
-SAFE_DEFAULT = {
-    'allow_write': False,
-    'allow_exec': False,
-    'allow_gui': False,
-    'allow_egress': False,
-    'allow_codex_login': False,
-}
+from lib.desktop_wire.node_protocol import node_contract
 
 
-def build_permissions(allow_write=False, allow_exec=False,
-                      allow_gui=False, allow_egress=False, allow_all=False,
-                      allow_codex_login=False) -> dict:
-    """Return a normalised permissions dict.
-
-    ``allow_all`` is a master override that turns on every tier. Each
-    individual flag is coerced to a plain bool so a truthy CLI/UI value (e.g.
-    argparse's store_true, or a tk BooleanVar) always yields ``True``/``False``.
-    """
-    master = bool(allow_all)
-    return {
-        'allow_write': master or bool(allow_write),
-        'allow_exec': master or bool(allow_exec),
-        'allow_gui': master or bool(allow_gui),
-        'allow_egress': master or bool(allow_egress),
-        'allow_codex_login': master or bool(allow_codex_login),
+def _load_policy() -> tuple[tuple[str, ...], dict[str, bool]]:
+    tiers = node_contract()['x-permission-tiers']
+    key_map = tiers['permission_keys']
+    defaults = tiers['default']
+    keys = tuple(key_map[tier] for tier in tiers['order'] if tier in key_map)
+    baseline = {
+        key_map[tier]: bool(defaults.get(tier, False))
+        for tier in tiers['order']
+        if tier in key_map
     }
+    return keys, baseline
 
 
-def safe_default() -> dict:
+PERMISSION_KEYS, SAFE_DEFAULT = _load_policy()
+
+
+def build_permissions(*, allow_all: bool = False, **flags: bool) -> dict[str, bool]:
+    """Return a normalised permissions dict (``allow_all`` enables every tier)."""
+    unknown = set(flags) - set(PERMISSION_KEYS)
+    if unknown:
+        raise TypeError('unexpected permission flag(s): %s' % ', '.join(sorted(unknown)))
+    master = bool(allow_all)
+    return {key: master or bool(flags.get(key, SAFE_DEFAULT[key])) for key in PERMISSION_KEYS}
+
+
+def safe_default() -> dict[str, bool]:
     """Return a fresh copy of the deny-all baseline (safe to mutate)."""
     return dict(SAFE_DEFAULT)

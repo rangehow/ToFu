@@ -141,101 +141,185 @@ def test_legacy_remote_server_migrates_once_keeping_credential(tmp_path, monkeyp
 def test_legacy_connect_line_joins_without_network(tmp_path, monkeypatch):
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'agent.json'))
     import lib.desktop_agent.attachments as attachments_mod
-    monkeypatch.setattr(attachments_mod, '_redeem',
-                        lambda *a, **k: pytest.fail('a connect line needs no pairing'))
-    record = attachments_mod.join('https://corp.example.com/tofu/\ttok_P', node_id='n1')
+    from tests.support.tofu_node import node_binary as built_node_binary
+    binary = str(built_node_binary())
+    record = attachments_mod.join(
+        'https://corp.example.com/tofu/\ttok_P', node_id='n1', binary=binary,
+    )
     assert (record['url'], record['secret']) == ('https://corp.example.com/tofu', 'tok_P')
     from lib.desktop_agent.config import attachments
     assert attachments() == [record]
 
 
 def test_join_tries_via_routes_first_and_stops_on_a_refused_code(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import socket
+    from urllib.parse import quote
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'agent.json'))
+    monkeypatch.setenv('NO_PROXY', '*')
+    monkeypatch.setenv('no_proxy', '*')
     import lib.desktop_agent.attachments as attachments_mod
-    tried = []
+    from tests.support.tofu_node import node_binary as built_node_binary
+    binary = str(built_node_binary())
 
-    def redeem(url, body, timeout):
-        tried.append(url)
-        assert body['node_id'] == 'n1' and body['code'] == 'abcdefgh' and body['kind'] == 'computer'
-        return (None, 'unreachable') if url.startswith('http://10.') else (
-            {'token': 'tok', 'id': 'cred-1'}, '')
+    # 1. Closed loopback port as `via` fails fast, then primary route succeeds.
+    closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed_sock.bind(('127.0.0.1', 0))
+    dead_port = closed_sock.getsockname()[1]
+    closed_sock.close()
+    dead_via = f'http://127.0.0.1:{dead_port}'
 
-    monkeypatch.setattr(attachments_mod, '_redeem', redeem)
-    record = attachments_mod.join(
-        'https://h.example/p/#tofu-pair=abcdefgh&via=http%3A%2F%2F10.0.0.5%3A15000',
-        node_id='n1', name='box')
-    assert tried == ['http://10.0.0.5:15000', 'https://h.example/p']
-    assert record['url'] == 'https://h.example/p'
-    assert record['candidates'] == ['http://10.0.0.5:15000']
+    seen: list[tuple[str, dict]] = []
+
+    class _OkHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+            seen.append((self.path, body))
+            payload = json.dumps({'token': 'tok', 'id': 'cred-1'}).encode()
+            self.send_response(201)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    ok_srv = ThreadingHTTPServer(('127.0.0.1', 0), _OkHandler)
+    ok_thread = threading.Thread(target=ok_srv.serve_forever, daemon=True)
+    ok_thread.start()
+    ok_base = f'http://127.0.0.1:{ok_srv.server_port}/p'
+    try:
+        record = attachments_mod.join(
+            f'{ok_base}/#tofu-pair=abcdefgh&via={quote(dead_via, safe="")}',
+            node_id='n1', name='box', via_browser=False, binary=binary,
+        )
+    finally:
+        ok_srv.shutdown()
+        ok_srv.server_close()
+
+    assert len(seen) == 1
+    assert seen[0][0] == '/p/api/desktop/pair'
+    assert seen[0][1]['node_id'] == 'n1' and seen[0][1]['code'] == 'abcdefgh' and seen[0][1]['kind'] == 'computer'
+    assert record['url'] == ok_base
+    assert record['candidates'] == [dead_via]
     from lib.desktop_wire.node_protocol import fingerprint
     assert record['fingerprint'] == fingerprint('n1', 'cred-1')
 
-    tried.clear()
-    monkeypatch.setattr(attachments_mod, '_redeem',
-                        lambda url, *a, **k: tried.append(url) or (None, 'invalid_code'))
-    with pytest.raises(attachments_mod.JoinError) as exc:
-        attachments_mod.join(
-            'https://h.example/p/#tofu-pair=abcdefgh&via=http%3A%2F%2F10.0.0.5%3A15000',
-            node_id='n1')
+    # 2. A 409 invalid_code on `via` stops immediately without hitting the second route.
+    hits: list[str] = []
+
+    class _RefuseHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            hits.append('via')
+            self.send_response(409)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+    class _NeverHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            hits.append('primary')
+            self.send_response(201)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+    refuse_srv = ThreadingHTTPServer(('127.0.0.1', 0), _RefuseHandler)
+    never_srv = ThreadingHTTPServer(('127.0.0.1', 0), _NeverHandler)
+    threading.Thread(target=refuse_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=never_srv.serve_forever, daemon=True).start()
+    try:
+        via_url = f'http://127.0.0.1:{refuse_srv.server_port}'
+        primary_url = f'http://127.0.0.1:{never_srv.server_port}'
+        with pytest.raises(attachments_mod.JoinError) as exc:
+            attachments_mod.join(
+                f'{primary_url}/#tofu-pair=abcdefgh&via={quote(via_url, safe="")}',
+                node_id='n1', via_browser=False, binary=binary,
+            )
+    finally:
+        refuse_srv.shutdown()
+        refuse_srv.server_close()
+        never_srv.shutdown()
+        never_srv.server_close()
     assert exc.value.code == 'invalid_code'
-    assert tried == ['http://10.0.0.5:15000']
+    assert hits == ['via']
 
 
 def test_sso_fronted_server_is_joined_through_the_signed_in_page(tmp_path, monkeypatch):
-    """No direct route answers (an SSO edge): the Rust node opens its loopback
-    relay for the link origin and the page carries the one-shot redeem."""
+    """No direct route answers (an SSO edge returning 401): the Rust node opens
+    its loopback relay for the link origin and the page carries the one-shot redeem."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import re
     import requests
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'agent.json'))
+    monkeypatch.setenv('NO_PROXY', '*')
+    monkeypatch.setenv('no_proxy', '*')
     import lib.desktop_agent.attachments as attachments_mod
     from tests.support.tofu_node import node_binary as built_node_binary
 
     binary = str(built_node_binary())
-    monkeypatch.setattr(attachments_mod, '_redeem', lambda *a, **k: (None, 'http_401'))
-    real_via_browser = attachments_mod._redeem_via_browser
-    monkeypatch.setattr(
-        attachments_mod,
-        '_redeem_via_browser',
-        lambda link, body, log, stop=None, *, binary=binary, port_range=(0, 0): real_via_browser(
-            link, body, log, stop, binary=binary, port_range=port_range,
-        ),
-    )
+
+    class _SsoEdgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            _ = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            self.send_response(401)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    sso_srv = ThreadingHTTPServer(('127.0.0.1', 0), _SsoEdgeHandler)
+    threading.Thread(target=sso_srv.serve_forever, daemon=True).start()
+    server_origin = f'http://127.0.0.1:{sso_srv.server_port}'
+    server_base = f'{server_origin}/proxy/15000'
 
     logs: list[str] = []
     out: dict = {}
     worker = threading.Thread(target=lambda: out.update(record=attachments_mod.join(
-        'https://ide.example/proxy/15000/#tofu-pair=abcdefgh', node_id='n9',
-        name='office', log=logs.append, binary=binary)))
+        f'{server_base}/#tofu-pair=abcdefgh', node_id='n9',
+        name='office', log=logs.append, binary=binary, relay_ports=(0, 0))))
     worker.start()
 
-    def _port() -> int | None:
-        for line in list(logs):
-            match = re.search(r'relay port (\d+)', line)
-            if match:
-                return int(match.group(1))
-        return None
+    try:
+        def _port() -> int | None:
+            for line in list(logs):
+                match = re.search(r'relay port (\d+)', line)
+                if match:
+                    return int(match.group(1))
+            return None
 
-    _wait(lambda: _port() is not None)
-    base = 'http://127.0.0.1:%d' % _port()
-    origin = {'Origin': 'https://ide.example'}
-    assert requests.get(base + '/v1/status', headers={'Origin': 'https://evil.example'},
-                        timeout=2).status_code == 403
-    assert requests.get(base + '/v1/status', headers=origin, timeout=2).status_code == 200
-    job = None
-    while job is None:
-        taken = requests.get(base + '/v1/take', headers=origin, timeout=15)
-        job = taken.json() if taken.status_code == 200 else None
-    assert job['url'] == 'https://ide.example/proxy/15000/api/desktop/pair'
-    assert job['payload']['code'] == 'abcdefgh' and job['payload']['node_id'] == 'n9'
-    assert requests.post(base + '/v1/result', headers=origin, timeout=2, json={
-        'id': job['id'], 'status': 201, 'body': json.dumps({'token': 'tok-via-page'})},
-    ).status_code == 200
-    worker.join(10)
-    assert not worker.is_alive()
-    assert out['record']['url'] == 'https://ide.example/proxy/15000'
-    assert out['record']['secret'] == 'tok-via-page'
-    with pytest.raises(requests.RequestException):
-        requests.get(base + '/v1/status', headers=origin, timeout=1)
+        _wait(lambda: _port() is not None)
+        base = 'http://127.0.0.1:%d' % _port()
+        origin = {'Origin': server_origin}
+        assert requests.get(base + '/v1/status', headers={'Origin': 'https://evil.example'},
+                            timeout=2).status_code == 403
+        assert requests.get(base + '/v1/status', headers=origin, timeout=2).status_code == 200
+        job = None
+        while job is None:
+            taken = requests.get(base + '/v1/take', headers=origin, timeout=15)
+            job = taken.json() if taken.status_code == 200 else None
+        assert job['url'] == f'{server_base}/api/desktop/pair'
+        assert job['payload']['code'] == 'abcdefgh' and job['payload']['node_id'] == 'n9'
+        assert requests.post(base + '/v1/result', headers=origin, timeout=2, json={
+            'id': job['id'], 'status': 201, 'body': json.dumps({'token': 'tok-via-page'})},
+        ).status_code == 200
+        worker.join(10)
+        assert not worker.is_alive()
+        assert out['record']['url'] == server_base
+        assert out['record']['secret'] == 'tok-via-page'
+        with pytest.raises(requests.RequestException):
+            requests.get(base + '/v1/status', headers=origin, timeout=1)
+    finally:
+        sso_srv.shutdown()
+        sso_srv.server_close()
 
 
 # ── Server: pairing → nodes → routing → tiers → revoke ───────────────

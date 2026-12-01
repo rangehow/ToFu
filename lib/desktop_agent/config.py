@@ -110,8 +110,8 @@ def _resolve_identity(cfg, host, facts, phase0):
 
 def _host():
     from lib.desktop_agent import host_identity
-    return (host_identity.host_key(), host_identity.host_facts(),
-            host_identity.phase0_host_key())
+    info = host_identity.identity()
+    return (info['host_key'], info['host_facts'], info['phase0_host_key'])
 
 
 def node_identity():

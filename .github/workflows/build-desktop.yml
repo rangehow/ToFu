@@ -470,6 +470,20 @@ jobs:
             exit 1
           }
 
+      # ── Build the Rust tofu-node binary ──
+      # Built BEFORE PyInstaller so tofu.spec bundles tofu-node.exe beside
+      # tofu-db.exe in _internal/ (sys._MEIPASS).
+      - name: Build the tofu-node desktop node
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup default stable
+          cargo build --release --locked --manifest-path packages/tofu-node/Cargo.toml --bin tofu-node
+          test -f packages/tofu-node/target/release/tofu-node.exe || {
+            echo "::error::tofu-node build produced no tofu-node.exe."
+            exit 1
+          }
+
       - name: Build with PyInstaller
         run: pyinstaller tofu.spec
 
@@ -801,6 +815,18 @@ jobs:
             exit 1
           }
 
+      # ── Build the Rust tofu-node binary (see the Windows leg) ──
+      - name: Build the tofu-node desktop node
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup default stable
+          cargo build --release --locked --manifest-path packages/tofu-node/Cargo.toml --bin tofu-node
+          test -f packages/tofu-node/target/release/tofu-node || {
+            echo "::error::tofu-node build produced no tofu-node binary."
+            exit 1
+          }
+
       - name: Load Developer ID Application signing identity
         shell: bash
         env:
@@ -1042,6 +1068,18 @@ jobs:
           cargo build --release --manifest-path packages/tofu-db/Cargo.toml
           test -f packages/tofu-db/target/release/tofu-db || {
             echo "::error::tofu-db engine build produced no tofu-db binary."
+            exit 1
+          }
+
+      # ── Build the Rust tofu-node binary (see the Windows leg) ──
+      - name: Build the tofu-node desktop node
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup default stable
+          cargo build --release --locked --manifest-path packages/tofu-node/Cargo.toml --bin tofu-node
+          test -f packages/tofu-node/target/release/tofu-node || {
+            echo "::error::tofu-node build produced no tofu-node binary."
             exit 1
           }
 

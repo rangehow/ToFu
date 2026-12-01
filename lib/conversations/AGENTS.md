@@ -83,8 +83,12 @@ review, cancellation and paged status to ProjectDispatchService. No private exec
 reviewer Workers per role per round, findings back to the author through the
 ordinary follow_up owner, until every reviewer passes or an impasse is reported.
 Its record (`project.review_loop.v1`) keeps only the spec and started Workers;
-the lead's `poll` of the returned review_loop_id advances it. Verify
-`tests/project_mod/test_review_loops.py`.
+the lead's `poll` of the returned review_loop_id advances it. The request's
+`reviewLoopId`, the continuation, `get_project_workers` and zero-argument `poll`
+make an unfinished loop findable after restart/compaction (`pending_for_scope`
+reads the same records by owner/project prefix); an absent Worker assignment is
+unproven pending, not failed. Verify `tests/project_mod/test_review_loops.py`
+and `test_review_loop_recovery.py`.
 A Coordinator waits with `poll` (`poll_workers`); its wait ends by the rule every
 `poll` shares (`lib/tasks_pkg/wait_interruption.py`), and `await_workers` is the
 retired `await_project_workers` entry over the same wait.

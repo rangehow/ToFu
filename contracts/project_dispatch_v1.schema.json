@@ -771,6 +771,9 @@
         "reworkOf": {
           "$ref": "#/$defs/request/properties/reworkOf"
         },
+        "reviewLoopId": {
+          "$ref": "#/$defs/request/properties/reviewLoopId"
+        },
         "dependencies": {
           "$ref": "#/$defs/request/properties/dependencies"
         }
@@ -867,6 +870,9 @@
         },
         "reworkOf": {
           "$ref": "#/$defs/request/properties/reworkOf"
+        },
+        "reviewLoopId": {
+          "$ref": "#/$defs/request/properties/reviewLoopId"
         },
         "dependencies": {
           "$ref": "#/$defs/request/properties/dependencies"
@@ -1204,6 +1210,11 @@
         },
         "reworkOf": {
           "$ref": "#/$defs/reworkOf"
+        },
+        "reviewLoopId": {
+          "type": "string",
+          "pattern": "^review-loop-[a-f0-9]{24}$",
+          "description": "The independent review loop this assignment belongs to (its author or one of its reviewers). Durable on the assignment, so a Coordinator that lost the handle after a restart or compaction can still list and poll the loop."
         },
         "dependencies": {
           "$ref": "#/$defs/dependencies"

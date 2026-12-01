@@ -48,6 +48,8 @@ _BOARD_HEADING = 'Open tasks on your board:'
 _EMPTY_BOARD = 'Your board has no open task. The owner\'s request this continues (Turn '
 _QUESTIONS_HEADING = 'Your questions the owner has not answered:'
 _WORKERS_HEADING = 'Worker states that need you (settled, cancelled and delivered ones are omitted):'
+_REVIEW_LOOPS_HEADING = ('Pending independent reviews (visible after a restart; poll each loop_id separately to '
+                         'advance it; do not review its Workers yourself):')
 _UNKNOWN_HEADING = 'Open board outcomes with unknown ownership (no verified active link; do not assume unowned):'
 _ACTIVE_HEADING = 'Verified running or queued Worker links (board task key: assignment IDs; not completion):'
 _STALE_IN_PROGRESS_HEADING = (
@@ -179,6 +181,8 @@ def _workers(repository, assignment, binding_rows=None):
                                else _binding_rows(repository, assignment))
                if row['id'] not in own and _awaits_lead(row)]
     pinned = {row['id']: bool(row.get('publication')) for row in rows + earlier}
+    loop_handles = {row['id']: row['request']['reviewLoopId'] for row in rows + earlier
+                    if row['request'].get('reviewLoopId') and _same_binding(repository, assignment, row)}
     summaries = worker_summaries(repository, rows)
     summaries += [summary for summary in worker_summaries(repository, earlier)
                   if worker_phase(summary) in ('needs_review', 'held', 'delivering')]
@@ -201,7 +205,10 @@ def _workers(repository, assignment, binding_rows=None):
                 continue  # Its previous Turn already had this result to judge.
         if phase in ('held', 'delivering') and not pinned[summary['assignment_id']]:
             phase = 'unpinned'
-        found.append((summary['assignment_id'], phase, summary['title'].split('\n', 1)[0]))
+        title = summary['title'].split('\n', 1)[0]
+        if summary['assignment_id'] in loop_handles:
+            title += ' (review loop ' + loop_handles[summary['assignment_id']] + '; poll separately)'
+        found.append((summary['assignment_id'], phase, title))
     return found
 
 
@@ -842,6 +849,11 @@ def continuation_context(repository, assignment) -> str:
             lines.append(_DROPPED_HEADING)
             lines.extend('- [dropped] ' + task['title'] + _task_key_suffix(task) for task in ownership['dropped'])
     workers = _read('Worker states', lambda: _workers(repository, assignment, binding_rows), lines)
+    loops = _read('Pending independent reviews', lambda: _pending_review_loops(repository, assignment), lines)
+    if loops:
+        known = {identity for identity, _phase, _title in workers} if workers is not None else None
+        lines.append(_REVIEW_LOOPS_HEADING)
+        lines.extend(_review_loop_line(loop, known) for loop in loops)
     if workers:
         lines.append(_WORKERS_HEADING)
         lines.extend('- ' + identity + ': ' + _PHASE_LINES[phase] + ' — ' + title
@@ -849,6 +861,33 @@ def continuation_context(repository, assignment) -> str:
     elif workers is not None:
         lines.append(_NO_WORKER)
     return HEADER + '\n'.join(lines)
+
+
+def _pending_review_loops(repository, assignment):
+    """Read this binding's unfinished loops from their own durable records."""
+    from . import review_loops
+    request, grant = assignment['request'], assignment['grant']
+    return review_loops.pending_for_scope({
+        'user_id': repository.owner, 'project_path': repository.project,
+        'conversation_id': request['coordinatorId'],
+        'binding_revision': grant.get('bindingRevision'), 'tenant_id': grant.get('tenant')})
+
+
+def _review_loop_line(loop, known):
+    """One pending loop: its handle, phase and current Workers, never its authority."""
+    line = '- ' + loop['loop_id'] + ': ' + loop['status'] + ', round ' + str(loop['round'])
+    workers = loop.get('workers') or ()
+    if workers:
+        line += '; Workers: ' + ', '.join(worker['assignment_id'] for worker in workers)
+        if known is not None:
+            missing = [worker['assignment_id'] for worker in workers
+                       if worker['assignment_id'] not in known]
+            if missing:
+                line += (' (not in this binding\'s assignment records: unproven, not a failed review)')
+    if loop.get('stale_binding'):
+        line += '; stale binding r' + str(loop.get('binding_revision')) + ' (a new poll refuses it)'
+    title = loop['title'].split('\n', 1)[0]
+    return line + (' — ' + title if title else '')
 
 
 def continuation_context_subject(text: str) -> str | None:
@@ -864,8 +903,8 @@ def continuation_context_subject(text: str) -> str | None:
         return None
     subject = []
     for line in text[start + len(HEADER):].split('\n'):
-        if (line in (_BOARD_HEADING, _QUESTIONS_HEADING, _WORKERS_HEADING, _NO_WORKER, _IDLE_NOTE,
-                     _LIMIT_NOTE, _UNKNOWN_HEADING, _ACTIVE_HEADING, _STALE_IN_PROGRESS_HEADING,
+        if (line in (_BOARD_HEADING, _QUESTIONS_HEADING, _WORKERS_HEADING, _REVIEW_LOOPS_HEADING, _NO_WORKER,
+                     _IDLE_NOTE, _LIMIT_NOTE, _UNKNOWN_HEADING, _ACTIVE_HEADING, _STALE_IN_PROGRESS_HEADING,
                      _DROPPED_HEADING, *_LEGACY_HEADINGS)
                 or line.startswith((_EMPTY_BOARD, '- [active_owner] ', '- [stale_in_progress] '))
                 or (line.startswith('(') and _UNREADABLE in line)):

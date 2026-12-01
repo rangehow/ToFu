@@ -211,10 +211,12 @@ class ReferenceStdioDriver(ReferenceDriver):
     name = 'reference-stdio'
 
     def _open(self) -> None:
-        from lib.channels.protocol.stdio import StdioLink
         env = {**os.environ, 'PYTHONPATH': str(_ROOT)}
-        self.link = StdioLink([sys.executable, '-m', 'tests.channels.conformance.reference'], env=env, cwd=str(_ROOT))
-        self.host = AdapterHost(OWNER, REF, self.link, store=self.store)
+        self.host = AdapterHost.from_stdio(
+            OWNER, REF, [sys.executable, '-m', 'tests.channels.conformance.reference'],
+            env=env, cwd=str(_ROOT), store=self.store,
+        )
+        self.link = self.host.link
         self.host.open()
 
     def control(self, name: str, **params) -> Any:

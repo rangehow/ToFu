@@ -2539,13 +2539,18 @@ stale rejection handling) in `packages/tofu-event-log` (PyO3), keeping the
 storage client, batcher, logger and `EventFormatError` policy in Python.
 `.github/workflows/native-python-extensions.yml` builds the native extensions and
 runs their fifty-five native parity suites (3212 tests) on every change to any
-of these owners. The channel stdio link remains unwired. The Python
-owners remain the oracle and production path until their cutovers delete them.
+of these owners. The channel stdio link is now default-selected by
+`lib.channels.protocol.stdio.stdio_link` / `AdapterHost.from_stdio` whenever
+`lib.channels.protocol.rust_stdio.link_binary()` finds `TOFU_CHANNEL_STDIO_LINK_BIN`
+(fail-closed when invalid), `tofu-channel-stdio-link` on `PATH`, or the compiled
+release binary `packages/tofu-channel-stdio/target/release/tofu-channel-stdio-link`,
+falling back to Python `StdioLink` only when none is present on disk. The Python
+owners remain the oracle and fallback until their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |
 |---|---|---|---|
 | MCP client (`lib/mcp`: bridge call path and lifecycle, `queue_policy.py`, `stdio_environment.py`, `transport.py`, `result_content.py`, `documents.py`, `bridge_relay.py`, `health_probe.py`, `browser_credentials.py`, `client/_install.py`, `client/_vendor.py`, `vendored.py`, `tool_search.py`, `progressive.py`, `connector_guidance.py`, `updates.py`, the registry edition filter) | `packages/tofu-mcp` (rmcp 3.11.0 client; binary `tofu-mcp-host`) | `lib/mcp/rust_host.py` (`RustMCPHost`, `RustMCPBridge`, host-to-binding callbacks) | `cargo test` (104); ten `tests/mcp_protocol/test_rust_*.py` suites (729), and `test_rust_coverage_map.py` proves every `tests/mcp_protocol` oracle file is Rust-backed |
-| Channel stdio host (`lib/channels/protocol/stdio.py`) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`) | `cargo test` (32, including a 26-step differential against Python's `StdioLink`); `tests/channels/conformance/test_rust_stdio_link.py` (31 pass and 3 n/a, matching `reference-stdio` in `baseline.json`, plus the malformed-response cases shared with Python) |
+| Channel stdio host (`lib/channels/protocol/stdio.py`) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`, `link_binary`), default-wired via `stdio.stdio_link` and `AdapterHost.from_stdio` | `cargo test` (32, including a 26-step differential against Python's `StdioLink`); `tests/channels/conformance/test_rust_stdio_link.py` and `test_rust_stdio_selection.py` (parity + edge cases + auto-discovery/default selection) |
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding, incremental `DerivedRows` memo) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (149); snapshot/turn-image/projection integration (405) |
 | Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`, `authorization_diff.py` cell derivation, ASCII `display_names.py` canonicalization, candidate-compiler eligibility/ranking helpers including credential authorization, traversal and score construction) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (11); native parity (977); inheritance/metadata suites (26); probe/automation suites (88 passed, 70 skipped); display rule (32 passed); candidate compiler suites (339 passed); credential authorization (8 passed); traversal parity (22 passed) |
 | LLM dispatch URL locality (`lib/llm_dispatch/discovery/_url.py`, `lib/model_routing/serving_locality.py`) | `packages/tofu-llm-dispatch` (PyO3) | `_url.py` keeps the Python CIDR environment/cache and non-ASCII fallback; `serving_locality.py` delegates | `cargo test` (5); native parity (574) |

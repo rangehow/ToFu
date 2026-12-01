@@ -29,10 +29,12 @@ Responsibility: what the core does at the protocol boundary for one
 Every object crossing the boundary is validated against
 ``contracts/channel_protocol_v1.schema.json`` on the core side, whatever the
 binding. ``InProcessLink`` is the in-process binding (the adapter object is
-called directly); ``lib.channels.protocol.stdio`` is the out-of-process one.
+called directly); ``lib.channels.protocol.stdio.stdio_link`` (and
+``AdapterHost.from_stdio``) is the out-of-process one, selecting the Rust
+``tofu-channel-stdio-link`` binary by default when available.
 
-Entry points: ``AdapterHost`` (``open``, ``events``, ``health``, ``tick``,
-``sender``, ``close``), ``InProcessLink``, ``AdapterLink``.
+Entry points: ``AdapterHost`` (``from_stdio``, ``open``, ``events``, ``health``,
+``tick``, ``sender``, ``close``), ``InProcessLink``, ``AdapterLink``.
 Dependencies: ``contract``, ``codec``, ``catchup``, ``lib.channels.ingress``
 (resolved at call time unless injected), ``ChannelStore``, ``policy`` (robot thread).
 """
@@ -42,7 +44,7 @@ import hashlib
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 from lib.channels.model import ChannelEvent, ChannelMedia, ThreadKey
@@ -127,6 +129,32 @@ class AdapterHost:
         self._lock = threading.Lock()
         self.catch_up = CatchUp(self)
         link.bind(self)
+
+    @classmethod
+    def from_stdio(
+        cls,
+        owner: int,
+        channel: str,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        store: ChannelStore | None = None,
+        record_status: bool = True,
+        ingest: Callable[..., Any] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> 'AdapterHost':
+        """Build a host over the default stdio binding (Rust ``tofu-channel-stdio-link`` when available, else Python)."""
+        from lib.channels.protocol.stdio import stdio_link
+        return cls(
+            owner,
+            channel,
+            stdio_link(argv, env=env, cwd=cwd),
+            store=store,
+            record_status=record_status,
+            ingest=ingest,
+            clock=clock,
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────
     def open(self, account: dict[str, Any] | None = None) -> dict[str, Any]:

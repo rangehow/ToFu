@@ -57,6 +57,13 @@ pub const AVAILABILITY_BACKOFF_BASE_SECONDS: f64 = 0.5;
 /// `lib.storage.v2_client._AVAILABILITY_BACKOFF_CAP_S`.
 pub const AVAILABILITY_BACKOFF_CAP_SECONDS: f64 = 8.0;
 
+/// `lib.storage.v2_client._LIVE_AUTHORITY_RETRY_BUDGET_S`: the aggregate
+/// guardrail on a runtime-bound call that waits out a live authority. The
+/// worst observed successful replay took 501.4 s across 40 attempts; 600 s
+/// keeps every observed recovery and ends a pathological wait with a typed,
+/// retryable timeout instead of pinning the caller forever.
+pub const LIVE_AUTHORITY_RETRY_BUDGET_SECONDS: f64 = 600.0;
+
 /// Both growth schedules stop doubling here; the value is an exponent guard,
 /// not a policy knob.
 pub const MAX_BACKOFF_EXPONENT: u32 = 16;
@@ -227,6 +234,15 @@ pub fn command_replay_safe(
         || code == "database_timeout"
         || connection_closed
         || code == "database_unavailable"
+}
+
+/// Whether another runtime-bound replay fits inside the live-authority budget.
+///
+/// The caller checks this before another replay; an attempt already in flight
+/// is never interrupted, so an authority that answers inside it still wins.
+pub fn live_authority_retry_fits(elapsed_seconds: f64, next_pause_seconds: f64) -> bool {
+    let total = elapsed_seconds + next_pause_seconds;
+    total.is_finite() && total < LIVE_AUTHORITY_RETRY_BUDGET_SECONDS
 }
 
 /// The hard attempt bound a standalone client uses for one replay-safe call.
@@ -1030,6 +1046,15 @@ mod tests {
             observations.estimate("command", "task_results.checkpoint"),
             None
         );
+    }
+
+    #[test]
+    fn the_live_authority_budget_stops_only_the_next_replay() {
+        assert!(live_authority_retry_fits(0.0, 599.9));
+        assert!(!live_authority_retry_fits(599.9, 0.1));
+        assert!(!live_authority_retry_fits(600.0, 0.0));
+        assert!(!live_authority_retry_fits(f64::NAN, 0.0));
+        assert!(!live_authority_retry_fits(1.0, f64::INFINITY));
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! contract"): reads replay freely, commands replay only with a pre-dispatch
 //! proof or a classified availability failure under their unchanged command
 //! identity, and a runtime-bound client waits transient failures out while
-//! its supervised authority is alive, with no aggregate time window.
+//! its supervised authority is alive, within the live-authority retry budget;
+//! only another replay that would exceed that budget stops the call.
 //!
 //! The client is synchronous: every call runs on its caller's thread. An
 //! async caller runs it on a dedicated thread per call, never a capped or
@@ -699,6 +700,38 @@ impl StorageV2Client {
             );
             let pause = Duration::from_secs_f64(policy::jittered_pause(delay, jitter_fraction()));
             let waited = started.elapsed();
+            if waits
+                && !policy::live_authority_retry_fits(waited.as_secs_f64(), pause.as_secs_f64())
+            {
+                observer.rpc(
+                    kind.name(),
+                    operation,
+                    started.elapsed(),
+                    "error",
+                    attempt + 1,
+                );
+                let last: String = error.message.chars().take(160).collect();
+                let mut budget_error = StorageError::new(
+                    "database_timeout",
+                    format!(
+                        "storage.v2 {} {} stopped after {:.1}s and {} attempt(s) because \
+                         another replay would exceed its {:.0}s retry budget; last failure \
+                         {}: {}. The authority is alive but has not completed this \
+                         operation; retry the operation, or inspect storage health and logs.",
+                        kind.name(),
+                        operation,
+                        waited.as_secs_f64(),
+                        attempt + 1,
+                        policy::LIVE_AUTHORITY_RETRY_BUDGET_SECONDS,
+                        error.code,
+                        last,
+                    ),
+                )
+                .with_operation(operation);
+                budget_error.retryable = true;
+                budget_error.wire_code = "retry_budget_exhausted".to_owned();
+                return Err(budget_error);
+            }
             observer.retry(&RetryNotice {
                 kind: kind.name(),
                 operation,

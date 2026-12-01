@@ -751,6 +751,38 @@ def test_resource_exhausted_backs_off_from_first_retry(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize('kind', ['query', 'command'])
+def test_legacy_resource_bound_shed_as_retryable_is_never_retried(monkeypatch, kind):
+    """Engines predating the domain-bound split must still fail fast.
+
+    They shed the deterministic per-request bound as a retryable
+    ``database_unavailable`` whose whole message is the wire code
+    (``is_resource_bound_refusal`` recognizes the same shape). Replaying it
+    re-hits the bound, so the retry loop must never see it.
+    """
+    sleeps = []
+    monkeypatch.setattr(v2_module.time, 'sleep', sleeps.append)
+    _FakeSession.responses = [
+        _FakeResponse(429, b'', 'database_unavailable',
+                      'database_resource_exhausted', True),
+        _FakeResponse(0, b'{"ok": true}'),
+    ]
+    client = _client()
+
+    with pytest.raises(StorageError) as caught:
+        if kind == 'query':
+            client.query('conversation.list', {}, deadline=30.0)
+        else:
+            client.command('conversation.clone', {}, 'clone-1', deadline=30.0)
+
+    error = caught.value
+    assert (error.code, error.message, error.retryable, error.retry_after_ms) == (
+        'database_resource_exhausted', 'database_resource_exhausted', False,
+        None)
+    assert _FakeSession.calls == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize('kind', ['query', 'command'])
 def test_deterministic_resource_bound_is_never_retried(monkeypatch, kind):
     """A per-request bound (domain_resource_bound, e.g. a transcript above
     the response byte budget) arrives non-retryable: replaying the same

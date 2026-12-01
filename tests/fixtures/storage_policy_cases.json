@@ -27,7 +27,10 @@
     "deadline_window",
     "deadline_pooled",
     "deadline_cardinality",
-    "deadline_refusals"
+    "deadline_refusals",
+    "live_authority_fits",
+    "live_authority_boundary",
+    "live_authority_overflow"
   ],
   "classic_retry": [
     {
@@ -521,6 +524,36 @@
       "script": [
         {"outcome": "error", "code": "database_busy", "retryable": false, "retry_after_ms": 25}
       ]
+    }
+  ],
+  "live_authority": [
+    {
+      "name": "a_wait_below_the_budget_fits",
+      "branch": "live_authority_fits",
+      "elapsed": 0.0,
+      "pause": 599.9,
+      "expected": true
+    },
+    {
+      "name": "a_wait_at_the_budget_does_not_fit",
+      "branch": "live_authority_boundary",
+      "elapsed": 599.9,
+      "pause": 0.1,
+      "expected": false
+    },
+    {
+      "name": "an_exhausted_budget_does_not_fit",
+      "branch": "live_authority_boundary",
+      "elapsed": 600.0,
+      "pause": 0.0,
+      "expected": false
+    },
+    {
+      "name": "an_overflowing_sum_never_fits",
+      "branch": "live_authority_overflow",
+      "elapsed": 1e308,
+      "pause": 1e308,
+      "expected": false
     }
   ],
   "deadline": [

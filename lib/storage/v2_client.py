@@ -88,6 +88,15 @@ _BUSY_COMMAND_MAX_DELAY_S = 0.250
 _AVAILABILITY_BACKOFF_BASE_S = 0.5
 _AVAILABILITY_BACKOFF_CAP_S = 8.0
 
+# A runtime-bound call waits out a live authority, but not forever. The
+# 2026-11-07 authority hold that motivated the liveness wait lasted 121.6 s;
+# the worst successful replay observed in the 2026-12-02 local log window took
+# 501.4 s across 40 attempts. 600 s keeps every observed recovery and only ends
+# a pathological wait, as a retryable database_timeout whose message names the
+# operation, attempts, elapsed time and last failure. Set to None to restore
+# the pre-guardrail unbounded wait (rollback seam; no env/config).
+_LIVE_AUTHORITY_RETRY_BUDGET_S: float | None = 600.0
+
 # A pipelined read whose answer is still to be decided (``query_many``).
 _UNANSWERED = object()
 
@@ -97,6 +106,30 @@ _V2_TO_STORAGE_CODE = {
     'authority_scope_mismatch': 'database_forbidden',
     'deadline_elapsed': 'database_timeout',
 }
+
+
+def _retry_budget_exhausted(kind: str, operation: str, elapsed: float,
+                            attempts: int, last: StorageError) -> StorageError:
+    """The actionable failure for a call that exhausted its live wait.
+
+    ``database_timeout`` keeps the classification transient so the owning
+    retry layer (``wait_for_persistence`` and friends) can re-issue the same
+    operation with its receipt identity; the wire code is diagnostic only.
+    """
+    budget = float(_LIVE_AUTHORITY_RETRY_BUDGET_S or 0.0)
+    return StorageError(
+        'database_timeout',
+        (f'storage.v2 {kind} {operation} stopped after {elapsed:.1f}s and '
+         f'{attempts} attempt(s) because another replay would exceed its '
+         f'{budget:.0f}s retry budget; last failure {last.code}: '
+         f'{str(last)[:160]}. The authority is alive but has not completed '
+         'this operation; retry the operation, or inspect storage health and '
+         'logs.'),
+        True,
+        None,
+        operation_id=operation,
+        wire_code='retry_budget_exhausted',
+    )
 
 
 def _resource_exhaustion_code(retryable: bool) -> str:
@@ -490,6 +523,16 @@ class StorageV2Client:
                     delay = (exc.retry_after_ms or 50) / 1000.0
                 pause = delay + random.uniform(0.0, min(delay * 0.25, 1.0))
                 waited = time.monotonic() - started_at
+                budget = _LIVE_AUTHORITY_RETRY_BUDGET_S
+                if (waits_while_alive and budget is not None
+                        and waited + pause >= budget):
+                    # Stop before dispatching another replay, not during one:
+                    # an authority that answers inside the in-flight attempt
+                    # still succeeds, so every observed recovery is preserved.
+                    _record_rpc(kind, operation, started_at, 'error',
+                                'database_timeout')
+                    raise _retry_budget_exhausted(
+                        kind, operation, waited, attempt + 1, exc)
                 if retry_log_throttle().allow(f'v2:{kind}:{operation}'):
                     logger.warning(
                         'storage.v2 retrying %s %s (attempt %d/%s) in %.2fs '
@@ -726,15 +769,25 @@ class StorageV2Client:
                           operation: str = '') -> StorageError:
         wire_code = getattr(exc, 'error_code', None) or getattr(exc, 'code', '') or ''
         retryable = bool(getattr(exc, 'retryable', False))
-        if wire_code == 'database_resource_exhausted':
-            code = _resource_exhaustion_code(retryable)
-        else:
-            code = _V2_TO_STORAGE_CODE.get(wire_code, wire_code)
         message = (
             getattr(exc, 'error_message', None)
             or getattr(exc, 'message', '')
             or 'storage.v2 request failed'
         )
+        if retryable and message == 'database_resource_exhausted':
+            # Engines predating the domain_resource_bound split shed the
+            # deterministic per-request bound as a retryable availability
+            # failure whose whole message is the wire code
+            # (lib/storage_contracts/errors.py::is_resource_bound_refusal
+            # relies on this exact shape). Replaying the identical request
+            # re-hits the bound, so it must fail fast instead of entering the
+            # retry loop.
+            code = 'database_resource_exhausted'
+            retryable = False
+        elif wire_code == 'database_resource_exhausted':
+            code = _resource_exhaustion_code(retryable)
+        else:
+            code = _V2_TO_STORAGE_CODE.get(wire_code, wire_code)
         if retryable:
             # ``database_resource_exhausted`` is the authority shedding load
             # ("back off now"), not a millisecond blip. Honoring the 50 ms

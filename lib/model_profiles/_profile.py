@@ -47,13 +47,13 @@ _DECLARED: tuple[tuple[re.Pattern, dict], ...] = (
         'roles': ('writer', 'researcher', 'analyst', 'browser', 'general'),
         'evidence': 'provider_catalog', 'confidence': 1.0,
     }),
-    (re.compile(r'deepseek[-_.]?v4[-_.]?pro(?:$|[-_.])', re.I), {
+    (re.compile(r'deepseek[-_.]?v4(?:[.-]\d+)?[-_.]?pro(?:$|[-_.])', re.I), {
         'family': 'deepseek-v4', 'quality': 'heavy',
         'roles': ('planner', 'coder', 'reviewer', 'worker', 'critic',
                   'researcher', 'analyst', 'general'),
         'evidence': 'vendor_declaration', 'confidence': 0.95,
     }),
-    (re.compile(r'deepseek[-_.]?v4[-_.]?flash(?:$|[-_.])', re.I), {
+    (re.compile(r'deepseek[-_.]?v4(?:[.-]\d+)?[-_.]?flash(?:$|[-_.])', re.I), {
         'family': 'deepseek-v4', 'quality': 'light',
         'roles': ('writer', 'researcher', 'analyst', 'browser', 'general'),
         'evidence': 'vendor_declaration', 'confidence': 0.95,

@@ -1,24 +1,27 @@
 # tofu-cli guidance
 
 Unified single `tofu` CLI binary (`packages/tofu-cli`, root Cargo workspace
-member, `[[bin]] name = "tofu"`), establishing the Rust CLI/control-plane
-owner that replaces `serverctl.py`, `healthcheck.py`, and `bootstrap_pkg/`
-entry glue (`docs/RUST_REWRITE_EVIDENCE.md`).
+member, `[[bin]] name = "tofu"`), the sole Rust CLI/control-plane owner
+replacing `serverctl.py`, `healthcheck.py`, and `bootstrap_pkg/` entry glue
+(`docs/RUST_REWRITE_EVIDENCE.md`).
 
 - **In-process lifecycle manager (`src/manager_cmd.rs`)**: `tofu manager`
   invokes `tofu_manager` library entrypoints directly in-process with zero
   extra fork, retaining signal-pipe shutdown (`SIGTERM`/`SIGINT`) and in-place
   `/reload` re-exec with preserved resident-service descriptors.
-- **Native lifecycle controller (`src/ctl.rs`)**: `tofu ctl
-  <start|stop|restart|status|reload|logs|health|doctor>` speaks loopback HTTP
-  directly to `tofu-manager` (`src/http_client.rs`, no ambient proxy) with
-  exact `supervisor_protocol` JSON payload parity, reusing
-  `tofu_manager::resource_policy`, `datapaths`, `fingerprint`, and
-  `lockstatus` as single sources of truth.
-- **Native diagnostics (`src/doctor.rs`)**: `tofu doctor` / `tofu ctl health`
-  probe `/healthz`, `/api/health`, `/api/ready`, supervisor `/health` and
-  `/status`, `.server.lock`, `.storage-sidecar-lease.json`, listener PIDs,
-  and the compiled Rust binary inventory.
+- **Native lifecycle controller (`src/ctl.rs`, `src/approval.rs`,
+  `src/login_url.rs`, `src/support_bundle.rs`)**: `tofu ctl
+  <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation>`
+  speaks loopback HTTP directly to `tofu-manager` (`src/http_client.rs`, no
+  ambient proxy) with exact `supervisor_protocol` JSON payload parity,
+  native human-approval gating (`lifecycle_approvals.json`), crontab boot
+  recovery, redacted support bundles, and first-run login URL recovery.
+- **Native diagnostics (`src/doctor.rs`, `src/healthcheck.rs`)**:
+  `tofu doctor` and `tofu healthcheck [--runtime]` probe `/healthz`,
+  `/api/health`, `/api/ready`, `/` HTML, supervisor `/health` and `/status`,
+  `tofu-sql-authority status`, TofuDB/SQLite storage roots, `.server.lock`,
+  `.storage-sidecar-lease.json`, cgroup memory, disk usage, listener PIDs,
+  static HTML/CDN/ESM asset integrity, and the compiled Rust binary inventory.
 - **Standalone binary dispatch (`src/dispatch.rs`)**: `serve`, `engine`, `db`,
   `sql-authority`, `node`, `mcp-host`, `channel-stdio-link`, `agent-runtime`,
   `fabric`, and `xtask` discover sibling -> repo `target/{release,debug}` ->
@@ -31,4 +34,4 @@ entry glue (`docs/RUST_REWRITE_EVIDENCE.md`).
   - `cargo fmt -p tofu-cli --check`
   - `cargo clippy --locked --offline -p tofu-cli --all-targets -- -D warnings`
   - `cargo test --locked --offline -p tofu-cli`
-  - `pytest -q tests/meta/test_tofu_cli.py`
+  - `pytest -q tests/meta/test_tofu_cli.py tests/server/test_serverctl.py tests/test_healthcheck.py`

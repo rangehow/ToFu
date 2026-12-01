@@ -2,15 +2,26 @@
 //! replacing `healthcheck.py` and `serverctl.py doctor`.
 //!
 //! Probes the lifecycle supervisor (`/health`, `/status`), live server
-//! (`/healthz`, `/api/health`, `/api/ready`), `.server.lock` and
-//! `.storage-sidecar-lease.json` via `tofu_manager::lockstatus`, TCP listener
-//! occupancy, and compiled Rust binary inventory.
+//! (`/healthz`, `/api/health`, `/api/ready`), storage authority (`tofu-sql-authority status`
+//! and TofuDB/SQLite data roots), `.server.lock` and `.storage-sidecar-lease.json`
+//! via `tofu_manager::lockstatus`, TCP listener occupancy, cgroup memory & disk
+//! snapshots, SQLite backup freshness, cron recovery state, and the compiled Rust
+//! binary inventory.
 
 use crate::dispatch;
 use crate::http_client::{self, percent_encode};
+use crate::login_url::parse_env_boolean;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::UNIX_EPOCH;
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::fingerprint;
@@ -18,8 +29,11 @@ use tofu_manager::json::{python_pretty, ObjectExt};
 use tofu_manager::lockstatus;
 use tofu_manager::probe;
 use tofu_manager::resource_policy;
+use tofu_manager::timing;
 
 pub const DEFAULT_PROBE_TIMEOUT_SECS: f64 = 2.5;
+pub const STARTUP_STUCK_SECONDS: f64 = 300.0;
+const FINITE_MEMORY_SENTINEL: u64 = 1u64 << 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoctorMode {
@@ -49,22 +63,853 @@ pub struct DoctorOptions {
 }
 
 fn canonical_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn env_truthy(raw: Option<&str>) -> bool {
     matches!(
         raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
+        Some("1" | "true" | "yes" | "on" | "enabled")
     )
 }
 
-fn lookup_setting(ambient: &Env, dotenv: &Env, key: &str) -> Option<String> {
-    ambient
-        .get(key)
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| dotenv.get(key).filter(|value| !value.trim().is_empty()))
-        .cloned()
+pub fn lookup_setting(ambient: &Env, dotenv: &Env, key: &str) -> Option<String> {
+    let mut names = vec![key.to_owned()];
+    if let Some(rest) = key.strip_prefix("TOFU_") {
+        names.push(format!("CHATUI_{rest}"));
+    }
+    for name in &names {
+        if let Some(value) = ambient.get(name).filter(|v| !v.trim().is_empty()) {
+            return Some(value.trim().to_owned());
+        }
+    }
+    for name in &names {
+        if let Some(value) = dotenv.get(name).filter(|v| !v.trim().is_empty()) {
+            return Some(value.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// Extract repeated single-value options from a forwarded argument list.
+pub fn forwarded_option_values(args: &[String], name: &str) -> Result<Vec<String>, String> {
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let item = args[index].as_str();
+        if item == name {
+            if index + 1 >= args.len() || args[index + 1].starts_with("--") {
+                return Err(format!("{name} requires a value"));
+            }
+            values.push(args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        if let Some(rest) = item.strip_prefix(&format!("{name}=")) {
+            if rest.is_empty() {
+                return Err(format!("{name} requires a value"));
+            }
+            values.push(rest.to_owned());
+        }
+        index += 1;
+    }
+    if values.len() > 1 {
+        return Err(format!("{name} may be supplied only once"));
+    }
+    Ok(values)
+}
+
+/// Exact port of `serverctl.py::_forwarded_server_options_error`.
+pub fn validate_forwarded_server_options(
+    project: &Path,
+    args: &[String],
+    server_env: &Env,
+) -> Option<String> {
+    const VALUE_OPTIONS: &[&str] = &["--host", "--port", "--certfile", "--keyfile", "--workers"];
+    let mut seen_flags: BTreeSet<&str> = BTreeSet::new();
+    let mut index = 0;
+    while index < args.len() {
+        let item = args[index].as_str();
+        if item == "--no-tls" {
+            if !seen_flags.insert("--no-tls") {
+                return Some("--no-tls may be supplied only once".into());
+            }
+            index += 1;
+            continue;
+        }
+        if VALUE_OPTIONS.contains(&item) {
+            if index + 1 >= args.len() || args[index + 1].starts_with("--") {
+                return Some(format!("{item} requires a value"));
+            }
+            index += 2;
+            continue;
+        }
+        if let Some((opt, val)) = item.split_once('=') {
+            if VALUE_OPTIONS.contains(&opt) {
+                if val.is_empty() {
+                    return Some(format!("{opt} requires a value"));
+                }
+                index += 1;
+                continue;
+            }
+        }
+        if item.starts_with('-') {
+            return Some("unsupported server option; run `python server.py --help`".into());
+        }
+        return Some("positional server arguments are not supported".into());
+    }
+
+    let ports = match forwarded_option_values(args, "--port") {
+        Ok(v) => v,
+        Err(err) => return Some(err),
+    };
+    let raw_port = ports
+        .first()
+        .map(String::as_str)
+        .or_else(|| server_env.get("PORT").map(String::as_str));
+    if let Some(raw) = raw_port {
+        if envpolicy::valid_port(raw).is_none() {
+            let source = if !ports.is_empty() { "--port" } else { "PORT" };
+            return Some(format!(
+                "{source} must be an integer from 1 to 65535 (got {raw:?})"
+            ));
+        }
+    }
+
+    let workers = match forwarded_option_values(args, "--workers") {
+        Ok(v) => v,
+        Err(err) => return Some(err),
+    };
+    if let Some(raw_workers) = workers.first() {
+        let count = raw_workers.trim().parse::<i64>().unwrap_or(0);
+        if count != 1 {
+            return Some("--workers must be 1; scale with separate replicas".into());
+        }
+    }
+
+    let mut certs = Vec::new();
+    let mut keys = Vec::new();
+    for opt in ["--host", "--certfile", "--keyfile"] {
+        match forwarded_option_values(args, opt) {
+            Ok(vals) => {
+                if opt == "--certfile" {
+                    certs = vals;
+                } else if opt == "--keyfile" {
+                    keys = vals;
+                }
+            }
+            Err(err) => return Some(err),
+        }
+    }
+    let cert_configured = !certs.is_empty()
+        || server_env
+            .get("TLS_CERTFILE")
+            .is_some_and(|v| !v.is_empty());
+    let key_configured =
+        !keys.is_empty() || server_env.get("TLS_KEYFILE").is_some_and(|v| !v.is_empty());
+    if cert_configured != key_configured {
+        return Some("--certfile and --keyfile must be configured together".into());
+    }
+    if cert_configured && key_configured {
+        let cert_val = certs
+            .first()
+            .cloned()
+            .or_else(|| server_env.get("TLS_CERTFILE").cloned())
+            .unwrap_or_default();
+        let key_val = keys
+            .first()
+            .cloned()
+            .or_else(|| server_env.get("TLS_KEYFILE").cloned())
+            .unwrap_or_default();
+        for (label, raw_path) in [
+            ("--certfile/TLS_CERTFILE", cert_val),
+            ("--keyfile/TLS_KEYFILE", key_val),
+        ] {
+            let mut p = PathBuf::from(&raw_path);
+            if !p.is_absolute() {
+                p = project.join(p);
+            }
+            if !p.is_file() {
+                return Some(format!("{label} file does not exist: {}", p.display()));
+            }
+        }
+    }
+
+    let raw_tls = server_env.get("TOFU_TLS").map(|s| s.trim()).unwrap_or("");
+    if !raw_tls.is_empty()
+        && parse_env_boolean(raw_tls).is_none()
+        && !seen_flags.contains("--no-tls")
+        && !(cert_configured && key_configured)
+    {
+        return Some(format!(
+            "unsupported TOFU_TLS={raw_tls:?}; expected 0/1, false/true, no/yes, off/on, or disabled/enabled"
+        ));
+    }
+    None
+}
+
+pub fn requested_server_port(args: &[String], server_env: &Env) -> Option<u16> {
+    let ports = forwarded_option_values(args, "--port").ok()?;
+    let raw = ports
+        .first()
+        .map(String::as_str)
+        .or_else(|| server_env.get("PORT").map(String::as_str))?;
+    envpolicy::valid_port(raw)
+}
+
+/// Resolve `PORT` for offline diagnostics and retain invalid-config evidence.
+pub fn configured_port_snapshot(project: &Path, ambient: &Env) -> Value {
+    if let Some(raw) = ambient.get("PORT") {
+        let valid = envpolicy::valid_port(raw);
+        return json!({
+            "source": "environment",
+            "raw": raw.chars().take(80).collect::<String>(),
+            "valid": valid.is_some(),
+            "port": valid.unwrap_or(envpolicy::DEFAULT_SERVER_PORT),
+        });
+    }
+    let dotenv_path = project.join(".env");
+    match envpolicy::read_dotenv(&dotenv_path) {
+        Ok(values) => {
+            let (source, raw) = match values.get("PORT") {
+                Some(v) => ("project .env", v.as_str()),
+                None => ("default", "15000"),
+            };
+            let valid = envpolicy::valid_port(raw);
+            json!({
+                "source": source,
+                "raw": raw.chars().take(80).collect::<String>(),
+                "valid": valid.is_some(),
+                "port": valid.unwrap_or(envpolicy::DEFAULT_SERVER_PORT),
+            })
+        }
+        Err(err) => json!({
+            "source": "project .env",
+            "raw": "",
+            "valid": false,
+            "port": envpolicy::DEFAULT_SERVER_PORT,
+            "error": err.chars().take(300).collect::<String>(),
+        }),
+    }
+}
+
+/// Read filesystem disk usage for `path` via `libc::statvfs`.
+pub fn disk_snapshot(path: &Path) -> Value {
+    let target = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(Path::new("/"))
+    };
+    let Ok(cpath) = CString::new(target.as_os_str().as_bytes()) else {
+        return json!({"error": "invalid path"});
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return json!({"error": std::io::Error::last_os_error().to_string()});
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let free = (stat.f_bavail as u64).saturating_mul(frsize);
+    let used = total.saturating_sub((stat.f_bfree as u64).saturating_mul(frsize));
+    json!({
+        "totalBytes": total,
+        "usedBytes": used,
+        "freeBytes": free,
+    })
+}
+
+fn read_first_text(paths: &[&str]) -> Option<String> {
+    for p in paths {
+        if let Ok(text) = fs::read_to_string(p) {
+            return Some(text.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn parse_counter(text: Option<&str>, name: &str) -> Option<u64> {
+    for line in text?.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some(name) {
+            return fields.next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn finite_bytes(text: Option<&str>) -> Option<u64> {
+    let val = text?.trim().parse::<u64>().ok()?;
+    (val < FINITE_MEMORY_SENTINEL).then_some(val)
+}
+
+/// Best-effort cgroup memory & worker RSS observation (read-only diagnostics).
+pub fn cgroup_memory_snapshot(worker_pid: Option<i64>) -> Value {
+    let usage = finite_bytes(
+        read_first_text(&[
+            "/sys/fs/cgroup/memory.current",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        ])
+        .as_deref(),
+    );
+    let limit = finite_bytes(
+        read_first_text(&[
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ])
+        .as_deref(),
+    );
+    let stat_text = read_first_text(&[
+        "/sys/fs/cgroup/memory.stat",
+        "/sys/fs/cgroup/memory/memory.stat",
+    ]);
+    let reclaimable = parse_counter(stat_text.as_deref(), "total_inactive_file")
+        .or_else(|| parse_counter(stat_text.as_deref(), "inactive_file"));
+    let effective_usage = match (usage, reclaimable) {
+        (Some(u), Some(r)) => Some(u.saturating_sub(r)),
+        _ => None,
+    };
+    let v2_swap = finite_bytes(read_first_text(&["/sys/fs/cgroup/memory.swap.max"]).as_deref());
+    let memsw_limit = finite_bytes(
+        read_first_text(&["/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes"]).as_deref(),
+    );
+    let swap_limit = match (v2_swap, memsw_limit, limit) {
+        (Some(s), _, _) => Some(s),
+        (None, Some(ms), Some(l)) => Some(ms.saturating_sub(l)),
+        _ => None,
+    };
+    let events = read_first_text(&[
+        "/sys/fs/cgroup/memory.events",
+        "/sys/fs/cgroup/memory/memory.oom_control",
+    ]);
+    let oom_kills = parse_counter(events.as_deref(), "oom_kill");
+    let failcnt =
+        finite_bytes(read_first_text(&["/sys/fs/cgroup/memory/memory.failcnt"]).as_deref());
+    let worker_rss = worker_pid.filter(|&pid| pid > 0).and_then(|pid| {
+        let text = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let rss_pages = text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size > 0 {
+            Some(rss_pages.saturating_mul(page_size as u64))
+        } else {
+            None
+        }
+    });
+    let usage_pct = match (usage, limit) {
+        (Some(u), Some(l)) if l > 0 => Some(((u as f64) * 1000.0 / (l as f64)).round() / 10.0),
+        _ => None,
+    };
+    let effective_usage_pct = match (effective_usage, limit) {
+        (Some(e), Some(l)) if l > 0 => Some(((e as f64) * 1000.0 / (l as f64)).round() / 10.0),
+        _ => None,
+    };
+    json!({
+        "usageBytes": usage,
+        "limitBytes": limit,
+        "usagePct": usage_pct,
+        "reclaimableFileBytes": reclaimable,
+        "effectiveUsageBytes": effective_usage,
+        "effectiveUsagePct": effective_usage_pct,
+        "swapLimitBytes": swap_limit,
+        "oomKills": oom_kills,
+        "failCount": failcnt,
+        "workerRssBytes": worker_rss,
+    })
+}
+
+/// Separate legacy `tofu_guard` cron entries from `# tofu_manager` entries.
+pub fn classify_recovery_cron(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut legacy = Vec::new();
+    let mut manager = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.contains("tofu_guard") {
+            legacy.push(line.to_owned());
+        }
+        if line.contains("# tofu_manager")
+            && (line.contains("serverctl.py ensure") || line.contains("ctl ensure"))
+        {
+            manager.push(line.to_owned());
+        }
+    }
+    (legacy, manager)
+}
+
+pub fn read_recovery_cron() -> (Vec<String>, Vec<String>) {
+    let Ok(output) = Command::new("crontab").arg("-l").output() else {
+        return (Vec::new(), Vec::new());
+    };
+    if !output.status.success() {
+        return (Vec::new(), Vec::new());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    classify_recovery_cron(&text)
+}
+
+/// Scan `/proc` for live processes whose command line contains both `needle` and `project`.
+pub fn matching_proc_pids_and_lines(needle: &str, project: &str) -> Vec<(i64, String)> {
+    let mut matches = Vec::new();
+    let self_pid = std::process::id() as i64;
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return matches;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<i64>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let cmdline = bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cmdline.contains(needle) && (project.is_empty() || cmdline.contains(project)) {
+            matches.push((pid, format!("{pid} {cmdline}")));
+        }
+    }
+    matches
+}
+
+fn legacy_snapshot_inventory(data_dir: &Path) -> Value {
+    let legacy_dir = data_dir.join("db_snapshots");
+    let mut published_count: u64 = 0;
+    let mut temporary_count: u64 = 0;
+    let mut published_bytes: u64 = 0;
+    let mut temporary_bytes: u64 = 0;
+    let mut published_alloc: u64 = 0;
+    let mut temporary_alloc: u64 = 0;
+    let mut matched: usize = 0;
+    let mut truncated = false;
+
+    if let Ok(entries) = fs::read_dir(&legacy_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_published = name.starts_with("tofu-") && name.ends_with(".sqlite3");
+            let is_temporary = name.starts_with(".tofu-")
+                && name.contains(".sqlite3.tmp-")
+                && !name.ends_with("-journal")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm");
+            if !(is_published || is_temporary) {
+                continue;
+            }
+            matched += 1;
+            if matched > 256 {
+                truncated = true;
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let size = meta.len();
+            let alloc = meta.blocks().saturating_mul(512);
+            if is_published {
+                published_count += 1;
+                published_bytes = published_bytes.saturating_add(size);
+                published_alloc = published_alloc.saturating_add(alloc);
+            } else {
+                temporary_count += 1;
+                temporary_bytes = temporary_bytes.saturating_add(size);
+                temporary_alloc = temporary_alloc.saturating_add(alloc);
+            }
+        }
+    }
+    json!({
+        "publishedCount": published_count,
+        "publishedBytes": published_bytes,
+        "publishedAllocatedBytes": published_alloc,
+        "temporaryCount": temporary_count,
+        "temporaryBytes": temporary_bytes,
+        "temporaryAllocatedBytes": temporary_alloc,
+        "totalBytes": published_bytes.saturating_add(temporary_bytes),
+        "totalAllocatedBytes": published_alloc.saturating_add(temporary_alloc),
+        "allocatedBytesAvailable": true,
+        "scanTruncated": truncated,
+    })
+}
+
+fn parse_iso8601_utc_epoch(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let year: i32 = s.get(0..4)?.parse().ok()?;
+    if s.as_bytes().get(4) != Some(&b'-') {
+        return None;
+    }
+    let mon: i32 = s.get(5..7)?.parse().ok()?;
+    if s.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let day: i32 = s.get(8..10)?.parse().ok()?;
+    if !matches!(s.as_bytes().get(10), Some(b'T' | b' ')) {
+        return None;
+    }
+    let hour: i32 = s.get(11..13)?.parse().ok()?;
+    if s.as_bytes().get(13) != Some(&b':') {
+        return None;
+    }
+    let min: i32 = s.get(14..16)?.parse().ok()?;
+    if s.as_bytes().get(16) != Some(&b':') {
+        return None;
+    }
+    let sec: i32 = s.get(17..19)?.parse().ok()?;
+    let rest = &s[19..];
+    // Skip optional fractional seconds
+    let tz_part = if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        &after_dot[digits..]
+    } else {
+        rest
+    };
+    let tz_offset_secs: i64 = if tz_part == "Z" || tz_part == "z" {
+        0
+    } else if tz_part.len() == 6 && matches!(tz_part.as_bytes()[0], b'+' | b'-') {
+        let sign: i64 = if tz_part.as_bytes()[0] == b'-' { -1 } else { 1 };
+        let oh: i64 = tz_part.get(1..3)?.parse().ok()?;
+        if tz_part.as_bytes()[3] != b':' {
+            return None;
+        }
+        let om: i64 = tz_part.get(4..6)?.parse().ok()?;
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None; // Require explicit timezone like Python's parsed.tzinfo is None check.
+    };
+
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = year - 1900;
+    tm.tm_mon = mon - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = min;
+    tm.tm_sec = sec;
+    let base = unsafe { libc::timegm(&mut tm) } as i64;
+    let epoch = (base - tz_offset_secs) as f64;
+    (epoch.is_finite() && epoch > 0.0).then_some(epoch)
+}
+
+/// Cheap canonical SQLite backup freshness and legacy-owner inventory.
+pub fn sqlite_snapshot_status(project: &Path, ambient: &Env, dotenv: &Env) -> Value {
+    let deployment_mode = lookup_setting(ambient, dotenv, "TOFU_DEPLOYMENT_MODE")
+        .unwrap_or_else(|| "personal".into())
+        .to_ascii_lowercase();
+    let db_path = project.join("data/tofu.db");
+    let raw_dir = lookup_setting(ambient, dotenv, "TOFU_SQLITE_SNAPSHOT_DIR").unwrap_or_default();
+    let mut snapshot_dir = if raw_dir.is_empty() {
+        project.join("data/backups")
+    } else {
+        PathBuf::from(&raw_dir)
+    };
+    if !snapshot_dir.is_absolute() {
+        snapshot_dir = project.join(snapshot_dir);
+    }
+    let max_age_hours = lookup_setting(ambient, dotenv, "TOFU_SQLITE_SNAPSHOT_MAX_AGE_HOURS")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(26.0)
+        .clamp(1.0, 24.0 * 30.0);
+
+    let now = timing::now();
+    let mut candidates: Vec<(f64, f64, u64, PathBuf, &'static str)> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    if let Ok(entries) = fs::read_dir(&snapshot_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("storage-sqlite-") && name.ends_with(".sqlite3")) {
+                continue;
+            }
+            scanned += 1;
+            if scanned > 256 {
+                truncated = true;
+                break;
+            }
+            let path = snapshot_dir.join(&name);
+            let manifest_path = snapshot_dir.join(format!("{name}.manifest.json"));
+            let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(manifest_text) = fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(payload) = serde_json::from_str::<Value>(&manifest_text) else {
+                continue;
+            };
+            let Some(obj) = payload.as_object() else {
+                continue;
+            };
+            let manifest_bytes = obj.get("bytes").and_then(Value::as_u64);
+            let sha_ok = obj
+                .get("sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.len() == 64);
+            if obj.get("backend").and_then(Value::as_str) != Some("sqlite")
+                || obj.get("artifact").and_then(Value::as_str) != Some(name.as_str())
+                || obj.get("integrity").and_then(Value::as_str) != Some("ok")
+                || manifest_bytes != Some(sym_meta.len())
+                || !sha_ok
+            {
+                continue;
+            }
+            let mtime = sym_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let (rec_ts, rec_src) = match obj.get("recovery_point_at") {
+                None | Some(Value::Null) => (mtime, "artifact-mtime-fallback"),
+                Some(Value::String(s)) if s.is_empty() => (mtime, "artifact-mtime-fallback"),
+                Some(Value::String(s)) => match parse_iso8601_utc_epoch(s) {
+                    Some(ts) => (ts, "manifest"),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            candidates.push((rec_ts, mtime, sym_meta.len(), path, rec_src));
+        }
+    }
+
+    let latest = candidates.iter().max_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let age_hours = latest.map(|item| ((now - item.0).max(0.0) / 3600.0 * 100.0).round() / 100.0);
+    let required = deployment_mode != "distributed" && db_path.is_file();
+    json!({
+        "required": required,
+        "destinationConfigured": !raw_dir.is_empty(),
+        "databasePath": db_path.to_string_lossy(),
+        "snapshotDir": snapshot_dir.to_string_lossy(),
+        "snapshotCount": candidates.len(),
+        "snapshotScanTruncated": truncated,
+        "latestPath": latest.map(|l| l.3.to_string_lossy().into_owned()),
+        "latestSizeBytes": latest.map(|l| l.2),
+        "latestMtime": latest.map(|l| l.1),
+        "latestRecoveryPoint": latest.map(|l| l.0),
+        "latestRecoveryPointSource": latest.map(|l| l.4),
+        "latestAgeHours": age_hours,
+        "maxAgeHours": max_age_hours,
+        "fresh": age_hours.is_some_and(|h| h <= max_age_hours),
+        "legacy": legacy_snapshot_inventory(&project.join("data")),
+    })
+}
+
+/// Probe native Rust storage authority (`tofu-sql-authority status` + TofuDB/SQLite files).
+/// Never imports or shells out to Python `lib.storage_authority_sql`.
+pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value {
+    let tofudb_dir = storage_data_dir.join("tofudb-authority");
+    let tofudb_present = tofudb_dir.join("CONTROL").is_file();
+    let sqlite_path = storage_data_dir.join("tofu.db");
+    let sqlite_present = sqlite_path.is_file();
+
+    let sql_auth_spec = dispatch::find_dispatched_subcommand("sql-authority");
+    let sql_auth_bin =
+        sql_auth_spec.and_then(|spec| dispatch::resolve_binary(spec, Some(project)).ok());
+
+    let mut sql_authority_status: Option<Value> = None;
+    let mut sql_authority_error: Option<String> = None;
+    if let Some(resolved) = &sql_auth_bin {
+        match Command::new(&resolved.path)
+            .args(["status", "--root", &project.to_string_lossy(), "--json"])
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
+                    sql_authority_status = Some(parsed);
+                } else if !out.status.success() {
+                    sql_authority_error = Some(
+                        String::from_utf8_lossy(&out.stderr)
+                            .trim()
+                            .chars()
+                            .take(300)
+                            .collect(),
+                    );
+                }
+            }
+            Err(err) => {
+                sql_authority_error = Some(err.to_string());
+            }
+        }
+    }
+
+    let detected_backend = if tofudb_present {
+        "tofudb"
+    } else if sqlite_present {
+        "sqlite"
+    } else {
+        "uninitialized"
+    };
+
+    json!({
+        "detectedBackend": detected_backend,
+        "storageDataDir": storage_data_dir.to_string_lossy(),
+        "tofudbAuthorityDir": tofudb_dir.to_string_lossy(),
+        "tofudbPresent": tofudb_present,
+        "sqliteDbPath": sqlite_path.to_string_lossy(),
+        "sqlitePresent": sqlite_present,
+        "sqlAuthorityBinary": sql_auth_bin.as_ref().map(|r| r.path.to_string_lossy().into_owned()),
+        "sqlAuthorityStatus": sql_authority_status,
+        "sqlAuthorityError": sql_authority_error,
+    })
+}
+
+/// Detect whether the manager's configured port disagrees with a live worker's `--port`.
+pub fn worker_port_drift(
+    manager_status: Option<&Value>,
+    lock: &Map<String, Value>,
+) -> Option<Value> {
+    if !lock.truthy("running") {
+        return None;
+    }
+    let cmdline = lock.str_of("cmdline").trim();
+    if cmdline.is_empty() {
+        return None;
+    }
+    let args: Vec<String> = cmdline.split_whitespace().map(str::to_owned).collect();
+    let declared_port = forwarded_option_values(&args, "--port")
+        .ok()
+        .and_then(|vals| vals.first().and_then(|v| envpolicy::valid_port(v)))?;
+    let manager_port = manager_status
+        .and_then(|s| s.get("port"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())?;
+    if declared_port == manager_port {
+        return None;
+    }
+    let preferred_scheme = manager_status
+        .and_then(|s| s.get("scheme"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let worker_pid = lock.i64_of("pid");
+    let probe_result = probe::probe_application_readiness(
+        declared_port,
+        worker_pid,
+        &preferred_scheme,
+        DEFAULT_PROBE_TIMEOUT_SECS,
+    );
+    let mut out = probe_result;
+    out.insert("managerPort".into(), json!(manager_port));
+    out.insert("workerDeclaredPort".into(), json!(declared_port));
+    out.insert("workerPid".into(), json!(worker_pid));
+    out.insert(
+        "listenerPids".into(),
+        json!(lockstatus::listener_pids(declared_port)),
+    );
+    Some(Value::Object(out))
+}
+
+fn parse_clf_timestamp(raw: &str) -> Option<f64> {
+    // Format: DD/Mon/YYYY:HH:MM:SS +ZZZZ
+    let (date_time, tz) = raw.trim().split_once(' ')?;
+    let (date_part, time_part) = date_time.split_once(':')?;
+    let date_bits: Vec<&str> = date_part.split('/').collect();
+    let time_bits: Vec<&str> = time_part.split(':').collect();
+    if date_bits.len() != 3 || time_bits.len() != 3 || tz.len() != 5 {
+        return None;
+    }
+    let day: i32 = date_bits[0].parse().ok()?;
+    let mon: i32 = match date_bits[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i32 = date_bits[2].parse().ok()?;
+    let hour: i32 = time_bits[0].parse().ok()?;
+    let min: i32 = time_bits[1].parse().ok()?;
+    let sec: i32 = time_bits[2].parse().ok()?;
+    let sign: i64 = match tz.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let oh: i64 = tz[1..3].parse().ok()?;
+    let om: i64 = tz[3..5].parse().ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = year - 1900;
+    tm.tm_mon = mon - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = min;
+    tm.tm_sec = sec;
+    let base = unsafe { libc::timegm(&mut tm) } as i64;
+    Some((base - sign * (oh * 3600 + om * 60)) as f64)
+}
+
+/// Detect last non-headless browser load of `/` in `logs/access.log` (up to last 2 MiB).
+pub fn client_ui_load_state(project: &Path, status: Option<&Value>) -> (Option<f64>, bool) {
+    let access_log = project.join("logs/access.log");
+    let started = status
+        .and_then(|s| s.get("processStartedAt"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let last = File::open(&access_log).ok().and_then(|mut f| {
+        let len = f.seek(SeekFrom::End(0)).ok()?;
+        let start = len.saturating_sub(2 * 1024 * 1024);
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let body = if start > 0 {
+            text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text)
+        } else {
+            &text
+        };
+        for line in body.lines().rev() {
+            if !line.contains("\"GET / ") && !line.contains("\"GET /?") {
+                continue;
+            }
+            if !line.contains("Mozilla/") || line.contains("HeadlessChrome") {
+                continue;
+            }
+            let Some(lb) = line.find('[') else { continue };
+            let Some(rb) = line[lb + 1..].find(']') else {
+                continue;
+            };
+            if let Some(ts) = parse_clf_timestamp(&line[lb + 1..lb + 1 + rb]) {
+                return Some(ts);
+            }
+        }
+        None
+    });
+    let stale = started > 0.0 && last.is_some_and(|t| t < started);
+    (last, stale)
 }
 
 fn resolve_worker_port(
@@ -113,7 +958,7 @@ fn resolve_healthz_target(
     ("127.0.0.1".into(), worker_port, "worker-port")
 }
 
-fn probe_api_endpoint(
+pub fn probe_api_endpoint(
     port: u16,
     path: &str,
     preferred_scheme: &str,
@@ -137,23 +982,10 @@ fn probe_api_endpoint(
                 result.insert("httpStatus".into(), json!(status));
                 result.insert("scheme".into(), json!(scheme));
                 result.insert("url".into(), json!(url));
-                if let Some(version) = payload.get("version") {
-                    result.insert("version".into(), version.clone());
-                }
-                if let Some(boot_id) = payload.get("bootId") {
-                    result.insert("bootId".into(), boot_id.clone());
-                }
-                if let Some(pid) = payload.get("pid") {
-                    result.insert("pid".into(), pid.clone());
-                }
-                if let Some(ready) = payload.get("ready") {
-                    result.insert("ready".into(), ready.clone());
-                }
-                if let Some(state) = payload.get("state") {
-                    result.insert("state".into(), state.clone());
-                }
-                if let Some(storage) = payload.get("storage") {
-                    result.insert("storage".into(), storage.clone());
+                for field in ["version", "bootId", "pid", "ready", "state", "storage"] {
+                    if let Some(val) = payload.get(field) {
+                        result.insert(field.into(), val.clone());
+                    }
                 }
                 result.insert("error".into(), Value::Null);
                 return (Value::Object(result), Some(scheme.to_owned()));
@@ -176,7 +1008,7 @@ fn probe_api_endpoint(
     )
 }
 
-fn probe_healthz_endpoint(host: &str, port: u16, source: &str, timeout_secs: f64) -> Value {
+pub fn probe_healthz_endpoint(host: &str, port: u16, source: &str, timeout_secs: f64) -> Value {
     let url = format!("http://{host}:{port}/healthz");
     match http_client::get_json(host, port, "/healthz", timeout_secs) {
         Ok(response) => {
@@ -224,6 +1056,13 @@ fn push_finding(
     }));
 }
 
+fn gib_text(bytes: Option<u64>) -> String {
+    match bytes {
+        None => "unknown".into(),
+        Some(v) => format!("{:.1} GiB", (v as f64) / ((1u64 << 30) as f64)),
+    }
+}
+
 /// Build the complete structured diagnostic report for `tofu doctor` / `tofu ctl health`.
 pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let project = canonical_path(&opts.project);
@@ -237,6 +1076,17 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
 
     let lock = lockstatus::read_lock_status(&project, &worker_data_dir);
     let storage_lease = lockstatus::read_storage_lease_status(&storage_data_dir);
+    let port_config = configured_port_snapshot(&project, &ambient);
+    let startup_env = crate::ctl::collect_forwarded_server_env(&project);
+    let startup_err = validate_forwarded_server_options(&project, &[], &startup_env);
+    let startup_config = json!({
+        "valid": startup_err.is_none(),
+        "error": startup_err,
+        "tlsRequested": startup_env.get("TOFU_TLS").and_then(|v| parse_env_boolean(v)) == Some(true)
+            || startup_env.get("TLS_CERTFILE").is_some_and(|v| !v.is_empty()),
+        "customCertificateConfigured": startup_env.get("TLS_CERTFILE").is_some_and(|v| !v.is_empty())
+            && startup_env.get("TLS_KEYFILE").is_some_and(|v| !v.is_empty()),
+    });
 
     let timeout = opts.probe_timeout_secs.clamp(0.1, 30.0);
     let manager_health = http_client::get_json(
@@ -324,6 +1174,24 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
 
     let listener_pids = lockstatus::listener_pids(worker_port);
     let port_accepting = lockstatus::port_accepts(worker_port);
+    let port_drift = worker_port_drift(
+        manager_status
+            .as_ref()
+            .or(Some(&json!({"port": worker_port}))),
+        &lock,
+    );
+
+    let guard_flag_disabled = project.join("data/.tofu_guard_disabled").exists();
+    let guard_loops: Vec<String> =
+        matching_proc_pids_and_lines("tofu_guard.sh --loop", &project_text)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+    let (legacy_cron, manager_cron) = read_recovery_cron();
+    let memory = cgroup_memory_snapshot(lock.i64_of("pid"));
+    let disk = disk_snapshot(&project);
+    let snapshot = sqlite_snapshot_status(&project, &ambient, &dotenv);
+    let storage_authority = storage_authority_probe(&project, &storage_data_dir);
 
     let binaries = dispatch::binary_inventory(Some(&project));
     let binaries_found = binaries
@@ -340,6 +1208,14 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let storage_ready = storage_reported.map(|obj| obj.get("ready") == Some(&Value::Bool(true)));
     let server_reachable = api_health_ok || healthz_ok;
     let server_healthy = server_reachable && storage_ready.unwrap_or(true);
+    let manager_ready = manager_status.as_ref().is_some_and(|s| {
+        s.get("running") == Some(&Value::Bool(true))
+            && s.get("observed").and_then(Value::as_str) == Some("running")
+            && (s.get("liveness") == Some(&Value::Bool(true))
+                || s.get("health") == Some(&Value::Bool(true)))
+            && s.get("ready") == Some(&Value::Bool(true))
+    });
+
     let application_url = if api_health_ok {
         api_health
             .get("scheme")
@@ -348,10 +1224,74 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     } else if healthz_ok {
         Some(format!("http://{hz_host}:{hz_port}"))
     } else {
-        None
+        port_drift
+            .as_ref()
+            .filter(|d| d.get("ready") == Some(&Value::Bool(true)))
+            .and_then(|d| d.get("url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
     };
 
     let mut findings: Vec<Value> = Vec::new();
+
+    if let Some(err) = port_config.get("error").and_then(Value::as_str) {
+        push_finding(
+            &mut findings,
+            "dotenv_unreadable",
+            if manager_ready { "warning" } else { "error" },
+            format!("cannot read project .env: {err}"),
+            Some("rewrite .env as valid UTF-8 under 262144 bytes and verify its permissions"),
+        );
+    } else if port_config.get("valid") == Some(&Value::Bool(false)) {
+        push_finding(
+            &mut findings,
+            "port_config_invalid",
+            if manager_ready { "warning" } else { "error" },
+            format!(
+                "invalid PORT={:?} from {}; diagnostics fell back to 15000",
+                port_config["raw"].as_str().unwrap_or(""),
+                port_config["source"].as_str().unwrap_or("unknown"),
+            ),
+            Some("set PORT to an integer from 1 to 65535 in .env"),
+        );
+    } else if let Some(err) = startup_config.get("error").and_then(Value::as_str) {
+        push_finding(
+            &mut findings,
+            "startup_config_invalid",
+            if manager_ready { "warning" } else { "error" },
+            format!("next startup is blocked by invalid listener configuration: {err}"),
+            Some("tofu ctl restart"),
+        );
+    }
+
+    let drift_explains = port_drift
+        .as_ref()
+        .is_some_and(|d| d.get("ready") == Some(&Value::Bool(true)));
+    if let Some(drift) = &port_drift {
+        let mgr_p = drift["managerPort"].as_u64().unwrap_or(0);
+        let wk_p = drift["workerDeclaredPort"].as_u64().unwrap_or(0);
+        let wk_pid = drift["workerPid"].as_i64().unwrap_or(0);
+        if drift_explains {
+            let url = drift["url"].as_str().unwrap_or("");
+            push_finding(
+                &mut findings,
+                "worker_port_drift",
+                "error",
+                format!(
+                    "manager probes port {mgr_p}, but locked worker PID {wk_pid} is ready at {url}"
+                ),
+                Some("tofu ctl restart"),
+            );
+        } else {
+            push_finding(
+                &mut findings,
+                "worker_port_drift",
+                "error",
+                format!("manager expects port {mgr_p}, while locked worker PID {wk_pid} declares {wk_p}"),
+                Some("tofu ctl logs -n 200"),
+            );
+        }
+    }
 
     match opts.mode {
         DoctorMode::Health => {
@@ -399,59 +1339,61 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         }
         DoctorMode::Doctor => {
             if let Some(status) = manager_status.as_ref().and_then(Value::as_object) {
-                let observed = status.str_of("observed");
-                let desired = status.str_of("desired");
-                let last_error = status.str_of("lastError").trim();
-                match observed {
-                    "maintenance" => {
-                        push_finding(
-                            &mut findings,
-                            "storage_maintenance_active",
-                            "warning",
-                            if last_error.is_empty() {
-                                "offline storage maintenance is active; startup is queued"
-                            } else {
-                                last_error
-                            },
-                            Some("tofu ctl status"),
-                        );
+                if !drift_explains {
+                    let observed = status.str_of("observed");
+                    let desired = status.str_of("desired");
+                    let last_error = status.str_of("lastError").trim();
+                    match observed {
+                        "maintenance" => {
+                            push_finding(
+                                &mut findings,
+                                "storage_maintenance_active",
+                                "warning",
+                                if last_error.is_empty() {
+                                    "offline storage maintenance is active; startup is queued"
+                                } else {
+                                    last_error
+                                },
+                                Some("tofu ctl status"),
+                            );
+                        }
+                        "conflict" | "crashloop" | "degraded" => {
+                            push_finding(
+                                &mut findings,
+                                &format!("worker_{observed}"),
+                                "error",
+                                if last_error.is_empty() {
+                                    observed.to_owned()
+                                } else {
+                                    last_error.to_owned()
+                                },
+                                Some("tofu ctl logs -n 200"),
+                            );
+                        }
+                        "stopped" if desired == "running" => {
+                            push_finding(
+                                &mut findings,
+                                "worker_unexpectedly_stopped",
+                                "error",
+                                "manager wants Tofu running, but no worker is running",
+                                Some("tofu ctl start"),
+                            );
+                        }
+                        "running" if status.get("ready") != Some(&Value::Bool(true)) => {
+                            push_finding(
+                                &mut findings,
+                                "worker_readiness_failed",
+                                "error",
+                                if last_error.is_empty() {
+                                    "worker application readiness probe is failing"
+                                } else {
+                                    last_error
+                                },
+                                Some("tofu ctl logs -n 200"),
+                            );
+                        }
+                        _ => {}
                     }
-                    "conflict" | "crashloop" | "degraded" => {
-                        push_finding(
-                            &mut findings,
-                            &format!("worker_{observed}"),
-                            "error",
-                            if last_error.is_empty() {
-                                observed.to_owned()
-                            } else {
-                                last_error.to_owned()
-                            },
-                            Some("tofu ctl logs -n 200"),
-                        );
-                    }
-                    "stopped" if desired == "running" => {
-                        push_finding(
-                            &mut findings,
-                            "worker_unexpectedly_stopped",
-                            "error",
-                            "manager wants Tofu running, but no worker is running",
-                            Some("tofu ctl start"),
-                        );
-                    }
-                    "running" if status.get("ready") != Some(&Value::Bool(true)) => {
-                        push_finding(
-                            &mut findings,
-                            "worker_readiness_failed",
-                            "error",
-                            if last_error.is_empty() {
-                                "worker application readiness probe is failing"
-                            } else {
-                                last_error
-                            },
-                            Some("tofu ctl logs -n 200"),
-                        );
-                    }
-                    _ => {}
                 }
                 if !generation_current {
                     let short = loaded_fp
@@ -470,6 +1412,15 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
                         Some("tofu ctl reload"),
                     );
                 }
+                if manager_cron.is_empty() {
+                    push_finding(
+                        &mut findings,
+                        "boot_recovery_missing",
+                        "warning",
+                        "manager will not recover after host/session restart",
+                        Some("tofu ctl install-recovery"),
+                    );
+                }
             } else {
                 push_finding(
                     &mut findings,
@@ -480,6 +1431,16 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
                         opts.supervisor_host, opts.supervisor_port
                     ),
                     Some("tofu ctl start"),
+                );
+            }
+
+            if !guard_loops.is_empty() || !legacy_cron.is_empty() {
+                push_finding(
+                    &mut findings,
+                    "competing_lifecycle_owner",
+                    "error",
+                    "legacy tofu_guard still competes with the lifecycle manager",
+                    Some("tofu ctl install-recovery"),
                 );
             }
 
@@ -494,6 +1455,26 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
                     "error",
                     format!("live /api/health reports storage not ready (state={state})"),
                     Some("tofu ctl logs -n 200"),
+                );
+            }
+
+            if snapshot["required"].as_bool().unwrap_or(false)
+                && !snapshot["fresh"].as_bool().unwrap_or(false)
+            {
+                let msg = if let Some(age) = snapshot["latestAgeHours"].as_f64() {
+                    format!(
+                        "SQLite snapshot is stale ({age:.1}h > {:.1}h)",
+                        snapshot["maxAgeHours"].as_f64().unwrap_or(26.0)
+                    )
+                } else {
+                    "no verified SQLite snapshot was found".into()
+                };
+                push_finding(
+                    &mut findings,
+                    "sqlite_snapshot_missing_or_stale",
+                    "warning",
+                    msg,
+                    Some("run/repair the Database Backup schedule and verify its destination"),
                 );
             }
         }
@@ -562,6 +1543,14 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
                 .map(str::to_owned)
         })
         .collect();
+    let problems: Vec<String> = findings
+        .iter()
+        .filter_map(|item| {
+            item.get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
     let mut fixes: Vec<String> = Vec::new();
     for item in &findings {
         if let Some(cmd) = item.get("command").and_then(Value::as_str) {
@@ -589,10 +1578,22 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         "managerStatus": manager_status,
         "managerGeneration": manager_generation,
         "port": worker_port,
+        "portConfiguration": port_config,
+        "startupConfiguration": startup_config,
         "listenerPids": listener_pids,
         "portAccepting": port_accepting,
+        "portDrift": port_drift,
         "lock": Value::Object(lock),
         "storageLease": Value::Object(storage_lease),
+        "storageAuthority": storage_authority,
+        "memory": memory,
+        "disk": disk,
+        "snapshot": snapshot,
+        "legacyGuardDisabled": guard_flag_disabled,
+        "legacyGuardLoops": guard_loops,
+        "legacyGuardCron": legacy_cron,
+        "managerRecoveryCron": manager_cron,
+        "managerBootRecoveryInstalled": !manager_cron.is_empty(),
         "server": {
             "port": worker_port,
             "reachable": server_reachable,
@@ -606,6 +1607,7 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         "binaries": binaries,
         "binariesFound": binaries_found,
         "binariesTotal": binaries_total,
+        "ready": manager_ready,
         "applicationReachable": server_reachable,
         "applicationUrl": application_url,
         "serverHealthy": server_healthy,
@@ -614,6 +1616,7 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         "findings": findings,
         "errors": errors,
         "warnings": warnings,
+        "problems": problems,
         "fixes": fixes,
     })
 }
@@ -682,7 +1685,26 @@ pub fn print_doctor_human(report: &Value) {
     } else {
         "free".into()
     };
-    println!("Storage : lease {lease_desc}");
+    let backend = report["storageAuthority"]["detectedBackend"]
+        .as_str()
+        .unwrap_or("unknown");
+    println!("Storage : backend={backend} | lease {lease_desc}");
+
+    let mem = &report["memory"];
+    println!(
+        "Memory  : {} / {} (worker RSS={})",
+        gib_text(mem["usageBytes"].as_u64()),
+        gib_text(mem["limitBytes"].as_u64()),
+        gib_text(mem["workerRssBytes"].as_u64()),
+    );
+    let disk = &report["disk"];
+    if let Some(free) = disk["freeBytes"].as_u64() {
+        println!(
+            "Disk    : {} free / {} total",
+            gib_text(Some(free)),
+            gib_text(disk["totalBytes"].as_u64()),
+        );
+    }
 
     let found = report["binariesFound"].as_u64().unwrap_or(0);
     let total = report["binariesTotal"].as_u64().unwrap_or(0);
@@ -742,5 +1764,48 @@ pub fn run_doctor(opts: &DoctorOptions) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cron_classification_recognizes_both_serverctl_and_tofu_ctl() {
+        let text = "\
+# comment
+* * * * * /srv/tofu/deploy/tofu_guard.sh --check # tofu_guard
+@reboot cd /srv/tofu && python serverctl.py ensure >/dev/null 2>&1 # tofu_manager
+* * * * * cd /srv/tofu && /usr/local/bin/tofu ctl ensure --project /srv/tofu >/dev/null 2>&1 # tofu_manager
+0 4 * * * /usr/local/bin/backup.sh
+";
+        let (legacy, manager) = classify_recovery_cron(text);
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(manager.len(), 2);
+    }
+
+    #[test]
+    fn forwarded_options_validator_catches_invalid_flags_and_ports() {
+        let root = Path::new("/tmp");
+        let empty = Env::new();
+        assert!(validate_forwarded_server_options(
+            root,
+            &["--port".into(), "70000".into()],
+            &empty
+        )
+        .is_some());
+        assert!(
+            validate_forwarded_server_options(root, &["--workers".into(), "2".into()], &empty)
+                .is_some()
+        );
+        assert!(validate_forwarded_server_options(root, &["--unknown".into()], &empty).is_some());
+        assert!(validate_forwarded_server_options(root, &["positional".into()], &empty).is_some());
+        assert!(validate_forwarded_server_options(
+            root,
+            &["--port".into(), "15000".into(), "--no-tls".into()],
+            &empty
+        )
+        .is_none());
     }
 }

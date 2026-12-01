@@ -66,15 +66,38 @@ def _encode(value, *, sorted_keys=False):
             'request_json_invalid', stage='request_serialization') from None
 
 
-def require_wire_protocol(protocol):
-    """Reject a misbound route before silently sending a different protocol."""
+# Provider-face spellings used by subscription companions and model-routing
+# Connections, mapped to the three wire dialects the transports implement.
+# This is the Python oracle of the native ``ProviderDialect::parse`` mapping;
+# add a spelling in both owners or neither.
+_WIRE_PROTOCOL_ALIASES = {
+    'openai': 'openai',
+    'openai_chat': 'openai',
+    'chat': 'openai',
+    'responses': 'responses',
+    'openai_responses': 'responses',
+    'anthropic': 'anthropic',
+    'anthropic_messages': 'anthropic',
+}
+
+
+def canonical_wire_protocol(protocol):
+    """Canonical wire protocol for a route spelling, or None when unsupported."""
     if protocol is None or protocol == '':
         return 'openai'
-    if protocol not in ('openai', 'anthropic', 'responses'):
+    if not isinstance(protocol, str):
+        return None
+    return _WIRE_PROTOCOL_ALIASES.get(protocol.strip().lower())
+
+
+def require_wire_protocol(protocol):
+    """Reject a misbound route before silently sending a different protocol."""
+    canonical = canonical_wire_protocol(protocol)
+    if canonical is None:
         from lib.llm.llm_errors import LocalRequestPreparationError
         raise LocalRequestPreparationError(
             'unsupported_wire_protocol', stage='wire_projection')
-    return protocol
+    return canonical
 
 
 @contextmanager

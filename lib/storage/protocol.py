@@ -1,7 +1,7 @@
 """Length-prefixed ``orjson`` framing for ``storage.v1``.
 
 Command-value admission and encoding (finite numbers, ``Mapping`` views, the
-exact value bytes) are owned by the storage-free ``lib.agent_core.storage_json``
+exact value bytes) are owned by the storage-free ``lib.storage_contracts.json``
 and re-exported here for the storage clients.
 """
 
@@ -14,8 +14,8 @@ from typing import Any, Callable, Mapping
 
 import orjson
 
-from lib.agent_core import storage_json
-from lib.agent_core.storage_json import (
+from lib.storage_contracts import json as storage_json
+from lib.storage_contracts.json import (
     encode_json_value,
     materialize_json_mappings,
     validate_finite_json_numbers,

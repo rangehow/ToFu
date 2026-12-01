@@ -1,11 +1,11 @@
-"""Black-box parity harness for Tofu's lifecycle manager.
+"""Black-box lifecycle contract suite for Tofu's Rust lifecycle manager.
 
-Every test runs against both implementations of the manager HTTP protocol:
-the Python manager (``supervisor.py`` + ``server_manager.py``) and the Rust
-``tofu-manager manager`` binary (``TOFU_MANAGER_BINARY`` or
-``<repo>/target/debug/tofu-manager``; skipped when absent). Tests observe only
-the public surface: HTTP JSON, ``data/server-manager-state.json`` and
-``logs/server-manager.log``.
+Phase 2 cutover retired the Python manager daemon (``supervisor.py`` +
+``server_manager.LifecycleManager``). Every test runs against the sole Rust
+``tofu-manager manager`` binary (``TOFU_MANAGER_BINARY``,
+``<repo>/target/debug/tofu-manager``, or ``<repo>/target/release/tofu-manager``;
+skipped when absent). Tests observe only the public surface: HTTP JSON,
+``data/server-manager-state.json`` and ``logs/server-manager.log``.
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ _RUST_SKIP_MARKER = 'Rust manager binary not found'
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
-    """Never let the Python half passing hide the Rust half not running."""
+    """Highlight when Rust lifecycle coverage was skipped because no binary was built."""
     skipped = [report for report in terminalreporter.stats.get('skipped', [])
                if _RUST_SKIP_MARKER in str(report.longrepr)]
     if not skipped:
@@ -45,13 +45,13 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     configured = os.environ.get('TOFU_MANAGER_BINARY')
     binary = Path(configured if configured and configured != 'python'
                   else REPO / 'target' / 'debug' / 'tofu-manager')
-    terminalreporter.write_sep('=', 'Rust parity coverage: UNVERIFIED')
+    terminalreporter.write_sep('=', 'Rust manager coverage: UNVERIFIED')
     terminalreporter.write_line(
-        f'{len(skipped)} Rust-backed parity cases were skipped: the Rust manager binary '
+        f'{len(skipped)} Rust manager black-box cases were skipped: the Rust manager binary '
         f'was not found at {binary}.')
     terminalreporter.write_line(
-        'These cases are UNVERIFIED: a Python-only pass does not cover them. Build '
-        'packages/tofu-manager (cargo build) or set TOFU_MANAGER_BINARY to run them.')
+        'These cases are UNVERIFIED. Build packages/tofu-manager '
+        '(cargo build -p tofu-manager) or set TOFU_MANAGER_BINARY to run them.')
 
 
 def free_port() -> int:
@@ -258,21 +258,30 @@ def prepare_project():
     return None
 
 
-@pytest.fixture(params=['python', 'rust'])
+@pytest.fixture(params=['rust'])
 def manager_impl(request) -> str:
     return request.param
 
 
-def _launch_argv(impl: str, source_root: Path = REPO) -> list[str]:
-    if impl == 'python':
-        return [sys.executable, str(source_root / 'supervisor.py')]
+def _launch_argv(impl: str = 'rust', source_root: Path = REPO) -> list[str]:
+    if impl != 'rust':
+        raise ValueError(
+            f'Unsupported manager implementation {impl!r}: '
+            'the Python lifecycle daemon was retired in Phase 2.'
+        )
     configured = os.environ.get('TOFU_MANAGER_BINARY')
-    binary = Path(configured if configured and configured != 'python'
-                  else REPO / 'target' / 'debug' / 'tofu-manager')
-    if not (binary.is_file() and os.access(binary, os.X_OK)):
-        pytest.skip(f'Rust manager binary not found at {binary}: build packages/tofu-manager '
-                    '(cargo build) or set TOFU_MANAGER_BINARY')
-    return [str(binary), 'manager', '--source-root', os.path.realpath(source_root)]
+    if configured and configured != 'python':
+        candidates = [Path(configured)]
+    else:
+        candidates = [
+            REPO / 'target' / 'debug' / 'tofu-manager',
+            REPO / 'target' / 'release' / 'tofu-manager',
+        ]
+    for binary in candidates:
+        if binary.is_file() and os.access(binary, os.X_OK):
+            return [str(binary), 'manager', '--source-root', os.path.realpath(source_root)]
+    pytest.skip(f'Rust manager binary not found at {candidates[0]}: build packages/tofu-manager '
+                '(cargo build -p tofu-manager) or set TOFU_MANAGER_BINARY')
 
 
 def _scrubbed_environment(root: Path) -> dict[str, str]:

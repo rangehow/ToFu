@@ -257,7 +257,7 @@ def test_novelty_gate_fails_when_the_delta_is_unclear(tmp_path, monkeypatch):
     monkeypatch.setattr(pl, '_chat', lambda *a, **k: json.dumps(clear))
     art = pl._run_novelty(ctx)
     assert [c['title'] for c in art['candidates']] == ['Close 2025 Work']
-    assert pl._gate_novelty(ctx, art) == [] and '@article{relatedc1' in art['bib']
+    assert pl._gate_novelty(ctx, art) == [] and '@article{author2025close' in art['bib']
     vague = [dict(clear[0], delta_clear=False, evidence=['c_scale'])]
     monkeypatch.setattr(pl, '_chat', lambda *a, **k: json.dumps(vague))
     errors = pl._gate_novelty(ctx, pl._run_novelty(ctx))
@@ -447,7 +447,7 @@ _SECTION_TEXT = {
                 r'master weights: validation loss 3.124 versus 3.112.',
     'introduction': r'Pure BF16 training stalls because 61.5\% of updates become stale '
                     r'(Section~\ref{sec:method}). Rounding the update stochastically '
-                    r'removes the stall~\citep{kalamkar2019study,relatedc1}.',
+                    r'removes the stall~\citep{kalamkar2019study,author2025close}.',
     'related_work': r'Mixed precision keeps FP32 master weights~\citep{micikevicius2018mixed}.',
     'method': r'We stochastically round the AdamW update~\citep{loshchilov2019decoupled}.',
     'experiments': r'Figure~\ref{fig:loss} shows loss 3.124 against 3.112; memory drops '
@@ -561,7 +561,8 @@ def test_blind_gate_refuses_delivery_when_previous_wins(tmp_path, monkeypatch):
     paper = build(tmp_path / 'paper')
     monkeypatch.setattr(pl, '_fetch_kit', _fake_acl_kit)
     monkeypatch.setattr(pl, '_academic_search', lambda q: (
-        [{'title': 'Close 2025 Work', 'year': 2025, 'arxiv_id': '2501.00001'}],
+        [{'title': 'Close 2025 Work', 'year': 2025, 'arxiv_id': '2501.00001',
+          'authors': ['A. Author']}],
         [{'source': 'arxiv', 'status': 'available'}]))
 
     def chat(ctx, role, messages, label):
@@ -746,7 +747,8 @@ def test_existing_draft_is_revised_in_place_by_targeted_edits(tmp_path, monkeypa
     calls = []
     monkeypatch.setattr(pl, '_fetch_kit', _fake_acl_kit)
     monkeypatch.setattr(pl, '_academic_search', lambda q: (
-        [{'title': 'Close 2025 Work', 'year': 2025, 'arxiv_id': '2501.00001'}],
+        [{'title': 'Close 2025 Work', 'year': 2025, 'arxiv_id': '2501.00001',
+          'authors': ['A. Author']}],
         [{'source': 'arxiv', 'status': 'available'}]))
     monkeypatch.setattr(pl, '_chat', _draft_chat(calls))
     artifacts = pl.run_document_pipeline(str(paper), str(tmp_path / 'work'))

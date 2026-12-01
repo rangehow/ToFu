@@ -102,7 +102,7 @@ def prepare_plan(supervisor) -> dict:
         artifact = {'binary': str(binary), 'binarySha256': digest}
     elif backend not in {'sqlite', 'postgres'}:
         raise RuntimeError('Unsupported resident storage authority')
-    from lib.storage_authority_sql.projection_paths import resolve_search_projection_paths
+    from lib.storage.projection_paths import resolve_search_projection_paths
     from runtime_guards import _persistent_data_path, without_materialized_resource_defaults
     projection = resolve_search_projection_paths(_persistent_data_path(dict(os.environ)))
     # Launch policy, not the free-memory/disk observation its retention defaults came from.
@@ -138,10 +138,10 @@ def prepare_plan(supervisor) -> dict:
         'serverctl_pkg/resident_service.py',
         'lib/storage/runtime.py', 'lib/storage/supervisor.py', 'lib/storage/connection_file.py',
         'lib/storage/admitted_engine.py',
-        'lib/storage_authority_sql/native_launch.py', 'lib/storage_authority_sql/preflight.py',
+        'lib/storage/native_launch.py', 'lib/storage/preflight.py',
         'contracts/native_storage_connection_v2.json',
-        'lib/storage_authority_sql/native_fastpath_auto.py', 'serverctl_pkg/local_placement.py',
-        'lib/storage_authority_sql/projection_paths.py',
+        'lib/storage/native_fastpath_auto.py', 'serverctl_pkg/local_placement.py',
+        'lib/storage/projection_paths.py',
         'lib/storage/startup_budget.py', 'lib/storage/generated_v2_semantics.py',
     ):
         identity.update(relative.encode())

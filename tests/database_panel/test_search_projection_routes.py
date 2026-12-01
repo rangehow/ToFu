@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 from lib.database_panel import probe
-from lib.storage_authority_sql import projection_paths
+from lib.storage import projection_paths
 
 pytestmark = pytest.mark.api
 pytest_plugins = ('tests._credential_sidecar',)

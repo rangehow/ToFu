@@ -27,7 +27,7 @@ from lib.storage.connection_file import (
 from lib.storage_authority_sql.adapters import create_backend
 from lib.storage_authority_sql.config import SidecarConfig
 from lib.storage_authority_sql.logical_outbox import LogicalOutboxPipeline
-from lib.storage_authority_sql.preflight import ProjectLease
+from lib.storage.preflight import ProjectLease
 from lib.storage_authority_sql.server import create_server
 
 

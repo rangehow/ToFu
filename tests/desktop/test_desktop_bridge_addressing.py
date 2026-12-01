@@ -104,6 +104,13 @@ class TestAgentRegistry:
         assert db.online_agents() == []
         assert db.list_agents(user_id=OWNER)[0]['online'] is False
 
+    def test_server_registry_stores_share_roots(self):
+        db.register_agent('agent-X', {
+            'name': 'mac', 'share_roots': [{'name': 'app', 'path': '/code/app'}],
+        }, user_id=OWNER)
+        agent = db.online_agents()[0]
+        assert agent['share_roots'] == [{'name': 'app', 'path': '/code/app'}]
+
 
 @pytest.mark.unit
 class TestCommandRouting:
@@ -241,48 +248,6 @@ class TestPollRoute:
             'results': [], 'agent': {'agent_id': 'agent-A'},
         }, scope_base={'client': ('127.0.0.1', 5555)})
         assert response.status_code == 401
-
-
-@pytest.mark.unit
-class TestAgentSide:
-    @staticmethod
-    def _run_once(monkeypatch, tmp_path):
-        import lib.desktop_agent._run as agent_runtime
-
-        captured = {}
-        stop = threading.Event()
-
-        class Response:
-            status_code = 200
-
-            @staticmethod
-            def json():
-                return {'commands': []}
-
-        def fake_post(_url, json=None, **_kwargs):
-            captured['body'] = json
-            stop.set()
-            return Response()
-
-        monkeypatch.setattr(agent_runtime.requests.Session, 'post', lambda self, *a, **kw: fake_post(*a, **kw))
-        monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'agent.json'))
-        agent_runtime.run_agent(
-            'http://server.example',
-            {'allow_write': True, 'allow_exec': False, 'allow_gui': False,
-             'allow_notification': True},
-            poll_interval=0.01,
-            stop_event=stop,
-        )
-        return captured['body']['agent']
-
-    def test_agent_posts_identity_on_every_poll_and_keeps_it_across_restart(
-        self, monkeypatch, tmp_path,
-    ):
-        first = self._run_once(monkeypatch, tmp_path)
-        second = self._run_once(monkeypatch, tmp_path)
-        assert first['agent_id']
-        assert first['agent_id'] == second['agent_id']
-        assert first['capabilities']['write'] is True
 
 
 @pytest.mark.unit

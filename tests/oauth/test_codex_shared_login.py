@@ -187,14 +187,17 @@ def test_remote_account_switch_does_not_rebind(login, monkeypatch):
 
 
 def test_agent_requires_dedicated_permission_and_refuses_paths(login):
-    from lib.desktop_agent._dispatch import dispatch_command
     from lib.desktop_agent._permissions import build_permissions
-    assert 'error' in dispatch_command('codex_login_read', {}, build_permissions(allow_egress=True))
-    granted = build_permissions(allow_codex_login=True)
-    assert 'error' in dispatch_command('codex_login_read', {'path': '/etc/passwd'}, granted)
-    result = dispatch_command('codex_login_read', {}, granted)
-    assert result['access_token']
-    assert 'refresh_token' not in result
+    from lib.desktop_wire.node_protocol import tier_refusal, tiers_from_permissions
+
+    # Egress permission alone must not admit codex_login_read.
+    egress_only = tiers_from_permissions(build_permissions(allow_egress=True))
+    assert tier_refusal('codex_login_read', {}, egress_only) is not None
+    granted = tiers_from_permissions(build_permissions(allow_codex_login=True))
+    assert tier_refusal('codex_login_read', {}, granted) is None
+    snapshot = local.read_local_login()
+    assert snapshot['access_token']
+    assert 'refresh_token' not in snapshot
 
 
 def test_public_status_reports_shared_source_without_secret(login):

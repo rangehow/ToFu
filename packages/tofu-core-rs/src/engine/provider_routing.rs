@@ -1,0 +1,2018 @@
+//! Storage-backed model/provider route and credential resolution
+//! (`lib/model_routing/` + `tofu_storage_client::ModelRoutingKnownSecrets`).
+//!
+//! Responsibility: resolve a Turn's logical model selection against the
+//! authenticated owner's `tofu.model-routing/v2` aggregate in `tofu-db`
+//! (`model_routing.get` + `model_routing.secret.get`), open the Fernet-sealed
+//! credential envelope with strict `(version, purpose, owner_user_id,
+//! record_id)` ownership binding, merge connection/deployment/secret headers,
+//! select the highest-ranked authorized endpoint and wire dialect
+//! (`Chat` / `Responses` / `Anthropic`), and bind the owner's
+//! `CredentialRedactor`.
+//!
+//! Security & fail-closed invariants:
+//! - Cross-owner reads are refused before any query is sent.
+//! - Disabled accesses, offerings, connections, or credentials are never
+//!   selected; revoked grants (`revocation_history`) and wire exclusions fail
+//!   closed with typed `CredentialRevoked` / `NoAuthorizedRoute` errors.
+//! - Missing or tampered secrets, wrong encryption keys, or mismatched
+//!   ownership bindings fail closed without falling back to plaintext or empty
+//!   credentials.
+//! - `Debug` output redacts all secret material (`api_key`, secret headers).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::engine::general_purpose::URL_SAFE;
+use base64::Engine;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_storage_client::{CredentialRedactor, KnownCredentialRedactor, StorageV2Client};
+
+use crate::wire::Protocol;
+
+use super::provider_wire::ParsedHttpUrl;
+use super::resident::constant_time_eq;
+
+/// `lib/model_routing/domain.py::CONTRACT_VERSION`.
+pub const MODEL_ROUTING_CONTRACT_VERSION: &str = "tofu.model-routing/v2";
+/// `lib/model_routing/repository._SECRET_PURPOSE`.
+const SECRET_PURPOSE: &str = "model-routing-credential";
+/// `lib/secret_envelope._ENVELOPE_VERSION`.
+const SECRET_ENVELOPE_VERSION: i64 = 1;
+/// Registered environment knob (`contracts/config_knobs_v1.json`) shared with
+/// `tofu_storage_client::model_routing_secrets`.
+const SECRET_KEY_ENVIRONMENT: &str = "TOFU_SECRET_ENCRYPTION_KEY";
+/// Personal key file name under the configuration directory.
+const SECRET_KEY_FILE: &str = ".secret_encryption.key";
+/// `lib/model_routing/credential_envelope.py::ENVELOPE_FORMAT`.
+const CREDENTIAL_ENVELOPE_FORMAT: &str = "tofu.credential-secret/v1";
+/// `lib/secret_envelope._binding`: record IDs hold 1..=256 characters.
+const MAX_RECORD_ID_CHARS: usize = 256;
+
+/// Supported outbound provider wire dialects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderDialect {
+    Chat,
+    Responses,
+    Anthropic,
+}
+
+impl ProviderDialect {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai_chat" | "chat" => Some(Self::Chat),
+            "openai_responses" | "responses" => Some(Self::Responses),
+            "anthropic" | "anthropic_messages" => Some(Self::Anthropic),
+            _ => None,
+        }
+    }
+
+    pub fn to_protocol(self) -> Protocol {
+        match self {
+            Self::Chat => Protocol::OpenAi,
+            Self::Responses => Protocol::Responses,
+            Self::Anthropic => Protocol::Anthropic,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "openai",
+            Self::Responses => "openai_responses",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+/// Typed fail-closed route resolution errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteResolveErrorKind {
+    OwnerScopeMismatch,
+    StorageUnavailable,
+    AuthorityMissing,
+    AuthorityCorrupt,
+    ModelNotFound,
+    ModelAmbiguous,
+    NoAuthorizedRoute,
+    CredentialRevoked,
+    CredentialSecretMissing,
+    CredentialSecretInvalid,
+    UnsupportedProtocol,
+    UnsupportedCredentialKind,
+    InvalidEndpoint,
+    InvalidHeaders,
+}
+
+impl RouteResolveErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnerScopeMismatch => "owner_scope_mismatch",
+            Self::StorageUnavailable => "storage_unavailable",
+            Self::AuthorityMissing => "model_routing_missing",
+            Self::AuthorityCorrupt => "model_routing_corrupt",
+            Self::ModelNotFound => "model_not_found",
+            Self::ModelAmbiguous => "model_identity_ambiguous",
+            Self::NoAuthorizedRoute => "model_route_unavailable",
+            Self::CredentialRevoked => "credential_revoked",
+            Self::CredentialSecretMissing => "credential_secret_missing",
+            Self::CredentialSecretInvalid => "credential_secret_invalid",
+            Self::UnsupportedProtocol => "unsupported_protocol",
+            Self::UnsupportedCredentialKind => "unsupported_credential_kind",
+            Self::InvalidEndpoint => "model_route_endpoint_invalid",
+            Self::InvalidHeaders => "invalid_route_headers",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteResolveError {
+    pub kind: RouteResolveErrorKind,
+    pub detail: String,
+}
+
+impl RouteResolveError {
+    pub fn new(kind: RouteResolveErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.kind.as_str()
+    }
+}
+
+impl fmt::Display for RouteResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.kind.as_str(), self.detail)
+    }
+}
+
+impl std::error::Error for RouteResolveError {}
+
+/// Lookup parameters for resolving one model's provider route.
+#[derive(Debug, Clone, Default)]
+pub struct RouteLookup {
+    pub owner_user_id: u64,
+    pub tenant_id: String,
+    pub creator_id: Option<String>,
+    pub model_id: String,
+    pub preferred_provider_id: Option<String>,
+    pub offering_id: Option<String>,
+    pub deployment_id: Option<String>,
+}
+
+impl RouteLookup {
+    pub fn for_model(owner_user_id: u64, model: impl Into<String>) -> Self {
+        let raw = model.into();
+        let trimmed = raw.trim();
+        let (creator_id, model_id) = match trimmed.split_once('/') {
+            Some((creator, id)) if !creator.is_empty() && !id.is_empty() => {
+                (Some(creator.to_owned()), id.to_owned())
+            }
+            _ => (None, trimmed.to_owned()),
+        };
+        Self {
+            owner_user_id,
+            tenant_id: String::new(),
+            creator_id,
+            model_id,
+            preferred_provider_id: None,
+            offering_id: None,
+            deployment_id: None,
+        }
+    }
+}
+
+/// Resolved, authorized outbound provider endpoint and credentials.
+#[derive(Clone)]
+pub struct ResolvedProviderRoute {
+    pub provider_id: String,
+    pub offering_id: String,
+    pub deployment_id: String,
+    pub connection_id: String,
+    pub credential_id: String,
+    pub creator_id: String,
+    pub logical_model_id: String,
+    pub wire_model_id: String,
+    pub base_url: String,
+    pub dialect: ProviderDialect,
+    pub api_key: String,
+    pub extra_headers: Vec<(String, String)>,
+    pub inference_profile: Option<Value>,
+    pub max_output_tokens: Option<u64>,
+    pub revision: u64,
+}
+
+impl fmt::Debug for ResolvedProviderRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.extra_headers.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("ResolvedProviderRoute")
+            .field("provider_id", &self.provider_id)
+            .field("offering_id", &self.offering_id)
+            .field("deployment_id", &self.deployment_id)
+            .field("connection_id", &self.connection_id)
+            .field("credential_id", &self.credential_id)
+            .field("creator_id", &self.creator_id)
+            .field("logical_model_id", &self.logical_model_id)
+            .field("wire_model_id", &self.wire_model_id)
+            .field("base_url", &self.base_url)
+            .field("dialect", &self.dialect)
+            .field("api_key", &"[redacted]")
+            .field("extra_header_names", &header_names)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
+impl ResolvedProviderRoute {
+    /// Build a fingerprint-only `KnownCredentialRedactor` covering this route's
+    /// resolved API key and any secret-bearing extra headers.
+    pub fn credential_redactor(&self) -> KnownCredentialRedactor {
+        let mut pairs: Vec<(String, Option<String>)> = Vec::new();
+        if !self.api_key.is_empty() {
+            pairs.push((
+                format!("model-routing {}", self.credential_id),
+                Some(self.api_key.clone()),
+            ));
+        }
+        for (name, value) in &self.extra_headers {
+            if is_sensitive_header_name(name) && !value.is_empty() {
+                pairs.push((
+                    format!("model-routing {}:{}", self.credential_id, name),
+                    Some(value.clone()),
+                ));
+            }
+        }
+        KnownCredentialRedactor::build(pairs)
+    }
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("auth")
+        || lower.contains("key")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("cookie")
+}
+
+/// Abstract read-only storage port for `model_routing.get` and
+/// `model_routing.secret.get`. Implemented for `Arc<StorageV2Client>` and
+/// mock stores in unit tests.
+pub trait ModelRoutingStore: Send + Sync {
+    fn get_authority(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+    ) -> Result<Option<Value>, RouteResolveError>;
+
+    fn get_secret(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+    ) -> Result<Option<String>, RouteResolveError>;
+}
+
+impl ModelRoutingStore for Arc<StorageV2Client> {
+    fn get_authority(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+    ) -> Result<Option<Value>, RouteResolveError> {
+        if owner_user_id == 0 || owner_user_id != self.owner_id() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::OwnerScopeMismatch,
+                "model-routing authority belongs to another owner's client",
+            ));
+        }
+        let payload = json!({
+            "owner_user_id": owner_user_id,
+            "tenant_id": tenant_id,
+        });
+        let row = self
+            .query("model_routing.get", payload.as_object(), None, None)
+            .map_err(|err| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::StorageUnavailable,
+                    format!("model_routing.get failed ({}): {}", err.code, err.message),
+                )
+            })?;
+        if row.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(row))
+        }
+    }
+
+    fn get_secret(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+    ) -> Result<Option<String>, RouteResolveError> {
+        if owner_user_id == 0 || owner_user_id != self.owner_id() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::OwnerScopeMismatch,
+                "model-routing secret belongs to another owner's client",
+            ));
+        }
+        let payload = json!({
+            "owner_user_id": owner_user_id,
+            "tenant_id": tenant_id,
+            "secret_reference": secret_reference,
+        });
+        let row = self
+            .query("model_routing.secret.get", payload.as_object(), None, None)
+            .map_err(|err| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::StorageUnavailable,
+                    format!(
+                        "model_routing.secret.get failed ({}): {}",
+                        err.code, err.message
+                    ),
+                )
+            })?;
+        if row.is_null() {
+            return Ok(None);
+        }
+        let ciphertext = row
+            .get("ciphertext")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::CredentialSecretInvalid,
+                    "stored secret row missing string ciphertext",
+                )
+            })?;
+        Ok(Some(ciphertext.to_owned()))
+    }
+}
+
+/// Where the Fernet encryption key for `model_routing.secret.get` lives.
+#[derive(Clone)]
+pub enum SecretKeySource {
+    /// Checks `TOFU_SECRET_ENCRYPTION_KEY`, else `<config_dir>/.secret_encryption.key`.
+    ConfigDir(PathBuf),
+    /// Explicit base64url Fernet key bytes (for deterministic tests without env mutation).
+    Explicit(Vec<u8>),
+}
+
+impl SecretKeySource {
+    fn resolve_key(&self) -> Result<Vec<u8>, RouteResolveError> {
+        match self {
+            Self::Explicit(bytes) => {
+                let trimmed = bytes.trim_ascii();
+                if trimmed.is_empty() {
+                    return Err(RouteResolveError::new(
+                        RouteResolveErrorKind::CredentialSecretInvalid,
+                        "secret encryption key is empty",
+                    ));
+                }
+                Ok(trimmed.to_vec())
+            }
+            Self::ConfigDir(dir) => {
+                if let Ok(env_val) = std::env::var(SECRET_KEY_ENVIRONMENT) {
+                    let trimmed = env_val.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.as_bytes().to_vec());
+                    }
+                }
+                let primary = dir.join(SECRET_KEY_FILE);
+                let fallback = dir.join("config").join(SECRET_KEY_FILE);
+                let raw = std::fs::read(&primary)
+                    .or_else(|_| std::fs::read(&fallback))
+                    .map_err(|_| {
+                        RouteResolveError::new(
+                            RouteResolveErrorKind::CredentialSecretInvalid,
+                            "secret encryption key could not be read",
+                        )
+                    })?;
+                let trimmed = raw.trim_ascii();
+                if trimmed.is_empty() {
+                    return Err(RouteResolveError::new(
+                        RouteResolveErrorKind::CredentialSecretInvalid,
+                        "secret encryption key file is empty",
+                    ));
+                }
+                Ok(trimmed.to_vec())
+            }
+        }
+    }
+}
+
+/// Storage-backed provider route and credential resolver.
+pub struct StorageProviderResolver<S: ModelRoutingStore = Arc<StorageV2Client>> {
+    store: S,
+    key_source: SecretKeySource,
+}
+
+impl StorageProviderResolver<Arc<StorageV2Client>> {
+    /// Build a production resolver over `StorageV2Client` and `config_dir`
+    /// (typically `<data_root>/config` or `<data_root>`).
+    pub fn for_storage_client(client: Arc<StorageV2Client>, config_dir: PathBuf) -> Self {
+        Self {
+            store: client,
+            key_source: SecretKeySource::ConfigDir(config_dir),
+        }
+    }
+
+    /// Install the authoritative `CredentialRedactor` (vault, `server_config.json`,
+    /// and `ModelRoutingKnownSecrets`) onto the storage client and return it for
+    /// tool-settlement redaction.
+    pub fn install_storage_redactor(
+        client: &Arc<StorageV2Client>,
+        config_dir: &Path,
+    ) -> Arc<CredentialRedactor> {
+        client.install_credential_redaction(config_dir)
+    }
+}
+
+impl<S: ModelRoutingStore> StorageProviderResolver<S> {
+    pub fn new(store: S, key_source: SecretKeySource) -> Self {
+        Self { store, key_source }
+    }
+
+    /// Resolve a Turn's model selection against the owner's `model_routing`
+    /// authority snapshot and decrypt the selected credential's secret envelope.
+    pub fn resolve(
+        &self,
+        lookup: &RouteLookup,
+    ) -> Result<ResolvedProviderRoute, RouteResolveError> {
+        if lookup.owner_user_id == 0 {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::OwnerScopeMismatch,
+                "owner_user_id must be positive",
+            ));
+        }
+        if lookup.model_id.trim().is_empty() && lookup.offering_id.is_none() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::ModelNotFound,
+                "model_id or offering_id is required",
+            ));
+        }
+
+        let row = self
+            .store
+            .get_authority(lookup.owner_user_id, &lookup.tenant_id)?
+            .ok_or_else(|| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::AuthorityMissing,
+                    "no model-routing authority configured for owner",
+                )
+            })?;
+
+        let document = row
+            .get("document")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::AuthorityCorrupt,
+                    "model-routing row missing document object",
+                )
+            })?;
+        let row_rev = parse_u64_field(row.get("revision")).ok_or_else(|| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::AuthorityCorrupt,
+                "model-routing row missing integer revision",
+            )
+        })?;
+        let doc_rev = parse_u64_field(document.get("revision")).ok_or_else(|| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::AuthorityCorrupt,
+                "model-routing document missing integer revision",
+            )
+        })?;
+        if row_rev != doc_rev {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::AuthorityCorrupt,
+                "stored aggregate revision does not match its repository row",
+            ));
+        }
+        if document.get("contract_version").and_then(Value::as_str)
+            != Some(MODEL_ROUTING_CONTRACT_VERSION)
+        {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::AuthorityCorrupt,
+                format!("contract_version must be {MODEL_ROUTING_CONTRACT_VERSION:?}"),
+            ));
+        }
+
+        let providers = index_by_id(document.get("providers"), "provider_id");
+        let accesses = index_by_id(document.get("provider_accesses"), "provider_access_id");
+        let connections = index_by_id(document.get("connections"), "connection_id");
+        let offerings = index_by_id(document.get("offerings"), "offering_id");
+        let models = collect_objects(document.get("models"));
+        let deployments = collect_objects(document.get("deployments"));
+        let credentials = collect_objects(document.get("credentials"));
+        let revocations = index_revocations(document.get("revocation_history"));
+
+        type ResolvedTargets<'a> = (Option<(String, String)>, Vec<&'a Map<String, Value>>);
+        // 1. Identify target (creator_id, model_id) and candidate offerings.
+        let (target_model_ref, target_offerings): ResolvedTargets<'_> =
+            if let Some(ref offering_id) = lookup.offering_id {
+                let offering = offerings
+                    .get(offering_id.as_str())
+                    .copied()
+                    .ok_or_else(|| {
+                        RouteResolveError::new(
+                            RouteResolveErrorKind::ModelNotFound,
+                            format!("offering {offering_id:?} does not exist"),
+                        )
+                    })?;
+                let model_ref = offering
+                    .get("model")
+                    .and_then(Value::as_object)
+                    .and_then(|m| {
+                        Some((
+                            m.get("creator_id")?.as_str()?.to_owned(),
+                            m.get("model_id")?.as_str()?.to_owned(),
+                        ))
+                    });
+                (model_ref, vec![offering])
+            } else {
+                let matched_models: Vec<&Map<String, Value>> = models
+                    .iter()
+                    .copied()
+                    .filter(|m| {
+                        let mid = m.get("model_id").and_then(Value::as_str).unwrap_or("");
+                        let cid = m.get("creator_id").and_then(Value::as_str).unwrap_or("");
+                        mid == lookup.model_id
+                            && lookup.creator_id.as_deref().is_none_or(|want| want == cid)
+                    })
+                    .collect();
+                if matched_models.len() > 1 {
+                    return Err(RouteResolveError::new(
+                        RouteResolveErrorKind::ModelAmbiguous,
+                        format!(
+                            "logical model ID {:?} has multiple creator identities",
+                            lookup.model_id
+                        ),
+                    ));
+                }
+                if let Some(model) = matched_models.first() {
+                    let cid = model
+                        .get("creator_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let mid = model
+                        .get("model_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let matching_offerings: Vec<&Map<String, Value>> = offerings
+                        .values()
+                        .copied()
+                        .filter(|off| {
+                            off.get("identity_state").and_then(Value::as_str) == Some("confirmed")
+                                && off
+                                    .get("model")
+                                    .and_then(Value::as_object)
+                                    .is_some_and(|m| {
+                                        m.get("creator_id").and_then(Value::as_str)
+                                            == Some(cid.as_str())
+                                            && m.get("model_id").and_then(Value::as_str)
+                                                == Some(mid.as_str())
+                                    })
+                        })
+                        .collect();
+                    (Some((cid, mid)), matching_offerings)
+                } else {
+                    // Fallback: check if `lookup.model_id` directly names a deployment `wire_model_id`.
+                    let mut wire_offering_ids: HashSet<&str> = HashSet::new();
+                    for dep in &deployments {
+                        if dep.get("wire_model_id").and_then(Value::as_str)
+                            == Some(lookup.model_id.as_str())
+                        {
+                            if let Some(oid) = dep.get("offering_id").and_then(Value::as_str) {
+                                wire_offering_ids.insert(oid);
+                            }
+                        }
+                    }
+                    if wire_offering_ids.is_empty() {
+                        return Err(RouteResolveError::new(
+                            RouteResolveErrorKind::ModelNotFound,
+                            format!(
+                                "model {:?} is not registered in owner routing",
+                                lookup.model_id
+                            ),
+                        ));
+                    }
+                    let matching_offerings: Vec<&Map<String, Value>> = wire_offering_ids
+                        .into_iter()
+                        .filter_map(|oid| offerings.get(oid).copied())
+                        .collect();
+                    let model_ref = matching_offerings.first().and_then(|off| {
+                        let m = off.get("model")?.as_object()?;
+                        Some((
+                            m.get("creator_id")?.as_str()?.to_owned(),
+                            m.get("model_id")?.as_str()?.to_owned(),
+                        ))
+                    });
+                    (model_ref, matching_offerings)
+                }
+            };
+
+        // 2. Enumerate & score authorized candidates (matching candidate_compiler.py).
+        struct Candidate<'a> {
+            rank: (u8, u64, u64, u64, String, String, String),
+            provider_id: String,
+            offering: &'a Map<String, Value>,
+            deployment: &'a Map<String, Value>,
+            connection: &'a Map<String, Value>,
+            credential: &'a Map<String, Value>,
+            dialect: ProviderDialect,
+            creator_id: String,
+            logical_model_id: String,
+            wire_model_id: String,
+        }
+
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
+        let mut saw_revoked = false;
+        let mut saw_unsupported_protocol = false;
+        let mut saw_unsupported_credential_kind = false;
+
+        for offering in target_offerings {
+            if !offering
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if offering
+                .get("stale")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(access_id) = offering.get("provider_access_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(access) = accesses.get(access_id).copied() else {
+                continue;
+            };
+            if !access
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(provider_id) = access.get("provider_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !providers.contains_key(provider_id) {
+                continue;
+            }
+            let Some(offering_id) = offering.get("offering_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let (creator_id, logical_model_id) = offering
+                .get("model")
+                .and_then(Value::as_object)
+                .and_then(|m| {
+                    Some((
+                        m.get("creator_id")?.as_str()?.to_owned(),
+                        m.get("model_id")?.as_str()?.to_owned(),
+                    ))
+                })
+                .or_else(|| target_model_ref.clone())
+                .unwrap_or_else(|| {
+                    (
+                        provider_id.to_owned(),
+                        offering
+                            .get("pending_model_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&lookup.model_id)
+                            .to_owned(),
+                    )
+                });
+
+            let offering_deployments: Vec<&Map<String, Value>> = deployments
+                .iter()
+                .copied()
+                .filter(|d| {
+                    d.get("offering_id").and_then(Value::as_str) == Some(offering_id)
+                        && lookup.deployment_id.as_deref().is_none_or(|want| {
+                            d.get("deployment_id").and_then(Value::as_str) == Some(want)
+                        })
+                })
+                .collect();
+
+            for deployment in offering_deployments {
+                let Some(connection_id) = deployment.get("connection_id").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(connection) = connections.get(connection_id).copied() else {
+                    continue;
+                };
+                if !connection
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let raw_protocol = connection
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(dialect) = ProviderDialect::parse(raw_protocol) else {
+                    saw_unsupported_protocol = true;
+                    continue;
+                };
+                let Some(wire_model_id) = deployment.get("wire_model_id").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(deployment_id) = deployment.get("deployment_id").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+
+                for credential in &credentials {
+                    if credential.get("provider_access_id").and_then(Value::as_str)
+                        != Some(access_id)
+                    {
+                        continue;
+                    }
+                    if !credential
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        saw_revoked = true;
+                        continue;
+                    }
+                    let kind = credential.get("kind").and_then(Value::as_str).unwrap_or("");
+                    if !matches!(kind, "api_key" | "local_identity") {
+                        saw_unsupported_credential_kind = true;
+                        continue;
+                    }
+                    let Some(credential_id) =
+                        credential.get("credential_id").and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    match check_credential_authorization(
+                        credential,
+                        connection_id,
+                        &creator_id,
+                        &logical_model_id,
+                        wire_model_id,
+                        &revocations,
+                    ) {
+                        AuthCheck::Allowed => {}
+                        AuthCheck::Revoked => {
+                            saw_revoked = true;
+                            continue;
+                        }
+                        AuthCheck::Denied => continue,
+                    }
+                    let preferred_rank = if lookup
+                        .preferred_provider_id
+                        .as_deref()
+                        .is_some_and(|pref| pref == provider_id)
+                    {
+                        0
+                    } else {
+                        1
+                    };
+                    let rank = (
+                        preferred_rank,
+                        offering
+                            .get("priority")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(100),
+                        connection
+                            .get("priority")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(100),
+                        deployment
+                            .get("priority")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(100),
+                        provider_id.to_owned(),
+                        deployment_id.to_owned(),
+                        credential_id.to_owned(),
+                    );
+                    candidates.push(Candidate {
+                        rank,
+                        provider_id: provider_id.to_owned(),
+                        offering,
+                        deployment,
+                        connection,
+                        credential,
+                        dialect,
+                        creator_id: creator_id.clone(),
+                        logical_model_id: logical_model_id.clone(),
+                        wire_model_id: wire_model_id.to_owned(),
+                    });
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            if saw_revoked {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::CredentialRevoked,
+                    format!(
+                        "all matching credentials for {:?} are disabled or revoked",
+                        lookup.model_id
+                    ),
+                ));
+            }
+            if saw_unsupported_credential_kind {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::UnsupportedCredentialKind,
+                    format!(
+                        "no api_key/local_identity credential authorized for {:?}",
+                        lookup.model_id
+                    ),
+                ));
+            }
+            if saw_unsupported_protocol {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::UnsupportedProtocol,
+                    format!(
+                        "no supported wire protocol (Chat/Responses/Anthropic) for {:?}",
+                        lookup.model_id
+                    ),
+                ));
+            }
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::NoAuthorizedRoute,
+                format!(
+                    "no authorized enabled deployment satisfies model {:?}",
+                    lookup.model_id
+                ),
+            ));
+        }
+
+        candidates.sort_by(|a, b| a.rank.cmp(&b.rank));
+
+        // 3. Materialize the highest-ranked runnable candidate; fail closed if
+        //    no candidate has a valid endpoint and decryptable credential secret.
+        let mut first_error: Option<RouteResolveError> = None;
+        let mut cached_key: Option<Vec<u8>> = None;
+
+        for candidate in candidates {
+            let base_url = candidate
+                .connection
+                .get("base_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_owned();
+            if ParsedHttpUrl::parse(&base_url).is_err() {
+                first_error.get_or_insert_with(|| {
+                    RouteResolveError::new(
+                        RouteResolveErrorKind::InvalidEndpoint,
+                        format!("invalid connection base_url {base_url:?}"),
+                    )
+                });
+                continue;
+            }
+
+            let kind = candidate
+                .credential
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let secret_reference = candidate
+                .credential
+                .get("secret_reference")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+
+            let (api_key, secret_headers) =
+                if kind == "local_identity" && secret_reference.is_empty() {
+                    (String::new(), Vec::new())
+                } else {
+                    if secret_reference.is_empty() {
+                        first_error.get_or_insert_with(|| {
+                            RouteResolveError::new(
+                                RouteResolveErrorKind::CredentialSecretMissing,
+                                "credential requires non-empty secret_reference",
+                            )
+                        });
+                        continue;
+                    }
+                    let ciphertext = match self.store.get_secret(
+                        lookup.owner_user_id,
+                        &lookup.tenant_id,
+                        secret_reference,
+                    )? {
+                        Some(ct) => ct,
+                        None => {
+                            first_error.get_or_insert_with(|| {
+                                RouteResolveError::new(
+                                    RouteResolveErrorKind::CredentialSecretMissing,
+                                    format!("secret {secret_reference:?} is missing or deleted"),
+                                )
+                            });
+                            continue;
+                        }
+                    };
+                    if cached_key.is_none() {
+                        cached_key = Some(self.key_source.resolve_key()?);
+                    }
+                    let key_bytes = cached_key.as_deref().expect("resolved above");
+                    let plaintext = match open_secret(
+                        &ciphertext,
+                        lookup.owner_user_id,
+                        secret_reference,
+                        key_bytes,
+                    ) {
+                        Ok(pt) => pt,
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                            continue;
+                        }
+                    };
+                    match decode_credential_secret(&plaintext, kind) {
+                        Ok((key, headers)) => (key, headers),
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                            continue;
+                        }
+                    }
+                };
+
+            // Require either non-empty API key or explicit credential headers
+            // for `api_key` credentials so an empty/cleared secret fails closed.
+            if kind == "api_key" && api_key.is_empty() && secret_headers.is_empty() {
+                first_error.get_or_insert_with(|| {
+                    RouteResolveError::new(
+                        RouteResolveErrorKind::CredentialSecretInvalid,
+                        "api_key credential secret contains neither api_key nor extra_headers",
+                    )
+                });
+                continue;
+            }
+
+            let extra_headers = match merge_route_headers(
+                candidate.connection.get("extra_headers"),
+                candidate.deployment.get("extra_headers"),
+                &secret_headers,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+            };
+
+            let inference_profile = candidate
+                .deployment
+                .get("inference_profile")
+                .or_else(|| candidate.connection.get("inference_profile"))
+                .or_else(|| candidate.offering.get("inference_profile"))
+                .cloned();
+            let max_output_tokens = candidate
+                .deployment
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0);
+
+            return Ok(ResolvedProviderRoute {
+                provider_id: candidate.provider_id,
+                offering_id: candidate
+                    .offering
+                    .get("offering_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                deployment_id: candidate
+                    .deployment
+                    .get("deployment_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                connection_id: candidate
+                    .connection
+                    .get("connection_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                credential_id: candidate
+                    .credential
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                creator_id: candidate.creator_id,
+                logical_model_id: candidate.logical_model_id,
+                wire_model_id: candidate.wire_model_id,
+                base_url,
+                dialect: candidate.dialect,
+                api_key,
+                extra_headers,
+                inference_profile,
+                max_output_tokens,
+                revision: row_rev,
+            });
+        }
+
+        Err(first_error.unwrap_or_else(|| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::NoAuthorizedRoute,
+                "no candidate could be materialized",
+            )
+        }))
+    }
+}
+
+enum AuthCheck {
+    Allowed,
+    Revoked,
+    Denied,
+}
+
+struct RevocationEntry {
+    model_revoked: bool,
+    excluded_wire_model_ids: HashSet<String>,
+}
+
+fn index_revocations(value: Option<&Value>) -> HashMap<(String, String, String), RevocationEntry> {
+    let mut map = HashMap::new();
+    for row in collect_objects(value) {
+        let (Some(cred), Some(creator), Some(model)) = (
+            row.get("credential_id").and_then(Value::as_str),
+            row.get("creator_id").and_then(Value::as_str),
+            row.get("model_id").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let model_revoked = row
+            .get("model_revoked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let excluded: HashSet<String> = row
+            .get("excluded_wire_model_ids")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        map.insert(
+            (cred.to_owned(), creator.to_owned(), model.to_owned()),
+            RevocationEntry {
+                model_revoked,
+                excluded_wire_model_ids: excluded,
+            },
+        );
+    }
+    map
+}
+
+fn check_credential_authorization(
+    credential: &Map<String, Value>,
+    connection_id: &str,
+    creator_id: &str,
+    model_id: &str,
+    wire_model_id: &str,
+    revocations: &HashMap<(String, String, String), RevocationEntry>,
+) -> AuthCheck {
+    let Some(auth) = credential.get("authorization").and_then(Value::as_object) else {
+        return AuthCheck::Denied;
+    };
+    let conn_ok = auth
+        .get("connection_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(connection_id)));
+    if !conn_ok {
+        return AuthCheck::Denied;
+    }
+
+    if let Some(cred_id) = credential.get("credential_id").and_then(Value::as_str) {
+        if let Some(rev) = revocations.get(&(
+            cred_id.to_owned(),
+            creator_id.to_owned(),
+            model_id.to_owned(),
+        )) {
+            if rev.model_revoked || rev.excluded_wire_model_ids.contains(wire_model_id) {
+                return AuthCheck::Revoked;
+            }
+        }
+    }
+
+    let Some(grants) = auth.get("models").and_then(Value::as_array) else {
+        return AuthCheck::Denied;
+    };
+    for grant in grants.iter().filter_map(Value::as_object) {
+        if grant.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+            && grant.get("model_id").and_then(Value::as_str) == Some(model_id)
+        {
+            let wire_excluded = grant
+                .get("excluded_wire_model_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|ids| ids.iter().any(|w| w.as_str() == Some(wire_model_id)));
+            if wire_excluded {
+                return AuthCheck::Revoked;
+            }
+            return AuthCheck::Allowed;
+        }
+    }
+    AuthCheck::Denied
+}
+
+fn collect_objects(value: Option<&Value>) -> Vec<&Map<String, Value>> {
+    match value {
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_object).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn index_by_id<'a>(
+    value: Option<&'a Value>,
+    id_field: &str,
+) -> HashMap<&'a str, &'a Map<String, Value>> {
+    let mut map = HashMap::new();
+    for obj in collect_objects(value) {
+        if let Some(id) = obj.get(id_field).and_then(Value::as_str) {
+            if !id.is_empty() {
+                map.insert(id, obj);
+            }
+        }
+    }
+    map
+}
+
+fn parse_u64_field(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn validate_header_pair(name: &str, value: &str) -> Result<(String, String), RouteResolveError> {
+    let name = name.trim();
+    if name.is_empty()
+        || name
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b':' || b == b'\r' || b == b'\n')
+    {
+        return Err(RouteResolveError::new(
+            RouteResolveErrorKind::InvalidHeaders,
+            format!("invalid HTTP header name {name:?}"),
+        ));
+    }
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(RouteResolveError::new(
+            RouteResolveErrorKind::InvalidHeaders,
+            format!("control character in HTTP header {name:?}"),
+        ));
+    }
+    Ok((name.to_owned(), value.to_owned()))
+}
+
+fn parse_header_map(value: Option<&Value>) -> Result<Vec<(String, String)>, RouteResolveError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let obj = value.as_object().ok_or_else(|| {
+        RouteResolveError::new(
+            RouteResolveErrorKind::InvalidHeaders,
+            "extra_headers must be a JSON object",
+        )
+    })?;
+    let mut out = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        let Some(vs) = v.as_str() else {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::InvalidHeaders,
+                format!("extra_headers[{k:?}] must be a string"),
+            ));
+        };
+        out.push(validate_header_pair(k, vs)?);
+    }
+    Ok(out)
+}
+
+fn merge_route_headers(
+    connection_headers: Option<&Value>,
+    deployment_headers: Option<&Value>,
+    secret_headers: &[(String, String)],
+) -> Result<Vec<(String, String)>, RouteResolveError> {
+    let mut merged: Vec<(String, String)> = Vec::new();
+    let mut apply = |pairs: Vec<(String, String)>| {
+        for (name, value) in pairs {
+            if let Some(slot) = merged
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            {
+                slot.1 = value;
+            } else {
+                merged.push((name, value));
+            }
+        }
+    };
+    apply(parse_header_map(connection_headers)?);
+    apply(parse_header_map(deployment_headers)?);
+    apply(secret_headers.to_vec());
+    Ok(merged)
+}
+
+fn decode_credential_secret(
+    plaintext: &str,
+    kind: &str,
+) -> Result<(String, Vec<(String, String)>), RouteResolveError> {
+    if let Ok(Value::Object(envelope)) = serde_json::from_str::<Value>(plaintext) {
+        if envelope.get("format").and_then(Value::as_str) == Some(CREDENTIAL_ENVELOPE_FORMAT) {
+            let oauth = envelope.get("oauth").and_then(Value::as_str).unwrap_or("");
+            if !oauth.is_empty() {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::UnsupportedCredentialKind,
+                    "OAuth credential envelopes are not supported on API-key wire transport",
+                ));
+            }
+            let api_key = envelope
+                .get("api_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let extra_headers = parse_header_map(envelope.get("extra_headers"))?;
+            return Ok((api_key, extra_headers));
+        }
+    }
+    if kind == "api_key" {
+        Ok((plaintext.to_owned(), Vec::new()))
+    } else if kind == "local_identity" {
+        Ok((String::new(), Vec::new()))
+    } else {
+        Err(RouteResolveError::new(
+            RouteResolveErrorKind::UnsupportedCredentialKind,
+            format!("unsupported credential kind {kind:?}"),
+        ))
+    }
+}
+
+/// Open a `lib/secret_envelope.py` Fernet-sealed secret with strict ownership binding.
+pub fn open_secret(
+    ciphertext: &str,
+    owner_user_id: u64,
+    record_id: &str,
+    key_material: &[u8],
+) -> Result<String, RouteResolveError> {
+    let record_chars = record_id.chars().count();
+    if record_chars == 0 || record_chars > MAX_RECORD_ID_CHARS {
+        return Err(RouteResolveError::new(
+            RouteResolveErrorKind::CredentialSecretInvalid,
+            "secret record_id must be 1-256 characters",
+        ));
+    }
+    let raw = fernet_decrypt(key_material, ciphertext).ok_or_else(|| {
+        RouteResolveError::new(
+            RouteResolveErrorKind::CredentialSecretInvalid,
+            "stored secret could not be decrypted",
+        )
+    })?;
+    let envelope: Value = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::CredentialSecretInvalid,
+                "stored secret envelope is not valid JSON",
+            )
+        })?;
+    let bound = envelope.as_object().is_some_and(|env| {
+        env.get("version").and_then(Value::as_i64) == Some(SECRET_ENVELOPE_VERSION)
+            && env.get("purpose").and_then(Value::as_str) == Some(SECRET_PURPOSE)
+            && env.get("owner_user_id").and_then(Value::as_u64) == Some(owner_user_id)
+            && env.get("record_id").and_then(Value::as_str) == Some(record_id)
+    });
+    if !bound {
+        return Err(RouteResolveError::new(
+            RouteResolveErrorKind::CredentialSecretInvalid,
+            "stored secret ownership binding is invalid",
+        ));
+    }
+    match envelope.get("value") {
+        Some(Value::String(v)) => Ok(v.clone()),
+        _ => Err(RouteResolveError::new(
+            RouteResolveErrorKind::CredentialSecretInvalid,
+            "stored secret payload value is invalid",
+        )),
+    }
+}
+
+/// Seal a `lib/secret_envelope.py`-compatible Fernet secret (useful for tests
+/// and verifying interoperability with `tofu_storage_client::ModelRoutingKnownSecrets`).
+pub fn seal_secret(
+    plaintext: &str,
+    owner_user_id: u64,
+    record_id: &str,
+    key_material: &[u8],
+    iv: [u8; 16],
+    timestamp_secs: u64,
+) -> Result<String, RouteResolveError> {
+    let envelope = json!({
+        "version": SECRET_ENVELOPE_VERSION,
+        "purpose": SECRET_PURPOSE,
+        "owner_user_id": owner_user_id,
+        "record_id": record_id,
+        "value": plaintext,
+    });
+    let encoded = serde_json::to_vec(&envelope).map_err(|err| {
+        RouteResolveError::new(
+            RouteResolveErrorKind::CredentialSecretInvalid,
+            format!("envelope encode failed: {err}"),
+        )
+    })?;
+    fernet_encrypt(key_material, &encoded, iv, timestamp_secs).ok_or_else(|| {
+        RouteResolveError::new(
+            RouteResolveErrorKind::CredentialSecretInvalid,
+            "invalid Fernet key material",
+        )
+    })
+}
+
+// ── Pure-Rust FIPS-197 AES-128-CBC + RFC-2104 HMAC-SHA256 Fernet codec ───────
+
+#[rustfmt::skip]
+const AES_SBOX: [u8; 256] = [
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+];
+
+#[rustfmt::skip]
+const AES_INV_SBOX: [u8; 256] = [
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d,
+];
+
+const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+#[inline]
+fn xtime(x: u8) -> u8 {
+    (x << 1) ^ (((x >> 7) & 1) * 0x1b)
+}
+
+#[inline]
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        a = xtime(a);
+        b >>= 1;
+    }
+    p
+}
+
+fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
+    let mut words = [[0u8; 4]; 44];
+    for i in 0..4 {
+        words[i].copy_from_slice(&key[i * 4..i * 4 + 4]);
+    }
+    for i in 4..44 {
+        let mut temp = words[i - 1];
+        if i % 4 == 0 {
+            temp.rotate_left(1);
+            for byte in &mut temp {
+                *byte = AES_SBOX[*byte as usize];
+            }
+            temp[0] ^= AES_RCON[i / 4 - 1];
+        }
+        for j in 0..4 {
+            words[i][j] = words[i - 4][j] ^ temp[j];
+        }
+    }
+    let mut round_keys = [[0u8; 16]; 11];
+    for r in 0..11 {
+        for c in 0..4 {
+            round_keys[r][c * 4..c * 4 + 4].copy_from_slice(&words[r * 4 + c]);
+        }
+    }
+    round_keys
+}
+
+fn add_round_key(state: &mut [u8; 16], rk: &[u8; 16]) {
+    for (s, k) in state.iter_mut().zip(rk.iter()) {
+        *s ^= *k;
+    }
+}
+
+fn aes128_encrypt_block(block: &[u8; 16], rk: &[[u8; 16]; 11]) -> [u8; 16] {
+    let mut s = *block;
+    add_round_key(&mut s, &rk[0]);
+    for (r, round_key) in rk.iter().enumerate().skip(1) {
+        for b in &mut s {
+            *b = AES_SBOX[*b as usize];
+        }
+        // ShiftRows (column-major layout)
+        let t = s;
+        s[1] = t[5];
+        s[5] = t[9];
+        s[9] = t[13];
+        s[13] = t[1];
+        s[2] = t[10];
+        s[6] = t[14];
+        s[10] = t[2];
+        s[14] = t[6];
+        s[3] = t[15];
+        s[7] = t[3];
+        s[11] = t[7];
+        s[15] = t[11];
+        if r < 10 {
+            for c in 0..4 {
+                let i = c * 4;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                s[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
+                s[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
+                s[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
+                s[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
+            }
+        }
+        add_round_key(&mut s, round_key);
+    }
+    s
+}
+
+fn aes128_decrypt_block(block: &[u8; 16], rk: &[[u8; 16]; 11]) -> [u8; 16] {
+    let mut s = *block;
+    add_round_key(&mut s, &rk[10]);
+    for r in (0..10).rev() {
+        // InvShiftRows
+        let t = s;
+        s[1] = t[13];
+        s[5] = t[1];
+        s[9] = t[5];
+        s[13] = t[9];
+        s[2] = t[10];
+        s[6] = t[14];
+        s[10] = t[2];
+        s[14] = t[6];
+        s[3] = t[7];
+        s[7] = t[11];
+        s[11] = t[15];
+        s[15] = t[3];
+        for b in &mut s {
+            *b = AES_INV_SBOX[*b as usize];
+        }
+        add_round_key(&mut s, &rk[r]);
+        if r > 0 {
+            for c in 0..4 {
+                let i = c * 4;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+                s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+                s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+                s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+            }
+        }
+    }
+    s
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+/// Fernet (`cryptography.fernet`) verification and decryption (no TTL).
+pub fn fernet_decrypt(key_b64: &[u8], token: &str) -> Option<Vec<u8>> {
+    let key = URL_SAFE.decode(key_b64).ok().filter(|k| k.len() == 32)?;
+    let data = URL_SAFE.decode(token.as_bytes()).ok()?;
+    if data.len() < 1 + 8 + 16 + 16 + 32 || data[0] != 0x80 || !(data.len() - 57).is_multiple_of(16)
+    {
+        return None;
+    }
+    let (signed, signature) = data.split_at(data.len() - 32);
+    let expected_mac = hmac_sha256(&key[..16], signed);
+    if !constant_time_eq(&expected_mac, signature) {
+        return None;
+    }
+    let enc_key: [u8; 16] = key[16..32].try_into().ok()?;
+    let round_keys = aes128_expand_key(&enc_key);
+    let mut prev: [u8; 16] = signed[9..25].try_into().ok()?;
+    let mut plain = Vec::with_capacity(signed.len() - 25);
+    let (blocks, _) = signed[25..].as_chunks::<16>();
+    for block in blocks {
+        let dec = aes128_decrypt_block(block, &round_keys);
+        for (b, iv) in dec.iter().zip(prev.iter()) {
+            plain.push(b ^ iv);
+        }
+        prev = *block;
+    }
+    let pad = *plain.last()? as usize;
+    if pad == 0 || pad > 16 || pad > plain.len() {
+        return None;
+    }
+    if plain[plain.len() - pad..]
+        .iter()
+        .any(|&b| b as usize != pad)
+    {
+        return None;
+    }
+    plain.truncate(plain.len() - pad);
+    Some(plain)
+}
+
+/// Fernet (`cryptography.fernet`) encryption with explicit IV and timestamp.
+pub fn fernet_encrypt(
+    key_b64: &[u8],
+    plaintext: &[u8],
+    iv: [u8; 16],
+    timestamp_secs: u64,
+) -> Option<String> {
+    let key = URL_SAFE.decode(key_b64).ok().filter(|k| k.len() == 32)?;
+    let enc_key: [u8; 16] = key[16..32].try_into().ok()?;
+    let round_keys = aes128_expand_key(&enc_key);
+
+    let pad_len = 16 - (plaintext.len() % 16);
+    let mut padded = Vec::with_capacity(plaintext.len() + pad_len);
+    padded.extend_from_slice(plaintext);
+    padded.resize(plaintext.len() + pad_len, pad_len as u8);
+
+    let mut signed = Vec::with_capacity(1 + 8 + 16 + padded.len() + 32);
+    signed.push(0x80);
+    signed.extend_from_slice(&timestamp_secs.to_be_bytes());
+    signed.extend_from_slice(&iv);
+    let mut prev = iv;
+    let (padded_blocks, _) = padded.as_chunks::<16>();
+    for chunk in padded_blocks {
+        let mut xored = [0u8; 16];
+        for i in 0..16 {
+            xored[i] = chunk[i] ^ prev[i];
+        }
+        let ct = aes128_encrypt_block(&xored, &round_keys);
+        signed.extend_from_slice(&ct);
+        prev = ct;
+    }
+    let mac = hmac_sha256(&key[..16], &signed);
+    signed.extend_from_slice(&mac);
+    Some(URL_SAFE.encode(&signed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockModelRoutingStore {
+        authority: Mutex<Option<Value>>,
+        secrets: Mutex<HashMap<String, String>>,
+        expected_owner: u64,
+    }
+
+    impl MockModelRoutingStore {
+        fn new(owner: u64, authority: Option<Value>, secrets: Vec<(&str, String)>) -> Self {
+            Self {
+                authority: Mutex::new(authority),
+                secrets: Mutex::new(
+                    secrets
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v))
+                        .collect(),
+                ),
+                expected_owner: owner,
+            }
+        }
+    }
+
+    impl ModelRoutingStore for MockModelRoutingStore {
+        fn get_authority(
+            &self,
+            owner_user_id: u64,
+            _tenant_id: &str,
+        ) -> Result<Option<Value>, RouteResolveError> {
+            if owner_user_id != self.expected_owner {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::OwnerScopeMismatch,
+                    "owner mismatch",
+                ));
+            }
+            Ok(self.authority.lock().unwrap().clone())
+        }
+
+        fn get_secret(
+            &self,
+            owner_user_id: u64,
+            _tenant_id: &str,
+            secret_reference: &str,
+        ) -> Result<Option<String>, RouteResolveError> {
+            if owner_user_id != self.expected_owner {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::OwnerScopeMismatch,
+                    "owner mismatch",
+                ));
+            }
+            Ok(self.secrets.lock().unwrap().get(secret_reference).cloned())
+        }
+    }
+
+    fn test_fernet_key() -> Vec<u8> {
+        URL_SAFE.encode([0x42u8; 32]).into_bytes()
+    }
+
+    fn sample_authority_for_dialects(revocations: Value, cred_enabled: bool) -> Value {
+        json!({
+            "revision": 3,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 3,
+                "creators": [
+                    {"creator_id": "openai", "name": "OpenAI"},
+                    {"creator_id": "anthropic", "name": "Anthropic"},
+                ],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-4.1", "display_name": "GPT-4.1", "capabilities": ["text"], "context_window": 128000, "quality_rank": 90.0},
+                    {"creator_id": "openai", "model_id": "o3", "display_name": "o3", "capabilities": ["text"], "context_window": 200000, "quality_rank": 95.0},
+                    {"creator_id": "anthropic", "model_id": "claude-sonnet-4", "display_name": "Claude Sonnet 4", "capabilities": ["text"], "context_window": 200000, "quality_rank": 94.0},
+                ],
+                "providers": [
+                    {"provider_id": "openai_direct", "name": "OpenAI Direct", "scope": "public"},
+                    {"provider_id": "anthropic_direct", "name": "Anthropic Direct", "scope": "public"},
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "acc-openai", "provider_id": "openai_direct", "enabled": true, "quota_policy": {}},
+                    {"provider_access_id": "acc-anthropic", "provider_id": "anthropic_direct", "enabled": true, "quota_policy": {}},
+                ],
+                "connections": [
+                    {
+                        "connection_id": "conn-chat",
+                        "provider_access_id": "acc-openai",
+                        "base_url": "https://api.openai.com/v1/",
+                        "protocol": "openai",
+                        "priority": 10,
+                        "enabled": true,
+                        "extra_headers": {"X-Conn": "chat-conn", "X-Override": "from-conn"}
+                    },
+                    {
+                        "connection_id": "conn-responses",
+                        "provider_access_id": "acc-openai",
+                        "base_url": "https://api.openai.com/v1",
+                        "protocol": "openai_responses",
+                        "priority": 10,
+                        "enabled": true,
+                        "extra_headers": {"X-Responses": "1"}
+                    },
+                    {
+                        "connection_id": "conn-anthropic",
+                        "provider_access_id": "acc-anthropic",
+                        "base_url": "https://api.anthropic.com",
+                        "protocol": "anthropic",
+                        "priority": 10,
+                        "enabled": true,
+                        "extra_headers": {"X-Anthropic-Route": "direct"}
+                    },
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-openai",
+                        "provider_access_id": "acc-openai",
+                        "kind": "api_key",
+                        "enabled": cred_enabled,
+                        "secret_reference": "sec-openai-1",
+                        "authorization": {
+                            "connection_ids": ["conn-chat", "conn-responses"],
+                            "models": [
+                                {"creator_id": "openai", "model_id": "gpt-4.1"},
+                                {"creator_id": "openai", "model_id": "o3"},
+                            ]
+                        },
+                        "quota_policy": {}
+                    },
+                    {
+                        "credential_id": "cred-anthropic",
+                        "provider_access_id": "acc-anthropic",
+                        "kind": "api_key",
+                        "enabled": cred_enabled,
+                        "secret_reference": "sec-anthropic-1",
+                        "authorization": {
+                            "connection_ids": ["conn-anthropic"],
+                            "models": [
+                                {"creator_id": "anthropic", "model_id": "claude-sonnet-4"},
+                            ]
+                        },
+                        "quota_policy": {}
+                    },
+                ],
+                "offerings": [
+                    {
+                        "offering_id": "off-gpt41",
+                        "provider_access_id": "acc-openai",
+                        "identity_state": "confirmed",
+                        "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
+                        "capabilities": ["text"],
+                        "context_window": 128000,
+                        "enabled": true,
+                        "stale": false,
+                        "priority": 10
+                    },
+                    {
+                        "offering_id": "off-o3",
+                        "provider_access_id": "acc-openai",
+                        "identity_state": "confirmed",
+                        "model": {"creator_id": "openai", "model_id": "o3"},
+                        "capabilities": ["text"],
+                        "context_window": 200000,
+                        "enabled": true,
+                        "stale": false,
+                        "priority": 10
+                    },
+                    {
+                        "offering_id": "off-claude",
+                        "provider_access_id": "acc-anthropic",
+                        "identity_state": "confirmed",
+                        "model": {"creator_id": "anthropic", "model_id": "claude-sonnet-4"},
+                        "capabilities": ["text"],
+                        "context_window": 200000,
+                        "enabled": true,
+                        "stale": false,
+                        "priority": 10
+                    },
+                ],
+                "deployments": [
+                    {
+                        "deployment_id": "dep-gpt41",
+                        "offering_id": "off-gpt41",
+                        "connection_id": "conn-chat",
+                        "wire_model_id": "gpt-4.1-2025-04-14",
+                        "priority": 10,
+                        "max_output_tokens": 16384,
+                        "extra_headers": {"X-Dep": "dep-hdr", "X-Override": "from-dep"},
+                        "identity_confidence": "high",
+                        "probe_status": "passed"
+                    },
+                    {
+                        "deployment_id": "dep-o3",
+                        "offering_id": "off-o3",
+                        "connection_id": "conn-responses",
+                        "wire_model_id": "o3-2025-04-16",
+                        "priority": 10,
+                        "identity_confidence": "high",
+                        "probe_status": "passed"
+                    },
+                    {
+                        "deployment_id": "dep-claude",
+                        "offering_id": "off-claude",
+                        "connection_id": "conn-anthropic",
+                        "wire_model_id": "claude-sonnet-4-20250514",
+                        "priority": 10,
+                        "identity_confidence": "high",
+                        "probe_status": "passed"
+                    },
+                ],
+                "revocation_history": revocations,
+            }
+        })
+    }
+
+    #[test]
+    fn fernet_roundtrip_and_tamper_rejection() {
+        let key = test_fernet_key();
+        let ct = fernet_encrypt(&key, b"sk-live-secret-999888777", [7u8; 16], 1_700_000_000)
+            .expect("encrypt");
+        let pt = fernet_decrypt(&key, &ct).expect("decrypt");
+        assert_eq!(pt, b"sk-live-secret-999888777");
+
+        // Tamper one byte of ciphertext -> HMAC check must fail closed.
+        let mut tampered = URL_SAFE.decode(ct.as_bytes()).unwrap();
+        tampered[26] ^= 0x01;
+        let tampered_b64 = URL_SAFE.encode(&tampered);
+        assert!(fernet_decrypt(&key, &tampered_b64).is_none());
+
+        // Wrong key -> fail closed.
+        let wrong_key = URL_SAFE.encode([0x99u8; 32]).into_bytes();
+        assert!(fernet_decrypt(&wrong_key, &ct).is_none());
+    }
+
+    #[test]
+    fn resolves_openai_chat_responses_and_anthropic_with_headers_and_redaction() {
+        let key = test_fernet_key();
+        let openai_envelope = json!({
+            "format": CREDENTIAL_ENVELOPE_FORMAT,
+            "api_key": "sk-openai-secret-1234567890",
+            "extra_headers": {"X-Override": "from-secret", "X-Gateway-Token": "gw-tok-secret-987654321"}
+        })
+        .to_string();
+        let ct_openai =
+            seal_secret(&openai_envelope, 7, "sec-openai-1", &key, [1u8; 16], 100).unwrap();
+        let ct_anthropic = seal_secret(
+            "sk-ant-raw-secret-abcdef12345",
+            7,
+            "sec-anthropic-1",
+            &key,
+            [2u8; 16],
+            100,
+        )
+        .unwrap();
+
+        let store = MockModelRoutingStore::new(
+            7,
+            Some(sample_authority_for_dialects(json!([]), true)),
+            vec![
+                ("sec-openai-1", ct_openai),
+                ("sec-anthropic-1", ct_anthropic),
+            ],
+        );
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+
+        // 1. OpenAI Chat
+        let chat = resolver
+            .resolve(&RouteLookup::for_model(7, "gpt-4.1"))
+            .unwrap();
+        assert_eq!(chat.dialect, ProviderDialect::Chat);
+        assert_eq!(chat.dialect.to_protocol(), Protocol::OpenAi);
+        assert_eq!(chat.base_url, "https://api.openai.com/v1");
+        assert_eq!(chat.wire_model_id, "gpt-4.1-2025-04-14");
+        assert_eq!(chat.api_key, "sk-openai-secret-1234567890");
+        assert_eq!(chat.max_output_tokens, Some(16384));
+        assert!(chat
+            .extra_headers
+            .contains(&("X-Conn".into(), "chat-conn".into())));
+        assert!(chat
+            .extra_headers
+            .contains(&("X-Dep".into(), "dep-hdr".into())));
+        // Secret header overrides deployment header which overrides connection header.
+        assert!(chat
+            .extra_headers
+            .contains(&("X-Override".into(), "from-secret".into())));
+        // Debug format must never leak raw secret!
+        let dbg = format!("{chat:?}");
+        assert!(!dbg.contains("sk-openai-secret-1234567890"));
+        assert!(!dbg.contains("gw-tok-secret-987654321"));
+
+        // Redactor catches both api_key and sensitive extra header!
+        let redactor = chat.credential_redactor();
+        let redacted =
+            redactor.redact("leaked sk-openai-secret-1234567890 and gw-tok-secret-987654321");
+        assert!(!redacted.contains("sk-openai-secret-1234567890"));
+        assert!(!redacted.contains("gw-tok-secret-987654321"));
+
+        // 2. OpenAI Responses
+        let responses = resolver
+            .resolve(&RouteLookup::for_model(7, "openai/o3"))
+            .unwrap();
+        assert_eq!(responses.dialect, ProviderDialect::Responses);
+        assert_eq!(responses.dialect.to_protocol(), Protocol::Responses);
+        assert_eq!(responses.wire_model_id, "o3-2025-04-16");
+        assert_eq!(responses.api_key, "sk-openai-secret-1234567890");
+
+        // 3. Anthropic Messages (raw api_key secret)
+        let anthropic = resolver
+            .resolve(&RouteLookup::for_model(7, "claude-sonnet-4"))
+            .unwrap();
+        assert_eq!(anthropic.dialect, ProviderDialect::Anthropic);
+        assert_eq!(anthropic.dialect.to_protocol(), Protocol::Anthropic);
+        assert_eq!(anthropic.base_url, "https://api.anthropic.com");
+        assert_eq!(anthropic.wire_model_id, "claude-sonnet-4-20250514");
+        assert_eq!(anthropic.api_key, "sk-ant-raw-secret-abcdef12345");
+    }
+
+    #[test]
+    fn fails_closed_on_missing_revoked_disabled_or_wrong_owner_credentials() {
+        let key = test_fernet_key();
+
+        // Missing secret in storage -> CredentialSecretMissing
+        let store_missing = MockModelRoutingStore::new(
+            7,
+            Some(sample_authority_for_dialects(json!([]), true)),
+            vec![],
+        );
+        let resolver =
+            StorageProviderResolver::new(store_missing, SecretKeySource::Explicit(key.clone()));
+        let err = resolver
+            .resolve(&RouteLookup::for_model(7, "gpt-4.1"))
+            .unwrap_err();
+        assert_eq!(err.kind, RouteResolveErrorKind::CredentialSecretMissing);
+
+        // Revoked in revocation_history -> CredentialRevoked
+        let ct = seal_secret(
+            "sk-valid-key-12345678",
+            7,
+            "sec-openai-1",
+            &key,
+            [3u8; 16],
+            100,
+        )
+        .unwrap();
+        let store_revoked = MockModelRoutingStore::new(
+            7,
+            Some(sample_authority_for_dialects(
+                json!([{
+                    "credential_id": "cred-openai",
+                    "creator_id": "openai",
+                    "model_id": "gpt-4.1",
+                    "model_revoked": true,
+                    "excluded_wire_model_ids": []
+                }]),
+                true,
+            )),
+            vec![("sec-openai-1", ct.clone())],
+        );
+        let resolver =
+            StorageProviderResolver::new(store_revoked, SecretKeySource::Explicit(key.clone()));
+        let err = resolver
+            .resolve(&RouteLookup::for_model(7, "gpt-4.1"))
+            .unwrap_err();
+        assert_eq!(err.kind, RouteResolveErrorKind::CredentialRevoked);
+
+        // Disabled credential -> CredentialRevoked
+        let store_disabled = MockModelRoutingStore::new(
+            7,
+            Some(sample_authority_for_dialects(json!([]), false)),
+            vec![("sec-openai-1", ct.clone())],
+        );
+        let resolver =
+            StorageProviderResolver::new(store_disabled, SecretKeySource::Explicit(key.clone()));
+        let err = resolver
+            .resolve(&RouteLookup::for_model(7, "gpt-4.1"))
+            .unwrap_err();
+        assert_eq!(err.kind, RouteResolveErrorKind::CredentialRevoked);
+
+        // Secret sealed for owner 9 cannot be opened for owner 7 -> CredentialSecretInvalid
+        let ct_wrong_owner = seal_secret(
+            "sk-foreign-owner-secret",
+            9,
+            "sec-openai-1",
+            &key,
+            [4u8; 16],
+            100,
+        )
+        .unwrap();
+        let store_wrong_owner = MockModelRoutingStore::new(
+            7,
+            Some(sample_authority_for_dialects(json!([]), true)),
+            vec![("sec-openai-1", ct_wrong_owner)],
+        );
+        let resolver =
+            StorageProviderResolver::new(store_wrong_owner, SecretKeySource::Explicit(key));
+        let err = resolver
+            .resolve(&RouteLookup::for_model(7, "gpt-4.1"))
+            .unwrap_err();
+        assert_eq!(err.kind, RouteResolveErrorKind::CredentialSecretInvalid);
+    }
+}

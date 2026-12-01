@@ -15,7 +15,7 @@ the multi-device invariants hold end to end with the Rust node:
   distinct credentials, and the Rust and Python nodes derive the same slot key.
 
 The two-process Home (API host + execution host) runs in
-tests/chaos/test_chaos_nodes.py, parametrized over both node implementations.
+tests/chaos/test_chaos_nodes.py against the Rust node binary.
 """
 from __future__ import annotations
 
@@ -205,13 +205,17 @@ def test_every_frame_the_rust_node_sends_matches_the_contracts(tmp_path):
     assert attachment['fingerprint'] == home.fingerprint(home.node_id, 'cred-1')
 
 
-def test_rust_and_python_nodes_derive_the_same_host_slot():
+def test_rust_and_python_nodes_derive_the_same_host_slot(monkeypatch):
+    from lib.desktop_agent import host_identity
+
     host = ('image-machine', 'shared-host', 'c' * 64)
     rust = subprocess.run(node_command('--simulate-host', *host, '--host-key'), capture_output=True,
                           text=True, check=True).stdout.strip()
-    python = subprocess.run([sys.executable, '-m', 'tests.chaos.node_main', *host, '--host-key'],
-                            cwd=str(_REPO), capture_output=True, text=True, check=True,
-                            env=dict(os.environ, PYTHONPATH=str(_REPO))).stdout.strip().splitlines()[-1]
+    monkeypatch.setattr(host_identity, '_machine_id', lambda: host[0])
+    monkeypatch.setattr(host_identity, '_container_id', lambda: host[2])
+    monkeypatch.setattr(host_identity, '_hostname_scoped', lambda: True)
+    monkeypatch.setattr(host_identity.socket, 'gethostname', lambda: host[1])
+    python = host_identity.host_key()
     assert rust == python
     twin = subprocess.run(node_command('--simulate-host', host[0], host[1], 'd' * 64, '--host-key'),
                           capture_output=True, text=True, check=True).stdout.strip()

@@ -88,6 +88,10 @@
       "guard": "tests/desktop/test_desktop_node_registry.py"
     },
     {
+      "path": "contracts/desktop_ui_strings_v1.json",
+      "guard": "tests/desktop/test_desktop_tray_i18n.py"
+    },
+    {
       "path": "contracts/resource_fabric_v1.schema.json",
       "guard": "packages/tofu-resource-fabric/tests/contract.rs"
     },

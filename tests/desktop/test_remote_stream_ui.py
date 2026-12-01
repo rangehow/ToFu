@@ -95,8 +95,8 @@ def test_send_accepts_preset_cmd_id():
 def test_remote_run_streams_via_tool_progress(tmp_path, monkeypatch):
     """handler(任务线程) ↔ 假 agent(poll 线程)真互通:
     命令在飞时 progress 事件已含前半输出,终态 meta 按终端块契约成型."""
+    import subprocess
     import lib.tasks_pkg.handlers.project as hp
-    from lib.desktop_agent import _project as pj
 
     root = tmp_path / 'app'
     root.mkdir()
@@ -133,38 +133,61 @@ def test_remote_run_streams_via_tool_progress(tmp_path, monkeypatch):
             1, round_entry, {'agent_id': 'agent-A', 'root': 'myapp'})
 
     def fake_agent():
-        # 真 poll:等到命令到达 → 真流式执行 → 真流帧/结果回桥
+        # 真 poll:等到命令到达 → 真流式子进程执行 → 真流帧/结果回桥
         cmds = _run_async(db.take_pending_commands_async(
             timeout=5, agent_id='agent-A', user_id='owner'))
         assert cmds and cmds[0]['type'] == 'project_run_command'
         cmd = cmds[0]
         seq = [0]
         frames = []
+        stdout_parts = []
+        stderr_parts = []
 
         def on_chunk(stream, data):
             seq[0] += 1
             frame = {'cmd_id': cmd['id'], 'seq': seq[0],
                      'stream': stream, 'data': data, 'done': False}
             frames.append(frame)
+            if stream == 'stdout':
+                stdout_parts.append(data)
+            else:
+                stderr_parts.append(data)
             # 仿真真 agent 的 outbox:帧随下一次 poll 即时上行,
             # 不是等命令退出才批量回传(否则桥内 mid-flight 无数据)。
             db.resolve_streams(
                 [frame], agent_id='agent-A', user_id='owner')
 
-        def on_exit(res):
-            seq[0] += 1
-            frames.append({'cmd_id': cmd['id'], 'seq': seq[0],
-                           'stream': 'meta', 'data': '', 'done': True})
-            # agent 的下一次 poll 会把 frames + result 一起带上
-            db.resolve_streams(
-                frames, agent_id='agent-A', user_id='owner')
-            db.resolve_results(
-                [{'id': cmd['id'], 'result': res, 'error': None}],
-                agent_id='agent-A', user_id='owner')
-
-        err = pj.start_project_run(cmd['id'], cmd['params'],
-                                   on_chunk, on_exit)
-        assert err is None
+        proc = subprocess.Popen(
+            ['/bin/sh', '-c', cmd['params']['command']],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+            bufsize=1,
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+        for line in proc.stdout:
+            on_chunk('stdout', line)
+        err_text = proc.stderr.read()
+        if err_text:
+            on_chunk('stderr', err_text)
+        rc = proc.wait(timeout=10)
+        seq[0] += 1
+        frames.append({'cmd_id': cmd['id'], 'seq': seq[0],
+                       'stream': 'meta', 'data': '', 'done': True})
+        db.resolve_streams(
+            frames, agent_id='agent-A', user_id='owner')
+        db.resolve_results(
+            [{'id': cmd['id'], 'result': {
+                'stdout': ''.join(stdout_parts),
+                'stderr': ''.join(stderr_parts),
+                'exit_code': rc,
+                'timed_out': False,
+                'killed_tree': False,
+                'truncated': False,
+            }, 'error': None}],
+            agent_id='agent-A', user_id='owner')
 
     ht = threading.Thread(target=run_handler)
     at = threading.Thread(target=fake_agent)

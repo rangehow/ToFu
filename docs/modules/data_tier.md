@@ -24,8 +24,8 @@ owners to the existing performance gates.
 | `lib/storage_authority_sql/adapters/postgres.py` | Sidecar only | External TLS PostgreSQL connections, durability/schema validation, Psycopg 3 demand-created connections, isolated read/write lease owners, idle reuse and SQLSTATE retry classification |
 | `packages/tofu-db/` | Supervised Rust authority | CONTROL/WAL engine, owner-scoped semantic operations and resource-budgeted `storage.v2` serving; selection and certification are separate ([native contract](../STORAGE_TOFUDB.md)) |
 | `lib/storage/storage_metric_policy.py` | Shared dependency-light policy | Launch-probed recent latency sample window for application and Sidecar metrics |
-| `lib/agent_core/storage_json.py` | Shared dependency-light contract (application, Sidecar, storage-free runs) | Finite-number admission, `Mapping`-view materialization and the exact command-value bytes both storage clients send; `lib/storage/protocol.py` re-exports it and pre-compaction archive sizing measures with it |
-| `lib/agent_core/storage_event_policy.py` | Application process | Launch-derived event residency hints and independent Sidecar frame bounds; batcher uses RAM/file overflow, while task delivery owns its separate scheduling policy |
+| `lib/storage_contracts/` | Neutral shared contracts (application, Sidecar, storage-free runs) | Storage errors, JSON admission/encoding, wait-owner state, event residency policy, model-context revision and tool-assembly error types. They import no storage authority, execution runtime, route or browser owner. Historical `lib.agent_core.storage_*` / `model_context_revision` / `tool_errors` paths and `lib.storage.errors` / `protocol.py` re-export the same objects |
+| `lib/agent_core/events.py` | Execution registry; neutral vocabulary in `lib/conversation_sync/event_vocabulary.py` | Event/phase string constants are neutral so storage-side Turn projection does not initialize the execution event registry; the registry and typed constructors stay here and re-export the constants |
 | `lib/conversations/repository.py` | Application process | Owner-scoped conversation projections; metadata-first lazy transcript scans with recursive frame splitting and, given a time bound, newest-first message windows for one transcript no response can carry; validated interval-count projection |
 
 | `lib/conversations/diagnostic.py` | Application process | Strict owner/revision/rank/byte-cursor validation for bounded diagnostic reads; no projection hydration or physical storage knowledge |
@@ -57,9 +57,16 @@ lib.storage.StorageClient
 ```
 
 Application code may depend on `lib.storage`; `lib.storage` must never import a
-driver or know a database path. Sidecar code may depend on the shared protocol,
-error, and manifest vocabulary. Driver-bearing adapter modules must never be
-imported into the application process.
+driver or know a database path, and it must not import or eagerly load the
+task/agent execution layer. Shared error, JSON, wait, event-budget,
+model-revision and tool-error types live in the neutral `lib.storage_contracts`
+package; the old `lib.agent_core` and `lib.storage` paths re-export the same
+objects. Sidecar code may depend on the shared protocol, error, and manifest
+vocabulary. Driver-bearing adapter modules must never be imported into the
+application process. `scripts/check_architecture.py` gates direct, load-time
+and archive-entry lazy imports; its only approved runtime seams are recorded in
+`_STORAGE_RUNTIME_APPROVED_EDGES`, and the executable specification is
+`tests/meta/test_storage_execution_import_boundary.py`.
 
 ## Semantic catalog
 
@@ -208,7 +215,8 @@ provisioned disposable database, never a production authority.
 - Release load, soak, fault, FUSE, restore, and handoff gates are defined only
   in the authoritative storage document.
 
-The backend-neutral error envelope lives in `lib.agent_core.storage_errors`;
-`lib.storage.errors` re-exports the same objects. This keeps transient execution
-independent of storage initialization while preserving adapter catches and wire
-classification. Verify storage error diagnostics and the core persistence boundary.
+The backend-neutral error envelope lives in `lib.storage_contracts.errors`;
+`lib.agent_core.storage_errors` and `lib.storage.errors` re-export the same
+objects. This keeps transient execution independent of storage initialization
+while preserving adapter catches, wire classification and the existing import
+paths. Verify storage error diagnostics and the core persistence boundary.

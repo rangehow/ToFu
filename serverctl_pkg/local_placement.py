@@ -127,7 +127,7 @@ LOCAL_CLASSES = frozenset({'local-block', 'container-overlay'})
 class Volume:
     """Topology of the mount containing one path.
 
-    Classification matches ``lib.storage_authority_sql.storage_capabilities.
+    Classification matches ``lib.storage.storage_capabilities.
     describe_mount``, the storage authority's probe, which the manager cannot
     import before application dependencies are known to load; a parity test
     keeps the two identical. ``executable`` is false on ``noexec`` mounts.

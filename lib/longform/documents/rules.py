@@ -20,8 +20,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-__all__ = ['Rule', 'RULES', 'rules_for', 'lint_text', 'reported_numbers',
-           'strip_latex_arguments', 'outline_guidance']
+__all__ = ['Rule', 'RULES', 'rules_for', 'lint_text', 'latex_syntax_errors',
+           'reported_numbers', 'strip_latex_arguments', 'outline_guidance']
 
 
 @dataclass(frozen=True)
@@ -111,6 +111,12 @@ RULES: tuple[Rule, ...] = (
          'pipeline: no dossier, fact ids, sources, project lead or experiment '
          'requests in the text.', 'first sample-paper run, 2026-11-18 (table '
          'captions cited "dossier fact" ids)', stage='draft'),
+    Rule('draft.latex-syntax', 'gate', 'Write valid LaTeX prose: always escape '
+         'percent signs as \\% (never bare 61.5%), escape underscores as \\_ '
+         'outside math and command arguments, and keep braces and '
+         '\\begin/\\end environments balanced.', 'small-model live baseline, '
+         '2026-12-01 (unescaped % silently commented out rendered paragraphs)',
+         stage='draft'),
     Rule('deliver.references', 'gate', 'Every cited key resolves to a '
          'bibliography entry whose title, ordered authors and year match the '
          'public record (docs/PAPER_CITATIONS.md: 0.85 title similarity, year '
@@ -263,10 +269,113 @@ _ARGUMENT_COMMANDS = (
     'resizebox', 'scalebox', 'multicolumn', 'cline', 'cmidrule',
 )
 _ARG_RE = re.compile(
-    r'\\(?:' + '|'.join(_ARGUMENT_COMMANDS) + r')\*?(?:\[[^\]]*\])*'
-    r'(?:\{[^{}]*\})*')
+    r'\\(?:' + '|'.join(sorted(_ARGUMENT_COMMANDS, key=len, reverse=True))
+    + r')\*?(?:\[[^\]]*\])*(?:\{[^{}]*\})*')
+_CODE_ARG_RE = re.compile(
+    r'\\(?:texttt|path|nolinkurl|lstinline|code|verb)\*?'
+    r'(?:\{[^{}]*\}|([^A-Za-z\s]).*?\1)')
+_MATH_ENV_NAMES = ('equation', 'align', 'gather', 'multline', 'eqnarray',
+                   'math', 'displaymath', 'flalign', 'alignat')
+_MATH_ENV_RE = re.compile(
+    r'\\begin\{(' + '|'.join(_MATH_ENV_NAMES) + r')\*?\}.*?\\end\{\1\*?\}',
+    re.DOTALL)
+_DISPLAY_MATH_RE = re.compile(r'\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)', re.DOTALL)
+_INLINE_MATH_RE = re.compile(r'(?<!\\)\$[^$\n]+?(?<!\\)\$')
+_UNESCAPED_NUM_PCT_RE = re.compile(r'(?<!\\)\b\d+(?:\.\d+)?\s*(?<!\\)%')
+_UNESCAPED_MIDLINE_PCT_RE = re.compile(r'(?<=[A-Za-z0-9.,;:])(?<!\\)%\s*\S')
+_ENV_TOKEN_RE = re.compile(r'\\(begin|end)\{([A-Za-z0-9*]+)\}')
 _OPTION_RE = re.compile(r'\[[^\]]*\]')
 _COMMENT_RE = re.compile(r'(?<!\\)%.*$', re.MULTILINE)
+
+
+def _strip_math_and_code(text: str) -> str:
+    """Remove math regions, verbatim/code spans and identifier arguments."""
+    cleaned = _COMMENT_RE.sub('', text or '')
+    cleaned = _MATH_ENV_RE.sub(' ', cleaned)
+    cleaned = _DISPLAY_MATH_RE.sub(' ', cleaned)
+    cleaned = _INLINE_MATH_RE.sub(' ', cleaned)
+    cleaned = _CODE_ARG_RE.sub(' ', cleaned)
+    cleaned = _ARG_RE.sub(' ', cleaned)
+    return cleaned
+
+
+def latex_syntax_errors(section_id: str, text: str, *,
+                        check_balance: bool = True) -> list[str]:
+    """Deterministic LaTeX prose syntax checks that prevent silent truncation
+    and compile-breaking escaping mistakes (especially on smaller models)."""
+    raw = text or ''
+    errors: list[str] = []
+    pct_samples: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith('%'):
+            continue
+        m = _UNESCAPED_NUM_PCT_RE.search(line) or _UNESCAPED_MIDLINE_PCT_RE.search(line)
+        if m:
+            start = max(0, m.start() - 12)
+            end = min(len(line), m.end() + 18)
+            pct_samples.append(line[start:end].strip())
+    if pct_samples:
+        errors.append(
+            f'draft.latex-syntax: section {section_id!r} has unescaped "%" in '
+            f'prose (must be "\\%" or it comments out the rest of the line): '
+            f'{pct_samples[:3]}')
+
+    prose_only = _strip_math_and_code(raw)
+    if re.search(r'(?<!\\)_', prose_only):
+        m = re.search(r'.{0,12}(?<!\\)_.{0,12}', prose_only)
+        sample = m.group(0).strip() if m else '_'
+        errors.append(
+            f'draft.latex-syntax: section {section_id!r} has unescaped "_" '
+            f'outside math/code ({sample!r}); escape as "\\_" or wrap in math/\\texttt')
+
+    if not check_balance:
+        return errors
+
+    # Strip full-line comments and \verb spans before checking environments & braces.
+    structural = '\n'.join(
+        '' if line.lstrip().startswith('%') else _COMMENT_RE.sub('', line)
+        for line in raw.splitlines()
+    )
+    structural = re.sub(r'\\verb\*?([^A-Za-z\s]).*?\1', '', structural)
+    stack: list[str] = []
+    for kind, env in _ENV_TOKEN_RE.findall(structural):
+        if kind == 'begin':
+            stack.append(env)
+        elif not stack or stack[-1] != env:
+            errors.append(
+                f'draft.latex-syntax: section {section_id!r} has mismatched '
+                f'\\end{{{env}}} (open stack: {stack})')
+            stack = []
+            break
+        else:
+            stack.pop()
+    if stack:
+        errors.append(
+            f'draft.latex-syntax: section {section_id!r} has unclosed '
+            f'environment(s) {stack}')
+
+    depth = 0
+    unbalanced = False
+    i = 0
+    while i < len(structural):
+        ch = structural[i]
+        if ch == '\\':
+            i += 2
+            continue
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth < 0:
+                unbalanced = True
+                break
+        i += 1
+    if unbalanced or depth != 0:
+        errors.append(
+            f'draft.latex-syntax: section {section_id!r} has unbalanced '
+            'curly braces { / }')
+    return errors
 
 
 def strip_latex_arguments(text: str) -> str:

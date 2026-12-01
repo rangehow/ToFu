@@ -1,0 +1,533 @@
+//! JSON-lines client for the live Rust `tofu-mcp-host` binary (`tofu_mcp::host`
+//! protocol) used by `mcp_call` and `command_control_v1`'s `mcp_reconcile`.
+//!
+//! Wire protocol (`packages/tofu-mcp/src/host.rs`):
+//! - Request line on stdin: `{"id": <u64>, "method": "...", "params": {...}}`
+//! - Cancel line on stdin: `{"id": <u64>, "method": "cancel", "params": {"id": "<req_id>"}}`
+//! - Response line on stdout: `{"id": <u64>, "result": ...}` or
+//!   `{"id": <u64>, "error": {"kind": "...", "message": "..."}}`
+//! - Notifications on stdout: `{"method": "audit"|"log", "params": {...}}`
+//! - Host callbacks on stdout: `{"call": <id>, "method": "...", "params": {...}}`
+//!   answered with `{"reply": <id>, "result": ...}` or `{"reply": <id>, "error": ...}`
+//! - EOF on stdin disconnects every server cleanly and exits `tofu-mcp-host`.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+use serde_json::{json, Value};
+
+use crate::engine::cancel::CancelToken;
+use crate::engine::types::ToolRun;
+
+use super::command::scrubbed_child_environment;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCallError {
+    pub kind: String,
+    pub message: String,
+}
+
+impl McpCallError {
+    pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for McpCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.kind, self.message)
+    }
+}
+
+impl std::error::Error for McpCallError {}
+
+type PendingSlot = Arc<(Mutex<Option<Result<Value, McpCallError>>>, Condvar)>;
+
+struct LiveProcess {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child: Mutex<Option<Child>>,
+    reader: Mutex<Option<JoinHandle<()>>>,
+    pending: Arc<Mutex<HashMap<u64, PendingSlot>>>,
+    closed: Arc<AtomicBool>,
+}
+
+/// Thread-safe, demand-spawned JSON-lines client to `tofu-mcp-host`.
+/// Supports unlimited concurrent in-flight MCP calls and cooperative cancellation.
+pub struct McpHostClient {
+    binary: PathBuf,
+    next_id: AtomicU64,
+    process: Mutex<Option<Arc<LiveProcess>>>,
+    /// Per-owner cached set of explicitly verified read-only MCP tool names.
+    /// Absent or unverified tools ALWAYS default to `EffectClass::Mutating`.
+    read_only_tools: Mutex<HashMap<u64, HashSet<String>>>,
+}
+
+impl McpHostClient {
+    pub fn new(binary: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            binary,
+            next_id: AtomicU64::new(1),
+            process: Mutex::new(None),
+            read_only_tools: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Discover a compiled `tofu-mcp-host` binary from an explicit path or
+    /// standard workspace/PATH locations without introducing unregistered env knobs.
+    pub fn discover_binary(explicit: Option<&Path>, repo_hint: Option<&Path>) -> Option<PathBuf> {
+        if let Some(path) = explicit {
+            return is_executable_file(path).then(|| path.to_path_buf());
+        }
+        if let Some(root) = repo_hint {
+            let release = root.join("packages/tofu-mcp/target/release/tofu-mcp-host");
+            if is_executable_file(&release) {
+                return Some(release);
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("tofu-mcp-host");
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn binary_path(&self) -> &Path {
+        &self.binary
+    }
+
+    /// Record verified read-only MCP tools for `owner_user_id` (e.g. from `tool_safety`).
+    pub fn set_verified_read_only_tools(&self, owner_user_id: u64, names: HashSet<String>) {
+        self.read_only_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(owner_user_id, names);
+    }
+
+    /// Fail-closed check: only explicitly verified read-only tools skip the
+    /// durable `tool_effect` intent barrier.
+    pub fn is_tool_read_only(&self, owner_user_id: u64, name: &str) -> bool {
+        self.read_only_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&owner_user_id)
+            .is_some_and(|set| set.contains(name))
+    }
+
+    fn ensure_started(&self) -> Result<Arc<LiveProcess>, McpCallError> {
+        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            if !existing.closed.load(Ordering::SeqCst) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        if !is_executable_file(&self.binary) {
+            return Err(McpCallError::new(
+                "unavailable",
+                format!(
+                    "tofu-mcp-host binary is not executable: {}",
+                    self.binary.display()
+                ),
+            ));
+        }
+
+        let mut cmd = Command::new(&self.binary);
+        cmd.env_clear()
+            .envs(scrubbed_child_environment())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: async-signal-safe session/OOM isolation for MCP host child.
+            unsafe {
+                cmd.pre_exec(super::command::apply_child_work_process_isolation);
+            }
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            McpCallError::new(
+                "unavailable",
+                format!("failed spawning tofu-mcp-host: {err}"),
+            )
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| McpCallError::new("unavailable", "tofu-mcp-host stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| McpCallError::new("unavailable", "tofu-mcp-host stdout unavailable"))?;
+
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let pending: Arc<Mutex<HashMap<u64, PendingSlot>>> = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let reader_stdin = Arc::clone(&stdin);
+        let reader_pending = Arc::clone(&pending);
+        let reader_closed = Arc::clone(&closed);
+
+        let reader = thread::spawn(move || {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(Ok(line)) = lines.next() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                // Host-to-binding callback: reply unavailable so host never stalls.
+                if let Some(call_id) = msg.get("call") {
+                    let reply = json!({
+                        "reply": call_id,
+                        "error": {
+                            "kind": "unavailable",
+                            "message": "callback handler not bound in resident host"
+                        }
+                    });
+                    let _ = write_json_line(&reader_stdin, &reply);
+                    continue;
+                }
+                // Notifications (`audit`, `log`) carry `method` without `id`.
+                if msg.get("method").is_some() && msg.get("id").is_none() {
+                    continue;
+                }
+                let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let outcome = if let Some(err) = msg.get("error").and_then(Value::as_object) {
+                    let kind = err
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("error")
+                        .to_owned();
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP host error")
+                        .to_owned();
+                    Err(McpCallError::new(kind, message))
+                } else {
+                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                };
+                if let Some(waiter) = reader_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id)
+                {
+                    let (lock, cv) = &*waiter;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(outcome);
+                    cv.notify_all();
+                }
+            }
+            reader_closed.store(true, Ordering::SeqCst);
+            let remaining: Vec<PendingSlot> = reader_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, slot)| slot)
+                .collect();
+            for waiter in remaining {
+                let (lock, cv) = &*waiter;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(Err(McpCallError::new(
+                    "unavailable",
+                    "tofu-mcp-host stream closed",
+                )));
+                cv.notify_all();
+            }
+        });
+
+        let proc = Arc::new(LiveProcess {
+            stdin,
+            child: Mutex::new(Some(child)),
+            reader: Mutex::new(Some(reader)),
+            pending,
+            closed,
+        });
+        *slot = Some(Arc::clone(&proc));
+        Ok(proc)
+    }
+
+    /// Issue one JSON-lines RPC to `tofu-mcp-host`, honoring `cancel` via `cancel {"id"}`.
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Value, McpCallError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(McpCallError::new(
+                "cancelled",
+                "MCP request cancelled before send",
+            ));
+        }
+        let proc = self.ensure_started()?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let waiter: PendingSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        proc.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::clone(&waiter));
+
+        let req = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = write_json_line(&proc.stdin, &req) {
+            proc.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            return Err(McpCallError::new(
+                "unavailable",
+                format!("failed writing to tofu-mcp-host: {err}"),
+            ));
+        }
+
+        let _cancel_guard = cancel.map(|token| {
+            let cancel_stdin = Arc::clone(&proc.stdin);
+            let cancel_waiter = Arc::clone(&waiter);
+            let cancel_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            token.on_cancel(move || {
+                let msg = json!({
+                    "id": cancel_id,
+                    "method": "cancel",
+                    "params": {"id": id.to_string()},
+                });
+                let _ = write_json_line(&cancel_stdin, &msg);
+                let (lock, cv) = &*cancel_waiter;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(Err(McpCallError::new(
+                        "cancelled",
+                        "MCP tool call cancelled",
+                    )));
+                    cv.notify_all();
+                }
+            })
+        });
+
+        let (lock, cv) = &*waiter;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard
+            .take()
+            .unwrap_or_else(|| Err(McpCallError::new("error", "empty MCP response")))
+    }
+
+    /// Invoke an MCP tool via `tofu_mcp::host`'s `call_tool` method.
+    pub fn call_tool(
+        &self,
+        owner_user_id: u64,
+        name: &str,
+        arguments: Value,
+        cancel: &CancelToken,
+    ) -> Result<Value, McpCallError> {
+        self.request(
+            "call_tool",
+            json!({
+                "owner_user_id": owner_user_id,
+                "name": name,
+                "arguments": arguments,
+            }),
+            Some(cancel),
+        )
+    }
+
+    /// Refresh read-only tool safety classifications from `tofu-mcp-host`.
+    pub fn refresh_tool_safety(&self, owner_user_id: u64) -> Result<(), McpCallError> {
+        let safety = self.request("tool_safety", json!({"owner_user_id": owner_user_id}), None)?;
+        let mut ro = HashSet::new();
+        if let Some(map) = safety.as_object() {
+            for (name, val) in map {
+                let is_ro = val.as_bool() == Some(true)
+                    || val
+                        .get("readOnly")
+                        .or_else(|| val.get("read_only"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                if is_ro {
+                    ro.insert(name.clone());
+                }
+            }
+        }
+        self.set_verified_read_only_tools(owner_user_id, ro);
+        Ok(())
+    }
+
+    /// Trigger an asynchronous server reconcile action (`connect`, `disconnect`, `tools`).
+    pub fn reconcile_server(
+        &self,
+        owner_user_id: u64,
+        server: &str,
+        action: &str,
+    ) -> Result<Value, McpCallError> {
+        match action {
+            "connect" => self.request(
+                "reconnect_server",
+                json!({"owner_user_id": owner_user_id, "name": server}),
+                None,
+            ),
+            "disconnect" => self.request(
+                "disconnect_server",
+                json!({"owner_user_id": owner_user_id, "name": server, "forget": false}),
+                None,
+            ),
+            "tools" => {
+                self.refresh_tool_safety(owner_user_id)?;
+                Ok(json!({"refreshed": true}))
+            }
+            other => Err(McpCallError::new(
+                "invalid",
+                format!("unsupported mcp_reconcile action {other:?}"),
+            )),
+        }
+    }
+
+    /// Close stdin (telling `tofu-mcp-host` to disconnect all servers and exit),
+    /// join the stdout reader thread, and reap the child process.
+    pub fn close(&self) {
+        let proc = self
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(proc) = proc else {
+            return;
+        };
+        proc.closed.store(true, Ordering::SeqCst);
+        // Drop stdin -> EOF signals tofu-mcp-host to disconnect and exit cleanly.
+        proc.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = reader.join();
+        }
+        let child = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for McpHostClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn write_json_line(stdin: &Mutex<Option<ChildStdin>>, value: &Value) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    bytes.push(b'\n');
+    let mut guard = stdin.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pipe) = guard.as_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "tofu-mcp-host stdin closed",
+        ));
+    };
+    pipe.write_all(&bytes)?;
+    pipe.flush()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Dispatch an `mcp_call` (or namespaced `mcp__*`) invocation via `McpHostClient`.
+pub fn tool_mcp_call(
+    client: Option<&Arc<McpHostClient>>,
+    owner_user_id: u64,
+    tool_name: &str,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let Some(client) = client else {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "MCP host binary is not configured".to_owned(),
+        };
+    };
+    let (mcp_name, mcp_args) = if tool_name == "mcp_call" {
+        let Some(name) = args
+            .get("name")
+            .or_else(|| args.get("tool"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolRun::Finished {
+                output: "Error: mcp_call requires name".into(),
+                is_error: true,
+            };
+        };
+        let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        (name, call_args)
+    } else {
+        (tool_name, args.clone())
+    };
+
+    match client.call_tool(owner_user_id, mcp_name, mcp_args, cancel) {
+        Ok(result) => {
+            if let Some(text) = result.get("text").and_then(Value::as_str) {
+                let is_err = result
+                    .get("is_error")
+                    .or_else(|| result.get("isError"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                ToolRun::Finished {
+                    output: text.to_owned(),
+                    is_error: is_err,
+                }
+            } else if let Some(s) = result.as_str() {
+                ToolRun::Finished {
+                    output: s.to_owned(),
+                    is_error: false,
+                }
+            } else {
+                ToolRun::Finished {
+                    output: result.to_string(),
+                    is_error: false,
+                }
+            }
+        }
+        Err(err) if err.kind == "cancelled" || cancel.is_cancelled() => {
+            ToolRun::Cancelled { entered: true }
+        }
+        Err(err) => ToolRun::Finished {
+            output: format!("Error calling MCP tool {mcp_name}: {err}"),
+            is_error: true,
+        },
+    }
+}

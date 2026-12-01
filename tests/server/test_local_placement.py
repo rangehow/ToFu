@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib.storage_authority_sql import storage_capabilities
+from lib.storage import storage_capabilities
 from serverctl_pkg import local_placement as placement
 
 

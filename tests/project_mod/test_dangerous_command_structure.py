@@ -374,17 +374,14 @@ def _forbid_spawn(monkeypatch):
 
 
 @pytest.fixture()
-def desktop_root(tmp_path, monkeypatch):
-    import lib.desktop_agent._project as project
+def desktop_root(tmp_path):
+    from tests.support.tofu_node import LoopbackNode
+
     root = tmp_path / 'app'
     root.mkdir()
-    config = tmp_path / 'cfg.json'
-    config.write_text(json.dumps(
-        {'share_roots': [{'name': 'app', 'path': str(root)}]}), encoding='utf-8')
-    monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(config))
-    project._freshness.clear()
-    yield root
-    project._freshness.clear()
+    with LoopbackNode(tmp_path, share_roots=[{'name': 'app', 'path': str(root)}],
+                      flags=('--allow-exec',)) as node:
+        yield root, node
 
 
 class TestRunCommand:
@@ -403,19 +400,18 @@ class TestRunCommand:
 
 
 class TestDesktopAgent:
-    def test_refuses_a_shell_string_with_unchanged_text(self, desktop_root, monkeypatch):
-        import lib.desktop_agent._project as project
-        _forbid_spawn(monkeypatch)
-        out = project.cmd_project_run_command(
-            {'root': 'app', 'command': _HARMLESS_DANGEROUS})
+    def test_refuses_a_shell_string_with_unchanged_text(self, desktop_root):
+        _root, node = desktop_root
+        out = node.call('project_run_command',
+                        {'root': 'app', 'command': _HARMLESS_DANGEROUS})
         assert out == {'error': 'command blocked by dangerous-pattern guard'}
 
     def test_runs_a_heredoc_that_writes_data(self, desktop_root):
-        import lib.desktop_agent._project as project
-        out = project.cmd_project_run_command(
-            {'root': 'app', 'command': _HEREDOC_DATA.format(target='x.py')})
+        root, node = desktop_root
+        out = node.call('project_run_command',
+                        {'root': 'app', 'command': _HEREDOC_DATA.format(target='x.py')})
         assert out.get('exit_code') == 0, out
-        assert (desktop_root / 'x.py').read_text(encoding='utf-8') == (
+        assert (root / 'x.py').read_text(encoding='utf-8') == (
             'executor.shutdown(wait=True)\n')
 
 

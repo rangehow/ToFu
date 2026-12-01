@@ -93,7 +93,7 @@ _DAEMON_ENV_PASSTHROUGH = frozenset({
     'TOFU_DB_OVERLAY_BUDGET_BYTES',
     'TOFU_DB_OVERLAY_WAL_WATERMARK_BYTES',
     # Explicit WAL durability selection, validated by native_launch and
-    # converted to serve arguments (lib/storage_authority_sql/native_launch.py).
+    # converted to serve arguments (lib/storage/native_launch.py).
     # These were registered there with full validation but never added to
     # this passthrough, so the boot gate rejected them as "removed
     # deployment configuration" — the knobs only worked on paths that

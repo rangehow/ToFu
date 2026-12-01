@@ -3,11 +3,12 @@
 Pins:
 1. ``lib.desktop_wire.node_protocol.node_binary()`` resolution priority and
    fail-closed semantics on invalid explicit paths (with zero unregistered env knobs).
-2. ``lib.desktop_agent.__main__.run_cli()`` preferring Rust ``tofu-node`` by
-   default and falling back to Python only when no Rust binary exists.
-3. ``desktop.launcher._node_links()`` selecting ``RustNodeLinks`` by default,
-   passing ``TOFU_DESKTOP_AGENT_TOKEN`` only to child env, parsing live link
-   status lines, restarting on permission tier toggles, and stopping cleanly.
+2. ``lib.desktop_agent.__main__.run_cli()`` exec'ing Rust ``tofu-node`` and
+   failing closed with ``RustNodeBinaryError`` when no Rust binary exists.
+3. ``desktop.launcher._node_links()`` selecting ``RustNodeLinks`` (and failing
+   closed when no Rust binary exists), passing ``TOFU_DESKTOP_AGENT_TOKEN`` only
+   to child env, parsing live link status lines, restarting on permission tier
+   toggles, and stopping cleanly.
 4. ``lib.desktop_dist`` staging/serving standalone ``kind='node'`` Rust binaries
    without shadowing ``kind='full'`` desktop installers, plus ``tofu.spec``
    bundling wiring.
@@ -155,26 +156,24 @@ def test_permission_flags_follow_contract():
 # ── 2. lib/desktop_agent/__main__.py default CLI cutover ───────────────
 
 
-def test_cli_entry_delegates_to_rust_node_and_falls_back_when_absent(monkeypatch):
+def test_cli_entry_delegates_to_rust_node_and_fails_closed_when_absent(monkeypatch):
     import lib.desktop_agent.__main__ as entry
+    from lib.desktop_wire.node_protocol import RustNodeBinaryError
 
     exec_calls: list[tuple[str, list[str]]] = []
-    python_calls: list[list[str]] = []
 
-    monkeypatch.setattr(entry, 'main', lambda argv=None: python_calls.append(list(argv or [])))
     monkeypatch.setattr(entry, 'node_command', lambda *args: ['/opt/bin/tofu-node', *args])
     monkeypatch.setattr(entry.os, 'execv', lambda path, argv: exec_calls.append((path, list(argv))))
     monkeypatch.setattr(entry.os, 'name', 'posix')
 
     entry.run_cli(['--allow-write', '--poll-interval', '0.5'])
     assert exec_calls == [('/opt/bin/tofu-node', ['/opt/bin/tofu-node', '--allow-write', '--poll-interval', '0.5'])]
-    assert python_calls == []
 
     exec_calls.clear()
     monkeypatch.setattr(entry, 'node_command', lambda *args: None)
-    entry.run_cli(['--allow-exec'])
+    with pytest.raises(RustNodeBinaryError, match='packages/tofu-node'):
+        entry.run_cli(['--allow-exec'])
     assert exec_calls == []
-    assert python_calls == [['--allow-exec']]
 
 
 def test_python_m_lib_desktop_agent_execs_tofu_node_on_path(tmp_path):
@@ -231,7 +230,7 @@ def test_parse_rust_status_line_covers_all_variants(line, expected):
 
 def test_launcher_prefers_rust_node_links_and_restarts_on_permission_sync(tmp_path, monkeypatch):
     from desktop import launcher
-    from lib.desktop_agent.links import NodeLinks, RustNodeLinks
+    from lib.desktop_agent.links import RustNodeLinks
     from lib.desktop_wire import node_protocol
 
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'desktop_agent.json'))
@@ -293,10 +292,10 @@ while not stop:
     assert invocations[1]['argv'] == ['--allow-write', '--local-server', 'http://127.0.0.1:15432']
     assert invocations[1]['token'] == invocations[0]['token']
 
-    # Fallback to Python NodeLinks when no Rust binary is available.
+    # Fail closed when no Rust binary is available (Python NodeLinks is retired).
     monkeypatch.setattr(node_protocol, 'node_binary', lambda _explicit=None: None)
-    fallback_state: dict = {}
-    assert isinstance(launcher._node_links(fallback_state), NodeLinks)
+    with pytest.raises(node_protocol.RustNodeBinaryError, match='packages/tofu-node'):
+        launcher._node_links({})
 
 
 # ── 4. lib/desktop_dist + tofu.spec Rust node staging ──────────────────

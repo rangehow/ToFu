@@ -37,7 +37,7 @@ _SQLITE_CONNECT_ALLOWLIST = {
     # Launch-time capability discovery opens only a UUID-named scratch
     # database, verifies WAL recovery, then removes every artifact before
     # backend selection.  Keeping the probe stdlib-only is intentional.
-    'lib/storage_authority_sql/storage_capabilities.py',
+    'lib/storage/storage_capabilities.py',
     # The SQLite adapter's WAL-coalescing VFS loader: loading an extension
     # into this process's SQLite library and proving the VFS registered both
     # need a raw in-memory connection; no database file is opened here.
@@ -52,7 +52,7 @@ _SQLITE_CONNECT_ALLOWLIST = {
     # DB has its own schema, per-environment keys and a locked read-only
     # import of the previous generation. Routing it through the conversation
     # repository would couple cache latency and failure to canonical work.
-    'lib/storage_authority_sql/impact_cache.py',
+    'lib/project_mod/impact_cache.py',
     # Offline authority migrations run only under a stopped-project lease.
     'scripts/migrate_pg_to_sqlite.py',
     'scripts/migrate_sqlite_to_postgres.py',
@@ -145,9 +145,15 @@ def _relative(path: Path) -> str:
     return path.relative_to(_ROOT).as_posix()
 
 
+_NON_AUTHORITY_LOCAL_SQLITE_PATHS = frozenset({
+    'lib/project_mod/impact_cache.py',
+    'lib/storage/storage_capabilities.py',
+})
+
+
 def _is_data_owner(rel: str) -> bool:
-    """Only the Sidecar implementation owns live database capabilities."""
-    return rel.startswith('lib/storage_authority_sql/')
+    """Only the Sidecar implementation (plus non-authority local SQLite utilities) owns live database capabilities."""
+    return rel.startswith('lib/storage_authority_sql/') or rel in _NON_AUTHORITY_LOCAL_SQLITE_PATHS
 
 
 # Receiver names that plausibly mean "a database connection/cursor", the only

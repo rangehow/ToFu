@@ -87,11 +87,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "COMSPEC": {
-      "description": "External, not a tuning knob: the command interpreter Windows itself sets. The desktop agent runs shell=\"cmd\" commands with it and falls back to cmd.exe when it is unset.",
-      "owner": "lib/desktop_agent/_exec.py",
-      "status": "documented"
-    },
     "CONDA_DEFAULT_ENV": {
       "description": "",
       "owner": "",
@@ -2367,21 +2362,6 @@
       "owner": "server_manager.py",
       "status": "documented"
     },
-    "TOFU_MANAGER_FAILURE_WINDOW_SECS": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_MANAGER_INTERVAL": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_MANAGER_MAX_FAILURES": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_MANUAL_RECONCILE_BUDGET_SEC": {
       "description": "",
       "owner": "",
@@ -3812,11 +3792,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_SUPERVISOR_PYTHON": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_SWARM_AUTOCONTINUE": {
       "description": "Existing swarm autocontinue environment override, read through the local configuration adapter in lib/swarm/integration/_config.py; defaults and validation remain owned there.",
       "owner": "lib/swarm/integration/_config.py",
@@ -4282,11 +4257,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "USERNAME": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "VLM_API_KEY": {
       "description": "",
       "owner": "",
@@ -4698,7 +4668,7 @@
       "status": "documented"
     }
   },
-  "legacy_count": 570,
+  "legacy_count": 565,
   "taskConfig": {
     "compaction.summaryBudgetSeconds": {
       "description": "Legacy values are ignored, including zero and positive values. Summary completion has no wall-clock deadline; cancellation and provider transport failures still apply. Elapsed duration is telemetry, never permission to adopt incomplete output or discard its source.",

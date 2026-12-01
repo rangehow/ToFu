@@ -436,6 +436,18 @@ def fake_document_models(monkeypatch):
         [{'title': 'Close 2025 Work', 'year': 2025, 'arxiv_id': '2501.00001',
           'authors': ['A. Author'], 'abstract': 'stochastic rounding'}],
         [{'source': 'arxiv', 'status': 'available'}]))
+    from lib.paper import citations
+    monkeypatch.setattr(
+        citations, 'verify_entries',
+        lambda entries, **_k: [
+            {'key': e['key'], 'status': 'verified',
+             'evidence': {'matched_title': e.get('title', ''),
+                          'matched_year': e.get('year', ''),
+                          'matched_authors': list(e.get('authors') or []),
+                          'similarity': 1.0}}
+            for e in entries
+        ],
+    )
     monkeypatch.setattr(pl, '_chat', lambda ctx, role, messages, label: (
         calls.append(label), _fake_chat(ctx, role, messages, label))[1])
     return calls

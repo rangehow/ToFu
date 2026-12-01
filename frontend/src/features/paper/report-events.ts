@@ -5,13 +5,17 @@
  */
 import type { TurnToolRound } from '../../api/conversation-sync.generated';
 import type { PaperPushEvent, PaperPushState } from './push-transport';
+import {
+  applyPaperBatchProgress, findPaperToolOccurrence, finishPaperBatchProgress,
+  isPaperBatchProgress, settlePaperToolRound, type PaperToolOccurrence,
+} from './tool-batch-progress';
 
 export type ReportMeta = Record<string, unknown>;
 export type ReportSegment =
   | { type: 'thinking' | 'text'; text: string; llmRound: number }
   | { type: 'tool_use'; id: string; llmRound: number };
 
-export type ReportToolRound = Omit<TurnToolRound, 'results' | 'attentionKind'> & {
+export type ReportToolRound = Omit<TurnToolRound, 'results' | 'attentionKind'> & PaperToolOccurrence & {
   results?: TurnToolRound['results'] | null;
   attentionKind?: string;
   _partialOutput?: string;
@@ -35,7 +39,7 @@ export interface ReportEvent extends PaperPushEvent {
   results?: ReportToolRound['results'];
   text?: string;
   paperHash?: string;
-  insight?: string;
+  insight?: string | boolean;
   addendum?: string;
   report?: string;
   meta?: ReportMeta;
@@ -286,8 +290,16 @@ export function createReportEventProjection(ports: ReportEventPorts) {
         return true;
 
       case 'tool_start': {
+        // Primary completion does not end an active insight postpass. Only
+        // explicitly tagged insight work may start after the report is done.
+        if (s.status !== 'running' && !(s.status === 'done' && ev.insight === true)) return false;
+        // An insight row without its own call identity can never be paired
+        // with its progress/done frames; never render a permanent spinner.
+        if (ev.insight === true
+            && !(typeof ev.toolCallId === 'string' && ev.toolCallId.trim())) return false;
         // Chat-compatible round entry
         s.toolRounds.push({
+          ...(ev.insight === true ? { _paperInsight: true } : {}),
           roundNum: ev.roundNum,
           toolName: ev.toolName,
           query: ev.query || ev.toolName,
@@ -303,9 +315,10 @@ export function createReportEventProjection(ports: ReportEventPorts) {
       }
 
       case 'tool_done': {
-        const r = s.toolRounds.find(round => round.roundNum === ev.roundNum);
-        if (r) {
-          r.status = 'done';
+        if (s.status !== 'running' && !(s.status === 'done' && ev.insight === true)) return false;
+        const r = findPaperToolOccurrence(s.toolRounds, ev);
+        if (r && r.status === 'searching') {
+          settlePaperToolRound(r, ev);
           if (typeof ev.elapsed === 'number') r._elapsed = ev.elapsed.toFixed(1) + 's';
           if (ev.toolContent) r.toolContent = ev.toolContent;
           if (ev.results) r.results = ev.results;
@@ -319,11 +332,13 @@ export function createReportEventProjection(ports: ReportEventPorts) {
       }
 
       case 'tool_progress': {
-        const rp = s.toolRounds.find(round => round.roundNum === ev.roundNum);
-        if (rp) {
-          applyToolProgress(rp, ev);
-        }
-        return true;
+        if (s.status !== 'running' && !(s.status === 'done' && ev.insight === true)) return false;
+        const round = findPaperToolOccurrence(s.toolRounds, ev);
+        if (!round) return false;
+        // Batch receipts are item evidence, not terminal-output chunks: never
+        // let one grow the command-output buffer.
+        if (isPaperBatchProgress(ev)) return applyPaperBatchProgress(round, ev);
+        return applyToolProgress(round, ev);
       }
 
       case 'delta':
@@ -372,7 +387,7 @@ export function createReportEventProjection(ports: ReportEventPorts) {
         // (and the cached snapshot) so it flows through the same markdown
         // renderer + TOC. Guard against double-append on cursor replay.
         s._insightRunning = false;
-        const _ins = ev.insight || '';
+        const _ins = typeof ev.insight === 'string' ? ev.insight : '';
         if (_ins && !s._insightApplied) {
           s._insightApplied = true;
           s.insightText = _ins;
@@ -448,6 +463,7 @@ export function createReportEventProjection(ports: ReportEventPorts) {
 
       case 'done': {
         s.status = 'done';
+        s.toolRounds?.forEach(finishPaperBatchProgress);
         const _vDone = ports.viewFor(s.kind);
         if (ev.report) {
           setReportBody(s, ev.report);
@@ -468,6 +484,7 @@ export function createReportEventProjection(ports: ReportEventPorts) {
 
       case 'aborted':
         s.status = 'aborted';
+        s.toolRounds?.forEach(finishPaperBatchProgress);
         // Keep whatever partial text was produced so the user sees how far the
         // model got before they stopped it. The frontend renders it read-only
         // under a "stopped" banner (never persisted / cached).
@@ -479,6 +496,7 @@ export function createReportEventProjection(ports: ReportEventPorts) {
 
       case 'error':
         s.status = 'error';
+        s.toolRounds?.forEach(finishPaperBatchProgress);
         // ev.error is a typed error envelope dict from routes/paper.py.
         // Display surfaces use the short ``message`` field; keep the full
         // envelope on s._errorEnv for future kind-aware rendering.

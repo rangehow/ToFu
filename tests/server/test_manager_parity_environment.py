@@ -121,57 +121,57 @@ class ManagerParityEnvironmentTests(unittest.TestCase):
 
     def test_both_actual_routes_and_implementations_capture_owned_environment(self):
         for route in ('manager', '_launch'):
-            for impl in ('python', 'rust'):
-                with self.subTest(route=route, impl=impl):
-                    self.setUp()
-                    project = self.namespace['build_project'](self.root)
-                    self.assertEqual(project, self.root / 'project')
-                    generator = None
-                    if route == 'manager':
-                        prepare = Mock()
-                        generator = self.namespace['manager'](
-                            impl, False, False,
-                            {'TOFU_TEST_TAG': '{project}/tag', 'LD_PRELOAD': '/synthetic/shim.so',
-                             'TOFU_SUPERVISOR_PYTHON': '/synthetic/explicit-python'},
-                            prepare, self.namespace['REPO'], self.root)
-                        harness = next(generator)
-                        prepare.assert_called_once_with(project)
-                    else:
-                        harness = self.namespace['_launch'](impl, project, 31001, 31002, 123, self.root)
-                    args, options = self.popen.call_args
-                    self.assertEqual(args[0], [f'/synthetic/{impl}'])
-                    environment = options['env']
-                    self.assert_owned(environment)
-                    self.assertEqual(environment['TOFU_SUPERVISOR_PROJECTS'], str(project))
-                    self.assertEqual(environment['TOFU_SUPERVISOR_OWNER_PID'], '123')
-                    self.assertEqual(environment['TOFU_SUPERVISOR_PORT'], '31001')
-                    self.assertEqual(environment['PORT'], '31002')
-                    self.assertEqual(environment['TOFU_SUPERVISOR_HOST'], '127.0.0.1')
-                    self.assertEqual(environment['TOFU_MANAGER_INTERVAL'], '0.2')
-                    self.assertEqual(environment['TOFU_HEARTBEAT_DIR'], str(self.root / 'hb'))
-                    self.assertEqual(options['cwd'], self.namespace['REPO'])
-                    self.assertEqual((options['stdin'], options['stderr'], options['start_new_session']),
-                                     (-3, -2, True))
-                    self.assertEqual(CapturedPath.opens, [(str(project / 'logs/server-manager.log'), 'ab')])
-                    self.assertEqual((harness.impl, harness.project, harness.process), (impl, project, self.process))
-                    harness.control('stop')
-                    self.assertEqual(self.namespace['_request'].call_args.kwargs['body'],
-                                     {'projectPath': str(project), 'source': 'parity'})
-                    if generator is not None:
-                        self.assertEqual(environment['TOFU_TEST_TAG'], str(project / 'tag'))
-                        self.assertEqual(environment['LD_PRELOAD'], '/synthetic/shim.so')
-                        self.assertEqual(environment['TOFU_SUPERVISOR_PYTHON'], '/synthetic/explicit-python')
-                        with self.assertRaises(StopIteration):
-                            next(generator)
-                        self.namespace['os'].chmod.assert_called_once_with(project / 'data', 0o700)
-                        self.assertEqual(CapturedPath.files[str(project / 'probe-stop-mode')], 'clean')
-                        self.assertEqual(CapturedPath.files[str(project / 'exec-stop-mode')], 'clean')
-                        self.process.send_signal.assert_called_once_with(15)
-                        self.process.wait.assert_called_once_with(timeout=60.0)
-                        self.retire.assert_called_once_with(self.root)
-                    else:
-                        self.assertEqual(environment['TOFU_SUPERVISOR_PYTHON'], '/synthetic/python')
-                        self.retire.assert_not_called()
+            impl = 'rust'
+            with self.subTest(route=route, impl=impl):
+                self.setUp()
+                project = self.namespace['build_project'](self.root)
+                self.assertEqual(project, self.root / 'project')
+                generator = None
+                if route == 'manager':
+                    prepare = Mock()
+                    generator = self.namespace['manager'](
+                        impl, False, False,
+                        {'TOFU_TEST_TAG': '{project}/tag', 'LD_PRELOAD': '/synthetic/shim.so',
+                         'TOFU_SUPERVISOR_PYTHON': '/synthetic/explicit-python'},
+                        prepare, self.namespace['REPO'], self.root)
+                    harness = next(generator)
+                    prepare.assert_called_once_with(project)
+                else:
+                    harness = self.namespace['_launch'](impl, project, 31001, 31002, 123, self.root)
+                args, options = self.popen.call_args
+                self.assertEqual(args[0], [f'/synthetic/{impl}'])
+                environment = options['env']
+                self.assert_owned(environment)
+                self.assertEqual(environment['TOFU_SUPERVISOR_PROJECTS'], str(project))
+                self.assertEqual(environment['TOFU_SUPERVISOR_OWNER_PID'], '123')
+                self.assertEqual(environment['TOFU_SUPERVISOR_PORT'], '31001')
+                self.assertEqual(environment['PORT'], '31002')
+                self.assertEqual(environment['TOFU_SUPERVISOR_HOST'], '127.0.0.1')
+                self.assertEqual(environment['TOFU_MANAGER_INTERVAL'], '0.2')
+                self.assertEqual(environment['TOFU_HEARTBEAT_DIR'], str(self.root / 'hb'))
+                self.assertEqual(options['cwd'], self.namespace['REPO'])
+                self.assertEqual((options['stdin'], options['stderr'], options['start_new_session']),
+                                 (-3, -2, True))
+                self.assertEqual(CapturedPath.opens, [(str(project / 'logs/server-manager.log'), 'ab')])
+                self.assertEqual((harness.impl, harness.project, harness.process), (impl, project, self.process))
+                harness.control('stop')
+                self.assertEqual(self.namespace['_request'].call_args.kwargs['body'],
+                                 {'projectPath': str(project), 'source': 'parity'})
+                if generator is not None:
+                    self.assertEqual(environment['TOFU_TEST_TAG'], str(project / 'tag'))
+                    self.assertEqual(environment['LD_PRELOAD'], '/synthetic/shim.so')
+                    self.assertEqual(environment['TOFU_SUPERVISOR_PYTHON'], '/synthetic/explicit-python')
+                    with self.assertRaises(StopIteration):
+                        next(generator)
+                    self.namespace['os'].chmod.assert_called_once_with(project / 'data', 0o700)
+                    self.assertEqual(CapturedPath.files[str(project / 'probe-stop-mode')], 'clean')
+                    self.assertEqual(CapturedPath.files[str(project / 'exec-stop-mode')], 'clean')
+                    self.process.send_signal.assert_called_once_with(15)
+                    self.process.wait.assert_called_once_with(timeout=60.0)
+                    self.retire.assert_called_once_with(self.root)
+                else:
+                    self.assertEqual(environment['TOFU_SUPERVISOR_PYTHON'], '/synthetic/python')
+                    self.retire.assert_not_called()
 
     def test_scrub_reads_only_path_and_timeout_cleanup_remains_owned(self):
         class LookupOnly(dict):
@@ -182,7 +182,7 @@ class ManagerParityEnvironmentTests(unittest.TestCase):
 
         self.namespace['os'].environ = LookupOnly(self.ambient)
         generator = self.namespace['manager'](
-            'python', False, False, {}, None, self.namespace['REPO'], self.root)
+            'rust', False, False, {}, None, self.namespace['REPO'], self.root)
         next(generator)
         self.assert_owned(self.popen.call_args.kwargs['env'])
         self.process.wait.side_effect = [TimeoutError(), None]
@@ -202,7 +202,7 @@ class ManagerParityEnvironmentTests(unittest.TestCase):
                 project = self.namespace['build_project'](self.root)
                 if route == 'manager':
                     generator = self.namespace['manager'](
-                        'python', False, False, {}, None, self.namespace['REPO'], self.root)
+                        'rust', False, False, {}, None, self.namespace['REPO'], self.root)
                     next(generator)
                 else:
                     generator = None

@@ -40,6 +40,7 @@ struct Args {
     roots: Vec<String>,
     simulate: Option<(String, String, String)>,
     host_key: bool,
+    relay_pair: bool,
     tray: bool,
     local_server: String,
 }
@@ -96,6 +97,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 args.simulate = Some((machine, hostname, container));
             }
             "--host-key" => args.host_key = true,
+            "--relay-pair" => args.relay_pair = true,
             "--tray" => args.tray = true,
             "--local-server" => args.local_server = take(&mut it)?,
             "-h" | "--help" => {
@@ -119,6 +121,9 @@ fn node_main(argv: &[String]) -> ExitCode {
     if args.host_key {
         println!("{}", host_identity::host_key());
         return ExitCode::SUCCESS;
+    }
+    if args.relay_pair {
+        return relay_pair_main();
     }
     // Taken out of the environment before any thread or command starts, so no
     // command this node runs inherits the capability.
@@ -247,6 +252,71 @@ fn node_main(argv: &[String]) -> ExitCode {
     // Serve until the process is stopped; a refused link ends by itself.
     loop {
         std::thread::park();
+    }
+}
+
+fn relay_pair_main() -> ExitCode {
+    use std::io::Read;
+
+    let mut raw = String::new();
+    if std::io::stdin().read_to_string(&mut raw).is_err() {
+        println!("{}", serde_json::json!({"error": "browser_unavailable"}));
+        return ExitCode::from(1);
+    }
+    let Ok(spec) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        println!("{}", serde_json::json!({"error": "browser_unavailable"}));
+        return ExitCode::from(1);
+    };
+    let candidates: Vec<String> = spec
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let url = spec.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let body = spec
+        .get("body")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let port_start = spec
+        .get("port_start")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(crate::relay::PORT_START);
+    let port_end = spec
+        .get("port_end")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(crate::relay::PORT_END);
+    if candidates.is_empty() || url.is_empty() || port_start > port_end {
+        println!("{}", serde_json::json!({"error": "browser_unavailable"}));
+        return ExitCode::from(1);
+    }
+    match pairing::relay_pair_request(
+        &candidates,
+        url,
+        &body,
+        port_start..=port_end,
+        &|msg| log::info(msg),
+        &Stop::new(),
+    ) {
+        Ok(response) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": response.status,
+                    "body": String::from_utf8_lossy(&response.body),
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            println!("{}", serde_json::json!({"error": reason}));
+            ExitCode::from(1)
+        }
     }
 }
 

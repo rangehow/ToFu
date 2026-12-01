@@ -13,14 +13,18 @@ Entry points: ``assemble``, ``compile_and_check``, ``pdf_text``.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import json
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
 __all__ = ['assemble', 'compile_and_check', 'pdf_text', 'BODY_END_LABEL',
-           'body_end_location', 'page_overrun_message']
+           'body_end_location', 'page_overrun_message',
+           'generate_vector_figures', 'build_paper_slide_material',
+           'export_paper_slides']
 
 BODY_END_LABEL = 'tofu-pipeline-body-end'
 _OVERFULL_RE = re.compile(r'^Overfull \\[hv]box \(([\d.]+)pt too \w+\)(.*)$',
@@ -235,3 +239,398 @@ def compile_and_check(build: Path, *, engine: str, page_limit: int,
         'quality_rows': source_rows + pdf_rows, 'failures': failures,
     })
     return report
+
+
+# ── Pure-vector TikZ/pgfplots figure generator ──────────────────────────────
+
+_OKABE_ITO = (
+    ('oiBlue', '0072B2'),
+    ('oiOrange', 'D55E00'),
+    ('oiGreen', '009E73'),
+    ('oiPurple', 'CC79A7'),
+    ('oiAmber', 'E69F00'),
+    ('oiSky', '56B4E9'),
+)
+
+
+def _tex_escape(text: str) -> str:
+    out = str(text or '')
+    for ch, rep in (('\\', r'\textbackslash{}'), ('_', r'\_'), ('%', r'\%'),
+                    ('&', r'\&'), ('#', r'\#'), ('$', r'\$')):
+        out = out.replace(ch, rep)
+    return out
+
+
+def _compile_standalone_figure(tex_path: Path, *, render_png: bool = True) -> dict:
+    """Compile one standalone pgfplots figure to vector PDF (+ optional PNG preview)."""
+    from lib.paper.checks import run_pdf_file_checks
+    pdflatex = shutil.which('pdflatex')
+    if not pdflatex:
+        raise RuntimeError('pdflatex is required to compile pure-vector figures')
+    proc = subprocess.run(
+        [pdflatex, '-interaction=nonstopmode', '-halt-on-error', tex_path.name],
+        cwd=str(tex_path.parent), capture_output=True, text=True, check=False, timeout=90,
+    )
+    pdf = tex_path.with_suffix('.pdf')
+    if proc.returncode != 0 or not pdf.is_file():
+        tail = '\n'.join((proc.stdout or '').splitlines()[-25:])
+        raise RuntimeError(f'figure {tex_path.name} failed to compile:\n{tail}')
+    for ext in ('.aux', '.log'):
+        aux = tex_path.with_suffix(ext)
+        if aux.is_file():
+            aux.unlink()
+    checks = run_pdf_file_checks(pdf)
+    png_path = ''
+    if render_png and shutil.which('pdftoppm'):
+        stem = tex_path.with_suffix('')
+        subprocess.run(
+            ['pdftoppm', '-png', '-r', '200', '-singlefile', str(pdf), str(stem)],
+            capture_output=True, text=True, check=False, timeout=60,
+        )
+        cand = tex_path.with_suffix('.png')
+        if cand.is_file():
+            png_path = str(cand)
+    return {
+        'tex': str(tex_path),
+        'pdf': str(pdf),
+        'png': png_path,
+        'pdf_checks': checks,
+        'warnings': [r for r in checks if r.get('severity') in ('error', 'warning')],
+    }
+
+
+def _arm_bar_figure_tex(summary: dict) -> tuple[str, str]:
+    """Generate standalone pgfplots bar+error-bar chart from ``results/summary.json``."""
+    metric = str(summary.get('primary_metric') or 'score')
+    arms = summary.get('arms') or {}
+    if isinstance(arms, dict):
+        items = [(name, row) for name, row in arms.items() if isinstance(row, dict)]
+    elif isinstance(arms, list):
+        items = [(str(row.get('name') or f'arm_{i}'), row)
+                 for i, row in enumerate(arms) if isinstance(row, dict)]
+    else:
+        items = []
+    if not items:
+        return '', ''
+    labels, coords = [], []
+    for name, row in items:
+        val = row.get('mean')
+        if val is None:
+            val = row.get(metric)
+        if not isinstance(val, (int, float)):
+            continue
+        err = row.get('std') if isinstance(row.get('std'), (int, float)) else (
+            row.get('ci95') if isinstance(row.get('ci95'), (int, float)) else 0.0)
+        safe_label = _tex_escape(name.replace('_', ' '))
+        labels.append(safe_label)
+        coords.append(f'({safe_label},{val:.4g}) +- (0,{err:.4g})')
+    if not coords:
+        return '', ''
+    colors = '\n'.join(f'\\definecolor{{{n}}}{{HTML}}{{{h}}}' for n, h in _OKABE_ITO)
+    tex = (
+        '\\documentclass[border=4pt]{standalone}\n'
+        '\\usepackage{pgfplots}\n'
+        '\\pgfplotsset{compat=1.18}\n'
+        f'{colors}\n'
+        '\\begin{document}\n'
+        '\\begin{tikzpicture}\n'
+        '\\begin{axis}[\n'
+        '  ybar, bar width=18pt, width=10.5cm, height=6.0cm,\n'
+        '  enlarge x limits=0.22, ymajorgrids=true, grid style={dashed,gray!35},\n'
+        f'  ylabel={{{_tex_escape(metric.replace("_", " "))}}},\n'
+        f'  symbolic x coords={{{",".join(labels)}}},\n'
+        '  xtick=data, x tick label style={font=\\small, rotate=12, anchor=east},\n'
+        '  nodes near coords, every node near coord/.append style={font=\\scriptsize, yshift=3pt},\n'
+        '  axis lines*=left, tick align=outside,\n'
+        ']\n'
+        '\\addplot+[fill=oiBlue!80, draw=oiBlue, error bars/.cd, y dir=both, y explicit] coordinates {\n'
+        '  ' + '\n  '.join(coords) + '\n'
+        '};\n'
+        '\\end{axis}\n'
+        '\\end{tikzpicture}\n'
+        '\\end{document}\n'
+    )
+    best_name, best_row = max(
+        [(n, r) for n, r in items if isinstance(r.get('mean', r.get(metric)), (int, float))],
+        key=lambda kv: kv[1].get('mean', kv[1].get(metric)),
+    )
+    best_val = best_row.get('mean', best_row.get(metric))
+    caption = (f'Comparison across experimental arms on {metric.replace("_", " ")} '
+               f'(highest observed value: {best_name} at {best_val:.4g}).')
+    return tex, caption
+
+
+def _csv_curve_figure_tex(csv_path: Path) -> tuple[str, str]:
+    """Generate standalone pgfplots multi-series line chart from a numeric CSV."""
+    with csv_path.open('r', encoding='utf-8', newline='') as handle:
+        reader = csv.DictReader(handle)
+        rows = list(reader)
+        headers = list(reader.fieldnames or [])
+    if len(headers) < 2 or len(rows) < 2:
+        return '', ''
+    x_col = headers[0]
+    y_cols = []
+    for col in headers[1:]:
+        try:
+            float(rows[0][col])
+            y_cols.append(col)
+        except (TypeError, ValueError):
+            continue
+    if not y_cols:
+        return '', ''
+    colors = '\n'.join(f'\\definecolor{{{n}}}{{HTML}}{{{h}}}' for n, h in _OKABE_ITO)
+    plots = []
+    marks = ('*', 'square*', 'triangle*', 'diamond*', 'o', 'pentagon*')
+    for idx, col in enumerate(y_cols[:len(_OKABE_ITO)]):
+        cname = _OKABE_ITO[idx][0]
+        pts = []
+        for row in rows:
+            try:
+                xv = float(row[x_col])
+                yv = float(row[col])
+                pts.append(f'({xv:g},{yv:g})')
+            except (TypeError, ValueError):
+                continue
+        if not pts:
+            continue
+        plots.append(
+            f'\\addplot[color={cname}, thick, mark={marks[idx]}, mark size=1.6pt] '
+            f'coordinates {{{" ".join(pts)}}};\n'
+            f'\\addlegendentry{{{_tex_escape(col.replace("_", " "))}}}'
+        )
+    if not plots:
+        return '', ''
+    tex = (
+        '\\documentclass[border=4pt]{standalone}\n'
+        '\\usepackage{pgfplots}\n'
+        '\\pgfplotsset{compat=1.18}\n'
+        f'{colors}\n'
+        '\\begin{document}\n'
+        '\\begin{tikzpicture}\n'
+        '\\begin{axis}[\n'
+        '  width=10.5cm, height=6.2cm, grid=major, grid style={dashed,gray!35},\n'
+        f'  xlabel={{{_tex_escape(x_col.replace("_", " "))}}},\n'
+        '  ylabel={Value},\n'
+        '  legend pos=north east, legend style={font=\\scriptsize, draw=gray!40},\n'
+        '  axis lines*=left, tick align=outside,\n'
+        ']\n'
+        + '\n'.join(plots) + '\n'
+        '\\end{axis}\n'
+        '\\end{tikzpicture}\n'
+        '\\end{document}\n'
+    )
+    caption = (f'Progression of {", ".join(c.replace("_", " ") for c in y_cols[:len(_OKABE_ITO)])} '
+               f'versus {x_col.replace("_", " ")} from {csv_path.name}.')
+    return tex, caption
+
+
+def generate_vector_figures(
+    paper_dir: str | Path,
+    *,
+    summary_path: str | Path | None = None,
+    csv_paths: list[str | Path] | None = None,
+    out_dir: str | Path | None = None,
+    render_png: bool = True,
+) -> dict:
+    """Build publication-grade pure-vector TikZ/pgfplots PDF figures (+ PNGs)
+    from experiment outputs without requiring matplotlib."""
+    root = Path(paper_dir).resolve()
+    fig_dir = Path(out_dir).resolve() if out_dir else root / 'figures'
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    generated: list[dict] = []
+
+    sum_file = Path(summary_path).resolve() if summary_path else root / 'results' / 'summary.json'
+    if sum_file.is_file():
+        summary = json.loads(sum_file.read_text(encoding='utf-8'))
+        tex, caption = _arm_bar_figure_tex(summary)
+        if tex:
+            tex_path = fig_dir / 'arms_comparison.tex'
+            tex_path.write_text(tex, encoding='utf-8')
+            compiled = _compile_standalone_figure(tex_path, render_png=render_png)
+            rel_pdf = str(Path(compiled['pdf']).relative_to(root)) if Path(compiled['pdf']).is_relative_to(root) else compiled['pdf']
+            generated.append({
+                'label': 'fig:arms_comparison',
+                'file': rel_pdf,
+                'caption': caption,
+                **compiled,
+            })
+
+    csv_list = [Path(p).resolve() for p in (csv_paths or [])]
+    if not csv_list and (root / 'results').is_dir():
+        csv_list = sorted((root / 'results').glob('*.csv'))
+    for csv_file in csv_list:
+        if not csv_file.is_file():
+            continue
+        tex, caption = _csv_curve_figure_tex(csv_file)
+        if not tex:
+            continue
+        stem = re.sub(r'[^A-Za-z0-9_]+', '_', csv_file.stem).strip('_') or 'curve'
+        tex_path = fig_dir / f'{stem}.tex'
+        tex_path.write_text(tex, encoding='utf-8')
+        compiled = _compile_standalone_figure(tex_path, render_png=render_png)
+        rel_pdf = str(Path(compiled['pdf']).relative_to(root)) if Path(compiled['pdf']).is_relative_to(root) else compiled['pdf']
+        generated.append({
+            'label': f'fig:{stem}',
+            'file': rel_pdf,
+            'caption': caption,
+            **compiled,
+        })
+
+    return {'paper_dir': str(root), 'figures_dir': str(fig_dir), 'figures': generated}
+
+
+# ── Paper → Conference Slides Bridge ────────────────────────────────────────
+
+def build_paper_slide_material(
+    paper_dir: str | Path,
+    *,
+    png_dir: str | Path | None = None,
+) -> dict:
+    """Extract lossless authoritative Markdown material + rendered figure PNGs
+    from a delivered paper directory for ``lib.slides.recipe.build_deck_from_topic``."""
+    root = Path(paper_dir).resolve()
+    delivered = root / 'delivered' if (root / 'delivered').is_dir() else root
+    manifest_path = delivered / 'manifest.json'
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8')) if manifest_path.is_file() else {}
+    brief_path = root / 'document_brief.json'
+    brief = json.loads(brief_path.read_text(encoding='utf-8')) if brief_path.is_file() else {}
+    dossier_path = root / 'dossier.json'
+    dossier = json.loads(dossier_path.read_text(encoding='utf-8')) if dossier_path.is_file() else {}
+
+    title = str(manifest.get('title') or brief.get('title') or root.name).strip()
+    venue = str(
+        (manifest.get('template') or {}).get('conference')
+        or (manifest.get('template') or {}).get('edition')
+        or brief.get('venue')
+        or 'Academic Conference'
+    ).strip()
+
+    sections_md: list[str] = [f'# {title}', '', f'- Venue: {venue}']
+    if brief.get('goal'):
+        sections_md.append(f'- Core Goal: {brief["goal"]}')
+    sections_md.append('')
+
+    # Prefer structured sections from the latest revision artifact or render artifact,
+    # falling back to PDF text extraction so slides work on any delivered paper.
+    revise_art = root / '.pipeline' / 'artifacts' / '08-revise.json'
+    render_art = root / '.pipeline' / 'artifacts' / '09-render.json'
+    sec_map: dict[str, str] = {}
+    for candidate in (render_art, revise_art):
+        if candidate.is_file():
+            data = json.loads(candidate.read_text(encoding='utf-8'))
+            if isinstance(data.get('sections'), dict) and data['sections']:
+                sec_map = data['sections']
+                break
+    if sec_map:
+        for sid, body in sec_map.items():
+            heading = sid.replace('_', ' ').title()
+            clean = re.sub(r'\\(?:citep|citet|cite)\*?\{([^}]*)\}', r'[\1]', str(body))
+            clean = clean.replace(r'\%', '%').replace(r'\_', '_').replace('~', ' ')
+            sections_md += [f'## {heading}', '', clean.strip(), '']
+    else:
+        pdfs = sorted(delivered.glob('*.pdf'))
+        if pdfs:
+            sections_md += ['## Paper Full Text', '', pdf_text(pdfs[0]).strip(), '']
+
+    # Attach exact verified facts & figure captions from dossier.json.
+    facts = [f for f in (dossier.get('facts') or []) if f.get('status') in ('confirmed', 'sourced')]
+    if facts:
+        sections_md += ['## Verified Quantitative Facts', '']
+        for f in facts:
+            sections_md.append(f'- {f.get("text", "")}')
+        sections_md.append('')
+
+    # Render figure PDFs to crisp PNGs so the slide deck can embed real paper figures.
+    fig_out = Path(png_dir).resolve() if png_dir else delivered / 'slide_figures'
+    fig_out.mkdir(parents=True, exist_ok=True)
+    figure_pngs: list[str] = []
+    figures = list(dossier.get('figures') or [])
+    if figures:
+        sections_md += ['## Paper Figures', '']
+    for idx, fig in enumerate(figures, 1):
+        rel = str(fig.get('file') or '')
+        cap = str(fig.get('caption') or '')
+        sections_md.append(f'Figure {idx}: {cap}')
+        src = None
+        for base in (delivered / 'source', root):
+            cand = base / rel
+            if cand.is_file():
+                src = cand
+                break
+        if src is None:
+            continue
+        if src.suffix.lower() in ('.png', '.jpg', '.jpeg'):
+            dst = fig_out / src.name
+            shutil.copy2(src, dst)
+            figure_pngs.append(str(dst))
+        elif src.suffix.lower() == '.pdf' and shutil.which('pdftoppm'):
+            stem = fig_out / src.stem
+            subprocess.run(
+                ['pdftoppm', '-png', '-r', '200', '-singlefile', str(src), str(stem)],
+                capture_output=True, text=True, check=False, timeout=60,
+            )
+            png = fig_out / f'{src.stem}.png'
+            if png.is_file():
+                figure_pngs.append(str(png))
+
+    return {
+        'title': title,
+        'venue': venue,
+        'material': '\n'.join(sections_md).strip() + '\n',
+        'figure_pngs': figure_pngs,
+        'delivered_dir': str(delivered),
+    }
+
+
+def export_paper_slides(
+    paper_dir: str | Path,
+    *,
+    workdir: str | Path | None = None,
+    lang: str = 'en',
+    max_pages: int = 10,
+    style: str = 'academic',
+    model: str | None = None,
+    owner_user_id: int | None = None,
+    emit=None,
+) -> dict:
+    """Build a conference talk PPTX from a delivered paper via ``lib/slides/recipe.py``."""
+    from lib.slides.recipe import build_deck_from_topic
+
+    root = Path(paper_dir).resolve()
+    delivered = root / 'delivered' if (root / 'delivered').is_dir() else root
+    slides_work = Path(workdir).resolve() if workdir else root / '.pipeline' / 'slides'
+    slides_work.mkdir(parents=True, exist_ok=True)
+    bundle = build_paper_slide_material(root, png_dir=slides_work / 'figures')
+    (slides_work / 'slide_material.md').write_text(bundle['material'], encoding='utf-8')
+
+    result = build_deck_from_topic(
+        bundle['title'],
+        str(slides_work),
+        lang=lang,
+        style=style,
+        max_pages=max_pages,
+        model=model,
+        owner_user_id=owner_user_id,
+        image_urls=bundle['figure_pngs'] or None,
+        material=bundle['material'],
+        emit=emit,
+    )
+    pptx_src = Path(str(result.get('pptx_path') or result.get('pptx') or ''))
+    if not pptx_src.is_file():
+        found = sorted(slides_work.rglob('*.pptx'))
+        pptx_src = found[0] if found else pptx_src
+    delivered.mkdir(parents=True, exist_ok=True)
+    pptx_dst = delivered / 'conference_talk.pptx'
+    if pptx_src.is_file():
+        shutil.copy2(pptx_src, pptx_dst)
+    summary = {
+        'title': bundle['title'],
+        'venue': bundle['venue'],
+        'pptx': str(pptx_dst) if pptx_dst.is_file() else str(pptx_src),
+        'workdir': str(slides_work),
+        'figures_embedded': bundle['figure_pngs'],
+        'result_keys': sorted(result.keys()) if isinstance(result, dict) else [],
+    }
+    (delivered / 'slides_manifest.json').write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+    return summary

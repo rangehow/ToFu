@@ -1,18 +1,37 @@
 """tests/desktop/test_desktop_cmdtype_parity.py — desktop 工具 wire 契约守卫(永久).
 
 wire 契约(docs/modules/remote_execution.md):命令 ``type`` = **完整**
-工具名,agent 命令表(``lib/desktop_agent/_dispatch.COMMANDS``)键 = wire
-type,逐字相等;任何剥前缀/加前缀/别名映射都会让 agent 回 ``Unknown
-command``,Studio 桌面工具全灭。
+工具名,合约与 Rust 节点命令表(``contracts/desktop_node_v1.schema.json`` +
+``packages/tofu-node/src/commands/mod.rs``)键 = wire type,逐字相等;
+任何剥前缀/加前缀/别名映射都会让 agent 回 ``Unknown command``,Studio 桌面工具全灭。
 
-  * 测试一:agent 命令表覆盖全部 LLM schema 名 —— 两半各自的一致性。
-  * 测试二:task-loop 入队的 wire type 必须命中 agent 命令表。
+  * 测试一:合约和 Rust 节点命令表覆盖全部 LLM schema 名 —— 两半各自的一致性。
+  * 测试二:task-loop 入队的 wire type 必须命中节点命令表。
 """
+
+from pathlib import Path
+import re
 
 import pytest
 
-from lib.desktop_agent._dispatch import COMMANDS as AGENT_COMMANDS
 from lib.desktop_tools import DESKTOP_TOOL_NAMES
+from lib.desktop_wire.node_protocol import node_contract
+
+_REPO = Path(__file__).resolve().parents[2]
+_RUST_MOD = _REPO / 'packages' / 'tofu-node' / 'src' / 'commands' / 'mod.rs'
+
+
+def _rust_implemented_commands() -> set[str]:
+    text = _RUST_MOD.read_text(encoding='utf-8')
+    commands: set[str] = set()
+    for name in ('SYNC_COMMANDS', 'STREAMED_COMMANDS', 'LINK_COMMANDS'):
+        match = re.search(rf'const\s+{name}\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];', text, re.S)
+        assert match, f'{name} missing from {_RUST_MOD}'
+        commands.update(re.findall(r'"([a-z0-9_]+)"', match.group(1)))
+    return commands
+
+
+AGENT_COMMANDS = frozenset(node_contract()['x-command-tiers']) & _rust_implemented_commands()
 
 OWNER = '7'
 

@@ -1,9 +1,9 @@
-"""Tool assembly failures shared by core execution and host repositories.
+"""Compatibility export for the neutral tool assembly failure type.
 
-Defines typed failures only; concrete declaration persistence stays behind the
-ConversationStore port. Consumers must stop assembly rather than drop schemas.
+The single definition is :mod:`lib.storage_contracts.tool_errors`; this
+historical execution path re-exports the same class.
 """
 
+from lib.storage_contracts.tool_errors import MCPDeclarationError
 
-class MCPDeclarationError(RuntimeError):
-    """Assembly cannot safely establish the conversation's declaration wire."""
+__all__ = ['MCPDeclarationError']

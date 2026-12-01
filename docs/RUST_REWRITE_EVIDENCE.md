@@ -7,8 +7,10 @@ as of 2026-11-30 (`gen_api_v1_contract.py` and `tofu-xtask contracts --check`
 are green), but `make contracts-check` still stops at the pre-existing
 config-knob inventory, so Phase 0 is not fully green at this HEAD. The generator
 part of Phase 7 has started (see "Progress" below). Phase 2 (manager and
-lifecycle) is implemented behind a cutover that keeps the Python manager by
-default; see [Phase 2 progress](#phase-2-progress-manager-and-lifecycle).
+lifecycle) is **cut over and complete**: Rust `packages/tofu-manager` is the
+sole lifecycle manager and the Python supervisor daemon (`supervisor.py` HTTP
+server + `server_manager.LifecycleManager`) has been retired and deleted; see
+[Phase 2 progress](#phase-2-progress-manager-and-lifecycle).
 [Phase 3a](#phase-3a-rust-storagev2-client), the Rust storage.v2 client, is
 implemented and differentially verified but not yet wired in; two Phase 5
 leaf owners, the MCP client and the channel stdio host, have complete
@@ -1433,8 +1435,17 @@ the happy path. Each must be a named parity case before its owner moves.
 
 ### Phase 2 progress: manager and lifecycle
 
-State on 2026-11-18. **Not cut over**: the live install still runs
-`supervisor.py` + `server_manager.py`; nothing is deleted yet.
+State on 2026-12-01. **Cut over and retired**: Rust `packages/tofu-manager` is
+the sole lifecycle manager. The Python supervisor HTTP daemon (`supervisor.py`,
+903 lines -> 73-line `os.execv` shim + checkout sentinel) and Python
+`server_manager.LifecycleManager` daemon/monitor/supervision machinery
+(`server_manager.py`, 4,610 lines -> 881 lines of shared pure helpers for
+`serverctl.py`, `supervisor_protocol.py`, `lib/`, and
+`serverctl_pkg/resident_service.py`) have been retired and deleted.
+`serverctl_pkg/manager_bridge.py` and `packages/tofu-manager/src/bridge.rs`
+were previously eliminated in Wave 2 (zero bridge ops remain), and Wave 3B
+added optional front-door launch topology (`front_door.rs`, activated only
+when `TOFU_FRONT_LISTEN` is explicitly set).
 
 **What exists.** `packages/tofu-manager` (workspace member, binary
 `tofu-manager manager [--source-root PATH]`) speaks the `supervisor.py` HTTP
@@ -1443,100 +1454,103 @@ restart door and the Android shell are unchanged clients. It owns: the HTTP door
 and allow-list (`http.rs`); the state machine, the one restart commit point,
 failure budget, exit accounting, storage-lease deferral, never-served storage
 recovery and execution recovery (`manager.rs`); resident-host ownership with the
-inherited lease and manager-control pipe EOF (`resident.rs`, port of
-`resident_service.py`); engine certification record verification and the
-operator-override validation (`certification.rs`); preparation children and
+inherited lease and manager-control pipe EOF (`resident.rs`, matching
+`serverctl_pkg/resident_service.py` used by resident Python hosts and execution
+shards); optional front-door child management (`front_door.rs`); engine
+certification record verification and operator-override validation
+(`certification.rs`); native storage contract identity, known-good engine
+retention/rollback deployment, and background precertification gating
+(`toml_lite.rs`, `native_engine.rs`); resource policy composition
+(`resource_policy.rs`), local placement (`local_placement.rs`), bytecode cache
+leasing/sweeps (`bytecode_cache.rs`), worker runtime replica
+selection/rejection/builds (`runtime.rs`), log retention (`log_retention.rs`),
+lead audit (`lead_audit.rs`), process-owner exit records (`process_owner.rs`),
+and execution-plan drift checks (`execution_plan.rs`); preparation children and
 the `TOFU_ENGINE_DECISION` gate (`preparation.rs`, `child.rs`); the
 `restart_preparation_v1` projection (`restart_preparation.rs`, checked against
 the contract file); `logs/server-manager.log` lines in the Python logging
-layout (`log.rs`); the state file in the Python JSON layout under the shared
-`<path>.lock`, so either manager takes over the other's record (`json.rs`).
+layout (`log.rs`); and the state file in the Python JSON layout under the shared
+`<path>.lock` (`json.rs`).
 
-**Python policy still reached from Rust** through one seam,
-`serverctl_pkg/manager_bridge.py` (one child per call, run from the manager's
-source checkout): worker launch-environment composition (resource policy),
-retained-engine contract refusal, known-good engine retain/restore, lead audit,
-log retention, background precertification, `process_owner` exit records,
-`execution_plan.source_only_change`, and worker runtime selection
-(`runtime_replica.select_worker_runtime`, `python_bytecode_cache`: the
-`prepare-worker-runtime`, `request-runtime-build`, `request-bytecode-sweep`,
-`reject-runtime-generation` and `validate-bytecode-namespace` operations). Each
-operation is deleted when its owner moves (Phases 3 and 5). Engine builds,
-deployment and the certification gate's decision still run in the
-`serverctl.py prepare-frontend` child, as for the Python manager.
+**Remaining subprocess boundaries (zero policy bridge).** Engine builds,
+deployment and the certification gate's decision run in the `serverctl.py
+prepare-frontend` preparation child; detached background workers run
+`runtime_replica build`, `python_bytecode_cache sweep`, and
+`engine_precertify --run`; resident host children run
+`serverctl_pkg.native_storage_host` and `serverctl_pkg.execution_host` (which
+continue to use `serverctl_pkg/resident_service.py` for host-side handshake and
+execution shards); and the optional front-door child runs `tofu-front-host`.
 
-**Runtime replicas and the bytecode cache are ported** (`runtime.rs`): the bridge
-decides, and the manager itself re-takes the shared leases the worker lifetime
-needs (generation `.tofu-replica.lease`, cache namespace `.active.lock`) with
-the owners' exact lock rules, because the bridge child's leases end with it. A
-lease it cannot re-take never runs the worker there: the spawn falls back to the
-source interpreter or no cache prefix. Suspicion, rejection, post-ready builds,
-throttled sweeps and lease restore on adoption follow `server_manager`.
+**Runtime replicas and the bytecode cache are native** (`runtime.rs`,
+`bytecode_cache.rs`): the Rust manager selects generations, verifies manifests,
+takes the shared leases the worker lifetime needs (generation
+`.tofu-replica.lease`, cache namespace `.active.lock`), tracks pre-readiness
+suspicion/rejection, triggers detached background builds/sweeps, and reacquires
+leases on worker adoption. A lease it cannot take never runs the worker there:
+the spawn falls back to the source interpreter or no cache prefix.
 *Alternative considered:* launching the source interpreter only. Rejected by
 measurement on this host (2026-11-18, five alternating runs, interpreter start
 plus eight heavy imports): median 1.32 s from the FUSE-resident environment
 against 0.55 s from its local replica.
 
-**TLS readiness is ported** (`probe.rs`): a worker serving HTTPS
+**TLS readiness is native** (`probe.rs`): a worker serving HTTPS
 (`TOFU_TLS=1`, `.last_serve_mode == https`) is probed over rustls (ring) with
-its certificate unverified, exactly like Python's
-`ssl._create_unverified_context()`; identity still comes from the payload PID.
+its certificate unverified, matching Python's `ssl._create_unverified_context()`;
+identity still comes from the payload PID.
 
-**Ownership** (`ownership.rs`) ports `server_manager.SupervisorOwnership`: the
-checkout's `supervisor.py` sentinel, the 10 s / 0.5 s graces, replaced-directory
-identity and owner start ticks.
+**Ownership** (`ownership.rs`) watches the checkout's `supervisor.py` sentinel
+with the 10 s / 0.5 s graces, replaced-directory identity and owner start ticks.
 
 **Threads.** Resident threads are fixed: one accept loop, one signal reader, one
-monitor per project. Each accepted control request gets its own thread, as
-`ThreadingHTTPServer` does. *Alternative considered:* a fixed request pool. It
-was rejected because a restart request holds its thread through preparation
-(up to `LIFECYCLE_REQUEST_SECONDS`), so a pool would queue status polls and
-stops behind it, an admission limit the hardware rule forbids. Nothing reads the
-CPU count; no tokio runtime is used.
+monitor per project. Each accepted control request gets its own thread.
+*Alternative considered:* a fixed request pool. It was rejected because a
+restart request holds its thread through preparation (up to
+`LIFECYCLE_REQUEST_SECONDS`), so a pool would queue status polls and stops
+behind it, an admission limit the hardware rule forbids. Nothing reads the CPU
+count; no tokio runtime is used.
 
-**Cutover.** `supervisor.sh` runs the binary named by `TOFU_MANAGER_BINARY`
-instead of `supervisor.py` (daemon, run and systemd paths); unset keeps Python.
+**Cutover.** `supervisor.sh` runs Rust `tofu-manager` exclusively (resolving
+`TOFU_MANAGER_BINARY`, `<checkout>/target/release/tofu-manager`,
+`<checkout>/packages/tofu-manager/target/release/tofu-manager`, or `PATH`, and
+failing closed with a `cargo build --release -p tofu-manager` hint when absent
+or when legacy `TOFU_MANAGER_BINARY=python` is passed). `supervisor.py` is a
+thin `os.execv` shim using the exact same lookup so existing systemd units,
+checkout ownership sentinels, and `python3 supervisor.py` invocations all run
+`tofu-manager manager --source-root <checkout>` with zero Python daemon code.
 The Rust manager reports the same `sourceFingerprint` closure as
-`supervisor_protocol.SUPERVISOR_SOURCE_FILES` (a unit test pins the list), so
-`serverctl.py ensure_manager` accepts it, plus `implementation: rust` and
-`binarySha256`. `tests/server/rust_manager_parity/mapping.json` has no `gap`
-category: every manager behaviour of `tests/server` and
-`tests/lifecycle_approval` has a black-box parity test or a Rust unit test, or
-specifies a Python owner the Rust manager reaches through the bridge or a
-preparation or host child. What remains is the owner's cutover decision.
+`supervisor_protocol.SUPERVISOR_SOURCE_FILES` (pinned by unit test), plus
+`implementation: rust` and `binarySha256`.
 
 **Verification.**
-- `cargo test`, `cargo clippy --all-targets -D warnings` and `cargo fmt --check`
-  for `-p tofu-manager`.
-- `tests/server/rust_manager_parity/`: the same black-box tests run against
-  both managers. They cover start, restart, crash retry, refuse-before-stop
-  (frontend, engine `refused`, state-file persistence/quota, resident host owned
-  elsewhere), build-then-stop ordering, storage-host replacement and unconfirmed
-  close, deferred restart, reload refusal, owner-exit retirement and adoption of
-  a live worker by a successor of either implementation. Since the rework they
-  also cover a real `EDQUOT` after the stop (`parity_shim.c`, preloaded into
-  the manager), a storage host past its 100 s stop budget being SIGKILLed,
-  known-good engine rollback with the real deployment owner, the real SQLite
-  storage host, the resident execution host (composition, retention,
-  replacement, failed close, recovery, interpreter), the real `/reload` re-exec
-  from a private closure copy, checkout ownership, the state-file lock,
-  `TCP_NODELAY`, exit accounting, runtime replica and bytecode-cache leases,
-  and HTTPS readiness. The quota case found a Python gap fixed in
-  `server_manager`: the planned-exit and stop-outcome saves raised after the
-  commit point and dropped the `/restart` request.
-- `mapping.json` + `test_mapping.py` classify every `tests/server` and
-  `tests/lifecycle_approval` file (application owner, retained Python owner,
-  unchanged client, Rust/parity equivalent, or gap).
+- `cargo fmt -p tofu-manager --check`,
+  `cargo clippy --locked --offline -p tofu-manager --all-targets -- -D warnings`,
+  and `cargo test --locked --offline -p tofu-manager` (82 Rust unit tests + 6
+  cross-language Python oracle contract tests).
+- `tests/server/rust_manager_parity/`: Rust-only black-box lifecycle suite
+  covering start, restart, crash retry, refuse-before-stop (frontend, engine
+  `refused`, state-file persistence/quota, resident host owned elsewhere),
+  build-then-stop ordering, storage-host replacement and unconfirmed close,
+  deferred restart, reload refusal, owner-exit retirement, live-worker adoption,
+  real `EDQUOT` after the commit point (`parity_shim.c`), storage host SIGKILL
+  past its 100 s stop budget, known-good engine rollback, real SQLite storage
+  host, resident execution host (composition, retention, replacement, failed
+  close, recovery, interpreter), real `/reload` re-exec from a private closure
+  copy, checkout ownership, state-file lock, `TCP_NODELAY`, exit accounting,
+  runtime replica and bytecode-cache leases, HTTPS readiness, and optional
+  front-door topology (`test_front_door_topology.py`).
+- `mapping.json` + `test_mapping.py` classify every remaining `tests/server` and
+  `tests/lifecycle_approval` file with zero gaps; 6 redundant Python-daemon-only
+  test files (`test_supervisor_ownership.py`, `test_supervisor_reexec_children.py`,
+  `test_execution_composition.py`, `test_restart_always_serves.py`,
+  `test_restart_storage_rollback.py`, `test_server_native_exit.py`) and the
+  `LifecycleManager`/Python-daemon sections of `test_server_manager.py`,
+  `test_supervisor.py`, `test_runtime_replica_manager.py`,
+  `test_server_python_bytecode_cache.py`, `test_native_storage_service.py`,
+  `test_engine_certification_gate.py`, `test_start_never_acts_on_another_instance.py`,
+  and `test_loopback_channels_disable_nagle.py` have been retired.
 - `python3 -m tests.server.rust_manager_parity.isolated_instance <root>` runs a
   real instance on its own ports and data root through
-  `serverctl.py start` -> `supervisor.sh daemon` -> Rust manager. It checks an
-  update restart that resumes a seeded interrupted chat from its checkpoint with
-  one restart notice, a refused restart that leaves the old worker serving, a
-  quota-full volume from the stop on (accepted, retried, served once space
-  returns), and stop and owner-exit retirement, with the outcomes in
-  `logs/server-manager.log`. Engine rollback is proven by the parity instances
-  only: the isolated instance uses SQLite, and landing a deliberately failing
-  TofuDB engine there is refused by the certification gate by design.
+  `serverctl.py start` -> `supervisor.sh daemon` -> Rust `tofu-manager`.
 
 On "Hope token rotation": nothing in `lib/` rotates a Hope token. The rotating
 credential is the MLP SSO refresh token. The rule to keep is "never copy, never
@@ -2542,18 +2556,21 @@ stale rejection handling) in `packages/tofu-event-log` (PyO3), keeping the
 storage client, batcher, logger and `EventFormatError` policy in Python.
 `.github/workflows/native-python-extensions.yml` builds the native extensions and
 runs their fifty-five native parity suites (3212 tests) on every change to any
-of these owners. The channel stdio link is now default-selected by
-`lib.channels.protocol.stdio.stdio_link` / `AdapterHost.from_stdio` whenever
-`lib.channels.protocol.rust_stdio.link_binary()` finds `TOFU_CHANNEL_STDIO_LINK_BIN`
-(fail-closed when invalid), `tofu-channel-stdio-link` on `PATH`, or the compiled
-release binary `packages/tofu-channel-stdio/target/release/tofu-channel-stdio-link`,
-falling back to Python `StdioLink` only when none is present on disk. The Python
-owners remain the oracle and fallback until their cutovers delete them.
+of these owners. The channel stdio link is now the sole core-side stdio host:
+`lib.channels.protocol.stdio.stdio_link` and `AdapterHost.from_stdio` require
+`lib.channels.protocol.rust_stdio.link_binary()` (`TOFU_CHANNEL_STDIO_LINK_BIN`
+fail-closed when invalid, `tofu-channel-stdio-link` on `PATH`, or the compiled
+release binary `packages/tofu-channel-stdio/target/release/tofu-channel-stdio-link`)
+and fail closed with `RuntimeError` naming `packages/tofu-channel-stdio` when no
+binary exists; the duplicate production Python `StdioLink` class has been deleted
+from `lib/channels/protocol/stdio.py` (retaining `_Peer` and `serve` for
+out-of-process Python adapters). The other Python owners remain the oracle and
+fallback until their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |
 |---|---|---|---|
 | MCP client (`packages/tofu-mcp`, sole client — `lib/mcp/client/_bridge.py` and `_coerce.py` deleted; `queue_policy.py`, `stdio_environment.py`, `transport.py`, `result_content.py`, `documents.py`, `bridge_relay.py`, `health_probe.py`, `browser_credentials.py`, `client/_install.py`, `client/_vendor.py`, `vendored.py`, `tool_search.py`, `progressive.py`, `connector_guidance.py`, `updates.py`, the registry edition filter) | `packages/tofu-mcp` (rmcp 3.11.0 client; binary `tofu-mcp-host`) | `lib/mcp/rust_host.py` (`RustMCPHost`, `RustMCPBridge`, host-to-binding callbacks; fail-closed `local_bridge()`) | `cargo test` (109); ten `tests/mcp_protocol/test_rust_*.py` suites, and `test_rust_coverage_map.py` proves every surviving (`COVERS`) and retired (`RETIRED_COVERS`, 23 files deleted) `tests/mcp_protocol` oracle file is Rust-backed |
-| Channel stdio host (`lib/channels/protocol/stdio.py`) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`, `link_binary`), default-wired via `stdio.stdio_link` and `AdapterHost.from_stdio` | `cargo test` (32, including a 26-step differential against Python's `StdioLink`); `tests/channels/conformance/test_rust_stdio_link.py` and `test_rust_stdio_selection.py` (parity + edge cases + auto-discovery/default selection) |
+| Channel stdio host (`packages/tofu-channel-stdio`, sole core-side stdio host — Python `StdioLink` deleted from `lib/channels/protocol/stdio.py`; `_Peer` and `serve` kept) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`, `link_binary`), fail-closed `stdio.stdio_link` and `AdapterHost.from_stdio` | `cargo test` (32, including a 26-step differential against test-only `_OracleStdioLink`); `tests/channels/conformance/` (`test_conformance.py`, `test_protocol_contract.py`, `test_rust_stdio_link.py`, `test_rust_stdio_selection.py`) all run against Rust `tofu-channel-stdio-link` with zero Python fallback |
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding, incremental `DerivedRows` memo) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (149); snapshot/turn-image/projection integration (405) |
 | Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`, `authorization_diff.py` cell derivation, ASCII `display_names.py` canonicalization, candidate-compiler eligibility/ranking helpers including credential authorization, traversal and score construction) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (11); native parity (977); inheritance/metadata suites (26); probe/automation suites (88 passed, 70 skipped); display rule (32 passed); candidate compiler suites (339 passed); credential authorization (8 passed); traversal parity (22 passed) |
 | LLM dispatch URL locality (`lib/llm_dispatch/discovery/_url.py`, `lib/model_routing/serving_locality.py`) | `packages/tofu-llm-dispatch` (PyO3) | `_url.py` keeps the Python CIDR environment/cache and non-ASCII fallback; `serving_locality.py` delegates | `cargo test` (5); native parity (574) |

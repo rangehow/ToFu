@@ -29,8 +29,7 @@ def qualify():
         raise SystemExit('Refused: invoke with -I -S before any project/site imports')
     checkout = Path(__file__).resolve().parents[2]
     owners = ('tests/chaos/node.py', 'tests/chaos/node_main.py',
-              'lib/desktop_agent/__init__.py', 'lib/desktop_agent/_run.py',
-              'lib/desktop_agent/links.py', 'lib/desktop_agent/_gui.py')
+              'lib/desktop_agent/__init__.py', 'lib/desktop_agent/links.py')
     hashes = {name: hashlib.sha256((checkout / name).read_bytes()).hexdigest()
               for name in owners}
     unshare = shutil.which('unshare', path='/usr/bin:/bin')

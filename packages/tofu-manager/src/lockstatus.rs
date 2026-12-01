@@ -19,7 +19,7 @@ pub fn pid_is_server(pid: i64) -> bool {
         .unwrap_or(true)
 }
 
-/// `read_lock_status` for the worker data directory the bridge resolved.
+/// `read_lock_status` for the worker data directory resolved by [`crate::datapaths`].
 pub fn read_lock_status(project: &Path, worker_data_directory: &Path) -> Object {
     let lock_path = worker_data_directory.join(".server.lock");
     let mut result = json!({

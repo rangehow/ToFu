@@ -532,7 +532,21 @@ fn round_authority_fences_network_and_settlement_fences_followup() {
             assert_eq!(terminal["type"], "round_settled");
             assert_eq!(terminal["evidence"]["kind"], "returned");
             assert_eq!(terminal["evidence"]["finish_reason"], "stop");
-            assert_eq!(terminal["evidence"]["usage"], json!({}));
+            let usage = terminal["evidence"]["usage"]
+                .as_object()
+                .expect("returned usage is an object");
+            let exchange = usage
+                .get("_cache_exchange")
+                .expect("verified round carries cache-exchange evidence");
+            assert_eq!(exchange["protocol"], "openai");
+            assert_eq!(exchange["transport"], "sse");
+            assert_eq!(exchange["verified"], true);
+            assert_eq!(exchange["logical_input_items"], 1);
+            assert_eq!(exchange["sent_input_items"], 1);
+            assert!(exchange["frame_bytes"].as_u64().unwrap() > 0);
+            let mut provider_usage = usage.clone();
+            provider_usage.remove("_cache_exchange");
+            assert_eq!(Value::Object(provider_usage), json!({}));
             assert_eq!(
                 terminal["evidence"]["usage_observation"],
                 json!({"tokens":0,"complete":false,"error":null})
@@ -1624,8 +1638,23 @@ fn host_model_account_counts_then_caps_dispatches_and_settles_actual_http() {
                     reply["output_tokens"] = json!(7);
                 }
                 if action == "settle" {
+                    let usage = value["usage"]
+                        .as_object()
+                        .expect("settlement usage is an object");
+                    let exchange = usage
+                        .get("_cache_exchange")
+                        .expect("settlement carries cache-exchange evidence");
+                    assert_eq!(exchange["protocol"], "openai");
+                    assert_eq!(exchange["transport"], "sse");
+                    assert_eq!(exchange["verified"], true);
+                    assert_eq!(exchange["logical_input_items"], 1);
+                    assert_eq!(exchange["sent_input_items"], 1);
+                    assert_eq!(exchange["provider_input_tokens"], 3);
+                    assert!(exchange["frame_bytes"].as_u64().unwrap() > 0);
+                    let mut provider_usage = usage.clone();
+                    provider_usage.remove("_cache_exchange");
                     assert_eq!(
-                        value["usage"],
+                        Value::Object(provider_usage),
                         json!({"prompt_tokens":3,"completion_tokens":2})
                     );
                     assert_eq!(value["unsent"], false);

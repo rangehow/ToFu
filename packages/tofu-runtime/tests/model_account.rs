@@ -1,5 +1,5 @@
 //! Native authorization, shared/local caps, settlement, recovery and quiescence.
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tofu_runtime::model_account::{Account, Bounds, Counts, Error, Observer, Phase, Receipt};
 fn account(cap: Option<u64>) -> Arc<Account> {
@@ -476,8 +476,21 @@ fn budgeted_http_caps_the_real_wire_and_unknown_or_exhausted_usage_blocks_follow
                 match returned {
                     Err(ProviderError::Failed(error)) => {
                         assert_eq!(error["kind"], "model_account_settlement");
+                        let usage = error["usage"]
+                            .as_object()
+                            .expect("settlement error retains usage evidence");
+                        let exchange = usage
+                            .get("_cache_exchange")
+                            .expect("settlement error retains cache-exchange evidence");
+                        assert_eq!(exchange["protocol"], "openai");
+                        assert_eq!(exchange["transport"], "sse");
+                        assert_eq!(exchange["verified"], true);
+                        assert_eq!(exchange["provider_input_tokens"], 20);
+                        assert!(exchange["frame_bytes"].as_u64().unwrap() > 0);
+                        let mut provider_usage = usage.clone();
+                        provider_usage.remove("_cache_exchange");
                         assert_eq!(
-                            error["usage"],
+                            Value::Object(provider_usage),
                             json!({"prompt_tokens":20,"completion_tokens":30})
                         );
                     }

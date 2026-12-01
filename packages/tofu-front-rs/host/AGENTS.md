@@ -111,6 +111,73 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     and provider mutations, `GET /api/v4/providers/templates`, and conversation
     settings patches stay proxied for registration admission, secret encryption,
     dispatcher hot-reload, and push broadcast parity.
+  - `routes/tasks.rs` (5 endpoints): `GET`/`HEAD` `/api/v4/tasks/by-conv/{conv_id}`,
+    `GET`/`HEAD` `/api/v4/tasks/{task_id}`, `GET`/`HEAD` `/api/v4/tasks/{task_id}/events`
+    (cursor event replay capped at 128 events / 1 MiB per page), `GET`/`HEAD`
+    `/api/v4/tasks/{task_id}/trace`, and `GET`/`HEAD` `/api/v4/tasks/{task_id}/requests`
+    (metadata-only request inspector read). Active worker jobs from
+    `worker_job.active.list` on `?view=current` (or `/by-conv/{id}` first page) and
+    unsettled `/trace` reads fall through cleanly to Python so live in-process task
+    registries remain authoritative. `GET /api/v4/tasks`, `/tasks/{id}/stream`,
+    `/tasks/conv-wire/{conv_id}`, `/requests/{round_num}`, `/raw-archives/{id}/{part}`,
+    `/proof`, and all task start/abort/tool-result/delete mutations stay proxied.
+  - `routes/projects.rs` (12 endpoints): `GET`/`HEAD` `/api/v4/project/recent`,
+    `GET`/`HEAD` `/api/v4/project/board`, `GET`/`HEAD` `/api/v4/project/feed`,
+    `GET`/`HEAD` `/api/v4/project/charter`, `GET`/`HEAD` `/api/v4/project/brain/status`,
+    `GET`/`HEAD` `/api/v4/project/brain/summary`, `GET`/`HEAD` `/api/v4/project/brain/watch`,
+    `GET`/`HEAD` `/api/v4/project/brain/checkers`, `GET`/`HEAD` `/api/v4/project/coordination`,
+    `GET`/`HEAD` `/api/v4/project/coordination/reports`, `GET`/`HEAD`
+    `/api/v4/project/coordination/messages`, and `GET`/`HEAD`
+    `/api/v4/project/coordination/budget` (over `project.recent.list`,
+    `project_brain.state.get`, `record.get`, `record.list`, `conversation.get`,
+    `turn.list`, `turn.get`, and `task_results.summary_list`). Filesystem/git-worktree/
+    subprocess routes (`/api/v4/project/{status,set,paths,browse,mkdir,rmdir,write,
+    upload*,undo*,redo,rescan,git-root-hint,gitignore/*,integration/*}`), all brain/
+    coordination mutations, and multi-domain continuity/dispatch reads
+    (`coordination/{progress*,deliverables,conversations,assignments,batches,
+    scope-changes,responsibilities*,shared-files}`) stay proxied.
+  - `routes/swarm.rs` (3 endpoints): `GET`/`HEAD` `/api/v4/swarm/config`,
+    `GET`/`HEAD` `/api/v4/swarm/status/{task_id}`, and `GET`/`HEAD`
+    `/api/v4/agents/swarm/status/{task_id}` (over `swarm.session.get`,
+    `swarm.agents.page`, `record.get` in `swarm.run_results.v1`, `turn.get`, and
+    `worker_job.active.list`). Running non-interrupted durable sessions and active
+    worker jobs fall through cleanly to Python for live execution-host progress.
+    Swarm abort/stop mutations (`POST /api/v4/swarm/abort/{id}`,
+    `/agents/swarm/abort/{id}`, `/swarm/runs/{id}/agents/{id}/stop`) stay proxied.
+  - `routes/knowledge.rs` (4 endpoints): `GET`/`HEAD` `/api/v4/knowledge`,
+    `GET`/`HEAD` `/api/v4/knowledge/activity`, `GET`/`HEAD`
+    `/api/v4/knowledge/documents/{document_id}/content`, and `GET`/`HEAD`
+    `/api/v4/knowledge/assets/{asset_id}` (raw binary asset reads over
+    `knowledge.asset.get` + owner-isolated `<data_dir>/knowledge/...` files with
+    `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`;
+    `?thumbnail=1|true|yes` falls through to Python for Pillow resizing). Multipart
+    upload/ingest, reindex, delete, settings, and BM25 search stay proxied.
+  - `routes/billing.rs` (4 endpoints): `GET`/`HEAD` `/api/v4/billing/wallet`,
+    `GET`/`HEAD` `/api/v4/billing/ledger`, `GET`/`HEAD` `/api/v4/billing/redeem-codes`,
+    and `GET`/`HEAD` `/api/v4/billing/payments` (owner-scoped over
+    `billing.wallet.get`, `billing.ledger.list`, `billing.redeem.list`,
+    `billing.payment.list`, with admin-only cross-user `?user_id=` / redeem-code
+    checks). `GET /api/v4/billing/pricing` (dynamic rate-card engine), all billing
+    mutations/checkout/webhooks, and `GET /api/v4/usage` + `/api/v4/usage/summary`
+    (Python's in-process `lib/usage_tracker.py` ring buffer) stay proxied.
+  - `routes/devices.rs` (6 endpoints): `GET`/`HEAD` `/api/v4/devices/defaults`,
+    `GET`/`HEAD` `/api/v4/devices/permissions`, `GET`/`HEAD`
+    `/api/v4/desktop/device-waits`, `GET`/`HEAD` `/api/v4/desktop/nodes`,
+    `GET`/`HEAD` `/api/v4/desktop/devices`, and `GET`/`HEAD`
+    `/api/v4/desktop/client-diag` (over `record.get`/`record.list` in
+    `desktop.{device_policy,node,device_wait,device_wait.pending}.v1`,
+    `credential.list`, and owner-filtered `<logs_dir>/desktop_client_diag.log`).
+    `FrontHost` notes proxied `POST /api/desktop/poll` (and `/api/v4/desktop/poll`)
+    activity so `/devices/permissions`, `/desktop/nodes`, and `/desktop/devices`
+    fall through cleanly to Python during the 30s live bridge presence window.
+    `/desktop/status`, `/devices/fabric*`, `/desktop/streams/*`, `/desktop/build`,
+    `/desktop/download/*`, and all pairing/node/policy/wait mutations stay proxied.
+  - Cumulative native surface: **71 native API v4 endpoints** across 14 domain
+    modules (`meta`, `conversations`, `users`, `credentials`, `folders`, `memory`,
+    `scheduler`, `model_routing`, `tasks`, `projects`, `swarm`, `knowledge`,
+    `billing`, `devices`). `v4_conditional_read_response` escapes non-ASCII JSON
+    code points (`\uXXXX` / surrogate pairs) before hashing weak ETags to match
+    Quart's `DefaultJSONProvider(ensure_ascii=True)` byte-for-byte.
 - `static_http.rs` implements deterministic strong Adler-32 `ETag`
   (`"<mtime>-<size>-<adler32>"`, matching `lib/static_serving.py`), RFC 9110
   HTTP-date parsing/formatting, `If-None-Match`/`If-Modified-Since` -> `304`,
@@ -166,5 +233,5 @@ cargo fmt --check
 The auth-state tests mirror `lib/api_keys/_context.py` and
 `lib/identity.require_user_id`. Static, SSE, native route, and proxy integration
 suites (`tests/static_serving.rs`, `tests/conversation_sse.rs`,
-`tests/native_routes.rs`, `tests/proxy.rs`) pin wire parity alongside the live
-`tests/blackbox` differential gate.
+`tests/native_routes.rs`, `tests/native_routes_wave2.rs`, `tests/proxy.rs`) pin
+wire parity alongside the live `tests/blackbox` differential gate.

@@ -1,0 +1,1179 @@
+//! Native Rust handlers for paired desktop/mobile device directory, device
+//! policy, device waits, and client diagnostics read routes
+//! (mirrors `routes/api_v1/devices.py` + `routes/api_v1/desktop.py` +
+//! `lib/desktop/{device_policy,device_waits,node_registry}.py`):
+//! - `GET` / `HEAD` `/api/v4/devices/defaults`
+//! - `GET` / `HEAD` `/api/v4/devices/permissions` (falls through to Python while
+//!   a live desktop bridge poll is active within the liveness window)
+//! - `GET` / `HEAD` `/api/v4/desktop/device-waits`
+//! - `GET` / `HEAD` `/api/v4/desktop/nodes` (falls through to Python while a
+//!   live desktop bridge poll is active within the liveness window)
+//! - `GET` / `HEAD` `/api/v4/desktop/devices` (falls through to Python while a
+//!   live desktop bridge poll is active within the liveness window)
+//! - `GET` / `HEAD` `/api/v4/desktop/client-diag`
+//!
+//! Intentionally kept proxied to Python:
+//! - `GET /api/v4/desktop/status` (kicks `_dist_mirror` installer refresh,
+//!   reads in-process bridge command queue and `last_poll_time`)
+//! - `GET /api/v4/devices/fabric` and `PUT /api/v4/devices/fabric/config` /
+//!   `POST /api/v4/devices/fabric/ssh-hosts/{id}/discover` (invokes `tofu-fabric`
+//!   subprocess + SSH discovery)
+//! - `GET /api/v4/desktop/streams/{cmd_id}` (in-process live stream buffer)
+//! - `GET`/`POST /api/v4/desktop/build`, `GET /api/v4/desktop/download/{filename}`
+//! - All pairing/node/policy/wait mutations (`PUT /api/v4/devices/{id}/ceiling`,
+//!   `PUT /api/v4/devices/defaults`, `POST /api/v4/desktop/{pair-code,token}`,
+//!   `POST`/`PATCH`/`DELETE /api/v4/desktop/nodes/*`,
+//!   `POST /api/v4/desktop/device-waits/{id}/cancel`, `POST /api/v4/desktop/client-diag`,
+//!   `POST /api/desktop/{pair,poll}`): execute execution-host invalidations,
+//!   push broadcasts, bridge disconnects, and pairing redemption.
+
+use crate::auth::AuthContext;
+use crate::routes::{
+    require_owner_id, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+const DEVICE_POLICY_NAMESPACE: &str = "desktop.device_policy.v1";
+const NODE_REGISTRY_NAMESPACE: &str = "desktop.node.v1";
+const DEVICE_WAIT_NAMESPACE: &str = "desktop.device_wait.v1";
+const DEVICE_WAIT_PENDING_NAMESPACE: &str = "desktop.device_wait.pending.v1";
+const BRIDGE_SCOPE: &str = "agents:bridge";
+const LIVENESS_WINDOW_S: i64 = 15;
+const RECORD_LIST_LIMIT: i64 = 1000;
+const DEVICE_WAIT_PAGE_ROWS: usize = 32;
+const DIAG_LIST_LIMIT: usize = 20;
+const DIAG_SEEK_THRESHOLD_BYTES: u64 = 2_000_000;
+const DIAG_TAIL_WINDOW_BYTES: u64 = 1_000_000;
+
+const CEILING_TIERS: [&str; 5] = ["write", "exec", "gui", "egress", "codex_login"];
+const DEFAULT_KINDS: [&str; 3] = ["computer", "server", "browser"];
+
+enum DevicesRoute {
+    Defaults,
+    Permissions,
+    DeviceWaits,
+    DesktopNodes,
+    DesktopDevices,
+    ClientDiag,
+}
+
+fn match_route(path: &str) -> Option<DevicesRoute> {
+    match path {
+        "/api/v4/devices/defaults" => Some(DevicesRoute::Defaults),
+        "/api/v4/devices/permissions" => Some(DevicesRoute::Permissions),
+        "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
+        "/api/v4/desktop/nodes" => Some(DevicesRoute::DesktopNodes),
+        "/api/v4/desktop/devices" => Some(DevicesRoute::DesktopDevices),
+        "/api/v4/desktop/client-diag" => Some(DevicesRoute::ClientDiag),
+        _ => None,
+    }
+}
+
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if !matches!(method, &Method::GET | &Method::HEAD) {
+        return None;
+    }
+    match match_route(path)? {
+        DevicesRoute::Defaults => {
+            Some(handle_defaults(routes, method, path, headers, principal, request_id).await)
+        }
+        DevicesRoute::Permissions => {
+            if routes.has_recent_desktop_poll() {
+                return None;
+            }
+            Some(handle_permissions(routes, method, path, headers, principal, request_id).await)
+        }
+        DevicesRoute::DeviceWaits => Some(
+            handle_device_waits(routes, method, path, query, headers, principal, request_id).await,
+        ),
+        DevicesRoute::DesktopNodes => {
+            if routes.has_recent_desktop_poll() {
+                return None;
+            }
+            Some(handle_desktop_nodes(routes, method, path, headers, principal, request_id).await)
+        }
+        DevicesRoute::DesktopDevices => {
+            if routes.has_recent_desktop_poll() {
+                return None;
+            }
+            Some(handle_desktop_devices(routes, method, path, headers, principal, request_id).await)
+        }
+        DevicesRoute::ClientDiag => {
+            Some(handle_client_diag(routes, method, path, headers, principal, request_id).await)
+        }
+    }
+}
+
+fn integrity_err(message: impl Into<String>) -> RouteStorageError {
+    RouteStorageError::new("database_integrity", message, false, None, None)
+}
+
+fn empty_policy_record(owner: i64) -> Map<String, Value> {
+    let mut defaults = Map::new();
+    for kind in DEFAULT_KINDS {
+        defaults.insert(kind.to_owned(), Value::Null);
+    }
+    let mut record = Map::new();
+    record.insert("version".to_owned(), Value::from(1));
+    record.insert("owner".to_owned(), Value::from(owner));
+    record.insert("ceilings".to_owned(), Value::Object(Map::new()));
+    record.insert("defaults".to_owned(), Value::Object(defaults));
+    record
+}
+
+fn validate_ceiling(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.len() != CEILING_TIERS.len() {
+        return false;
+    }
+    CEILING_TIERS
+        .iter()
+        .all(|tier| obj.get(*tier).is_some_and(Value::is_boolean))
+}
+
+fn validate_defaults(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.len() != DEFAULT_KINDS.len() {
+        return false;
+    }
+    DEFAULT_KINDS.iter().all(|kind| match obj.get(*kind) {
+        Some(Value::Null) => true,
+        Some(Value::String(s)) => !s.is_empty() && s.chars().count() <= 256,
+        _ => false,
+    })
+}
+
+fn validate_policy_record(
+    value: &Value,
+    expected_owner: i64,
+) -> Result<Map<String, Value>, RouteStorageError> {
+    let Some(obj) = value.as_object() else {
+        return Err(integrity_err("Invalid device policy record"));
+    };
+    if obj.get("version").and_then(Value::as_i64) != Some(1)
+        || obj.get("owner").and_then(Value::as_i64) != Some(expected_owner)
+    {
+        return Err(integrity_err("Invalid device policy record"));
+    }
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "version" | "owner" | "ceilings" | "defaults" | "last_ceiling_write"
+        ) {
+            return Err(integrity_err("Invalid device policy record"));
+        }
+    }
+    let Some(ceilings) = obj.get("ceilings").and_then(Value::as_object) else {
+        return Err(integrity_err("Invalid device policy record"));
+    };
+    if ceilings.len() > 4096 {
+        return Err(integrity_err("Invalid device policy record"));
+    }
+    for (node_id, ceiling) in ceilings {
+        if node_id.is_empty() || node_id.chars().count() > 256 || !validate_ceiling(ceiling) {
+            return Err(integrity_err("Invalid device policy record"));
+        }
+    }
+    if !obj.get("defaults").is_some_and(validate_defaults) {
+        return Err(integrity_err("Invalid device policy record"));
+    }
+    if let Some(last) = obj.get("last_ceiling_write") {
+        if !last
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 256)
+        {
+            return Err(integrity_err("Invalid device policy record"));
+        }
+    }
+    Ok(obj.clone())
+}
+
+async fn read_device_policy(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<(Map<String, Value>, i64), RouteStorageError> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(DEVICE_POLICY_NAMESPACE.to_owned()),
+    );
+    payload.insert("key".to_owned(), Value::String(owner.to_string()));
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    let raw = routes.query("record.get", payload).await?;
+    if raw.is_null() {
+        return Ok((empty_policy_record(owner), 0));
+    }
+    let Some(row) = raw.as_object() else {
+        return Err(integrity_err("Invalid device policy record"));
+    };
+    let Some(version) = row
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|v| *v >= 1)
+    else {
+        return Err(integrity_err("Invalid device policy record"));
+    };
+    let Some(val) = row.get("value") else {
+        return Err(integrity_err("Invalid device policy record"));
+    };
+    let record = validate_policy_record(val, owner)?;
+    Ok((record, version))
+}
+
+fn ceiling_tiers(record: &Map<String, Value>, node_id: &str) -> Value {
+    let stored = record
+        .get("ceilings")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(node_id))
+        .and_then(Value::as_object);
+    let mut tiers = Map::new();
+    tiers.insert("read".to_owned(), Value::Bool(true));
+    for tier in CEILING_TIERS {
+        let enabled = stored
+            .and_then(|m| m.get(tier))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        tiers.insert(tier.to_owned(), Value::Bool(enabled));
+    }
+    Value::Object(tiers)
+}
+
+fn read_only_tiers() -> Value {
+    json!({
+        "read": true,
+        "write": false,
+        "exec": false,
+        "gui": false,
+        "egress": false,
+        "codex_login": false,
+    })
+}
+
+fn offline_permissions_view(record: &Map<String, Value>, node_id: &str, rev: i64) -> Value {
+    json!({
+        "node_id": node_id,
+        "home": ceiling_tiers(record, node_id),
+        "device": Value::Null,
+        "effective": read_only_tiers(),
+        "rev": rev,
+    })
+}
+
+fn valid_node_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn validate_node_record(
+    value: &Value,
+    expected_owner: i64,
+) -> Result<Map<String, Value>, RouteStorageError> {
+    let Some(obj) = value.as_object() else {
+        return Err(integrity_err("Invalid node registry record"));
+    };
+    if obj.get("version").and_then(Value::as_i64) != Some(1)
+        || obj.get("owner").and_then(Value::as_i64) != Some(expected_owner)
+    {
+        return Err(integrity_err("Invalid node registry record"));
+    }
+    if !obj
+        .get("nodeId")
+        .and_then(Value::as_str)
+        .is_some_and(valid_node_id)
+    {
+        return Err(integrity_err("Invalid node registry record"));
+    }
+    if !matches!(
+        obj.get("state").and_then(Value::as_str),
+        Some("pending" | "active")
+    ) {
+        return Err(integrity_err("Invalid node registry record"));
+    }
+    if !obj
+        .get("credentialId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 128)
+    {
+        return Err(integrity_err("Invalid node registry record"));
+    }
+    Ok(obj.clone())
+}
+
+async fn list_node_records(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    let prefix = format!("{owner}:");
+    let mut out = Vec::new();
+    let mut after = String::new();
+    loop {
+        let mut payload = Map::new();
+        payload.insert(
+            "namespace".to_owned(),
+            Value::String(NODE_REGISTRY_NAMESPACE.to_owned()),
+        );
+        payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        payload.insert("after_key".to_owned(), Value::String(after.clone()));
+        payload.insert("limit".to_owned(), Value::from(RECORD_LIST_LIMIT));
+        payload.insert("user_id".to_owned(), Value::from(owner));
+        let raw = routes.query("record.list", payload).await?;
+        let Some(rows) = raw.as_array() else {
+            return Err(integrity_err("Invalid node registry page"));
+        };
+        let mut last_key = String::new();
+        for row in rows {
+            let Some(obj) = row.as_object() else {
+                return Err(integrity_err("Node registry page escaped its owner"));
+            };
+            let Some(key) = obj.get("key").and_then(Value::as_str) else {
+                return Err(integrity_err("Node registry page escaped its owner"));
+            };
+            if !key.starts_with(&prefix) {
+                return Err(integrity_err("Node registry page escaped its owner"));
+            }
+            let Some(version) = obj
+                .get("version")
+                .and_then(Value::as_i64)
+                .filter(|v| *v >= 1)
+            else {
+                return Err(integrity_err("Invalid node registry record"));
+            };
+            let _ = version;
+            let Some(val) = obj.get("value") else {
+                return Err(integrity_err("Invalid node registry record"));
+            };
+            out.push(validate_node_record(val, owner)?);
+            last_key = key.to_owned();
+        }
+        if (rows.len() as i64) < RECORD_LIST_LIMIT {
+            return Ok(out);
+        }
+        after = last_key;
+    }
+}
+
+async fn list_bridge_credentials(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
+    let raw = routes.query("credential.list", payload).await?;
+    let rows = raw.as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for item in rows {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let has_bridge = obj
+            .get("scopes")
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| scopes.iter().any(|s| s.as_str() == Some(BRIDGE_SCOPE)));
+        if has_bridge {
+            out.push(obj.clone());
+        }
+    }
+    Ok(out)
+}
+
+async fn handle_defaults(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let (record, rev) = match read_device_policy(routes, owner).await {
+        Ok(res) => res,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let defaults = record
+        .get("defaults")
+        .cloned()
+        .unwrap_or_else(|| json!({"computer": null, "server": null, "browser": null}));
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({"defaults": defaults, "rev": rev}),
+        request_id,
+    )
+}
+
+async fn handle_permissions(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let nodes = match list_node_records(routes, owner).await {
+        Ok(items) => items,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let (record, rev) = match read_device_policy(routes, owner).await {
+        Ok(res) => res,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+
+    let mut seen = HashSet::new();
+    let mut ordered_ids: Vec<String> = Vec::new();
+    for node in &nodes {
+        if node.get("state").and_then(Value::as_str) == Some("active") {
+            if let Some(id) = node.get("nodeId").and_then(Value::as_str) {
+                if seen.insert(id.to_owned()) {
+                    ordered_ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(ceilings) = record.get("ceilings").and_then(Value::as_object) {
+        for id in ceilings.keys() {
+            if seen.insert(id.clone()) {
+                ordered_ids.push(id.clone());
+            }
+        }
+    }
+
+    let mut permissions = Map::new();
+    for node_id in ordered_ids {
+        let view = offline_permissions_view(&record, &node_id, rev);
+        permissions.insert(node_id, view);
+    }
+
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "permissions": permissions,
+            "rev": rev,
+            "liveness_window_s": LIVENESS_WINDOW_S,
+        }),
+        request_id,
+    )
+}
+
+fn validate_wait_record(
+    value: &Value,
+    expected_owner: i64,
+) -> Result<Map<String, Value>, RouteStorageError> {
+    let Some(obj) = value.as_object() else {
+        return Err(integrity_err("Invalid device wait record"));
+    };
+    if obj.get("version").and_then(Value::as_i64) != Some(1)
+        || obj.get("owner").and_then(Value::as_i64) != Some(expected_owner)
+    {
+        return Err(integrity_err("Invalid device wait record"));
+    }
+    if !matches!(
+        obj.get("state").and_then(Value::as_str),
+        Some("pending" | "delivered" | "cancelled" | "failed")
+    ) {
+        return Err(integrity_err("Invalid device wait record"));
+    }
+    if !obj.get("device").is_some_and(Value::is_object)
+        || !obj.get("waitId").is_some_and(Value::is_string)
+        || !obj.get("conversationId").is_some_and(Value::is_string)
+        || !obj.get("reason").is_some_and(Value::is_string)
+    {
+        return Err(integrity_err("Invalid device wait record"));
+    }
+    Ok(obj.clone())
+}
+
+fn validate_pending_pointer(
+    value: &Value,
+    expected_owner: i64,
+) -> Result<(String, String), RouteStorageError> {
+    let Some(obj) = value.as_object() else {
+        return Err(integrity_err("Invalid device wait record"));
+    };
+    if obj.get("version").and_then(Value::as_i64) != Some(1)
+        || obj.get("owner").and_then(Value::as_i64) != Some(expected_owner)
+    {
+        return Err(integrity_err("Invalid device wait record"));
+    }
+    let Some(wait_id) = obj
+        .get("waitId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+    else {
+        return Err(integrity_err("Invalid device wait record"));
+    };
+    let Some(conv_id) = obj
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+    else {
+        return Err(integrity_err("Invalid device wait record"));
+    };
+    Ok((wait_id.to_owned(), conv_id.to_owned()))
+}
+
+fn public_wait_view(record: &Map<String, Value>) -> Value {
+    let device = record.get("device").and_then(Value::as_object);
+    let public_device = json!({
+        "selector": device.and_then(|d| d.get("selector")).cloned().unwrap_or(Value::Null),
+        "agentId": device.and_then(|d| d.get("agentId")).cloned().unwrap_or(Value::Null),
+        "name": device.and_then(|d| d.get("name")).cloned().unwrap_or(Value::Null),
+    });
+    json!({
+        "waitId": record.get("waitId").cloned().unwrap_or(Value::Null),
+        "state": record.get("state").cloned().unwrap_or(Value::Null),
+        "conversationId": record.get("conversationId").cloned().unwrap_or(Value::Null),
+        "device": public_device,
+        "reason": record.get("reason").cloned().unwrap_or(Value::Null),
+        "createdAt": record.get("createdAt").cloned().unwrap_or(Value::Null),
+        "delivery": record.get("delivery").cloned().unwrap_or(Value::Null),
+        "closedAt": record.get("closedAt").cloned().unwrap_or(Value::Null),
+        "closeReason": record.get("closeReason").cloned().unwrap_or(Value::Null),
+    })
+}
+
+async fn handle_device_waits(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+
+    // Strict validation matching `routes/api_v1/desktop.py:desktop_device_waits`
+    // + `waitListQuery` in `contracts/device_waits_v1.schema.json`.
+    let mut parsed_query: HashMap<String, String> = HashMap::new();
+    if let Some(q) = query {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            let key = k.into_owned();
+            if parsed_query.contains_key(&key) {
+                return v4_bad_request(
+                    method,
+                    &format!("Repeated query field: {key}"),
+                    path,
+                    request_id,
+                );
+            }
+            parsed_query.insert(key, v.into_owned());
+        }
+    }
+    let mut unexpected: Vec<&str> = parsed_query
+        .keys()
+        .map(String::as_str)
+        .filter(|key| *key != "includeClosed" && *key != "cursor")
+        .collect();
+    if !unexpected.is_empty() {
+        unexpected.sort_unstable();
+        let formatted: Vec<String> = unexpected.iter().map(|k| format!("'{k}'")).collect();
+        let verb = if formatted.len() == 1 { "was" } else { "were" };
+        return v4_bad_request(
+            method,
+            &format!(
+                "Invalid device wait waitListQuery (waitListQuery): Additional properties are not allowed ({} {verb} unexpected)",
+                formatted.join(", ")
+            ),
+            path,
+            request_id,
+        );
+    }
+    let include_closed = match parsed_query.get("includeClosed") {
+        None => false,
+        Some(v) if v == "true" => true,
+        Some(v) if v == "false" => false,
+        Some(v) => {
+            return v4_bad_request(
+                method,
+                &format!(
+                    "Invalid device wait waitListQuery (includeClosed): '{v}' is not one of ['true', 'false']"
+                ),
+                path,
+                request_id,
+            );
+        }
+    };
+    let cursor = match parsed_query.get("cursor") {
+        None => None,
+        Some(c) if !c.is_empty() && c.chars().count() <= 289 => Some(c.as_str()),
+        Some(_) => {
+            return v4_bad_request(
+                method,
+                "Invalid device wait waitListQuery (cursor): invalid cursor",
+                path,
+                request_id,
+            );
+        }
+    };
+
+    let prefix = format!("{owner}:");
+    let after_key = cursor.map(|c| format!("{prefix}{c}")).unwrap_or_default();
+    let namespace = if include_closed {
+        DEVICE_WAIT_NAMESPACE
+    } else {
+        DEVICE_WAIT_PENDING_NAMESPACE
+    };
+
+    let mut payload = Map::new();
+    payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+    payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+    payload.insert("after_key".to_owned(), Value::String(after_key));
+    payload.insert(
+        "limit".to_owned(),
+        Value::from((DEVICE_WAIT_PAGE_ROWS + 1) as i64),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner));
+
+    let raw = match routes.query("record.list", payload).await {
+        Ok(value) => value,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let Some(rows) = raw.as_array() else {
+        return v4_storage_problem(
+            method,
+            &integrity_err("Invalid device wait page"),
+            path,
+            request_id,
+            false,
+        );
+    };
+    if rows.len() > DEVICE_WAIT_PAGE_ROWS + 1 {
+        return v4_storage_problem(
+            method,
+            &integrity_err("Invalid device wait page"),
+            path,
+            request_id,
+            false,
+        );
+    }
+
+    for row in rows {
+        let Some(key) = row.get("key").and_then(Value::as_str) else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Device wait page escaped its owner"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        if !key.starts_with(&prefix) {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Device wait page escaped its owner"),
+                path,
+                request_id,
+                false,
+            );
+        }
+    }
+
+    let mut waits = Vec::new();
+    let take_count = rows.len().min(DEVICE_WAIT_PAGE_ROWS);
+    for row in &rows[..take_count] {
+        let Some(obj) = row.as_object() else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid device wait record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        if obj
+            .get("version")
+            .and_then(Value::as_i64)
+            .is_none_or(|v| v < 1)
+        {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid device wait record"),
+                path,
+                request_id,
+                false,
+            );
+        }
+        let Some(val) = obj.get("value") else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid device wait record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        if include_closed {
+            match validate_wait_record(val, owner) {
+                Ok(record) => waits.push(public_wait_view(&record)),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            }
+        } else {
+            let (wait_id, expected_conv_id) = match validate_pending_pointer(val, owner) {
+                Ok(pair) => pair,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+            let mut get_payload = Map::new();
+            get_payload.insert(
+                "namespace".to_owned(),
+                Value::String(DEVICE_WAIT_NAMESPACE.to_owned()),
+            );
+            get_payload.insert(
+                "key".to_owned(),
+                Value::String(format!("{prefix}{wait_id}")),
+            );
+            get_payload.insert("user_id".to_owned(), Value::from(owner));
+            let wait_raw = match routes.query("record.get", get_payload).await {
+                Ok(value) => value,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+            if wait_raw.is_null() {
+                continue;
+            }
+            let Some(wait_row) = wait_raw.as_object() else {
+                return v4_storage_problem(
+                    method,
+                    &integrity_err("Invalid device wait record"),
+                    path,
+                    request_id,
+                    false,
+                );
+            };
+            if wait_row
+                .get("version")
+                .and_then(Value::as_i64)
+                .is_none_or(|v| v < 1)
+            {
+                return v4_storage_problem(
+                    method,
+                    &integrity_err("Invalid device wait record"),
+                    path,
+                    request_id,
+                    false,
+                );
+            }
+            let Some(wait_val) = wait_row.get("value") else {
+                return v4_storage_problem(
+                    method,
+                    &integrity_err("Invalid device wait record"),
+                    path,
+                    request_id,
+                    false,
+                );
+            };
+            let record = match validate_wait_record(wait_val, owner) {
+                Ok(rec) => rec,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+            if record.get("state").and_then(Value::as_str) == Some("pending")
+                && record.get("conversationId").and_then(Value::as_str)
+                    == Some(expected_conv_id.as_str())
+            {
+                waits.push(public_wait_view(&record));
+            }
+        }
+    }
+
+    let next_cursor = if rows.len() > DEVICE_WAIT_PAGE_ROWS {
+        rows[DEVICE_WAIT_PAGE_ROWS - 1]
+            .get("key")
+            .and_then(Value::as_str)
+            .and_then(|k| k.strip_prefix(&prefix))
+            .map(|s| Value::String(s.to_owned()))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "waits": waits,
+            "nextCursor": next_cursor,
+        }),
+        request_id,
+    )
+}
+
+fn node_row_from_record(
+    record: &Map<String, Value>,
+    credential: Option<&Value>,
+    predecessor: Option<Value>,
+) -> Value {
+    let raw_state = record.get("state").and_then(Value::as_str).unwrap_or("");
+    let conflict = record.get("conflict").cloned().unwrap_or(Value::Null);
+    let state = if raw_state == "active" && !conflict.is_null() {
+        "conflict"
+    } else {
+        raw_state
+    };
+    let name = record
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            credential
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            credential
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let platform = record.get("platform").and_then(Value::as_str).unwrap_or("");
+    let replacement_fingerprint = record
+        .get("replacement")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("fingerprint"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!({
+        "node_id": record.get("nodeId").cloned().unwrap_or(Value::Null),
+        "name": name,
+        "state": state,
+        "online": false,
+        "last_seen": Value::Null,
+        "platform": platform,
+        "version": "",
+        "outdated": false,
+        "system": Value::Null,
+        "share_roots": [],
+        "tiers": read_only_tiers(),
+        "credential": credential.cloned().unwrap_or(Value::Null),
+        "attachment": "paired",
+        "fingerprint": record.get("fingerprint").cloned().unwrap_or(Value::Null),
+        "kind": record.get("kind").cloned().unwrap_or(Value::Null),
+        "paired_at": record.get("pairedAt").cloned().unwrap_or(Value::Null),
+        "confirmed_at": record.get("confirmedAt").cloned().unwrap_or(Value::Null),
+        "route": Value::Null,
+        "rtt_ms": Value::Null,
+        "running": 0,
+        "replacement_fingerprint": replacement_fingerprint,
+        "conflict": conflict,
+        "predecessor": predecessor.unwrap_or(Value::Null),
+    })
+}
+
+fn node_row_from_unbound_credential(credential: &Value) -> Value {
+    let name = credential
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            credential
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    json!({
+        "node_id": Value::Null,
+        "name": name,
+        "state": "unregistered",
+        "online": false,
+        "last_seen": Value::Null,
+        "platform": "",
+        "version": "",
+        "outdated": false,
+        "system": Value::Null,
+        "share_roots": [],
+        "tiers": read_only_tiers(),
+        "credential": credential,
+        "attachment": "paired",
+        "fingerprint": Value::Null,
+        "kind": Value::Null,
+        "paired_at": Value::Null,
+        "confirmed_at": Value::Null,
+        "route": Value::Null,
+        "rtt_ms": Value::Null,
+        "running": 0,
+        "replacement_fingerprint": Value::Null,
+        "conflict": Value::Null,
+        "predecessor": Value::Null,
+    })
+}
+
+async fn handle_desktop_nodes(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let tenant_id = tenant_id_str(principal);
+
+    // Validate policy integrity identically to Python's `_node_listing`.
+    if let Err(error) = read_device_policy(routes, owner).await {
+        return v4_storage_problem(method, &error, path, request_id, false);
+    }
+    let creds_raw = match list_bridge_credentials(routes, owner, &tenant_id).await {
+        Ok(items) => items,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let records = match list_node_records(routes, owner).await {
+        Ok(items) => items,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+
+    let mut cred_order: Vec<String> = Vec::new();
+    let mut cred_map: HashMap<String, Value> = HashMap::new();
+    for cred in creds_raw {
+        let Some(id) = cred.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let summary = json!({
+            "id": id,
+            "name": cred.get("name").cloned().unwrap_or(Value::Null),
+            "created_at": cred.get("created_at").cloned().unwrap_or(Value::Null),
+        });
+        if !cred_map.contains_key(id) {
+            cred_order.push(id.to_owned());
+        }
+        cred_map.insert(id.to_owned(), summary);
+    }
+
+    let by_id: HashMap<&str, &Map<String, Value>> = records
+        .iter()
+        .filter_map(|rec| {
+            rec.get("nodeId")
+                .and_then(Value::as_str)
+                .map(|id| (id, rec))
+        })
+        .collect();
+
+    let mut bound: HashSet<String> = HashSet::new();
+    let mut nodes: Vec<Value> = Vec::with_capacity(records.len());
+    for record in &records {
+        let predecessor = record
+            .get("predecessor")
+            .and_then(Value::as_str)
+            .and_then(|pred_id| by_id.get(pred_id))
+            .map(|pred| {
+                json!({
+                    "node_id": pred.get("nodeId").cloned().unwrap_or(Value::Null),
+                    "name": pred.get("name").cloned().unwrap_or(Value::Null),
+                    "online": false,
+                })
+            });
+        let cred_id = record
+            .get("credentialId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !cred_id.is_empty() {
+            bound.insert(cred_id.to_owned());
+        }
+        if let Some(repl_cred_id) = record
+            .get("replacement")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("credentialId"))
+            .and_then(Value::as_str)
+        {
+            bound.insert(repl_cred_id.to_owned());
+        }
+        let credential = cred_map.get(cred_id);
+        nodes.push(node_row_from_record(record, credential, predecessor));
+    }
+
+    for cred_id in cred_order {
+        if !bound.contains(&cred_id) {
+            if let Some(cred) = cred_map.get(&cred_id) {
+                nodes.push(node_row_from_unbound_credential(cred));
+            }
+        }
+    }
+
+    v4_conditional_read_response(method, headers, &json!({"nodes": nodes}), request_id)
+}
+
+async fn handle_desktop_devices(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let tenant_id = tenant_id_str(principal);
+
+    let creds = match list_bridge_credentials(routes, owner, &tenant_id).await {
+        Ok(items) => items,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+
+    let tokens: Vec<Value> = creds
+        .into_iter()
+        .map(|k| {
+            let mut scopes: BTreeSet<String> = BTreeSet::new();
+            if let Some(arr) = k.get("scopes").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        scopes.insert(s.to_owned());
+                    }
+                }
+            }
+            let sorted_scopes: Vec<String> = scopes.into_iter().collect();
+            json!({
+                "id": k.get("id").cloned().unwrap_or(Value::Null),
+                "name": k.get("name").cloned().unwrap_or(Value::Null),
+                "created_at": k.get("created_at").cloned().unwrap_or(Value::Null),
+                "scopes": sorted_scopes,
+            })
+        })
+        .collect();
+
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "agents": [],
+            "tokens": tokens,
+        }),
+        request_id,
+    )
+}
+
+fn read_client_diag_entries(
+    diag_path: &std::path::Path,
+    requesting_owner: &str,
+    include_all_users: bool,
+) -> Result<Vec<Value>, std::io::Error> {
+    let meta = match std::fs::symlink_metadata(diag_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "client-diag log must not be a symlink",
+        ));
+    }
+    let mut file = std::fs::File::open(diag_path)?;
+    let size = file.metadata()?.len();
+    if size > DIAG_SEEK_THRESHOLD_BYTES {
+        file.seek(SeekFrom::Start(size - DIAG_TAIL_WINDOW_BYTES))?;
+    }
+    let mut reader = BufReader::new(file);
+    if size > DIAG_SEEK_THRESHOLD_BYTES {
+        let mut discard = Vec::new();
+        let _ = reader.read_until(b'\n', &mut discard)?;
+    }
+    let mut raw_lines: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        raw_lines.push(line);
+    }
+
+    let mut entries = Vec::new();
+    for raw in raw_lines.into_iter().rev() {
+        let text = String::from_utf8_lossy(&raw);
+        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(obj) = parsed.as_object() else {
+            continue;
+        };
+        let entry_owner = match obj.get("owner_user_id") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        if !include_all_users && entry_owner != requesting_owner {
+            continue;
+        }
+        let body_text = obj.get("text").and_then(Value::as_str).unwrap_or("");
+        let preview: String = body_text.chars().take(200).collect();
+        entries.push(json!({
+            "ts": obj.get("ts").cloned().unwrap_or(Value::Null),
+            "owner_user_id": obj.get("owner_user_id").cloned().unwrap_or(Value::Null),
+            "chars": body_text.chars().count(),
+            "preview": preview,
+        }));
+        if entries.len() >= DIAG_LIST_LIMIT {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+async fn handle_client_diag(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let include_all = principal.is_some_and(|ctx| ctx.has_scope("admin"));
+    let requesting_owner = owner.to_string();
+    let diag_path = routes.logs_dir().join("desktop_client_diag.log");
+
+    let entries = match tokio::task::spawn_blocking(move || {
+        read_client_diag_entries(&diag_path, &requesting_owner, include_all)
+    })
+    .await
+    {
+        Ok(Ok(items)) => items,
+        Ok(Err(_)) | Err(_) => {
+            return crate::routes::v4_problem(
+                method,
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+                "Internal server error",
+                path,
+                request_id,
+            );
+        }
+    };
+
+    v4_conditional_read_response(method, headers, &json!({"entries": entries}), request_id)
+}

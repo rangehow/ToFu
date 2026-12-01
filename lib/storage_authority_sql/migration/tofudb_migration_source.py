@@ -16,7 +16,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+from lib.storage.generated_tofudb_migration import (
     MAX_KEY_COLUMNS,
     MAX_SOURCE_BATCH_ROWS,
     MAX_SOURCE_COLUMNS,

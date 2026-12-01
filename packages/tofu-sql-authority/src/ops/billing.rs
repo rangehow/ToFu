@@ -206,7 +206,7 @@ fn or_empty(row: &Row, column: &str) -> OpResult<Value> {
     }
 }
 
-fn ledger_document(row: &Row) -> OpResult<Value> {
+pub(crate) fn ledger_document(row: &Row) -> OpResult<Value> {
     Ok(json!({
         "id": row.require("id")?.to_json()?,
         "user_id": row.require("user_id")?.to_json()?,
@@ -450,7 +450,7 @@ fn wallet_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }))
 }
 
-fn wallet_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn wallet_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = text(payload, "user_id", 200, true)?;
     let ref_id = text(payload, "ref_id", 300, true)?;
     let reserved = int_min(payload, "reserved_micro", 0)?;

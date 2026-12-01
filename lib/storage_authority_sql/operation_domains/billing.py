@@ -5,7 +5,7 @@ wallet transaction boundary. No backend IO or delivery policy is defined here.
 """
 
 from lib.storage_authority_sql import operations as ops
-from lib.storage_authority_sql.generated_billing_contract import LEDGER_KINDS
+from lib.billing.generated_billing_contract import LEDGER_KINDS
 from lib.storage_authority_sql.operations_pkg._billing_wallets import (
     _wallet_get, _wallet_apply, _wallet_settle, _ledger_find, _ledger_append, _ledger_list, _ledger_recompute, _stale_reserves,
 )

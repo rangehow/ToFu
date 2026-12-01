@@ -609,7 +609,7 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
         from lib.storage.supervisor import _tofudb_scope_ids
 
         owner_id, tenant_id = _tofudb_scope_ids()
-        from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+        from lib.storage.generated_tofudb_migration import (
             OPERATOR_SESSION,
         )
 

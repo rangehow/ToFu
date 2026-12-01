@@ -9,13 +9,14 @@ same SQLite schema (`contracts/sql_authority_schema_v1.json`, generated from
 per catalog operation (`contracts/storage_operations_v1.json`). When the
 release binary (`packages/tofu-sql-authority/target/release/tofu-sql-authority`
 or `tofu-sql-authority` on `PATH`) is present, `StorageSupervisor` selects it
-by default for SQLite launches (when `sql_authority_command` is not explicitly
-overridden and `TOFU_STORAGE_NATIVE_CHECKPOINT` is unset), and `scripts/storagectl.py`
-delegates SQLite maintenance subcommands (`status`, `preflight`, `backup`,
-`baseline`, `integrity-check`, `restore`, `retire-fastpath`) to it, falling back
-to `python -m lib.storage_authority_sql` / `lib.storage_authority_sql.cli` when
-absent or for PostgreSQL / configured native-checkpoint / external connection-file
-mode. Explicit `StorageSupervisor(...,
+by default for all SQLite launches (including configured
+`TOFU_STORAGE_NATIVE_CHECKPOINT`, when `sql_authority_command` is not
+explicitly overridden), `scripts/storagectl.py` delegates SQLite maintenance
+subcommands (`status`, `preflight`, `backup`, `baseline`, `integrity-check`,
+`restore`, `retire-fastpath`) to it, and `lib/project_mod/offline_integration.py`
+delegates read-only integration queries (`integration-status`) to it, falling
+back to `python -m lib.storage_authority_sql` / `lib.storage_authority_sql.cli`
+when absent or for PostgreSQL / external connection-file mode. Explicit `StorageSupervisor(...,
 sql_authority_command=...)` always wins (preserving Python-vs-Rust isolation
 in differential tests). Only test fixtures read `TOFU_TEST_SQL_AUTHORITY_BIN`;
 product and maintenance launchers ignore it.

@@ -13,6 +13,7 @@
 //! - `tofu-sql-authority integrity-check [--root <project_root>] [--json]`
 //! - `tofu-sql-authority restore --backup <path> --confirm [--root <project_root>] [--json]`
 //! - `tofu-sql-authority retire-fastpath --confirm [--root <project_root>] [--json]`
+//! - `tofu-sql-authority integration-status --root <path> --user-id <n> [--data-dir <path>] [--project-root <path>] [--json]`
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -35,15 +36,46 @@ extern "C" fn request_stop(_signal: libc::c_int) {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Serve { root: Option<PathBuf> },
+    Serve {
+        root: Option<PathBuf>,
+    },
     Unported,
-    Status { root: Option<PathBuf>, json_output: bool },
-    Preflight { root: Option<PathBuf>, json_output: bool },
-    Backup { root: Option<PathBuf>, json_output: bool },
-    Baseline { root: Option<PathBuf>, json_output: bool },
-    IntegrityCheck { root: Option<PathBuf>, json_output: bool },
-    Restore { root: Option<PathBuf>, backup: PathBuf, json_output: bool },
-    RetireFastpath { root: Option<PathBuf>, json_output: bool },
+    Status {
+        root: Option<PathBuf>,
+        json_output: bool,
+    },
+    Preflight {
+        root: Option<PathBuf>,
+        json_output: bool,
+    },
+    Backup {
+        root: Option<PathBuf>,
+        json_output: bool,
+    },
+    Baseline {
+        root: Option<PathBuf>,
+        json_output: bool,
+    },
+    IntegrityCheck {
+        root: Option<PathBuf>,
+        json_output: bool,
+    },
+    Restore {
+        root: Option<PathBuf>,
+        backup: PathBuf,
+        json_output: bool,
+    },
+    RetireFastpath {
+        root: Option<PathBuf>,
+        json_output: bool,
+    },
+    IntegrationStatus {
+        root: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+        project_root: Option<String>,
+        user_id: i64,
+        json_output: bool,
+    },
 }
 
 fn parse_root_flag(items: &[String], index: &mut usize) -> Result<Option<PathBuf>, String> {
@@ -198,6 +230,81 @@ where
             }
             return Ok(Command::RetireFastpath { root, json_output });
         }
+        "integration-status" => {
+            let mut root = None;
+            let mut data_dir: Option<PathBuf> = None;
+            let mut project_root: Option<String> = None;
+            let mut user_id: Option<i64> = None;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
+                    root = Some(parsed_root);
+                    continue;
+                }
+                let arg = items[index].as_str();
+                if arg == "--data-dir" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--data-dir requires a path".into());
+                    };
+                    if value.trim().is_empty() {
+                        return Err("--data-dir requires a non-empty path".into());
+                    }
+                    data_dir = Some(PathBuf::from(value));
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--data-dir=") {
+                    if value.trim().is_empty() {
+                        return Err("--data-dir requires a non-empty path".into());
+                    }
+                    data_dir = Some(PathBuf::from(value));
+                    index += 1;
+                } else if arg == "--project-root" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--project-root requires a path".into());
+                    };
+                    if value.trim().is_empty() {
+                        return Err("--project-root requires a non-empty path".into());
+                    }
+                    project_root = Some(value.clone());
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--project-root=") {
+                    if value.trim().is_empty() {
+                        return Err("--project-root requires a non-empty path".into());
+                    }
+                    project_root = Some(value.to_owned());
+                    index += 1;
+                } else if arg == "--user-id" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--user-id requires an integer".into());
+                    };
+                    let parsed = value.trim().parse::<i64>().map_err(|_| "--user-id must be a positive integer")?;
+                    if parsed < 1 {
+                        return Err("--user-id must be a positive integer".into());
+                    }
+                    user_id = Some(parsed);
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--user-id=") {
+                    let parsed = value.trim().parse::<i64>().map_err(|_| "--user-id must be a positive integer")?;
+                    if parsed < 1 {
+                        return Err("--user-id must be a positive integer".into());
+                    }
+                    user_id = Some(parsed);
+                    index += 1;
+                } else if arg == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {arg:?}"));
+                }
+            }
+            let Some(user_id) = user_id else {
+                return Err("integration-status requires --user-id N".into());
+            };
+            return Ok(Command::IntegrationStatus { root, data_dir, project_root, user_id, json_output });
+        }
         _ => {}
     }
 
@@ -208,7 +315,7 @@ where
         other => {
             return Err(format!(
                 "unknown command {other:?}; expected serve, unported, status, preflight, \
-                 backup, baseline, integrity-check, restore, or retire-fastpath"
+                 backup, baseline, integrity-check, restore, retire-fastpath, or integration-status"
             ));
         }
     }
@@ -271,9 +378,7 @@ fn environment(cli_root: Option<PathBuf>) -> Result<Environment, String> {
     if !std::env::var("TOFU_STORAGE_CONNECTION_FILE").unwrap_or_default().trim().is_empty() {
         return Err("connection-file mode is not ported to the Rust SQL authority".into());
     }
-    if !std::env::var("TOFU_STORAGE_NATIVE_CHECKPOINT").unwrap_or_default().is_empty() {
-        return Err("configured native checkpoint control is not ported to the Rust SQL authority".into());
-    }
+    let _ = tofu_sql_authority::native_checkpoint::NativeCheckpointConfiguration::from_environment()?;
     let token = std::env::var("TOFU_STORAGE_TOKEN").unwrap_or_default();
     if token.len() < 32 {
         return Err("TOFU_STORAGE_TOKEN is missing or too short".into());
@@ -412,9 +517,10 @@ fn emit_maintenance_result(outcome: Result<Value, StorageError>, _json_output: b
             0
         }
         Err(error) => {
+            let error_name = if error.code == "database_not_found" { "FileNotFoundError" } else { "RuntimeError" };
             let encoded = tofu_sql_authority::json::dumps_sorted(&json!({
                 "ok": false,
-                "error": "RuntimeError",
+                "error": error_name,
                 "message": error.message,
             }));
             let mut stderr = std::io::stderr();
@@ -467,6 +573,31 @@ fn main() {
         }
         Command::RetireFastpath { root, json_output } => {
             run_maintenance(root, json_output, |r| maintenance::retire_fastpath(r))
+        }
+        Command::IntegrationStatus { root, data_dir, project_root, user_id, json_output } => {
+            let resolved = match data_dir {
+                Some(data_dir) => {
+                    let query_project = project_root
+                        .or_else(|| root.map(|path| path.to_string_lossy().into_owned()))
+                        .ok_or_else(|| {
+                            StorageError::protocol(
+                                "integration-status with --data-dir requires --project-root or --root",
+                            )
+                        });
+                    query_project.map(|project| (data_dir, project))
+                }
+                None => resolve_requested_root(root)
+                    .map_err(|diagnostic| StorageError::new("database_unavailable", diagnostic))
+                    .map(|authority_root| {
+                        let query_project =
+                            project_root.unwrap_or_else(|| authority_root.to_string_lossy().into_owned());
+                        (authority_root.join("data"), query_project)
+                    }),
+            };
+            let outcome = resolved.and_then(|(data_dir, query_project)| {
+                maintenance::integration_status(&data_dir, user_id, &query_project)
+            });
+            emit_maintenance_result(outcome, json_output)
         }
     };
     std::process::exit(code);
@@ -522,6 +653,32 @@ mod tests {
             parse_args(["retire-fastpath", "--confirm", "--root=/tmp/p", "--json"]),
             Ok(Command::RetireFastpath { root: Some(PathBuf::from("/tmp/p")), json_output: true })
         );
+        assert_eq!(
+            parse_args(["integration-status", "--root", "/tmp/p", "--user-id", "7", "--json"]),
+            Ok(Command::IntegrationStatus {
+                root: Some(PathBuf::from("/tmp/p")),
+                data_dir: None,
+                project_root: None,
+                user_id: 7,
+                json_output: true,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "integration-status",
+                "--data-dir=/tmp/p/data",
+                "--project-root=/project/a",
+                "--user-id=1",
+                "--json"
+            ]),
+            Ok(Command::IntegrationStatus {
+                root: None,
+                data_dir: Some(PathBuf::from("/tmp/p/data")),
+                project_root: Some("/project/a".into()),
+                user_id: 1,
+                json_output: true,
+            })
+        );
 
         assert!(parse_args(["--root"]).is_err());
         assert!(parse_args(["--root", ""]).is_err());
@@ -530,5 +687,8 @@ mod tests {
         assert!(parse_args(["restore", "--backup", "/tmp/x"]).is_err());
         assert!(parse_args(["restore", "--confirm"]).is_err());
         assert!(parse_args(["retire-fastpath"]).is_err());
+        assert!(parse_args(["integration-status", "--root", "/tmp/p"]).is_err());
+        assert!(parse_args(["integration-status", "--root", "/tmp/p", "--user-id", "0"]).is_err());
+        assert!(parse_args(["integration-status", "--root", "/tmp/p", "--user-id", "abc"]).is_err());
     }
 }

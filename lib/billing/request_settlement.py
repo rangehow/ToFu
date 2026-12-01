@@ -11,7 +11,7 @@ import threading
 from functools import lru_cache
 
 from lib.cost import observed_usage_totals, billable_usage_evidence
-from lib.storage_authority_sql.generated_billing_contract import (
+from lib.billing.generated_billing_contract import (
     MAX_REQUEST_INVOICE_CHARACTERS, REQUEST_ADMISSION_KIND, REQUEST_INVOICE_KIND,
     REQUEST_INVOICE_SCHEMA,
 )

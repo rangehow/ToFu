@@ -103,7 +103,7 @@ def test_one_large_unicode_message_has_a_bounded_decode_peak():
 
 def test_frozen_page_packing_keeps_whole_messages_and_exact_descriptors(tmp_path, monkeypatch):
     import hashlib
-    from lib.storage_authority_sql.migration.generated_tofudb_migration import FROZEN_TRANSCRIPTS
+    from lib.storage.generated_tofudb_migration import FROZEN_TRANSCRIPTS
     path = tmp_path / 'source.db'
     messages = [{'content': 'a' * 20}, {'content': 'b' * 200}, {'content': 'c' * 20}]
     with sqlite3.connect(path) as db:

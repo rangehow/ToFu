@@ -5,7 +5,7 @@ module validates the original payer/hold and acknowledges immutable evidence;
 it neither prices requests nor decides whether their effects may be retried.
 """
 from lib.identity import require_user_id
-from lib.storage_authority_sql.generated_billing_contract import (
+from lib.billing.generated_billing_contract import (
     NATIVE_ADMISSION_KIND, REQUEST_ADMISSION_KIND,
 )
 

@@ -284,7 +284,7 @@ async def test_paid_request_uses_physical_usage_and_durable_wallet_barrier(
     from lib.billing import users, deposit, get_balance, compute_request_cost
     from lib.llm import astream
     from lib.storage import get_storage_client
-    from lib.storage_authority_sql.generated_billing_contract import REQUEST_ADMISSION_KIND
+    from lib.billing.generated_billing_contract import REQUEST_ADMISSION_KIND
     from lib.billing.request_settlement import recover, IncompleteRequestUsage
     import routes.api_v1.chat_direct as direct
 
@@ -359,7 +359,7 @@ async def test_paid_request_uses_physical_usage_and_durable_wallet_barrier(
         assert expected > 0 and data['billing']['cost_micro'] == expected
         assert data['billing']['attempt_count'] == 1
         assert get_balance(account.id) == 10000 - expected
-        from lib.storage_authority_sql.generated_billing_contract import REQUEST_INVOICE_KIND
+        from lib.billing.generated_billing_contract import REQUEST_INVOICE_KIND
         invoice = client.query('billing.ledger.find', dict(user_id=account.id,
             kind=REQUEST_INVOICE_KIND, ref_type='reserve', ref_id=request_id))
         quote = json.loads(invoice['note'])['quotes'][0]

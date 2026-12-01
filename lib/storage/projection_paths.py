@@ -21,7 +21,7 @@ from typing import Any
 from lib.error_envelope import BadRequest
 from lib.json_store import locked_path, read_json
 from lib.log import get_logger
-from lib.storage_authority_sql.migration.generated_tofudb_migration import NATIVE_SEARCH_VOLUME_GUARD
+from lib.storage.generated_tofudb_migration import NATIVE_SEARCH_VOLUME_GUARD
 
 logger = get_logger(__name__)
 

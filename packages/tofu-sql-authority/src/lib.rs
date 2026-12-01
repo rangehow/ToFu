@@ -15,6 +15,7 @@ pub mod lease;
 pub mod logical_outbox;
 pub mod maintenance;
 pub mod mount;
+pub mod native_checkpoint;
 pub mod ops;
 pub mod payload;
 pub mod receipt;

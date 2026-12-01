@@ -15,7 +15,7 @@ from typing import Any
 from lib.storage_authority_sql.archived_message_codec import (
     decode_archived_message_sequence_from_storage,
 )
-from lib.storage_authority_sql.migration.generated_tofudb_migration import MAX_FROZEN_TRANSCRIPT_SOURCE_BYTES
+from lib.storage.generated_tofudb_migration import MAX_FROZEN_TRANSCRIPT_SOURCE_BYTES
 from lib.storage_authority_sql.projection_codec import ProjectionCodecError
 from lib.storage_authority_sql.migration.tofudb_migration_source import MigrationSourceError, SQLiteMigrationSource
 
@@ -171,7 +171,7 @@ def frozen_pages(source, conversation_id, owner_id, *, trashed=False):
     """Pack whole public messages into bounded pages, never splitting a message."""
     import hashlib
     import orjson
-    from lib.storage_authority_sql.migration.generated_tofudb_migration import FROZEN_TRANSCRIPTS as limits
+    from lib.storage.generated_tofudb_migration import FROZEN_TRANSCRIPTS as limits
     pending = bytearray(b'[')
     page_count = message_count = start = decoded_bytes = 0
     members = frozen_messages(source, conversation_id, owner_id, trashed=trashed)

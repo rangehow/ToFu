@@ -18,7 +18,7 @@ import pytest
 
 from lib.storage.errors import StorageError, http_status_for_storage_error
 from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+from lib.storage.generated_tofudb_migration import (
     MAX_ATTEMPT_EVENT_DOCUMENT_BYTES,
 )
 from lib.storage_authority_sql.operations_pkg._common import _dump

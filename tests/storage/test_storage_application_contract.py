@@ -603,7 +603,7 @@ def test_a_terminal_frame_its_authority_could_not_read_back_settles_slim(
     import lib.turn_lifecycle as lifecycle
     from lib.storage.errors import StorageError
     from lib.storage.protocol import MAX_FRAME_BYTES
-    from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+    from lib.storage.generated_tofudb_migration import (
         MAX_ATTEMPT_EVENT_DOCUMENT_BYTES,
     )
     from lib.turn_lifecycle import bind_task, create_turn_pair, get_turn, record_task_event

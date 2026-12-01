@@ -34,7 +34,7 @@ from lib.turn_projection_patch import (
 )
 from lib.turn_projection_segments import projection_with_stable_segments
 import time
-from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+from lib.storage.generated_tofudb_migration import (
     MAX_ATTEMPT_EVENT_DOCUMENT_BYTES,
 )
 from lib.storage_authority_sql.operations_pkg._turns_core import _ATTEMPT_EVENT_MAX_NONTERMINAL_BYTES, _attempt_public, _observe_attempt_event_payload, _observe_projection_blob_write_deferral, _observe_projection_blob_write_skip, _observe_projection_checkpoint_materialization, _upsert_turn_search_row

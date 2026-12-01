@@ -4,7 +4,7 @@
 
 mod definitions;
 mod goal;
-mod runs;
+pub(crate) mod runs;
 mod swarm;
 mod swarm_admission;
 pub(crate) mod swarm_teardown;

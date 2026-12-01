@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 
 from lib.storage_authority_sql import durability
-from lib.storage_authority_sql.migration.generated_tofudb_migration import MAX_CURSOR_BYTES, MAX_DOMAINS
+from lib.storage.generated_tofudb_migration import MAX_CURSOR_BYTES, MAX_DOMAINS
 from lib.storage_authority_sql.migration.tofudb_migration_checkpoint import (
     MigrationBinding, MigrationCheckpoint, MigrationCheckpointError,
 )

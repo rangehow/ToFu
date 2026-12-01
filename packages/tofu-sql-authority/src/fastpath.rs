@@ -11,7 +11,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-pub use selection::{matching_local_fronts, select, Selection};
+pub use selection::{local_front_matches_shadow, matching_local_fronts, select, Selection};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};

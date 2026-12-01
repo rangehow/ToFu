@@ -67,7 +67,7 @@ defined in `docs/STORAGE_TOFUDB.md`, operational bounds in `docs/STORAGE_OPERATI
   operator-only, explicitly-invoked boundary — never a startup, wire, or live
   serving path. See `lib/storage_authority_sql/migration/AGENTS.md` for the
   per-module rules. Its generated limits live in
-  `migration/generated_tofudb_migration.py`; edit `contracts/tofudb_ir_v1.json`
+  `lib/storage/generated_tofudb_migration.py`; edit `contracts/tofudb_ir_v1.json`
   and run `scripts/gen_tofudb_ir_contract.py`, never edit the generated module.
 
 

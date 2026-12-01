@@ -183,11 +183,6 @@
       ],
       "note": "Manager side of the resident execution service (exact pipe control, retention across API restarts and manager exec, joined stop, failed-close handling, prepared interpreter, and Phase 4 resident Rust `tofu-engine serve` supervision) black-box against Rust tofu-manager. Exit-record kernel proof is ported natively in packages/tofu-manager/src/process_owner.rs and Rust engine discovery/prepublished lifecycle in packages/tofu-manager/src/resident.rs."
     },
-    "tests/server/test_execution_shards.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl_pkg/execution_shards.py runs inside the execution host; not ported.",
-      "rust": []
-    },
     "tests/server/test_execution_shutdown_failure.py": {
       "category": "parity-black-box",
       "rust": [

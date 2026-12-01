@@ -291,22 +291,6 @@ def test_unpinned_browser_call_uses_default_browser_or_refuses():
     assert client is None and 'device_offline' in refusal
 
 
-# ── policy reaches every process that runs Turns ────────────────────────
-
-def test_shard_pool_repeats_device_policy_reconcile_on_every_shard(monkeypatch):
-    from serverctl_pkg import execution_shards
-    from lib.tasks_pkg import command_control_transport
-    calls = []
-    pool = execution_shards.ShardPool.__new__(execution_shards.ShardPool)
-    monkeypatch.setattr(pool, '_endpoints', lambda: [{'id': 1}, {'id': 2}], raising=False)
-    monkeypatch.setattr(command_control_transport, 'call',
-                        lambda endpoint, method, task_id, **kw: calls.append(
-                            (endpoint['id'], method)) or {'applied': endpoint['id'] == 1})
-    assert pool.apply_command_control('device_policy_reconcile', '', user_id=OWNER) == {
-        'applied': False}
-    assert calls == [(1, 'device_policy_reconcile'), (2, 'device_policy_reconcile')]
-
-
 @pytest.fixture
 def durable_policy(monkeypatch):
     from lib.storage import get_storage_client

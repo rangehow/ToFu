@@ -253,7 +253,7 @@ def test_source_recovery_witness_cannot_be_created_after_application_start(
 def test_execution_control_reports_frozen_source_only(tmp_path, monkeypatch, has_pins):
     import os
     from lib.runtime.pinned_import_source import PinnedImportSource
-    from lib.tasks_pkg import command_control_transport
+    from lib.tasks_pkg import command_control_transport, command_controls
     from serverctl_pkg import execution_host, execution_lifespan
 
     source = tmp_path / 'app.py'
@@ -267,8 +267,7 @@ def test_execution_control_reports_frozen_source_only(tmp_path, monkeypatch, has
         assert method == 'interrupt'
         return {'interrupted': False}
 
-    gate = SimpleNamespace(apply_command_control=forward, begin_stop=lambda: None, join=lambda: None)
-    monkeypatch.setattr(execution_host, '_claim_gate', lambda *a: gate)
+    monkeypatch.setattr(command_controls, 'apply_command_control', forward)
     monkeypatch.setattr(execution_host, 'process_matches', lambda *a: True)
     monkeypatch.setattr(execution_host, 'write_record', lambda *a: None)
 

@@ -21,6 +21,14 @@ Usage:
                                    [--kit-dir D] [--suffix .sty] [--workdir DIR]
   scripts/document_pipeline.py simulate-review <paper_dir_or_pdf> [--venue V]
                                    [--models M1,M2] [--output DIR] [--endpoint URL] [--json]
+  scripts/document_pipeline.py from-research <research.json> --out <paper_dir>
+                                   [--venue acl] [--paper-type long] [--idea-index 0]
+                                   [--writer-model M] [--judge-model J]
+  scripts/document_pipeline.py generate-figures <paper_dir> [--summary PATH]
+                                   [--csv PATH ...] [--out DIR]
+  scripts/document_pipeline.py slides <paper_dir> [--lang en|zh] [--max-pages 10]
+                                   [--style academic] [--model M] [--workdir DIR]
+                                   [--endpoint URL]
 
 <doc_dir> holds ``document_brief.json`` (and ``dossier.json``; optional when
 revising an existing draft). ``--draft main.tex`` revises the LaTeX draft
@@ -389,6 +397,50 @@ def _simulate_review(args) -> int:
     return 0 if report.get('decision') in ('accept', 'borderline_accept') else 2
 
 
+def _from_research(args) -> int:
+    from lib.longform.documents.experiments import direction_from_research
+    payload = json.loads(Path(args.research_json).read_text(encoding='utf-8'))
+    out = direction_from_research(
+        payload,
+        args.out,
+        venue=args.venue,
+        paper_type=args.paper_type,
+        idea_index=args.idea_index,
+        writer_model=args.writer_model or '',
+        judge_model=args.judge_model,
+    )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _generate_figures(args) -> int:
+    from lib.longform.documents.render import generate_vector_figures
+    report = generate_vector_figures(
+        args.paper_dir,
+        summary_path=args.summary or None,
+        csv_paths=args.csv or None,
+        out_dir=args.out or None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    warnings = [w for fig in report['figures'] for w in fig.get('warnings') or []]
+    return 2 if warnings else 0
+
+
+def _slides(args) -> int:
+    from lib.longform.documents.render import export_paper_slides
+    _install_model_route({'endpoint': args.endpoint, 'name': args.model or 'gpt-5.5'})
+    summary = export_paper_slides(
+        args.paper_dir,
+        workdir=args.workdir or None,
+        lang=args.lang,
+        max_pages=args.max_pages,
+        style=args.style,
+        model=args.model or None,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if Path(summary['pptx']).is_file() else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(description=__doc__,
                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -442,6 +494,27 @@ def build_parser() -> argparse.ArgumentParser:
     sim.add_argument('--output', default='', help='output directory for simulated_pc_review.{json,md}')
     sim.add_argument('--endpoint', default='http://127.0.0.1:15000/v1/chat/completions')
     sim.add_argument('--json', action='store_true')
+    fr = sub.add_parser('from-research')
+    fr.add_argument('research_json', help='JSON output from produce_research (survey + accepted ideas)')
+    fr.add_argument('--out', required=True, help='target paper directory to initialize')
+    fr.add_argument('--venue', default='acl')
+    fr.add_argument('--paper-type', default='long')
+    fr.add_argument('--idea-index', type=int, default=0)
+    fr.add_argument('--writer-model', default='')
+    fr.add_argument('--judge-model', default='gpt-5.5')
+    gf = sub.add_parser('generate-figures')
+    gf.add_argument('paper_dir', help='paper directory containing results/summary.json and/or CSVs')
+    gf.add_argument('--summary', default='', help='explicit path to summary.json')
+    gf.add_argument('--csv', action='append', default=[], help='explicit CSV path(s) to plot')
+    gf.add_argument('--out', default='', help='output figure directory (default <paper_dir>/figures)')
+    sl = sub.add_parser('slides')
+    sl.add_argument('paper_dir', help='delivered paper directory')
+    sl.add_argument('--lang', default='en', choices=('en', 'zh'))
+    sl.add_argument('--max-pages', type=int, default=10)
+    sl.add_argument('--style', default='academic')
+    sl.add_argument('--model', default='')
+    sl.add_argument('--workdir', default='')
+    sl.add_argument('--endpoint', default='http://127.0.0.1:15000/v1/chat/completions')
     return parser
 
 
@@ -474,6 +547,12 @@ def main(argv=None) -> int:
             return _venue_pin(args)
         if args.command == 'simulate-review':
             return _simulate_review(args)
+        if args.command == 'from-research':
+            return _from_research(args)
+        if args.command == 'generate-figures':
+            return _generate_figures(args)
+        if args.command == 'slides':
+            return _slides(args)
         return _run(args)
     except BrokenPipeError:
         # A consumer such as `head` closed the pipe; not a failure of the check.

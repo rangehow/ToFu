@@ -530,10 +530,13 @@ def _gate_intake(ctx: dict, art: dict) -> list:
         if draft['pdf'] and not (Path(ctx['paper_dir']) / draft['pdf']).is_file():
             errors.append(f'previous version {draft["pdf"]!r} not found')
     else:
-        previous = Path(ctx['paper_dir']) / str(brief.get('previous_pdf') or '')
-        if not brief.get('previous_pdf') or not previous.is_file():
-            errors.append(f'previous version {brief.get("previous_pdf")!r} not found; '
-                          'the blind A/B needs it')
+        prev_spec = str(brief.get('previous_pdf') or '')
+        if prev_spec != 'initial_draft':
+            previous = Path(ctx['paper_dir']) / prev_spec
+            if not prev_spec or not previous.is_file():
+                errors.append(f'previous version {brief.get("previous_pdf")!r} not found; '
+                              'the blind A/B needs it (or set "previous_pdf": "initial_draft" '
+                              'for a brand-new paper)')
     if doc_type.needs_venue and kit.get('refused'):
         return errors + [f'paper brief field {field!r} is missing' for field in _PAPER_FIELDS
                          if not brief.get(field)] + [f'paper.official-template: '
@@ -2307,9 +2310,23 @@ def _repair_edits(ctx: dict, files: dict, failures: list[str], packages: str):
 
 
 def _baseline_pdf(ctx: dict) -> str:
-    """The previous version: the brief's PDF, else the unmodified draft compiled."""
+    """The previous version: the brief's PDF, compiled initial v0 draft when
+    ``previous_pdf == 'initial_draft'``, or the unmodified existing draft compiled."""
     draft = _art(ctx, 'intake').get('draft')
     if not draft:
+        if str(ctx['brief'].get('previous_pdf') or '') == 'initial_draft':
+            from .render import assemble
+            from lib.paper.latex_layout import compile_project
+            kit, kit_dir, bib = _render_inputs(ctx)
+            build = Path(ctx['workdir']) / 'baseline-build'
+            assemble(build, doc_type=ctx['doc_type'], brief=ctx['brief'], kit=kit,
+                     kit_dir=kit_dir, paper_dir=Path(ctx['paper_dir']),
+                     sections=_art(ctx, 'draft')['sections'],
+                     outline=_art(ctx, 'outline'),
+                     figures=_art(ctx, 'dossier')['figures'], bib_text=bib)
+            result = compile_project(build, engine=kit.get('engine') or 'pdflatex',
+                                     main='main.tex')
+            return result.get('pdf') or ''
         return str(Path(ctx['paper_dir']) / ctx['brief']['previous_pdf'])
     if draft['pdf']:
         return str(Path(ctx['paper_dir']) / draft['pdf'])

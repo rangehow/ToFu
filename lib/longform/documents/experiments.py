@@ -56,7 +56,8 @@ from lib.production.workflows import AgentToolWorkflow, WorkflowNode, run_workfl
 logger = get_logger(__name__)
 
 __all__ = ['run_experiment_stage', 'EXPERIMENT_STAGES', 'DIRECTION_FILE', 'DIRECTION_SCHEMA',
-           'read_direction', 'log_intervention', 'summarize_cells', 'dossier_from_summary']
+           'read_direction', 'direction_from_research', 'log_intervention',
+           'summarize_cells', 'dossier_from_summary']
 
 DIRECTION_FILE = 'direction.json'
 DIRECTION_SCHEMA = 'tofu.research-direction/v1'
@@ -154,6 +155,167 @@ def read_direction(run_dir) -> dict:
     if direction['schema'] != DIRECTION_SCHEMA:
         raise ValueError(f'{path}: schema {direction["schema"]!r} is not {DIRECTION_SCHEMA!r}')
     return direction
+
+
+def direction_from_research(
+    research_payload: dict,
+    out_dir: str | Path,
+    *,
+    venue: str = 'acl',
+    paper_type: str = 'long',
+    idea_index: int = 0,
+    writer_model: str = '',
+    judge_model: str = 'gpt-5.5',
+) -> dict:
+    """Bridge ``produce_research`` output (survey + open gaps + accepted ideas) into
+    a validated ``direction.json``, canonical ``references.bib``, and CCF-A
+    ``document_brief.json`` ready for experiments and paper drafting.
+    """
+    from .pipeline import BRIEF_FILE, _bib_entry, _canonical_bib_key
+
+    if not isinstance(research_payload, dict):
+        raise ValueError('research_payload must be a JSON object')
+    ideate = research_payload.get('ideate') if isinstance(research_payload.get('ideate'), dict) else {}
+    survey = research_payload.get('survey') if isinstance(research_payload.get('survey'), dict) else {}
+    accepted = list(ideate.get('accepted') or research_payload.get('accepted') or [])
+    if not accepted:
+        raise ValueError('research output contains no accepted ideas')
+    if idea_index < 0 or idea_index >= len(accepted):
+        raise ValueError(f'idea_index {idea_index} out of range (0..{len(accepted) - 1})')
+    idea = accepted[idea_index]
+    if not isinstance(idea, dict):
+        raise ValueError('selected idea must be a JSON object')
+
+    topic = str(
+        research_payload.get('direction')
+        or research_payload.get('topic')
+        or idea.get('topic')
+        or idea.get('title')
+        or ''
+    ).strip()
+    title = str(idea.get('title') or topic).strip()
+    hypothesis = str(
+        idea.get('hypothesis')
+        or idea.get('core_hypothesis')
+        or idea.get('claim')
+        or idea.get('summary')
+        or ''
+    ).strip()
+    rationale = str(
+        idea.get('rationale')
+        or idea.get('motivation')
+        or idea.get('gap')
+        or idea.get('mechanism')
+        or ''
+    ).strip()
+
+    # Harvest bibliographic entries from corpus/papers/related_work across survey & idea.
+    raw_papers: list[dict] = []
+    for bucket in (
+        idea.get('related_work'),
+        idea.get('citations'),
+        survey.get('papers'),
+        survey.get('corpus'),
+        research_payload.get('papers'),
+        research_payload.get('corpus'),
+    ):
+        if isinstance(bucket, list):
+            for item in bucket:
+                if isinstance(item, dict) and (item.get('title') or item.get('arxiv_id')):
+                    raw_papers.append(item)
+                elif isinstance(item, str) and item.strip():
+                    raw_papers.append({'title': item.strip(), 'year': ''})
+
+    used_keys: set[str] = set()
+    seen_titles: set[str] = set()
+    related_work: list[dict] = []
+    bib_entries: list[str] = []
+    for idx, rec in enumerate(raw_papers, 1):
+        norm_title = re.sub(r'\W+', ' ', str(rec.get('title') or '')).strip().casefold()
+        if norm_title and norm_title in seen_titles:
+            continue
+        if norm_title:
+            seen_titles.add(norm_title)
+        key = _canonical_bib_key(rec, used_keys, f's{idx}')
+        entry_meta = {
+            'bib_key': key,
+            'title': str(rec.get('title') or '').strip(),
+            'authors': rec.get('authors') or [],
+            'year': rec.get('year') or '',
+            'arxiv_id': rec.get('arxiv_id') or '',
+            'venue': rec.get('venue') or '',
+        }
+        related_work.append(entry_meta)
+        if entry_meta['title']:
+            bib_entries.append(_bib_entry(key, entry_meta))
+
+    if not related_work:
+        gaps = survey.get('open_gaps') or research_payload.get('open_gaps') or []
+        related_work = [{'title': str(g.get('title') or g.get('gap') or g)[:200]}
+                        for g in (gaps if isinstance(gaps, list) else [])[:5] if g] or [
+                            {'title': f'Survey baseline for {topic}'}]
+
+    if not (topic and title and hypothesis and rationale):
+        raise ValueError(
+            'selected idea is missing one of required direction fields '
+            '(topic, title, hypothesis, rationale)')
+
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    open_gaps = survey.get('open_gaps') or research_payload.get('open_gaps') or []
+    direction_doc = {
+        'schema': DIRECTION_SCHEMA,
+        'topic': topic,
+        'title': title,
+        'hypothesis': hypothesis,
+        'rationale': rationale,
+        'related_work': related_work,
+        'open_gaps': open_gaps,
+        'experiment_sketch': idea.get('experiment_plan') or idea.get('experiments') or '',
+        'venue': venue,
+        'paper_type': paper_type,
+        'source_idea_index': idea_index,
+    }
+    _write_json(out / DIRECTION_FILE, direction_doc)
+    read_direction(out)
+
+    bib_text = '\n'.join(bib_entries)
+    (out / 'references.bib').write_text(bib_text, encoding='utf-8')
+    survey_md = str(survey.get('survey_md') or research_payload.get('survey_md') or '').strip()
+    if survey_md:
+        (out / 'survey.md').write_text(survey_md + '\n', encoding='utf-8')
+
+    gap_queries = [
+        str(g.get('title') or g.get('gap') or g).strip()[:160]
+        for g in (open_gaps if isinstance(open_gaps, list) else [])[:3]
+        if str(g.get('title') or g.get('gap') or g).strip()
+    ]
+    brief = {
+        'type': 'paper',
+        'title': title,
+        'topic': topic,
+        'venue': venue,
+        'paper_type': paper_type,
+        'audience': f'{venue.upper()} reviewers and practitioners',
+        'goal': f'Demonstrate and rigorously evaluate: {hypothesis}',
+        'voice': 'direct, technical, calibrated; state measured results for tested settings',
+        'lang': 'en',
+        'output_dir': 'delivered',
+        'previous_pdf': 'initial_draft',
+        'judge_model': judge_model,
+        'novelty_queries': gap_queries or [title],
+    }
+    if writer_model:
+        brief['writer_model'] = writer_model
+    _write_json(out / BRIEF_FILE, brief)
+    return {
+        'out_dir': str(out),
+        'direction': str(out / DIRECTION_FILE),
+        'brief': str(out / BRIEF_FILE),
+        'references': str(out / 'references.bib'),
+        'bib_entries': len(bib_entries),
+        'title': title,
+    }
 
 
 def _budget_seconds(ctx: dict) -> float | None:

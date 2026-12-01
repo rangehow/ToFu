@@ -283,3 +283,121 @@ def test_committee_review_runs_three_specialists_and_area_chair():
     assert 'Simulated Program Committee Review' in md
     assert 'accept' in md
 
+
+def test_direction_from_research_produces_valid_direction_bib_and_brief(tmp_path):
+    from lib.longform.documents.experiments import direction_from_research, read_direction
+    research_payload = {
+        'direction': 'Selective BF16 stochastic rounding for LLM pretraining',
+        'survey': {
+            'survey_md': '# Survey\nBF16 training stalls without FP32 master weights.',
+            'open_gaps': [{'title': 'Predicting stale BF16 weight updates cheaply'}],
+            'papers': [
+                {'title': 'A Study of BFLOAT16 for Deep Learning Training',
+                 'authors': ['Dhiraj Kalamkar', 'Dheevatsa Mudigere'],
+                 'year': 2019, 'arxiv_id': '1905.12322'},
+            ],
+        },
+        'ideate': {
+            'accepted': [{
+                'title': 'Half an ULP Decides: Selective Stochastic Rounding',
+                'hypothesis': 'Rounding only updates below half a BF16 ULP matches full SR.',
+                'rationale': 'Most BF16 updates exceed half an ULP and do not stall.',
+                'experiment_plan': 'Compare FP32, BF16 RN, Full SR, and Half-ULP SR on GPT-2.',
+            }],
+        },
+    }
+    out_dir = tmp_path / 'paper_from_research'
+    res = direction_from_research(
+        research_payload, out_dir, venue='acl', paper_type='short',
+        writer_model='deepseek-v4.1-flash-1017', judge_model='gpt-5.5',
+    )
+    direction = read_direction(out_dir)
+    assert direction['title'].startswith('Half an ULP Decides')
+    assert res['bib_entries'] == 1
+    assert '@article{kalamkar2019study' in (out_dir / 'references.bib').read_text()
+    brief = json.loads((out_dir / pl.BRIEF_FILE).read_text())
+    assert brief['previous_pdf'] == 'initial_draft'
+    assert brief['writer_model'] == 'deepseek-v4.1-flash-1017'
+    assert (out_dir / 'survey.md').is_file()
+
+
+def test_initial_draft_sentinel_passes_intake_gate(tmp_path):
+    paper = tmp_path / 'paper'
+    shutil.copytree(FIXTURES / 'sample_paper', paper)
+    brief = json.loads((paper / pl.BRIEF_FILE).read_text())
+    brief['previous_pdf'] = 'initial_draft'
+    kit = {'venue': 'arr', 'edition': 'acl-2026', 'family': 'acl',
+           'source_url': 'https://example.invalid/kit.zip',
+           'archive_sha256': 'a' * 64, 'fetched_at': 200.0, 'page_limit': 4,
+           'files': {'acl.sty': 'h'}, 'freshness': {'verdict': 'current'}}
+    ctx = {'paper_dir': str(paper), 'workdir': str(tmp_path / 'work'),
+           'brief': brief, 'doc_type': document_type('paper'), 'artifacts': {}}
+    art = {'brief': brief, 'kit': kit, 'run_started': 100.0, 'draft': None}
+    assert pl._gate_intake(ctx, art) == []
+
+
+def test_generate_vector_figures_and_slide_material_bridge(tmp_path, monkeypatch):
+    import shutil as _shutil
+    import subprocess
+    from lib.longform.documents.render import (
+        build_paper_slide_material, export_paper_slides, generate_vector_figures,
+    )
+    paper = tmp_path / 'paper'
+    (paper / 'results').mkdir(parents=True)
+    (paper / 'results' / 'summary.json').write_text(json.dumps({
+        'primary_metric': 'val_loss',
+        'arms': {
+            'BF16_RN': {'mean': 3.241, 'std': 0.012},
+            'Half_ULP_SR': {'mean': 3.124, 'std': 0.008},
+            'FP32_Master': {'mean': 3.112, 'std': 0.007},
+        },
+    }))
+    (paper / 'results' / 'loss_curve.csv').write_text(
+        'step,bf16_rn,half_ulp_sr\n1000,4.2,4.1\n5000,3.5,3.3\n10000,3.241,3.124\n'
+    )
+    if _shutil.which('pdflatex'):
+        probe = subprocess.run(['kpsewhich', 'pgfplots.sty'], capture_output=True, text=True)
+        if 'pgfplots.sty' in probe.stdout:
+            fig_res = generate_vector_figures(paper)
+            assert len(fig_res['figures']) == 2
+            for fig in fig_res['figures']:
+                assert Path(fig['pdf']).is_file()
+                assert fig['warnings'] == []
+
+    # Test paper -> conference slides material extraction + recipe call.
+    delivered = paper / 'delivered'
+    delivered.mkdir(parents=True)
+    (paper / 'document_brief.json').write_text(json.dumps({
+        'title': 'Half an ULP Decides', 'venue': 'ACL 2026', 'goal': 'Match FP32 without master weights',
+    }))
+    (paper / 'dossier.json').write_text(json.dumps({
+        'facts': [{'id': 'f1', 'status': 'confirmed', 'text': 'Memory drops 33.3% (12 to 8 bytes/param).'}],
+        'figures': [],
+    }))
+    (paper / '.pipeline' / 'artifacts').mkdir(parents=True)
+    (paper / '.pipeline' / 'artifacts' / '08-revise.json').write_text(json.dumps({
+        'sections': {'abstract': r'We cut memory by 33.3\%.', 'method': r'Round when $|u| < \text{ulp}/2$.'},
+    }))
+    bundle = build_paper_slide_material(paper)
+    assert 'Half an ULP Decides' in bundle['material']
+    assert '33.3%' in bundle['material']
+
+    seen = {}
+
+    def fake_build_deck(topic, workdir, **kwargs):
+        seen['topic'] = topic
+        seen['style'] = kwargs['style']
+        seen['material'] = kwargs['material']
+        out_pptx = Path(workdir) / 'deck.pptx'
+        out_pptx.write_bytes(b'PK\x03\x04fake-pptx')
+        return {'pptx_path': str(out_pptx)}
+
+    import lib.slides.recipe as slides_recipe
+    monkeypatch.setattr(slides_recipe, 'build_deck_from_topic', fake_build_deck)
+    summary = export_paper_slides(paper, lang='en', max_pages=8, style='academic')
+    assert seen['topic'] == 'Half an ULP Decides'
+    assert seen['style'] == 'academic'
+    assert Path(summary['pptx']).is_file()
+    assert (delivered / 'conference_talk.pptx').is_file()
+
+

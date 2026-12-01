@@ -86,6 +86,23 @@ v2 writes and reads are unchanged. The scan runs before the store value is
 constructed, so a refused open leaves no partially initialized reader, cache
 or payload result.
 
+A payload-segment store opens through `PayloadSegmentStore::open_with_vfs`,
+which likewise reads one 48-byte `TDBSEG01` header per `<uuid>.pseg` under
+`payload-segments/` (magic, version, segment identity, block count, index
+stride and payload bytes) and never a payload or index byte. A segment version
+above `MAX_SUPPORTED_SEGMENT_VERSION` (`COMPRESSED_SEGMENT_VERSION`) fails the
+open with the same typed `UnsupportedBlockFormat` refusal, naming the authority
+path, the segment path, the found and supported versions and the
+upgrade-or-restore remedy. The scan runs before the segment store value is
+constructed, lists only `payload-segments/` (never the data root) and skips
+`.new-*` staging files that are not segments yet. It is paid on every open in
+addition to the loose-block scan: one open plus one fixed-size header read per
+segment file. Measured on 2026-12-01 in a local ext4 temp directory with
+header-only segment files and a warm page cache (unoptimized test build): 2,000
+files 68 ms, 10,000 files 183 ms, 50,000 files 624 ms. The cost is the directory
+listing plus one open and one 48-byte read per file; a newer segment stops the
+scan at that file.
+
 Positioned source-read timers also include the small framing reads at open;
 source-file wait timers belong only to the cursor fallback. Other VFS and
 caller admission bounds, prepared snapshot pins and authority fences remain.

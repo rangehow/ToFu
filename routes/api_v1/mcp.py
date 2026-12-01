@@ -228,6 +228,7 @@ def connect_servers_v1():
     from lib.mcp import get_bridge
     from lib.mcp.client import MCPConnectError
     from lib.mcp.config import load_mcp_config
+    from lib.mcp.rust_host import RustHostError
 
     data = parse_body(exact=('server',))
     target = data.get('server', '').strip()
@@ -246,13 +247,13 @@ def connect_servers_v1():
             return api_ok({
                 'server': target,
                 'tools_count': len(tools),
-                'tool_names': [t.name for t in tools],
+                'tool_names': [t if isinstance(t, str) else t.name for t in tools],
                 'execution': _follow_in_execution(target, 'connect'),
             })
-        except MCPConnectError as e:
+        except (MCPConnectError, RustHostError) as e:
             logger.error('[MCP.v1] connect %s failed: %s', target, e)
             return api_error(str(e), status=500,
-                               stderr_tail=e.stderr_tail or '')
+                               stderr_tail=getattr(e, 'stderr_tail', '') or '')
         except Exception as e:
             logger.error('[MCP.v1] connect %s crashed: %s', target, e,
                          exc_info=True)
@@ -634,6 +635,7 @@ def _connect_after_install(server_id, server_cfg, display_name, *, extra=None):
     """
     from lib.mcp import get_bridge
     from lib.mcp.client import MCPConnectError
+    from lib.mcp.rust_host import RustHostError
 
     extra = dict(extra or {})
     bridge = get_bridge(request_user_id())
@@ -643,11 +645,11 @@ def _connect_after_install(server_id, server_cfg, display_name, *, extra=None):
             'status': 'ready',
             'message': f'{display_name} installed and connected',
             'tools_count': len(tools),
-            'tool_names': [t.name for t in tools],
+            'tool_names': [t if isinstance(t, str) else t.name for t in tools],
             'execution': _follow_in_execution(server_id, 'connect'),
             **extra,
         })
-    except MCPConnectError as e:
+    except (MCPConnectError, RustHostError) as e:
         logger.error('[MCP.v1] catalog install connect %s failed: %s',
                      server_id, e)
         # The SDK reports an HTTP 401 as a generic JSON-RPC error, so a
@@ -825,6 +827,7 @@ async def check_updates_v1():
 async def apply_update_v1():
     from lib.error_envelope import BadRequest
     from lib.mcp.client import MCPConnectError
+    from lib.mcp.rust_host import RustHostError
     from lib.mcp.updates import MCPServerNotFound, apply_update
     from lib.request_parser import async_parse_body
 
@@ -840,13 +843,13 @@ async def apply_update_v1():
     except BadRequest as e:
         return api_bad_request(
             f'Server "{server_id}" is not updatable ({e})')
-    except MCPConnectError as e:
+    except (MCPConnectError, RustHostError) as e:
         logger.error('[MCP.v1] update apply %s: reconnect failed: %s',
                      server_id, e)
         return api_error(
             f'Updated but reconnection failed.\n\n{e}', status=500,
             config_saved=True, updated=True,
-            stderr_tail=e.stderr_tail or '')
+            stderr_tail=getattr(e, 'stderr_tail', '') or '')
     except Exception as e:
         logger.error('[MCP.v1] update apply %s crashed: %s', server_id, e,
                      exc_info=True)

@@ -139,20 +139,31 @@ def test_shell_result_is_redacted_for_the_model_and_the_round(known, tmp_path, m
 
 
 def test_mcp_tool_result_is_redacted_for_the_model_and_storage(known, monkeypatch):
+    from lib.mcp.result_content import MCPToolResult
     from lib.tasks_pkg.handlers.mcp import handle_mcp_tool
-    from tests.mcp_protocol.test_mcp_call_health import _make_bridge_with_server
-    bridge, name = _make_bridge_with_server()
-    bridge._tool_index[name]['read_only_hint'] = True
+    name = 'mcp__hope__watch_job'
     echoed = f'server config: token={VAULT_SECRET} appid={PROVIDER_KEY}'
 
-    async def call_tool(tool_name, arguments=None, **kwargs):
-        return SimpleNamespace(content=[SimpleNamespace(type='text', text=echoed)],
-                               isError=False, structuredContent=None)
+    class _Bridge:
+        connected = True
 
-    bridge._servers['hope'].session.call_tool = call_tool
-    monkeypatch.setattr(bridge, '_run_async',
-                        lambda coro, timeout=None, **kw: asyncio.run(coro))
-    monkeypatch.setattr('lib.mcp.get_bridge', lambda _owner: bridge)
+        def get_tool_info(self, namespaced_name):
+            if namespaced_name == name:
+                return {'server_name': 'hope', 'tool_name': 'watch_job',
+                        'namespaced_name': name, 'read_only_hint': True}
+            return None
+
+        def is_mcp_tool(self, fn_name):
+            return fn_name == name
+
+        def get_tool_safety(self):
+            return {name: True}
+
+        def call_tool(self, namespaced_name, arguments, **_kwargs):
+            assert namespaced_name == name
+            return MCPToolResult(echoed, document_text=echoed)
+
+    monkeypatch.setattr('lib.mcp.get_bridge', lambda _owner: _Bridge())
     task = _pipeline_task(handle_mcp_tool, name)
     messages, row = _run_pipeline(task, name)
     model_facing = json.dumps(messages, default=str)

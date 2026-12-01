@@ -11,13 +11,13 @@ answered kind ``unavailable``. ``RustMCPBridge`` presents the bridge surface Tur
 ``call_tool_document``, catalog reads) over it, decoding results and failure
 categories exactly like the execution-shard relay (``lib/mcp/bridge_relay``).
 
-This is the parity seam of the Rust rewrite (docs/RUST_REWRITE_EVIDENCE.md,
-Phase 5 "MCP (rmcp)"). ``lib.mcp.client._state.local_bridge`` selects it
-whenever ``host_binary()`` resolves ``tofu-mcp-host`` (in priority order:
+This is the sole MCP client implementation (docs/RUST_REWRITE_EVIDENCE.md,
+Phase 5 "MCP (rmcp)"). ``lib.mcp.client._state.local_bridge`` requires
+``host_binary()`` to resolve ``tofu-mcp-host`` (in priority order:
 ``TOFU_MCP_HOST_BIN`` fail-closed when set, a packaged ``tofu-mcp-host`` on
 ``PATH``, or the repository's compiled release binary
-``packages/tofu-mcp/target/release/tofu-mcp-host``), without importing the
-retained Python bridge ``lib.mcp.client._bridge``. Entry points:
+``packages/tofu-mcp/target/release/tofu-mcp-host``) and fails closed with
+``RustHostError`` if no binary is installed. Entry points:
 ``RustMCPHost``, ``RustMCPBridge``, ``host_binary``, ``default_host_settings``,
 ``launcher_callbacks``. Dependencies: ``lib.mcp.bridge_relay`` (result/error codec).
 """
@@ -313,25 +313,29 @@ class RustMCPHost:
 
 
 class RustMCPBridge:
-    """One owner's bridge in a ``tofu-mcp-host``, with ``MCPBridge``'s call surface."""
+    """One owner's bridge in a ``tofu-mcp-host``."""
 
     def __init__(self, host: RustMCPHost, owner_user_id: int | None = None):
         self._host = host
         self._owner = owner_user_id
-        # The owner registry (lib.mcp.client._state) owns retirement; these
-        # names mirror MCPBridge so local_bridge/shutdown can treat both
-        # implementations uniformly.
+        # The owner registry (lib.mcp.client._state) owns retirement.
         self._owner_user_id = owner_user_id
         self._retired = False
         self._registry_in_use = False
+
+    def _require_active(self) -> None:
+        if self._retired:
+            raise RuntimeError('MCP owner bridge has been retired')
 
     def _params(self, **params) -> dict[str, Any]:
         return {'owner_user_id': self._owner, **params}
 
     def connect_server(self, name: str, config: dict) -> list[str]:
+        self._require_active()
         return self._host.call('connect_server', self._params(name=name, config=config))
 
     def set_disabled_tools(self, name: str, tools) -> None:
+        self._require_active()
         self._host.call('set_disabled_tools', self._params(name=name, tools=list(tools)))
 
     def call_tool(self, namespaced_name: str, arguments: dict[str, Any], *,
@@ -339,6 +343,7 @@ class RustMCPBridge:
                   retry_on_disconnect: bool | None = None, meta: dict[str, Any] | None = None):
         from concurrent.futures import CancelledError
         from lib.mcp.bridge_relay import CANCEL_OBSERVATION_SECONDS, _decode_result, _raise_error
+        self._require_active()
         if cancel is not None and cancel.is_set():
             raise CancelledError('MCP call cancelled')
         request_id, future = self._host.submit('call_tool', self._params(
@@ -399,7 +404,7 @@ class RustMCPBridge:
     def is_mcp_tool(self, fn_name: str) -> bool:
         return self.get_tool_info(fn_name) is not None
 
-    # Catalog projections (``tofu_mcp::bridge::catalog``). Like ``MCPBridge``,
+    # Catalog projections (``tofu_mcp::bridge::catalog``):
     # each generation's objects are built once and shared until it advances.
     def _generation_view(self, method: str, key: str, build: Callable[[dict], Any]):
         cached = getattr(self, key, None)
@@ -451,6 +456,7 @@ class RustMCPBridge:
         return self._host.call('list_servers', self._params())
 
     def connect_all(self) -> dict[str, list[str]]:
+        self._require_active()
         answer = self._host.call('connect_all', self._params()) or {}
         return {name: list(tools) for name, tools in answer.items()}
 
@@ -463,6 +469,7 @@ class RustMCPBridge:
         return None if state is None else state
 
     def _retry_failed_first_connect(self, name: str, srv_cfg: dict) -> None:
+        self._require_active()
         self._host.call(
             'retry_failed_first_connect',
             self._params(name=name, config=srv_cfg),

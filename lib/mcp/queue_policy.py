@@ -4,9 +4,10 @@ This module supplies the tool-declared capability binding: only an MCP tool
 that declares ``tofu/queue-policy`` receives the calling project in its request
 metadata. It never lets model arguments choose the policy location or project.
 
-``submission_refusal`` is the MCP submission check: ``MCPBridge.call_tool``
-runs it before every call, so the task handler, the execution-host relay and
-the compute provider all pass it. hope-mcp has no policy reader of its own.
+``submission_refusal`` is the MCP submission check: the Rust MCP bridge
+(``packages/tofu-mcp/src/bridge.rs``) runs the same contract before every call,
+so the task handler, the execution-host relay and the compute provider all pass
+it. hope-mcp has no policy reader of its own.
 It reads the owner's policy with the CLI shims' loader on every call.
 """
 from __future__ import annotations

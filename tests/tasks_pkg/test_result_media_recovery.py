@@ -131,20 +131,19 @@ def test_content_count_and_rejection_receipts_are_bounded():
     assert 'SECRET' not in str(result)
 
 
-def test_oversized_text_and_aggregate_structured_do_not_stay_runtime(monkeypatch):
-    monkeypatch.setattr('lib.mcp.types.MCP_MAX_RETAINED_DOCUMENT_BYTES', 1024)
-    result = call([{'type': 'text', 'text': 'a' * 2000}], {'other': 'b' * 2000})
+def test_oversized_text_and_aggregate_structured_do_not_stay_runtime():
+    from lib.mcp.types import MCP_MAX_RETAINED_DOCUMENT_BYTES
+    half = MCP_MAX_RETAINED_DOCUMENT_BYTES // 2 + 1024
+    result = call([{'type': 'text', 'text': 'a' * half}], {'other': 'b' * half})
     assert result.retention_error
     assert result.document_text is None and result.structured_json is None
     assert all('text' not in block for block in result.content_blocks)
 
 
-def test_unknown_sdk_metadata_never_calls_repr():
-    class Unsafe:
-        def __str__(self):
-            raise AssertionError('SDK metadata repr leaked')
-        __repr__ = __str__
-    result = call([{'type': Unsafe(), 'uri': Unsafe()},
-                   {'type': 'resource', 'resource': {'uri': Unsafe(), 'blob': Unsafe()}}])
+def test_unknown_sdk_metadata_never_leaks_opaque_fields():
+    result = call([{'secret': 'secret://never-echo'},
+                   {'type': 'resource', 'resource': {'uri': 'secret://bin', 'blob': 'SECRET_BLOB'}}])
     assert 'unknown content' in str(result)
+    assert 'secret://never-echo' not in str(result)
+    assert 'SECRET_BLOB' not in str(result)
     assert result.content_blocks[1]['reason'] == 'unsupported_resource_blob'

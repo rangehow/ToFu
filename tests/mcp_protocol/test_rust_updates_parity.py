@@ -5,9 +5,9 @@ oracle's cases plus a wide generated input set through both implementations.
 Registry lookups run through each client's real network path against one
 loopback registry (the Python module's URL constants and the Rust host's
 ``registry`` parameter both point at it). ``apply_update`` and
-``check_all_updates`` drive a real Python ``MCPBridge`` and the Rust bridge,
-each reconnecting the same ``npx``/``uvx``-named replay shim; the stored rows
-come from one fake config owner (patched ``lib.mcp.config`` for Python, the
+``check_all_updates`` drive ``RustMCPBridge`` over ``tofu-mcp-host``
+reconnecting an ``npx``/``uvx``-named replay shim; the stored rows come from
+one fake config owner (patched ``lib.mcp.config`` for Python, the
 ``mcp.config_rows`` / ``mcp.patch_server`` binding calls for Rust).
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import lib.mcp.updates as updates
-from tests.mcp_protocol.rust_parity_support import mcp_host_binary, python_bridge, scene  # noqa: F401  (fixtures)
+from tests.mcp_protocol.rust_parity_support import mcp_host_binary, scene  # noqa: F401  (fixtures)
 __all__ = ['mcp_host_binary', 'scene']
 
 pytestmark = pytest.mark.unit
@@ -415,16 +415,15 @@ def _shim_cfg(scene, tag, launcher, args, enabled=True):
 
 
 def _apply_both(monkeypatch, scene, registry, rust, rows, name, *, connect=()):
-    """Run apply_update through Python and Rust from identical stored rows."""
+    """Run apply_update through Python ``lib.mcp.updates`` (over RustMCPBridge)
+    and through the Rust ``updates.apply_update`` RPC from identical stored rows."""
     outcomes = {}
     for client in ('python', 'rust'):
         store = ConfigStore(json.loads(json.dumps(rows)))
+        host = rust(store)
+        bridge = host.bridge
         if client == 'python':
-            bridge = python_bridge(monkeypatch)
             _pythonside(monkeypatch, store, bridge)
-        else:
-            host = rust(store)
-            bridge = host.bridge
         for server in connect:
             bridge.connect_server(server, store.rows[server])
         try:
@@ -437,8 +436,6 @@ def _apply_both(monkeypatch, scene, registry, rust, rows, name, *, connect=()):
         except Exception as exc:
             result = ('raised', _failure(exc))
         servers = sorted(s['name'] for s in bridge.list_servers())
-        if client == 'python':
-            bridge.disconnect_all()
         outcomes[client] = (result, store.patches, store.rows, servers)
     return outcomes
 
@@ -532,11 +529,10 @@ def test_check_all_updates_agrees(monkeypatch, scene, registry, rust):
         'nothing': None,
     }
     store = ConfigStore(rows)
-    py_bridge = python_bridge(monkeypatch)
-    _pythonside(monkeypatch, store, py_bridge)
+    host = rust(store)
+    _pythonside(monkeypatch, store, host.bridge)
     updates._LATEST_CACHE.clear()
     want = asyncio.run(updates.check_all_updates(user_id=1))
-    host = rust(store)
     host.call('clear_cache')
     got = host.call('check_all_updates', registry=registry.templates)
     assert got == want

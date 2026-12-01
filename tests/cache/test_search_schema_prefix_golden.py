@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from tests.llm.test_responses_websocket import (
-    _CODEX_BASE, _ScriptedConnection, _codex_round_one, _install_connection,
-    _text_round, codex_identity,
+    _CODEX_BASE, _ScriptedConnection, _codex_round_one, _fresh_thread_state,
+    _install_connection, _text_round, codex_identity,
 )
-__all__ = ['codex_identity']
+__all__ = ['_fresh_thread_state', 'codex_identity']
 
 pytestmark = pytest.mark.unit
 

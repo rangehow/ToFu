@@ -1566,7 +1566,7 @@ class StorageSupervisor:
             verified_artifact = self._resolve_native_daemon_binary()
             launch_artifact = self._native_launch_artifact()
             launch_command = [
-                sys.executable, '-m', 'lib.storage_authority_sql.native_launch',
+                sys.executable, '-m', 'lib.storage.native_launch',
                 launch_artifact, str(native_scope[0]),
                 str(native_scope[1] or 0),
             ]
@@ -1627,7 +1627,7 @@ class StorageSupervisor:
             try:
                 projection_directory = ''
                 if native_scope is not None:
-                    from lib.storage_authority_sql.projection_paths import prepare_search_projection_paths
+                    from lib.storage.projection_paths import prepare_search_projection_paths
 
                     if self._project_root is not None:
                         data_dir = self._project_root / 'data'
@@ -2037,12 +2037,12 @@ class StorageSupervisor:
         monitor fences the degraded case (driver failure, closed handle)
         through the same crash callbacks a daemon exit fires.
         """
-        from lib.storage_authority_sql.native_launch import (
+        from lib.storage.native_launch import (
             _bootstrap_fresh_authority,
             _durability_args,
             _refuse_unimported_sqlite,
         )
-        from lib.storage_authority_sql.preflight import ProjectLease
+        from lib.storage.preflight import ProjectLease
 
         if 'normal' in _durability_args():
             raise RuntimeError(
@@ -2062,7 +2062,7 @@ class StorageSupervisor:
         _refuse_unimported_sqlite(authority)
         if not authority.is_dir():
             _bootstrap_fresh_authority(binary, authority)
-        from lib.storage_authority_sql.projection_paths import (
+        from lib.storage.projection_paths import (
             prepare_search_projection_paths,
         )
 
@@ -2315,7 +2315,7 @@ class StorageSupervisor:
         with self._lock:
             if self.ready or self._starting:
                 return None
-        from lib.storage_authority_sql import native_fastpath_auto
+        from lib.storage import native_fastpath_auto
 
         data_dir = self._native_data_directory()
         self._native_fastpath_data_dir = data_dir
@@ -2323,7 +2323,7 @@ class StorageSupervisor:
             data_dir, binary, os.environ,
             timeout=native_fastpath_auto.seed_startup_timeout(os.environ))
         try:
-            from lib.storage_authority_sql.projection_paths import (
+            from lib.storage.projection_paths import (
                 resolve_search_projection_paths,
             )
 
@@ -2346,7 +2346,7 @@ class StorageSupervisor:
         self._native_fastpath_maintenance_at = time.monotonic() + 60.0
 
         def record() -> None:
-            from lib.storage_authority_sql import native_fastpath_auto
+            from lib.storage import native_fastpath_auto
 
             try:
                 native_fastpath_auto.record_launch(data_dir, plan, witness, declined)
@@ -2365,7 +2365,7 @@ class StorageSupervisor:
         if now < self._native_fastpath_maintenance_at or (
                 running is not None and running.is_alive()):
             return
-        from lib.storage_authority_sql import native_fastpath_auto
+        from lib.storage import native_fastpath_auto
 
         self._native_fastpath_maintenance_at = (
             now + native_fastpath_auto.MAINTENANCE_INTERVAL_SECONDS)

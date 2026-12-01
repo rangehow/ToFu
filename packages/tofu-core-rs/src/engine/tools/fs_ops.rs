@@ -1,0 +1,857 @@
+//! Confined workspace filesystem tools (`read_file`, `write_file`, `edit_file`)
+//! with per-path sorted reentrant mutexes (NO workspace lease) and atomic
+//! sole-fd-ownership temp-file replacement.
+//!
+//! Standing invariants preserved (`docs/RUST_REWRITE_EVIDENCE.md`):
+//! - "Tool calls take no workspace lease; per-path mutex for one
+//!   read-modify-write, sorted, reentrant; calls in a round run in parallel"
+//!   (`lib/project_mod/file_edit_mutex.py`).
+//! - "Atomic writers own the temp descriptor and close it in every path;
+//!   ENOENT during a racing replace on FUSE is not absence".
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, ThreadId};
+use std::time::Duration;
+
+use serde_json::Value;
+
+/// Default line/byte read ceilings matching the bounded `read_file` surface.
+pub const DEFAULT_READ_MAX_LINES: usize = 800;
+pub const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
+pub const HARD_READ_MAX_BYTES: usize = 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8192;
+
+static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+// ── Per-path sorted reentrant mutex (no workspace lease) ─────────────────────
+
+struct ReentrantState {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+struct ReentrantLock {
+    state: Mutex<ReentrantState>,
+    cv: Condvar,
+}
+
+impl ReentrantLock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ReentrantState {
+                owner: None,
+                depth: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) {
+        let me = thread::current().id();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match guard.owner {
+                None => {
+                    guard.owner = Some(me);
+                    guard.depth = 1;
+                    return;
+                }
+                Some(owner) if owner == me => {
+                    guard.depth += 1;
+                    return;
+                }
+                Some(_) => {
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    fn unlock(&self) {
+        let me = thread::current().id();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert_eq!(guard.owner, Some(me));
+        if guard.owner == Some(me) {
+            guard.depth = guard.depth.saturating_sub(1);
+            if guard.depth == 0 {
+                guard.owner = None;
+                self.cv.notify_one();
+            }
+        }
+    }
+}
+
+struct MutexEntry {
+    lock: Arc<ReentrantLock>,
+    waiters_and_holders: usize,
+}
+
+/// Process-local per-path sorted reentrant mutex (`lib/project_mod/file_edit_mutex.py`).
+///
+/// Entries live only while held or awaited, so idle workspaces consume zero
+/// resident memory. Acquiring multiple paths always sorts and deduplicates them
+/// to guarantee deadlock freedom. Never acquires a workspace lease.
+#[derive(Default)]
+pub struct FileEditMutex {
+    table: Mutex<HashMap<PathBuf, MutexEntry>>,
+}
+
+impl FileEditMutex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Global shared per-path mutex so concurrent Turns in one resident host
+    /// serialize edits to the same canonical path without blocking disjoint paths.
+    pub fn global() -> &'static Arc<Self> {
+        static GLOBAL: OnceLock<Arc<FileEditMutex>> = OnceLock::new();
+        GLOBAL.get_or_init(|| Arc::new(FileEditMutex::new()))
+    }
+
+    /// Hold every distinct resolved path's mutex in sorted order; release in reverse.
+    pub fn lock_paths<'a>(&'a self, paths: &[PathBuf]) -> FileEditGuard<'a> {
+        let ordered: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+        let mut held: Vec<(PathBuf, Arc<ReentrantLock>)> = Vec::with_capacity(ordered.len());
+        for path in ordered {
+            let lock = {
+                let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = table.entry(path.clone()).or_insert_with(|| MutexEntry {
+                    lock: Arc::new(ReentrantLock::new()),
+                    waiters_and_holders: 0,
+                });
+                entry.waiters_and_holders += 1;
+                Arc::clone(&entry.lock)
+            };
+            lock.lock();
+            held.push((path, lock));
+        }
+        FileEditGuard { table: self, held }
+    }
+
+    /// Current live entries in the mutex table (for verifying zero idle retention).
+    pub fn active_entry_count(&self) -> usize {
+        self.table.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn leave(&self, path: &Path, lock: &Arc<ReentrantLock>) {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let remove = if let Some(entry) = table.get_mut(path) {
+            if Arc::ptr_eq(&entry.lock, lock) {
+                entry.waiters_and_holders = entry.waiters_and_holders.saturating_sub(1);
+                entry.waiters_and_holders == 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            table.remove(path);
+        }
+    }
+}
+
+/// RAII guard holding per-path mutexes in reverse-release order.
+pub struct FileEditGuard<'a> {
+    table: &'a FileEditMutex,
+    held: Vec<(PathBuf, Arc<ReentrantLock>)>,
+}
+
+impl Drop for FileEditGuard<'_> {
+    fn drop(&mut self) {
+        while let Some((path, lock)) = self.held.pop() {
+            lock.unlock();
+            self.table.leave(&path, &lock);
+        }
+    }
+}
+
+// ── Workspace path confinement ───────────────────────────────────────────────
+
+/// Lexically normalize a relative path without touching the filesystem,
+/// refusing any traversal above the workspace root.
+fn normalize_relative(rel: &Path) -> Result<PathBuf, String> {
+    let mut normalized = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(format!(
+                        "path {:?} escapes workspace root",
+                        rel.to_string_lossy()
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "unexpected root component in relative path {:?}",
+                    rel.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+/// Resolve `raw_path` strictly inside `workspace_root`, refusing `..` escapes,
+/// absolute escapes, NUL bytes, and symlinks pointing outside the workspace
+/// (including dangling symlinks).
+pub fn resolve_confined_path(workspace_root: &Path, raw_path: &str) -> Result<PathBuf, String> {
+    if raw_path.is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    if raw_path.bytes().any(|b| b == 0) {
+        return Err("path must not contain NUL bytes".to_owned());
+    }
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|err| format!("workspace root unavailable: {err}"))?;
+
+    let raw = Path::new(raw_path);
+    let candidate = if raw.is_absolute() {
+        // An absolute path is accepted only if it resolves lexically and
+        // canonically inside `canonical_root`.
+        let mut normalized = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                Component::RootDir => normalized.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::Normal(p) => normalized.push(p),
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                Component::Prefix(p) => normalized.push(p.as_os_str()),
+            }
+        }
+        if !normalized.starts_with(&canonical_root) {
+            // Also compare against non-canonical workspace_root in case workspace_root itself is behind a symlink.
+            if let Ok(stripped) = normalized.strip_prefix(workspace_root) {
+                canonical_root.join(stripped)
+            } else {
+                return Err(format!("path {raw_path:?} escapes workspace root"));
+            }
+        } else {
+            normalized
+        }
+    } else {
+        let rel = normalize_relative(raw)?;
+        canonical_root.join(rel)
+    };
+
+    // Walk ancestors up to the deepest existing node and verify its canonical
+    // path stays strictly inside `canonical_root`.
+    let mut existing = candidate.as_path();
+    let mut suffix_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    while fs::symlink_metadata(existing).is_err() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix_parts.push(name);
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => break,
+        }
+    }
+
+    // If `existing` is a symlink (including a dangling symlink), verify its target!
+    if let Ok(meta) = fs::symlink_metadata(existing) {
+        if meta.file_type().is_symlink() {
+            match fs::canonicalize(existing) {
+                Ok(canon) => {
+                    if !canon.starts_with(&canonical_root) {
+                        return Err(format!("path {raw_path:?} escapes workspace via symlink"));
+                    }
+                    let mut rebuilt = canon;
+                    for part in suffix_parts.into_iter().rev() {
+                        rebuilt.push(part);
+                    }
+                    return Ok(rebuilt);
+                }
+                Err(_) => {
+                    // Dangling symlink: inspect link target and refuse if outside root.
+                    let target = fs::read_link(existing)
+                        .map_err(|err| format!("unreadable symlink {raw_path:?}: {err}"))?;
+                    let resolved_target = if target.is_absolute() {
+                        target
+                    } else {
+                        existing.parent().unwrap_or(&canonical_root).join(target)
+                    };
+                    let mut norm_target = PathBuf::new();
+                    for comp in resolved_target.components() {
+                        match comp {
+                            Component::RootDir => norm_target.push(comp.as_os_str()),
+                            Component::CurDir => {}
+                            Component::Normal(p) => norm_target.push(p),
+                            Component::ParentDir => {
+                                norm_target.pop();
+                            }
+                            Component::Prefix(p) => norm_target.push(p.as_os_str()),
+                        }
+                    }
+                    if !norm_target.starts_with(&canonical_root) {
+                        return Err(format!(
+                            "path {raw_path:?} escapes workspace via dangling symlink"
+                        ));
+                    }
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    let canon_existing = fs::canonicalize(existing)
+        .map_err(|err| format!("cannot resolve path {raw_path:?}: {err}"))?;
+    if !canon_existing.starts_with(&canonical_root) {
+        return Err(format!("path {raw_path:?} escapes workspace via symlink"));
+    }
+    let mut final_path = canon_existing;
+    for part in suffix_parts.into_iter().rev() {
+        final_path.push(part);
+    }
+    Ok(final_path)
+}
+
+/// Format `path` relative to canonical `workspace_root`.
+pub fn workspace_relative_display(workspace_root: &Path, path: &Path) -> String {
+    let canon_root =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    path.strip_prefix(&canon_root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+// ── Atomic temp-file writer with sole fd ownership ───────────────────────────
+
+/// Atomically replace `target` using a same-directory temp file with sole file
+/// descriptor ownership:
+/// - Exclusive creation (`create_new` + `O_NOFOLLOW` on Unix)
+/// - Full write + `sync_all()` + explicit descriptor close BEFORE `rename`
+/// - Unlink temp file on EVERY error path
+/// - Best-effort parent directory `sync_all()` after rename
+pub fn atomic_write_file(target: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(target)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o7777)
+    };
+
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+
+    let (mut file, tmp_path) = loop {
+        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.{pid}.{nonce}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(existing_mode.unwrap_or(0o644))
+                .custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (f, candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    // Write, preserve permissions, sync, and explicitly close sole fd before rename.
+    let write_outcome: io::Result<()> = (|| {
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            // SAFETY: setting file mode bits on our exclusively owned temp fd.
+            let rc = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    // Sole descriptor closes unconditionally here, before rename or cleanup.
+    drop(file);
+
+    if let Err(err) = write_outcome {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // Best-effort directory sync so rename durability is flushed when supported.
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+// ── Binary detection & bounded read ──────────────────────────────────────────
+
+pub fn looks_binary(sample: &[u8]) -> bool {
+    let inspect = &sample[..sample.len().min(BINARY_SNIFF_BYTES)];
+    if inspect.is_empty() {
+        return false;
+    }
+    if inspect.contains(&0) {
+        return true;
+    }
+    if std::str::from_utf8(inspect).is_ok() {
+        return false;
+    }
+    let non_text = inspect
+        .iter()
+        .filter(|&&b| b < 0x09 || (b > 0x0d && b < 0x20))
+        .count();
+    non_text * 10 > inspect.len() * 3
+}
+
+/// Read a file with one brief retry on FUSE rename-window `ENOENT`.
+fn read_bounded_bytes(path: &Path, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut attempt = 0;
+    let file = loop {
+        match File::open(path) {
+            Ok(f) => break f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound && attempt == 0 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    let mut buf = Vec::new();
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    let truncated = buf.len() > limit;
+    if truncated {
+        buf.truncate(limit);
+    }
+    Ok((buf, truncated))
+}
+
+// ── Tool handlers: read_file, write_file, edit_file ──────────────────────────
+
+fn usize_arg(args: &Value, keys: &[&str]) -> Option<usize> {
+    keys.iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_u64))
+        .and_then(|v| usize::try_from(v).ok())
+}
+
+fn read_single_file(workspace: &Path, rel: &str, args: &Value) -> Result<String, String> {
+    let resolved = resolve_confined_path(workspace, rel)?;
+    let meta = fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
+    if meta.is_dir() {
+        return Err(format!("Error reading {rel}: path is a directory"));
+    }
+    let max_bytes = usize_arg(args, &["max_bytes", "maxBytes"])
+        .unwrap_or(DEFAULT_READ_MAX_BYTES)
+        .clamp(1, HARD_READ_MAX_BYTES);
+    let start_line = usize_arg(args, &["start_line", "StartLine", "offset"]);
+    let end_line = usize_arg(args, &["end_line", "EndLine"]);
+    let max_lines = usize_arg(args, &["limit", "max_lines", "maxLines"]);
+
+    // If a line range beyond the default byte window is explicitly requested,
+    // allow reading up to HARD_READ_MAX_BYTES before slicing the requested lines.
+    let read_cap = if start_line.is_some() || end_line.is_some() {
+        HARD_READ_MAX_BYTES
+    } else {
+        max_bytes
+    };
+    let (bytes, byte_truncated) = read_bounded_bytes(&resolved, read_cap)
+        .map_err(|err| format!("Error reading {rel}: {err}"))?;
+    if looks_binary(&bytes) {
+        return Err(format!(
+            "Error reading {rel}: binary file detected ({} bytes)",
+            meta.len()
+        ));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let all_lines: Vec<&str> = text.lines().collect();
+
+    if start_line.is_none() && end_line.is_none() && max_lines.is_none() {
+        if all_lines.len() <= DEFAULT_READ_MAX_LINES && !byte_truncated {
+            return Ok(text.into_owned());
+        }
+        let mut out: String = all_lines
+            .iter()
+            .take(DEFAULT_READ_MAX_LINES)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        if out.len() > max_bytes {
+            let mut cut = max_bytes;
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+        }
+        out.push_str(&format!(
+            "\n[truncated: showing bounded preview of {rel} ({} bytes total)]",
+            meta.len()
+        ));
+        return Ok(out);
+    }
+
+    let start_idx = start_line.unwrap_or(1).saturating_sub(1);
+    let end_idx = match (end_line, max_lines) {
+        (Some(end), _) => end.min(all_lines.len()),
+        (None, Some(lim)) => start_idx.saturating_add(lim).min(all_lines.len()),
+        (None, None) => start_idx
+            .saturating_add(DEFAULT_READ_MAX_LINES)
+            .min(all_lines.len()),
+    };
+    if start_idx >= all_lines.len() || start_idx >= end_idx {
+        return Ok(format!(
+            "File: {rel} (0 lines in requested range; {} total lines)",
+            all_lines.len()
+        ));
+    }
+    let mut out = String::new();
+    let mut produced_bytes = 0usize;
+    let mut line_truncated = false;
+    for (offset, line) in all_lines[start_idx..end_idx].iter().enumerate() {
+        let formatted = format!("{:>4}\t{line}\n", start_idx + offset + 1);
+        if produced_bytes + formatted.len() > max_bytes && !out.is_empty() {
+            line_truncated = true;
+            break;
+        }
+        out.push_str(&formatted);
+        produced_bytes += formatted.len();
+    }
+    if line_truncated || byte_truncated {
+        out.push_str(&format!("[truncated at byte limit {max_bytes}]\n"));
+    }
+    Ok(out)
+}
+
+/// Execute `read_file` / `read_files`. Returns `(output, is_error)`.
+pub fn tool_read_file(workspace: &Path, args: &Value) -> (String, bool) {
+    if let Some(paths) = args.get("paths").and_then(Value::as_array) {
+        if paths.is_empty() {
+            return (
+                "Error: read_files paths array must not be empty".into(),
+                true,
+            );
+        }
+        let mut sections = Vec::with_capacity(paths.len());
+        let mut any_error = false;
+        for entry in paths {
+            let Some(rel) = entry.as_str() else {
+                any_error = true;
+                sections.push("Error: paths entry must be a string".to_owned());
+                continue;
+            };
+            match read_single_file(workspace, rel, args) {
+                Ok(text) => sections.push(format!("=== {rel} ===\n{text}")),
+                Err(err) => {
+                    any_error = true;
+                    sections.push(err);
+                }
+            }
+        }
+        return (sections.join("\n"), any_error);
+    }
+    let Some(rel) = args
+        .get("path")
+        .or_else(|| args.get("Path"))
+        .and_then(Value::as_str)
+    else {
+        return ("Error: read_file requires path".into(), true);
+    };
+    match read_single_file(workspace, rel, args) {
+        Ok(text) => (text, false),
+        Err(err) => (err, true),
+    }
+}
+
+/// Execute `write_file` under the per-path sorted mutex with atomic replacement.
+pub fn tool_write_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+    let Some(rel) = args
+        .get("path")
+        .or_else(|| args.get("Path"))
+        .and_then(Value::as_str)
+    else {
+        return ("Error: write_file requires path".into(), true);
+    };
+    let content = args
+        .get("content")
+        .or_else(|| args.get("Content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let append = args
+        .get("append")
+        .or_else(|| args.get("Append"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let overwrite = args
+        .get("overwrite")
+        .or_else(|| args.get("Overwrite"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let target = match resolve_confined_path(workspace, rel) {
+        Ok(p) => p,
+        Err(err) => return (format!("Error writing {rel}: {err}"), true),
+    };
+
+    let _guard = mutex.lock_paths(std::slice::from_ref(&target));
+    // Re-resolve after acquiring mutex to guard against concurrent symlink swap.
+    let rechecked = match resolve_confined_path(workspace, rel) {
+        Ok(p) if p == target => p,
+        Ok(_) => {
+            return (
+                format!("Error writing {rel}: target path changed before write"),
+                true,
+            );
+        }
+        Err(err) => return (format!("Error writing {rel}: {err}"), true),
+    };
+
+    if !append && !overwrite && rechecked.exists() {
+        return (
+            format!("Error writing {rel}: file already exists and overwrite is false"),
+            true,
+        );
+    }
+
+    let final_bytes = if append && rechecked.exists() {
+        match fs::read(&rechecked) {
+            Ok(mut existing) => {
+                existing.extend_from_slice(content.as_bytes());
+                existing
+            }
+            Err(err) => {
+                return (
+                    format!("Error reading existing {rel} for append: {err}"),
+                    true,
+                )
+            }
+        }
+    } else {
+        content.as_bytes().to_vec()
+    };
+
+    match atomic_write_file(&rechecked, &final_bytes) {
+        Ok(()) => (format!("wrote {} bytes to {rel}", content.len()), false),
+        Err(err) => (format!("Error writing {rel}: {err}"), true),
+    }
+}
+
+struct ParsedEdit {
+    rel_path: String,
+    target: String,
+    replacement: String,
+    replace_all: bool,
+}
+
+fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdit, String> {
+    let rel_path = obj
+        .get("path")
+        .or_else(|| obj.get("Path"))
+        .and_then(Value::as_str)
+        .or(default_path)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "edit_file requires path".to_owned())?;
+    let target = obj
+        .get("anchor")
+        .or_else(|| obj.get("target"))
+        .or_else(|| obj.get("Target"))
+        .or_else(|| obj.get("old_str"))
+        .or_else(|| obj.get("old_text"))
+        .or_else(|| obj.get("old_string"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "edit_file requires anchor/target/old_str/old_text/old_string".to_owned())?;
+    if target.is_empty() {
+        return Err("edit_file target must not be empty".to_owned());
+    }
+    let replacement = obj
+        .get("content")
+        .or_else(|| obj.get("replacement"))
+        .or_else(|| obj.get("Replacement"))
+        .or_else(|| obj.get("new_str"))
+        .or_else(|| obj.get("new_text"))
+        .or_else(|| obj.get("new_string"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            "edit_file requires content/replacement/new_str/new_text/new_string".to_owned()
+        })?;
+    let replace_all = obj
+        .get("replace_all")
+        .or_else(|| obj.get("replaceAll"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(ParsedEdit {
+        rel_path: rel_path.to_owned(),
+        target: target.to_owned(),
+        replacement: replacement.to_owned(),
+        replace_all,
+    })
+}
+
+/// Execute `edit_file` under per-path sorted mutexes (**NO workspace lease**),
+/// validating every match before atomically writing any modified file.
+pub fn tool_edit_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+    let default_path = args
+        .get("path")
+        .or_else(|| args.get("Path"))
+        .and_then(Value::as_str);
+
+    let edits: Vec<ParsedEdit> = if let Some(batch) = args.get("edits").and_then(Value::as_array) {
+        if batch.is_empty() {
+            return (
+                "Error: edit_file edits array must not be empty".into(),
+                true,
+            );
+        }
+        let mut parsed = Vec::with_capacity(batch.len());
+        for item in batch {
+            match parse_edit_entry(default_path, item) {
+                Ok(e) => parsed.push(e),
+                Err(err) => return (format!("Error: {err}"), true),
+            }
+        }
+        parsed
+    } else {
+        match parse_edit_entry(default_path, args) {
+            Ok(e) => vec![e],
+            Err(err) => return (format!("Error: {err}"), true),
+        }
+    };
+
+    let mut resolved_targets: Vec<PathBuf> = Vec::with_capacity(edits.len());
+    for edit in &edits {
+        match resolve_confined_path(workspace, &edit.rel_path) {
+            Ok(p) => resolved_targets.push(p),
+            Err(err) => return (format!("Error editing {}: {err}", edit.rel_path), true),
+        }
+    }
+
+    // Acquire per-path mutexes in sorted order; NO workspace lease is taken.
+    let _guard = mutex.lock_paths(&resolved_targets);
+
+    // Revalidate resolved targets after acquiring mutexes.
+    for (edit, expected) in edits.iter().zip(resolved_targets.iter()) {
+        match resolve_confined_path(workspace, &edit.rel_path) {
+            Ok(now) if &now == expected => {}
+            Ok(_) => {
+                return (
+                    format!(
+                        "Error editing {}: target path changed before edit started",
+                        edit.rel_path
+                    ),
+                    true,
+                );
+            }
+            Err(err) => return (format!("Error editing {}: {err}", edit.rel_path), true),
+        }
+    }
+
+    // Load preimages and apply all edits in memory (all-or-nothing validation).
+    let mut buffers: HashMap<PathBuf, String> = HashMap::new();
+    let mut total_replacements = 0usize;
+    for (edit, path) in edits.iter().zip(resolved_targets.iter()) {
+        if !buffers.contains_key(path) {
+            let bytes = match fs::read(path) {
+                Ok(b) => b,
+                Err(err) => {
+                    return (
+                        format!("Error reading {} before edit: {err}", edit.rel_path),
+                        true,
+                    );
+                }
+            };
+            if looks_binary(&bytes) {
+                return (
+                    format!(
+                        "Error editing {}: refusing to edit binary file",
+                        edit.rel_path
+                    ),
+                    true,
+                );
+            }
+            let text = match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    return (
+                        format!("Error editing {}: file is not valid UTF-8", edit.rel_path),
+                        true,
+                    );
+                }
+            };
+            buffers.insert(path.clone(), text);
+        }
+        let current = buffers.get_mut(path).expect("loaded above");
+        let count = current.matches(&edit.target).count();
+        if count == 0 {
+            return (
+                format!(
+                    "Error editing {}: exact target text not found",
+                    edit.rel_path
+                ),
+                true,
+            );
+        }
+        if count > 1 && !edit.replace_all {
+            return (
+                format!(
+                    "Error editing {}: target matched {count} times; provide more context or set replace_all=true",
+                    edit.rel_path
+                ),
+                true,
+            );
+        }
+        let updated = if edit.replace_all {
+            total_replacements += count;
+            current.replace(&edit.target, &edit.replacement)
+        } else {
+            total_replacements += 1;
+            current.replacen(&edit.target, &edit.replacement, 1)
+        };
+        *current = updated;
+    }
+
+    // Atomically publish each modified file in deterministic sorted path order.
+    let ordered_paths: BTreeSet<PathBuf> = buffers.keys().cloned().collect();
+    for path in &ordered_paths {
+        let updated = &buffers[path];
+        if let Err(err) = atomic_write_file(path, updated.as_bytes()) {
+            let rel = workspace_relative_display(workspace, path);
+            return (format!("Error writing edited {rel}: {err}"), true);
+        }
+    }
+
+    let summary_target = if ordered_paths.len() == 1 {
+        workspace_relative_display(workspace, ordered_paths.iter().next().unwrap())
+    } else {
+        format!("{} files", ordered_paths.len())
+    };
+    (
+        format!("applied {total_replacements} replacement(s) to {summary_target}"),
+        false,
+    )
+}

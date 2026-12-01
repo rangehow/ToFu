@@ -156,7 +156,7 @@ def persisted_disposable_checkpoints(
     SQLite file (``offline_integration``) and applies the same receipt filter;
     it grants no new proof and fails closed when the authority cannot be proven.
     """
-    from lib.storage_authority_sql.offline_integration import readonly_status
+    from lib.project_mod.offline_integration import readonly_status
 
     # A migrated installation can retain a readable stale SQLite file; its
     # existence is not authority when the deployment selects another backend.

@@ -44,7 +44,7 @@ from lib.storage_authority_sql.backup_policy import (
     write_job_manifest,
 )
 from lib.storage_authority_sql.config import SidecarConfig
-from lib.storage_authority_sql.preflight import run_filesystem_preflight
+from lib.storage.preflight import run_filesystem_preflight
 from lib.storage_authority_sql.receipt_codec import (
     COMMAND_RECEIPT_LOOKUP_SQL,
     command_receipt_identity_v2,
@@ -1611,7 +1611,7 @@ class SQLiteBackend(Backend):
             }
         self._preflight_fastpath = report_fastpath
         if self._fastpath_active:
-            from lib.storage_authority_sql.storage_capabilities import describe_mount
+            from lib.storage.storage_capabilities import describe_mount
 
             authority_mount = describe_mount(self._authority_path.parent)
             self._authority_storage_class = authority_mount.storage_class

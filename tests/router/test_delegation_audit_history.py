@@ -112,9 +112,10 @@ def test_lead_authority_actions_join_the_durable_lead_audit_stream(approvals, mo
         OWNER, {**LEAD, 'turnId': 'turn-1', 'attemptId': 'attempt-1'}, scope='lead_authority', key='k1',
         reason='a wake acts on Workers', trigger={**TRIGGER, 'triggerTurnId': 'notice-1'},
         target={'kind': 'project_request', 'conversationId': 'lead-a'}, trigger_source='notification')
-    gate.begin_delegated_action(  # a replay records nothing again
+    gate.begin_delegated_action(  # a replay of the same target records nothing again
         OWNER, {**LEAD, 'turnId': 'turn-1', 'attemptId': 'attempt-1'}, scope='lead_authority', key='k1',
-        reason='a wake acts on Workers', trigger=TRIGGER, target={'kind': 'project_request'})
+        reason='a wake acts on Workers', trigger=TRIGGER,
+        target={'kind': 'project_request', 'conversationId': 'lead-a'})
     gate.settle_delegated_action(OWNER, record['id'], status='failed', code='dispatch_refused',
                                  detail='no worker root', action='delegate_project_work')
     accepted, settled = _lead_audit_rows(approvals / 'logs')

@@ -1,65 +1,66 @@
-"""Offline desktop admission/reclamation measurement; no tools or providers run.
+"""Offline desktop node runtime measurement driven against Rust ``tofu-node``.
 
-Run `python benchmarks/desktop_runtime.py --commands 100000`. A deterministic
-monotonic clock advances .01s per admitted/completed command, whose pickup TTL
-is 1s. Report admission throughput and tracemalloc separately; neither measures
-execution latency, process RSS nor concurrent client capacity.
+Run ``python benchmarks/desktop_runtime.py --runs 20``. Measures cold invocation
+latency of the compiled Rust ``tofu-node`` binary (``--host-key``) and reports
+the active bridge v3 contract window limits. Does not contact any server or
+start any tool execution.
 """
+from __future__ import annotations
+
 import argparse
-from dataclasses import asdict
 import json
 from pathlib import Path
 import statistics
+import subprocess
 import sys
-import threading
 import time
-import tracemalloc
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from lib.desktop_agent._runtime import RuntimeState, execution_budget  # noqa: E402
+from lib.desktop_wire import limit, protocol_version  # noqa: E402
+from lib.desktop_wire.node_protocol import RustNodeBinaryError, node_command  # noqa: E402
 
 
-def sample(commands, budget, *, memory=False):
-    clock = [0.0]
-    state = RuntimeState(threading.Event(), budget=budget, clock=lambda: clock[0])
-    state.observe_server_time(1000)
-    if memory:
-        tracemalloc.start()
-    start = time.perf_counter()
-    peak_ids = 0
-    for index in range(commands):
-        clock[0] = index * .01
-        command_id = str(index)
-        if not state.admit(command_id, expires_at=1000 + clock[0] + 1):
-            raise RuntimeError('Unexpected admission refusal at command %s' % index)
-        state.finish(command_id)
-        peak_ids = max(peak_ids, len(state.seen))
-    duration = time.perf_counter() - start
-    result = {'commands': commands, 'seconds': duration,
-              'peak_replay_ids': peak_ids, 'final_replay_ids': len(state.seen)}
-    if memory:
-        result['traced_current_bytes'], result['traced_peak_bytes'] = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-    else:
-        result['admissions_per_second'] = commands / duration
-    return result
+def sample(runs: int, cmd: list[str]) -> dict:
+    durations: list[float] = []
+    host_key = ''
+    for _ in range(runs):
+        start = time.perf_counter()
+        completed = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        durations.append(time.perf_counter() - start)
+        host_key = completed.stdout.strip()
+    return {
+        'runs': runs,
+        'host_key_len': len(host_key),
+        'min_seconds': min(durations),
+        'median_seconds': statistics.median(durations),
+        'max_seconds': max(durations),
+    }
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--commands', type=int, default=100000)
+    parser.add_argument('--runs', type=int, default=20)
+    parser.add_argument('--binary', default=None, help='Explicit path to tofu-node binary')
     args = parser.parse_args()
-    if not 1 <= args.commands <= 1000000:
-        parser.error('--commands must be in 1..1000000')
-    budget = execution_budget()
-    runs = [sample(args.commands, budget) for _ in range(3)]
-    print(json.dumps({'schema': 1, 'scope': 'offline admission and expiry reclamation',
-        'budget': asdict(budget), 'clock_tick_seconds': .01, 'pickup_ttl_seconds': 1,
-        'timing_runs': runs, 'median_admissions_per_second': statistics.median(
-            run['admissions_per_second'] for run in runs),
-        'traced_memory_run': sample(args.commands, budget, memory=True)}, indent=2))
+    if not 1 <= args.runs <= 1000:
+        parser.error('--runs must be in 1..1000')
+    cmd = node_command('--simulate-host', 'bench-machine', 'bench-host', '0' * 64,
+                       '--host-key', binary=args.binary)
+    if cmd is None:
+        raise RustNodeBinaryError(
+            'Rust tofu-node binary not found; build packages/tofu-node or pass --binary.'
+        )
+    result = sample(args.runs, cmd)
+    print(json.dumps({
+        'schema': 2,
+        'scope': 'offline Rust tofu-node cold host-key invocation',
+        'binary': cmd[0],
+        'protocol_version': protocol_version(),
+        'command_batch_limit': limit('command_batch'),
+        **result,
+    }, indent=2))
 
 
 if __name__ == '__main__':

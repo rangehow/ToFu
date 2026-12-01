@@ -337,13 +337,15 @@ fn redeem(route: &str, body: &Value) -> Result<Map<String, Value>, String> {
 /// Redeem through the signed-in page's relay; waits while the pairing lives
 /// (`x-pairing.ttl_seconds`, after which the secret is dead anyway) or until
 /// `stop` is set.
-fn redeem_via_browser(
-    link: &PairingLink,
+pub fn relay_pair_request(
+    candidates: &[String],
+    url: &str,
     body: &Value,
+    ports: std::ops::RangeInclusive<u16>,
     log: &dyn Fn(&str),
     stop: &Stop,
-) -> Result<Map<String, Value>, String> {
-    let Some(relay) = BrowserRelay::start(&link.candidates) else {
+) -> Result<http::Response, String> {
+    let Some(relay) = BrowserRelay::start_on(candidates, ports) else {
         return Err("unreachable".into());
     };
     let ttl = contract::pairing("ttl_seconds").as_u64().unwrap_or(300);
@@ -357,18 +359,34 @@ fn redeem_via_browser(
             return Err("browser_unavailable".into());
         }
     }
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(Duration::from_secs(1));
+    relay
+        .request(url, body, "", remaining)
+        .ok_or_else(|| "browser_unavailable".into())
+}
+
+fn redeem_via_browser(
+    link: &PairingLink,
+    body: &Value,
+    log: &dyn Fn(&str),
+    stop: &Stop,
+) -> Result<Map<String, Value>, String> {
     let url = format!(
         "{}{}",
         link.server_url,
         contract::transport_path("pair_path")
     );
-    let remaining = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .max(Duration::from_secs(1));
-    match relay.request(&url, body, "", remaining) {
-        Some(response) => pair_outcome(&response),
-        None => Err("browser_unavailable".into()),
-    }
+    let response = relay_pair_request(
+        &link.candidates,
+        &url,
+        body,
+        crate::relay::PORT_START..=crate::relay::PORT_END,
+        log,
+        stop,
+    )?;
+    pair_outcome(&response)
 }
 
 /// Join a server from one pasted input; returns the saved attachment. The

@@ -87,11 +87,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "COMSPEC": {
-      "description": "External, not a tuning knob: the command interpreter Windows itself sets. The desktop agent runs shell=\"cmd\" commands with it and falls back to cmd.exe when it is unset.",
-      "owner": "lib/desktop_agent/_exec.py",
-      "status": "documented"
-    },
     "CONDA_DEFAULT_ENV": {
       "description": "",
       "owner": "",
@@ -4262,11 +4257,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "USERNAME": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "VLM_API_KEY": {
       "description": "",
       "owner": "",
@@ -4678,7 +4668,7 @@
       "status": "documented"
     }
   },
-  "legacy_count": 566,
+  "legacy_count": 565,
   "taskConfig": {
     "compaction.summaryBudgetSeconds": {
       "description": "Legacy values are ignored, including zero and positive values. Summary completion has no wall-clock deadline; cancellation and provider transport failures still apply. Elapsed duration is telemetry, never permission to adopt incomplete output or discard its source.",

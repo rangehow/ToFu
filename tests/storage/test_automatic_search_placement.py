@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib.storage_authority_sql import projection_paths as paths
+from lib.storage import projection_paths as paths
 from serverctl_pkg import local_placement as placement
 
 pytestmark = pytest.mark.unit

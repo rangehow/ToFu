@@ -21,8 +21,8 @@ A real TeX engine also runs when a TeX Live tree is available: ``TOFU_TEX_ROOT``
     curl -sSL -o t.tar.xz https://github.com/rstudio/tinytex-releases/releases/download/v2026.11/TinyTeX-1-linux-x86_64-v2026.11.tar.xz
     tar -xJf t.tar.xz && rm t.tar.xz
 
-With it, the same fixture is built by the Rust node and by the Python node and
-the manifests the Home received are compared field by field.
+With it, the same fixture is built by the Rust node and its received manifest,
+receipt, frozen sources, and SyncTeX location are verified end to end.
 """
 from __future__ import annotations
 
@@ -119,9 +119,9 @@ def _fake_engine(tmp_path: Path) -> dict:
 
 
 class _Node:
-    """One paired, confirmed node process serving a share root ``project``."""
+    """One paired, confirmed Rust node process serving a share root ``project``."""
 
-    def __init__(self, base, tmp_path, name, program, *, env=None, allow_exec=True, body=''):
+    def __init__(self, base, tmp_path, name, *, env=None, allow_exec=True, body=''):
         self.base = base
         home = tmp_path / name
         self.share = home / 'share'
@@ -137,8 +137,7 @@ class _Node:
         host = (f'{name}-machine', f'{name}-host', name[0] * 64)
         args = ['--join', link, '--poll-interval', '0.2', '--root', f'project={self.share}',
                 *(['--allow-exec'] if allow_exec else [])]
-        argv = (node_command('--simulate-host', *host, *args) if program == 'rust'
-                else [sys.executable, '-m', 'tests.chaos.node_main', *host, *args])
+        argv = node_command('--simulate-host', *host, *args)
         environment = dict(os.environ, TOFU_DESKTOP_CONFIG=str(config), HOME=str(home),
                            PYTHONPATH=str(_REPO), NO_PROXY='*', no_proxy='*', **(env or {}))
         if 'TOFU_TEX_ROOT' not in (env or {}):
@@ -226,7 +225,7 @@ def _record_manifests(monkeypatch) -> list:
 
 
 def test_home_builds_a_document_on_the_rust_node(home, scheduler, tmp_path, monkeypatch):  # noqa: F811
-    node = home(tmp_path, 'rust', 'rust', env=_fake_engine(tmp_path))
+    node = home(tmp_path, 'rust', env=_fake_engine(tmp_path))
     manifests = _record_manifests(monkeypatch)
     accepted, result = _build(scheduler)
     # The manifest text is what Python's json.dumps produces for the same value.
@@ -253,7 +252,7 @@ def test_home_builds_a_document_on_the_rust_node(home, scheduler, tmp_path, monk
 def test_cancel_mid_build_settles_and_retires_the_engine(home, scheduler, tmp_path):  # noqa: F811
     from lib.paper.builds import service
     env = _fake_engine(tmp_path)
-    home(tmp_path, 'rust', 'rust', env=env, body=' HOLD')
+    home(tmp_path, 'rust', env=env, body=' HOLD')
     accepted = service.start_preview(_payload(), owner_user_id=int(OWNER), scheduler=scheduler)
     pidfile = Path(env['FAKE_TEX_PIDFILE'])
     child = Path(str(pidfile) + '.child')
@@ -276,7 +275,7 @@ def test_a_node_without_exec_is_refused(home, scheduler, tmp_path):  # noqa: F81
     from lib.desktop import send_desktop_command
     from lib.paper.builds import service
     from lib.paper.builds.errors import BuildError
-    node = home(tmp_path, 'rust', 'rust', allow_exec=False)
+    node = home(tmp_path, 'rust', allow_exec=False)
     with pytest.raises(BuildError, match='enable command execution'):
         service.start_preview(_payload(), owner_user_id=int(OWNER), scheduler=scheduler)
     body = {'schema_version': 1, 'root': 'project', 'project_path': 'paper', 'main_file': 'main.tex',
@@ -288,32 +287,22 @@ def test_a_node_without_exec_is_refused(home, scheduler, tmp_path):  # noqa: F81
 
 @pytest.mark.skipif(_tex_root() is None, reason='no TeX Live tree: set TOFU_TEX_ROOT or provision '
                     '~/.cache/tofu-test-tools/tinytex (see the module docstring)')
-def test_real_engine_manifest_matches_the_python_node(home, scheduler, tmp_path, monkeypatch):  # noqa: F811
+def test_real_engine_produces_verified_manifest_and_location(home, scheduler, tmp_path, monkeypatch):  # noqa: F811
     env = {'TOFU_TEX_ROOT': str(_tex_root())}
     manifests = _record_manifests(monkeypatch)
-    received = {}
-    for program in ('rust', 'python'):
-        node = home(tmp_path, program, program, env=env)
+    node = home(tmp_path, 'rust', env=env)
+    try:
         accepted, result = _build(scheduler)
-        received[program] = result
+    finally:
         node.stop()
-    rust, python = received['rust'], received['python']
-    for result in (rust, python):
-        assert result['receipt']['status'] == 'success', result['receipt']['diagnostics']
-        assert result['location']['page'] == 1
-        assert result['receipt']['toolchain'].startswith('pdfTeX')
-    assert len(manifests) == 2
-    for text in manifests:
-        assert text == json.dumps(json.loads(text), separators=(',', ':'))
-    volatile = {'build_id', 'document_id', 'started_at', 'completed_at', 'artifacts'}
-
-    def stable(receipt):
-        return {key: value for key, value in receipt.items() if key not in volatile}
-    assert stable(rust['receipt']) == stable(python['receipt'])
-    assert list(rust['receipt']) == list(python['receipt'])
-    assert [a['name'] for a in rust['receipt']['artifacts']] == [a['name'] for a in python['receipt']['artifacts']]
-    sources = {program: next(a for a in received[program]['receipt']['artifacts'] if a['name'] == 'sources.json')
-               for program in received}
-    assert sources['rust'] == sources['python']  # byte-identical frozen-source manifest
-    for key in ('file', 'line', 'page', 'rects'):
-        assert rust['location'][key] == python['location'][key]
+    receipt = result['receipt']
+    assert receipt['status'] == 'success', receipt['diagnostics']
+    assert receipt['version_verified'] is True
+    assert receipt['document_id'] == accepted['document_id']
+    assert receipt['toolchain'].startswith('pdfTeX')
+    assert [a['name'] for a in receipt['artifacts']] == [
+        'build.log', 'document.pdf', 'document.synctex.gz', 'sources.json']
+    assert len(manifests) == 1
+    assert manifests[0] == json.dumps(json.loads(manifests[0]), separators=(',', ':'))
+    location = result['location']
+    assert location['file'] == 'main.tex' and location['page'] == 1 and location['rects']

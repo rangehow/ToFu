@@ -32,7 +32,11 @@ from lib.storage_authority_sql.operations_pkg._runs import (
 _ARTIFACT_FORMATS = {"markdown", "html", "svg"}
 
 
-from lib.tool_results.tool_result_query_contract import LIMITS, validate_manifest
+from lib.tool_results.tool_result_query_contract import (
+    LIMITS,
+    _tool_result_digest as _tool_result_digest,
+    validate_manifest,
+)
 _TOOL_RESULT_ARTIFACT_MAX_BYTES = LIMITS['artifactBytes']
 _TOOL_RESULT_RANGE_MAX_BYTES = 64 * 1024
 _TOOL_RESULT_TTL_MAX_MS = 7 * 24 * 60 * 60 * 1000
@@ -43,16 +47,6 @@ _ARTIFACT_COLUMNS = (
     "content, content_sha256, size_bytes, version, parent_id, pinned, meta, "
     "created_at"
 )
-
-
-def _tool_result_digest(artifact_ref: str) -> str:
-    prefix = "tool-result:"
-    digest = str(artifact_ref or "")
-    if digest.startswith(prefix):
-        digest = digest[len(prefix):]
-    if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
-        raise StorageError("database_protocol_error", "Invalid tool artifact ref")
-    return digest
 
 
 def _canonical_manifest_digest_input(content: str) -> bytes | None:

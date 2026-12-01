@@ -489,7 +489,49 @@ mod tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["kind"], json!(STATUS_KIND));
         assert!(relay.browser_available());
+        assert_eq!(
+            call(
+                relay.port(),
+                "POST",
+                "/v1/attach",
+                "https://evil.example",
+                "{}"
+            )
+            .0,
+            403
+        );
         assert_eq!(call(relay.port(), "POST", "/v1/attach", PAGE, "{}").0, 404);
+    }
+
+    #[test]
+    fn burst_exceeds_old_two_job_cap_and_close_wakes_all_waiters() {
+        let relay = Arc::new(relay());
+        assert_eq!(call(relay.port(), "GET", "/v1/status", PAGE, "").0, 200);
+        let mut handles = Vec::new();
+        for _ in 0..24 {
+            let r = relay.clone();
+            handles.push(std::thread::spawn(move || {
+                r.request(
+                    "https://abc-vscode.example.com/api/desktop/poll",
+                    &json!({}),
+                    "",
+                    Duration::from_secs(30),
+                )
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while relay.shared.lock().pending.len() < 24 {
+            assert!(Instant::now() < deadline, "waiters did not queue");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(relay.shared.lock().jobs.len(), 24);
+        relay.close();
+        for handle in handles {
+            assert!(handle.join().unwrap().is_none());
+        }
+        assert!(relay.shared.lock().jobs.is_empty());
+        assert!(relay.shared.lock().pending.is_empty());
+        assert!(take(&relay.shared).is_none());
     }
 
     #[test]

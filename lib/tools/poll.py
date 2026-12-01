@@ -154,7 +154,9 @@ def coordinator_poll_tool() -> dict:
         'canonical or was held (act on delivery.reason). Each settlement carries the Worker\'s whole final '
         'answer (result), its conversation/Turn links and the recorded error of a failed Worker; a delegation that could not start '
         'reports failed_to_start with its error and recovery. Without IDs it lists this request\'s '
-        'Workers that are running or starting. Worker settlement also resumes you automatically. '
+        'Workers that are running or starting, plus this Coordinator\'s pending independent review loops '
+        'under review_loops (poll each loop_id in its own call). Worker settlement also resumes you '
+        'automatically. '
         'A review_loop_id (review-loop-..., from delegate_project_work with review) is polled on its own: each '
         'poll advances the loop (starts the next reviewers or sends findings back to the author) and waits '
         'until it passes or reports an impasse, new input arrives, another Worker settles or wait_s passes.')

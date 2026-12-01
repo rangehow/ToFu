@@ -1476,7 +1476,7 @@ def apply_relayout(page_data: dict, repairs: dict) -> None:
             element['content']['align'] = [horizontal, repair['valign']]
 
 
-_TAG_RE = re.compile(r'<[^>]+>')
+_TAG_RE = re.compile(r'<(?:[A-Za-z]|/[A-Za-z]|[!?])[^>]*>')
 
 
 def _visible_chars(element: dict | None) -> int:

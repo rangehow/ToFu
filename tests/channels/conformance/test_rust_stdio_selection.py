@@ -1,33 +1,31 @@
-"""Auto-discovery and default selection of the Rust channel stdio link.
+"""Single-path selection of the Rust channel stdio link (packages/tofu-channel-stdio).
 
 ``link_binary()`` resolves ``tofu-channel-stdio-link`` in priority order:
 ``TOFU_CHANNEL_STDIO_LINK_BIN`` (fail-closed when set to a non-executable path) >
 ``PATH`` > ``packages/tofu-channel-stdio/target/release/tofu-channel-stdio-link``.
-``stdio_link()`` and ``AdapterHost.from_stdio()`` select ``RustStdioLink``
-automatically whenever ``link_binary()`` finds a binary, falling back to Python
-``StdioLink`` only when no compiled binary exists on disk.
+``stdio_link()`` and ``AdapterHost.from_stdio()`` always construct
+``RustStdioLink`` and fail closed with ``RuntimeError`` naming
+``packages/tofu-channel-stdio`` when no binary exists — the retired Python
+``StdioLink`` fallback has been deleted.
 """
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from lib.channels.protocol import rust_stdio
+from lib.channels.protocol import rust_stdio, stdio
 from lib.channels.protocol.host import AdapterHost
 from lib.channels.protocol.rust_stdio import LINK_BIN_ENV, RustStdioLink, link_binary
-from lib.channels.protocol.stdio import StdioLink, stdio_link
+from lib.channels.protocol.stdio import stdio_link
 from tests.channels.conftest import OWNER
 from tests.channels.conformance.reference import CHANNEL as REF, install_reference_channel
 
 pytestmark = pytest.mark.unit
 
 _ROOT = Path(__file__).resolve().parents[3]
-_CRATE = _ROOT / 'packages' / 'tofu-channel-stdio'
 
 
 def _make_executable(path: Path) -> Path:
@@ -35,40 +33,6 @@ def _make_executable(path: Path) -> Path:
     path.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
     path.chmod(0o755)
     return path
-
-
-def _cargo() -> str | None:
-    found = shutil.which('cargo')
-    if found:
-        return found
-    for home in (os.environ.get('CARGO_HOME'), str(Path.home() / '.cargo')):
-        if home and (Path(home) / 'bin' / 'cargo').is_file():
-            return str(Path(home) / 'bin' / 'cargo')
-    return None
-
-
-@pytest.fixture(scope='session')
-def compiled_link_binary(tmp_path_factory) -> Path:
-    given = os.environ.get(LINK_BIN_ENV)
-    if given and os.path.isfile(given) and os.access(given, os.X_OK):
-        return Path(given).resolve()
-    release = rust_stdio._RELEASE_BINARY
-    if release.is_file() and os.access(release, os.X_OK):
-        return release.resolve()
-    packaged = shutil.which('tofu-channel-stdio-link')
-    if packaged and os.path.isfile(packaged) and os.access(packaged, os.X_OK):
-        return Path(packaged).resolve()
-    cargo = _cargo()
-    if cargo is None:
-        pytest.skip(f'{LINK_BIN_ENV} is unset and cargo is unavailable')
-    target = tmp_path_factory.getbasetemp().parent / 'tofu-channel-stdio-target'
-    subprocess.run(
-        [cargo, 'build', '--locked', '--offline', '--bin', 'tofu-channel-stdio-link'],
-        cwd=_CRATE,
-        check=True,
-        env={**os.environ, 'CARGO_TARGET_DIR': str(target)},
-    )
-    return (target / 'debug' / 'tofu-channel-stdio-link').resolve()
 
 
 # ── link_binary() discovery order and fail-closed validation ─────────────────
@@ -205,31 +169,27 @@ def test_default_launcher_selects_rust_link_automatically(
         assert host.close(5.0)
 
 
-def test_default_launcher_falls_back_to_python_when_no_binary_exists(store, monkeypatch, tmp_path):
-    install_reference_channel(monkeypatch)
+def test_default_launcher_fails_closed_when_no_binary_exists(store, monkeypatch, tmp_path):
     empty_path = tmp_path / 'empty-path'
     empty_path.mkdir()
     monkeypatch.delenv(LINK_BIN_ENV, raising=False)
     monkeypatch.setenv('PATH', str(empty_path))
     monkeypatch.setattr(rust_stdio, '_RELEASE_BINARY', tmp_path / 'missing' / 'tofu-channel-stdio-link')
 
-    env = {**os.environ, 'PYTHONPATH': str(_ROOT)}
-    argv = [sys.executable, '-m', 'tests.channels.conformance.reference']
+    argv = [sys.executable, '-c', 'import sys; sys.stdin.readline()']
+    with pytest.raises(RuntimeError, match='packages/tofu-channel-stdio') as link_err:
+        stdio_link(argv)
+    assert LINK_BIN_ENV in str(link_err.value)
+    with pytest.raises(RuntimeError, match='packages/tofu-channel-stdio') as host_err:
+        AdapterHost.from_stdio(OWNER, REF, argv, store=store)
+    assert LINK_BIN_ENV in str(host_err.value)
 
-    link = stdio_link(argv, env=env, cwd=_ROOT)
-    try:
-        assert isinstance(link, StdioLink)
-        assert not isinstance(link, RustStdioLink)
-    finally:
-        assert link.close(5.0)
 
-    host = AdapterHost.from_stdio(OWNER, REF, argv, env=env, cwd=_ROOT, store=store)
-    try:
-        assert isinstance(host.link, StdioLink)
-        descriptor = host.open()
-        assert descriptor['channel'] == REF
-    finally:
-        assert host.close(5.0)
+def test_python_stdio_link_is_removed_and_not_exported():
+    """Zero dual channel stdio path: Python StdioLink is removed from lib.channels.protocol.stdio."""
+    assert not hasattr(stdio, 'Stdio' + 'Link')
+    assert ('Stdio' + 'Link') not in stdio.__all__
+    assert set(stdio.__all__) == {'serve', 'stdio_link'}
 
 
 def test_default_launcher_fails_closed_on_invalid_explicit_env(compiled_link_binary, store, monkeypatch, tmp_path):

@@ -1,9 +1,8 @@
 """Fault injection for node identity, pairing, trust and the node↔Home link.
 
 Real processes only: an isolated Home (tests/chaos/instance.py: storage host,
-execution host, separate API host), real node processes running the one node
-program (tests/chaos/node.py → ``python -m lib.desktop_agent``, and the same suite again
-with the Rust ``tofu node``), and a network
+execution host, separate API host), real Rust ``tofu-node`` processes
+(tests/chaos/node.py → ``packages/tofu-node``), and a network
 edge between them (tests/chaos/edge.py) that the node can cross only through
 its HTTP proxy and a CodeLab-style ``/proxy/<port>`` prefix. Model Turns are
 scripted (tests/chaos/fake_provider.py) and run node commands through the
@@ -53,7 +52,7 @@ POLL = '/api/desktop/poll'
 
 class Fleet:
     def __init__(self, root: Path, instance: ChaosInstance, provider: fp.ScriptedProvider, edge: Edge,
-                 program: str = 'python'):
+                 program: str = 'rust'):
         self.root, self.instance, self.provider, self.edge = root, instance, provider, edge
         self.program = program
         self.client = InstanceClient(instance.base_url)
@@ -204,13 +203,12 @@ class Fleet:
         assert self.effect_count(nonce) == 1, self.tool_result(nonce)
 
 
-@pytest.fixture(scope='module', params=['python', 'rust'])
-def fleet(tmp_path_factory, request):
-    """One isolated Home and its nodes, for each implementation of the node program."""
-    if request.param == 'rust':
-        from tests.support.tofu_node import node_binary
-        node_binary()
-    root = tmp_path_factory.mktemp(f'chaos-nodes-{request.param}')
+@pytest.fixture(scope='module')
+def fleet(tmp_path_factory):
+    """One isolated Home and its Rust ``tofu-node`` processes."""
+    from tests.support.tofu_node import node_binary
+    node_binary()
+    root = tmp_path_factory.mktemp('chaos-nodes-rust')
     provider = fp.ScriptedProvider().start()
     # Desktop tools in the execution host reach the API host's bridge through
     # the relay record both roles find under their one project (production shape).
@@ -220,7 +218,7 @@ def fleet(tmp_path_factory, request):
     try:
         instance.start()
         edge = Edge(instance.port).start()
-        harness = Fleet(root, instance, provider, edge, program=request.param)
+        harness = Fleet(root, instance, provider, edge, program='rust')
         harness.client.install_route(provider.base_url)
         yield harness
     finally:

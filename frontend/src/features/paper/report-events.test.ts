@@ -249,6 +249,129 @@ describe('report event projection', () => {
     expect(state._seqSeen).toBe(2);
   });
 
+  it('folds per-item batch receipts into the live tool row without output pollution', () => {
+    const { state, apply } = fixture();
+    apply(state, { type: 'tool_start', roundNum: 1, toolCallId: 'batch-1' });
+    expect(apply(state, {
+      type: 'tool_progress', roundNum: 1, toolCallId: 'batch-1',
+      batchTotal: 3, batchDone: 1, batchItem: 'item 1', detail: '1/3 · item 1 · ok',
+      batchOk: true,
+    })).toBe(true);
+    expect(state.toolRounds[0]).toMatchObject({
+      _batchTotal: 3, _batchDone: 1, _batchFailureLowerBound: true,
+    });
+    expect(state.toolRounds[0]._partialOutput).toBeUndefined();
+    expect(state.toolRounds[0]).not.toHaveProperty('detail');
+    expect(state.toolRounds[0]).not.toHaveProperty('batchItem');
+    expect(apply(state, {
+      type: 'tool_progress', roundNum: 1, toolCallId: 'batch-1',
+      batchTotal: 3, batchDone: 2, batchOk: false,
+    })).toBe(true);
+    expect(state.toolRounds[0]).toMatchObject({
+      _batchDone: 2, _batchFailed: 1, _batchFailureLowerBound: true,
+    });
+    expect(state.toolRounds[0]._batchFailedOrdinals).toBe('[2]');
+  });
+
+  it('settles the batch row at tool_done and fences later item receipts', () => {
+    const { state, apply } = fixture();
+    apply(state, { type: 'tool_start', roundNum: 1, toolCallId: 'batch-1' });
+    apply(state, {
+      type: 'tool_progress', roundNum: 1, toolCallId: 'batch-1',
+      batchTotal: 2, batchDone: 1, batchOk: true,
+    });
+    apply(state, { type: 'tool_done', roundNum: 1, toolCallId: 'batch-1',
+      results: [{ title: 'result' }] });
+    expect(state.toolRounds[0]).toMatchObject({ status: 'done', _batchDone: 1 });
+    expect(state.toolRounds[0]._batchFailedOrdinals).toBeUndefined();
+    expect(apply(state, {
+      type: 'tool_progress', roundNum: 1, toolCallId: 'batch-1',
+      batchTotal: 2, batchDone: 2, batchOk: false,
+    })).toBe(false);
+    expect(state.toolRounds[0]).toMatchObject({ status: 'done', _batchDone: 1 });
+    expect(state.toolRounds[0]._batchFailed).toBeUndefined();
+  });
+
+  it('reconstructs current progress from a replayed window after reconnect', () => {
+    const { state, apply } = fixture();
+    const replay = [
+      { type: 'tool_start', seq: 1, roundNum: 1, toolCallId: 'batch-1' },
+      { type: 'tool_progress', seq: 2, roundNum: 1, toolCallId: 'batch-1',
+        batchTotal: 10, batchDone: 1, batchOk: true },
+      { type: 'tool_progress', seq: 3, roundNum: 1, toolCallId: 'batch-1',
+        batchTotal: 10, batchDone: 6, batchOk: false },
+    ];
+    taskReplayIngestPage(state, { events: replay, next_cursor: 4 }, apply);
+    expect(state.toolRounds[0]).toMatchObject({
+      _batchTotal: 10, _batchDone: 6, _batchFailed: 1,
+    });
+    // A later page still replays an older completion ordinal; the view must not
+    // rewind the current count, and must not count one failure twice.
+    taskReplayIngestPage(state, { events: [
+      { type: 'tool_progress', seq: 4, roundNum: 1, toolCallId: 'batch-1',
+        batchTotal: 10, batchDone: 4, batchOk: false },
+    ], next_cursor: 5 }, apply);
+    expect(state.toolRounds[0]).toMatchObject({
+      _batchTotal: 10, _batchDone: 6, _batchFailed: 2,
+    });
+  });
+
+  it('fences ordinary activity after completion while allowing tagged insight work', () => {
+    const { state, apply } = fixture();
+    apply(state, { type: 'done', report: 'body' });
+    expect(apply(state, {
+      type: 'tool_start', roundNum: 9, toolCallId: 'late', toolName: 'fetch_url',
+    })).toBe(false);
+    expect(state.toolRounds).toHaveLength(0);
+    expect(apply(state, {
+      type: 'tool_start', insight: true, roundNum: 4, toolName: 'web_search',
+    })).toBe(false);
+    expect(state.toolRounds).toHaveLength(0);
+
+    expect(apply(state, {
+      type: 'tool_start', insight: true, roundNum: 1,
+      toolCallId: 'insight-1', toolName: 'web_search',
+    })).toBe(true);
+    expect(apply(state, {
+      type: 'tool_progress', insight: true, roundNum: 1, batchTotal: 2, batchDone: 1,
+      batchItem: 'item 1', detail: '1/2 · item 1 · ok', batchOk: true,
+    })).toBe(false);
+    expect(state.toolRounds[0]._batchDone).toBeUndefined();
+    expect(apply(state, {
+      type: 'tool_progress', insight: true, roundNum: 1, toolCallId: 'wrong',
+      batchTotal: 2, batchDone: 1, batchOk: true,
+    })).toBe(false);
+    expect(apply(state, {
+      type: 'tool_progress', insight: true, roundNum: 1, toolCallId: 'insight-1',
+      batchTotal: 2, batchDone: 1, batchOk: true,
+    })).toBe(true);
+    expect(state.toolRounds[0]).toMatchObject({
+      _paperInsight: true, _batchTotal: 2, _batchDone: 1,
+      _batchFailureLowerBound: true,
+    });
+    expect(apply(state, {
+      type: 'tool_done', insight: true, roundNum: 1, toolCallId: 'insight-1',
+    })).toBe(true);
+    expect(state.toolRounds[0].status).toBe('done');
+    expect(apply(state, {
+      type: 'tool_done', roundNum: 9, toolCallId: 'late',
+    })).toBe(false);
+  });
+
+  it('preserves a producer rejection instead of claiming a successful tool', () => {
+    const { state, apply } = fixture();
+    apply(state, { type: 'tool_start', roundNum: 1, toolCallId: 'call' });
+    apply(state, { type: 'tool_done', roundNum: 1, toolCallId: 'call',
+      status: 'rejected', toolContent: 'refusal evidence' });
+    expect(state.toolRounds[0].status).toBe('rejected');
+    expect(state.toolRounds[0].toolContent).toBe('refusal evidence');
+    // A duplicate terminal frame cannot settle or replace the rejection.
+    apply(state, { type: 'tool_done', roundNum: 1, toolCallId: 'call',
+      results: [{ title: 'late duplicate' }] });
+    expect(state.toolRounds[0].status).toBe('rejected');
+    expect(state.toolRounds[0].results).toBeNull();
+  });
+
   it('leaves unknown events untouched and preserves skipped-pass semantics', () => {
     const { state, apply } = fixture();
     const before = structuredClone(state);

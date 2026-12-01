@@ -198,6 +198,24 @@ def test_a_tag_outside_the_rich_text_vocabulary_is_an_author_finding():
         page('<p>把配置写进 <strong>提示词</strong> 的 &lt;ctx&gt; 块<br/>次行</p>')))
 
 
+def test_math_inequalities_in_rich_text_are_not_unknown_html_tags():
+    """HTML5 / HTMLParser keep '< ' and '<0.5%' as literal text; _TAG_RE must
+    neither flag them as unsupported tags nor eat numbers up to </p>."""
+    def page(text):
+        return yaml.safe_dump({'elements': [
+            {'elementId': 'k', 'elementType': 'text', 'bounds': [0, 0, 600, 80],
+             'content': {'fontSize': 18, 'text': text}}]}, allow_unicode=True)
+
+    for sample in (
+        '<p>Trigger when |Δw| < ½·ulp(w_i) ].</p>',
+        '<p>Significant at p < 0.01 and error <0.5%.</p>',
+    ):
+        findings = author._validate_page_text(_deck(), 'pages/01.page', page(sample))
+        assert not any('标签' in f for f in findings), (sample, findings)
+    visible = author._TAG_RE.sub(' ', '<p>Significant at p < 0.01 and error <0.5%.</p>')
+    assert '0.01' in visible and '0.5%' in visible
+
+
 def _one_text_page(text):
     return yaml.safe_dump({'elements': [
         {'elementId': 'k', 'elementType': 'text', 'bounds': [0, 0, 600, 80],

@@ -281,7 +281,7 @@ def _legacy_storage_lease_owner(cmdline: str | None) -> tuple[str, str]:
     if '-m lib.storage_authority_sql' in command:
         return 'storage_authority_sql', 'Storage sidecar'
     # The native Tofu-DB authority (``tofu-db serve``) is exec'd by
-    # lib.storage_authority_sql.native_launch; it is the same child sidecar role,
+    # lib.storage.native_launch; it is the same child sidecar role,
     # never an independent daemon.
     try:
         tokens = shlex.split(command)

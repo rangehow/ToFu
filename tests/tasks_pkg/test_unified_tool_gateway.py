@@ -2378,3 +2378,26 @@ def test_javascript_data_flow_calls_and_reduction():
     assert calls == [('double', {'value':2}, None)]
     assert stats['tool_calls'] == stats['call_stages'] == 1
     assert stats['engine'] == 'quickjs-wasm'
+
+
+def test_exact_search_falls_back_to_summary_when_contract_help_is_empty():
+    catalog = [_tool('produce_paper', description='Run staged CCF-A paper pipeline')]
+    contracts = {
+        'produce_paper': {
+            'contractVersion': '1',
+            'permission': 'write',
+            'idempotency': 'idempotent',
+            'ptcEligible': False,
+            'help': '',
+        }
+    }
+    result = search_executable_catalog(
+        catalog,
+        query='produce_paper',
+        namespace_by_name={'produce_paper': 'production'},
+        contract_documents_by_name=contracts,
+    )
+    assert result['status'] == 'ok'
+    assert len(result['items']) == 1
+    assert result['items'][0]['name'] == 'produce_paper'
+    assert result['items'][0]['help'] == 'Run staged CCF-A paper pipeline'

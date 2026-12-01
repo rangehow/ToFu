@@ -208,7 +208,7 @@ def read_connection(service):
 
 def test_native_stays_warm_across_clients_and_rotates_after_crash(tmp_path, native_environment):
     from lib.storage.supervisor import StorageSupervisor
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     from server_manager import pid_is_alive, read_storage_lease_status
 
     service = NativeStorageService(str(tmp_path), sys.executable)

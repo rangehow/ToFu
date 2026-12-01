@@ -47,9 +47,9 @@ reviewer persona and rubric, and which audits apply; it never forks the graph.
 | 3 | evidence | `03-evidence.json/.md`, `experiment_requests.json`: claim → evidence → strength table; each cited source file is sent as its cited span, never whole | a row per claim; no-evidence claims rated `none`; every weak/none claim has a structured experiment request to the project lead; at least one claim supported |
 | 4 | novelty | `04-novelty.json/.md`: retrieved 2025–2026 candidates, positioning table, related-work BibTeX | a literature source answered; ≥1 retrieved 2025–2026 work positioned; each row has what-they-do / what-we-add, `delta_clear`, and cites a strong/moderate contribution |
 | 5 | outline | `05-outline.json/.md`: sections with one reader takeaway each | exact section ids and order; distinct takeaways; only usable facts; no weak/unsupported claim; every supported claim used; every figure placed once; resume: complete coverage, roles only from owner-confirmed timeline facts |
-| 6 | draft | `06-draft.json/.md`: LaTeX per section | rule lint (hedges/fences); **no invented numbers** (the provenance check below, per section and per edit); no pipeline internals in the text (dossier, fact ids, project lead); citations resolve; references resolve; no placeholders or stray `\section` |
-| 7 | critique | `07-critique.json/.md`: venue-rubric scores, overall, owner checklist, findings, calibrated verdict | well-formed integer scores; every checklist item marked; findings name real sections |
-| 8 | revise | `08-revise.json/.md`: rewritten sections, lint refusals, blind adoption check, dropped patches with their reason | revised sections pass the draft gate; a rewrite is adopted only if the blind pairwise judge prefers it in both orders; a patch dropped by the reference check is reported as `N edits dropped: reference check (errors)`, never as "not needed" |
+| 6 | draft | `06-draft.json/.md`: LaTeX per section (prefix-warmed then drafted in parallel, with instant per-section gate micro-repair) | rule lint (hedges/fences); **`draft.latex-syntax`** (escaped `\%`/`\_`, balanced braces and `\begin/\end`); **no invented numbers** (the provenance check below, per section and per edit); no pipeline internals in the text (dossier, fact ids, project lead); citations resolve (canonical author-year novelty keys); references resolve; no placeholders or stray `\section` |
+| 7 | critique | `07-critique.json/.md`: venue-rubric scores, overall, owner checklist, findings, calibrated verdict (submission text includes resolved `### References`) | well-formed integer scores; every checklist item marked; findings name real sections |
+| 8 | revise | `08-revise.json/.md`: monotonic multi-round targeted revision (parallel per-section rewrites with leading-`\section` strip and instant micro-repair), post-revision critique, blind adoption check, dropped patches with their reason | revised sections pass the draft gate; each adopted round must win the blind pairwise judge in both orders; subsequent rounds continue strictly while lexicographic `_review_badness` falls and open issues remain (no arbitrary round-count cap); `manifest.json` records both `initial_review` and post-revision `review` |
 | 9 | render | `09-render.json/.md`, `build/`: compiled PDF and QA report | compile success; 0 overfull boxes; 0 undefined refs/citations; body (a label after the conclusion, read from `.aux`) within the page limit; kit files byte-identical to the fetch; paper quality owner rows for the sources the document actually inputs (figures captioned/labelled/referenced, fonts embedded, raster DPI) clean; no venue-forbidden package; **paper.template-conformance**: every row of the conformance gate on the final build (official style files loaded unmodified per the `.fls`, no layout overrides, layout equal to the official sample, review mode, page limit, anonymity, required sections; see "Venues"); **paper.appendix-evidence**: every appendix section planned, body-referenced and carrying a checkable artifact or an explicit `NOT-MEASURED` reason (see "Appendix evidence contract"). Repairs repeat while each one strictly lowers the failure measure; the best render is kept |
 | 10 | blind | `10-blind.json/.md`: both presentation orders with scores and reasons, rubric totals over both orders | **paper.blind-ab**: the new version wins in both orders; otherwise nothing is delivered. One win each is reported as **no preference** with both orders' scores, and as position bias when the judge picked the same position twice |
 | 11 | deliver | `<doc_dir>/<output_dir>/`: PDF, `source/`, `manifest.json` (with `provenance` and `references`), audit copies; `11-deliver.md` the provenance and citation-verification report | **deliver.provenance**: every number and citation in the delivered text traces to a source, else nothing is written and each unsourced item is named; **deliver.references**: every cited key resolves to a `verified` record with title, ordered authors and year, and `mismatch`/`not_found`/`retracted`/`unverified`/`unverifiable` refuse; delivered PDF hash equals the render-QA PDF |
@@ -95,7 +95,8 @@ checklists and gates all read the registry, and each rule records its origin.
 | novelty and solid experiments | `paper.novelty`, `paper.solid-experiments`, `paper.claims-supported` | novelty and evidence gates; experiment requests |
 | independent reviewer critique, then targeted revision | `paper.independent-review` | critique gate; revise adopts only on a blind win |
 | no overfull boxes, no broken refs, page limit | `paper.compile-clean` | render gate |
-| every citation is a real, matching, non-retracted work (not only a key in the bib) | `deliver.references` | deliver gate |
+| every citation is a real, matching, non-retracted work (not only a key in the bib) | `deliver.references` | deliver gate (OpenAlex primary; Crossref + arXiv fallback under the same 0.85 title / ±1 year / first-author contract on backend 429/outage) |
+| bare `%` or `_` in LaTeX prose silently truncated rendered paragraphs on small models | `draft.latex-syntax` | draft/revise gate + instant per-section micro-repair |
 | appendix detail must be earned with evidence, never padding; a missing measurement says so | `paper.appendix-evidence` | dossier schema + render gate |
 | blind A/B against the previous draft | `paper.blind-ab` | blind gate |
 | resume looked empty because cut experience was missing | `resume.complete-coverage` | outline gate |
@@ -111,6 +112,31 @@ dossier facts with `status: confirmed` and `source.owner` naming his statement;
 they stay in the private dossier, never in this repository. Facts awaiting his
 confirmation are listed in `02-dossier.md` and `manifest.json`
 (`awaiting_owner`) and cannot be written.
+
+**End-to-end research, figures, simulated CCF-A PC review, and conference slides.**
+Thin bridges inside `lib/longform/documents/` and `scripts/document_pipeline.py`
+connect the full CCF-A research lifecycle without duplicating engines (see
+[MECHANISM_ARCHITECTURE.md](MECHANISM_ARCHITECTURE.md)):
+
+- `from-research <research.json> --out <paper_dir>`: bridges `produce_research`
+  output (survey + open gaps + accepted ideas) into `direction.json`
+  (`tofu.research-direction/v1`), canonical `references.bib`, and a CCF-A
+  `document_brief.json` with `"previous_pdf": "initial_draft"`.
+- `generate-figures <paper_dir>`: compiles publication-grade pure-vector
+  TikZ/pgfplots PDF figures (+ 200-DPI PNG previews and `lib.paper.checks` PDF
+  QA) directly from `results/summary.json` and numeric CSVs (zero `matplotlib`
+  requirement).
+- `"previous_pdf": "initial_draft"` in `document_brief.json`: for brand-new
+  papers with no pre-existing human PDF, compiles the unrevised v0 draft as the
+  blind A/B baseline so delivery still proves the critique/revision loop
+  improved the compiled PDF in both orders.
+- `simulate-review <paper_dir_or_pdf> --models gpt-5.5,gpt-6.1-sol`: runs a
+  3-specialist CCF-A Program Committee (Technical Soundness & Experiments,
+  Novelty & Positioning, Clarity & Visual Presentation inspecting `pdftoppm`
+  rendered PDF pages) + Senior Area Chair meta-review (`simulated_pc_review.{json,md}`).
+- `slides <paper_dir> --style academic`: converts the delivered paper and
+  rendered figure PNGs into lossless verbatim `material` cards and calls
+  `lib/slides/recipe.py::build_deck_from_topic` to produce `conference_talk.pptx`.
 
 **My Context carries the owner's own cross-project directives.** Intake reads
 the owner's active owner-stated or verified My Context items (read-only,

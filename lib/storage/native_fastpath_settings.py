@@ -19,7 +19,7 @@ from typing import Any
 
 from tofu_dotenv import read_dotenv_values, update_dotenv_file
 from lib.error_envelope import BadRequest
-from lib.storage_authority_sql.storage_capabilities import describe_mount
+from lib.storage.storage_capabilities import describe_mount
 
 FASTPATH_ENV = 'TOFU_DB_FASTPATH_DIR'
 _LOCK = threading.RLock()
@@ -98,7 +98,7 @@ def native_fastpath_state(data_dir: Path, runtime: Mapping[str, Any],
 def _automatic_state(data_dir: Path, env: Mapping[str, str]) -> dict[str, Any] | None:
     """Automatic selection, capacity and exit status; never fails the panel."""
     try:
-        from lib.storage_authority_sql.native_fastpath_auto import automatic_state
+        from lib.storage.native_fastpath_auto import automatic_state
 
         return automatic_state(data_dir, env)
     except Exception:

@@ -141,7 +141,7 @@ def test_a_planned_fastpath_exit_runs_the_admitted_engine(
     launch_admission, tmp_path, monkeypatch,
 ):
     """The pre-launch fastpath export runs the bytes the launch will serve."""
-    from lib.storage_authority_sql import native_fastpath_auto
+    from lib.storage import native_fastpath_auto
 
     engine, _pin, _source, spawns = launch_admission
     exits = []

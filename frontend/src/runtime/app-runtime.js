@@ -8790,10 +8790,20 @@ function _renderBatchProgress(round) {
   if (total <= 1) return "";           // a 1-item "batch" adds no information
   const done = Number(round._batchDone) || 0;
   const failed = Number(round._batchFailed) || 0;
+  // Paper folds only observed unsuccessful receipts: push/replay can omit an
+  // earlier frame, and an unsuccessful occurrence may be invalid or cancelled.
+  // Other surfaces keep their existing failure copy.
+  const lowerBound = round._batchFailureLowerBound === true;
+  const count = lowerBound ? `≥${failed}` : String(failed);
+  const failureLabel = lowerBound
+    ? (typeof t === "function"
+      ? t("ptc.calls.unsuccessful", { n: count })
+      : `${count} did not complete successfully`)
+    : `${count} failed`;
   const failHtml = failed
-    ? `<span class="ptool-batch-failed" title="${escapeHtml(String(failed))} failed">${escapeHtml(String(failed))} failed</span>`
+    ? `<span class="ptool-batch-failed" title="${escapeHtml(failureLabel)}">${escapeHtml(failureLabel)}</span>`
     : "";
-  return `<span class="ptool-batch-progress" title="${escapeHtml(String(done))}/${escapeHtml(String(total))}">${escapeHtml(String(done))}/${escapeHtml(String(total))}${failHtml}</span>`;
+  return `<span class="ptool-batch-progress" role="status" aria-live="polite" aria-atomic="true" title="${escapeHtml(String(done))}/${escapeHtml(String(total))}">${escapeHtml(String(done))}/${escapeHtml(String(total))}${failHtml}</span>`;
 }
 
 /* Command interaction state remains lifecycle-owned. The typed presenter
@@ -8990,6 +9000,7 @@ const _SEG_NOTE_REASON_CHIP = {
   branch_context: { labelKey: 'systemNote.reasonBranch', tone: 'info' },
   credential_vault: { labelKey: 'systemNote.reasonCredentialVault', tone: 'info' },
   current_date: { labelKey: 'systemNote.reasonCurrentDate', tone: 'info' },
+  deferred_capabilities: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
   delegate_mode: { labelKey: 'systemNote.reasonDelegateMode', tone: 'info' },
   disclosed_tools: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
   environment: { labelKey: 'systemNote.reasonEnvironment', tone: 'info' },

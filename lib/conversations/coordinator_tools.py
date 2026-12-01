@@ -446,7 +446,7 @@ def refusal_payload(name: str, error: BaseException) -> dict:
     return {'error': str(error) or type(error).__name__, **typed,
             'execution_started': getattr(error, 'execution_started',
                 None if name in {'dispatch_project_assignment', 'delegate_project_work', 'review_project_work',
-                                 'route_to_project'} else False),
+                                 'route_to_project', 'poll'} else False),
             'recovery': getattr(error, 'recovery', None) or (
                 'Read get_project_assignment before retrying an uncertain dispatch.'
                 if name == 'dispatch_project_assignment' else

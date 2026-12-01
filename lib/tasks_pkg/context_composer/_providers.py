@@ -1327,11 +1327,121 @@ def collect_context_blocks(
         _block('disclosed_tools', disclosed, reason=disclosed_reason,
                provenance=disclosed_provenance, recovery_handle='tool:search_tools')
     )
+    deferred_caps, deferred_caps_reason, deferred_caps_prov = (
+        _deferred_capabilities_block(request)
+    )
+    blocks.append(
+        _block('deferred_capabilities', deferred_caps,
+               reason=deferred_caps_reason,
+               provenance=deferred_caps_prov,
+               recovery_handle='tool:search_tools')
+    )
     date = system_prompt_base.section_current_date()
     blocks.append(
         _block('current_date', date)
     )
     return blocks
+
+
+_DEFERRED_CAPABILITIES_GATEWAY_NAMES = frozenset({
+    'search_tools', 'execute_tools', 'execute', 'search', 'program',
+})
+
+
+def _deferred_capabilities_block(
+    request: ComposeRequest,
+) -> tuple[str, str, dict]:
+    """Render a compact name-only index of authorized first-party deferred tools.
+
+    Deferred first-party tools (e.g. bundled production/paper workflows) are
+    authorized in ``task['_executable_tool_catalog']`` but withheld from the
+    initial wire tool list to keep schemas small. Without a name-only map,
+    models — especially smaller models — either fail to realize the workflow
+    exists or guess vague search terms. MCP tools are strictly excluded per
+    the search-only contract (owner decision 2026-11-13).
+    """
+    if 'deferred_capabilities' in request.disabled_blocks:
+        return '', 'disabled', {}
+    gateway = ('execute' if _capability_available(request, 'execute') else
+               'execute_tools' if _capability_available(request, 'execute_tools') else '')
+    if not (_tool_search_guidance_available(request) and gateway):
+        return '', 'discovery_unavailable', {}
+    task = request.task if isinstance(request.task, dict) else {}
+    catalog = task.get('_executable_tool_catalog')
+    if not isinstance(catalog, list) or not catalog:
+        return '', 'no_deferred_capabilities', {}
+    visible = set(request.tool_names or ())
+    namespace_by_name = task.get('_executableToolNamespaceByName')
+    if not isinstance(namespace_by_name, dict):
+        namespace_by_name = {}
+    deferred_names: list[str] = []
+    seen_names: set[str] = set()
+    for tool in catalog:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
+        name = str(fn.get('name') or '').strip()
+        if not name or name in seen_names or name in visible:
+            continue
+        if name in _DEFERRED_CAPABILITIES_GATEWAY_NAMES:
+            continue
+        # Strictly exclude every MCP-namespaced or MCP-tagged tool.
+        ns = str(namespace_by_name.get(name) or '').strip().lower()
+        if name.startswith('mcp__') or 'mcp' in name.lower() or 'mcp' in ns:
+            continue
+        seen_names.add(name)
+        deferred_names.append(name)
+    if not deferred_names:
+        return '', 'no_deferred_capabilities', {}
+
+    cache_key = tuple(sorted(deferred_names))
+    cached = task.get('_deferredCapabilitiesSnapshot')
+    if (isinstance(cached, tuple) and len(cached) == 3
+            and cached[0] == (cache_key, gateway)):
+        return cached[1], '', dict(cached[2])
+
+    spec_group_by_tool: dict[str, tuple[int, str]] = {}
+    try:
+        from lib.tools.registry import all_specs
+        for spec in all_specs():
+            if spec.source == 'plugin' and spec.plugin_name:
+                group = (0, str(spec.plugin_name))
+            else:
+                group = (1, str(spec.namespace or spec.key or 'builtin'))
+            for provided in spec.provides or ():
+                spec_group_by_tool.setdefault(str(provided), group)
+    except Exception as exc:
+        logger.debug('[ContextComposer] tool spec lookup unavailable: %s', exc)
+
+    grouped: dict[tuple[int, str], list[str]] = {}
+    for name in sorted(deferred_names):
+        group = spec_group_by_tool.get(name)
+        if group is None:
+            ns = str(namespace_by_name.get(name) or '').strip() or 'builtin'
+            group = (1, ns)
+        if 'mcp' in group[1].lower():
+            continue
+        grouped.setdefault(group, []).append(name)
+    if not grouped:
+        return '', 'no_deferred_capabilities', {}
+
+    lines = [
+        '<available_capabilities>',
+        f'Authorized built-in deferred tools (inspect exact schema via search_tools, run via {gateway}):',
+    ]
+    for (_rank, label), names in sorted(grouped.items()):
+        lines.append(f'- {label}: {", ".join(names)}')
+    lines.append('</available_capabilities>')
+    content = '\n'.join(lines)
+    provenance = {
+        'count': sum(len(names) for names in grouped.values()),
+        'groups': [label for (_rank, label) in sorted(grouped)],
+    }
+    if isinstance(request.task, dict):
+        request.task['_deferredCapabilitiesSnapshot'] = (
+            (cache_key, gateway), content, provenance,
+        )
+    return content, '', provenance
 
 
 _DISCLOSED_TOOLS_MAX_SHOWN = 16

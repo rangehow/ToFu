@@ -30,7 +30,7 @@ from lib.storage_authority_sql.adapters.base import Backend, Operation, receipt_
 from lib.storage_authority_sql.adapters.connection_pool import DemandConnectionPool
 from lib.storage_authority_sql.config import SidecarConfig
 from lib.storage_authority_sql.json_document import DecodedJsonString, JsonBytes
-from lib.storage_authority_sql.preflight import run_filesystem_preflight
+from lib.storage.preflight import run_filesystem_preflight
 from lib.storage_authority_sql.receipt_codec import (
     COMMAND_RECEIPT_LOOKUP_SQL,
     command_receipt_identity_v2,

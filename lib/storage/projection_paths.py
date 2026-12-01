@@ -206,7 +206,7 @@ def automatic_placement_decision(data_dir: Path, paths: SearchProjectionPaths, *
     legacy = legacy_search_projection_directory(paths)
     if paths.configured_directory or paths.directory == legacy:
         return None
-    from lib.storage_authority_sql import native_fastpath_auto
+    from lib.storage import native_fastpath_auto
 
     try:
         return native_fastpath_auto.search_projection_launch_decision(

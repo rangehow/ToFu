@@ -2562,7 +2562,7 @@ def search_executable_catalog(
             })
             if detailed:
                 item['help'] = _bounded_summary(
-                    contract.get('help') or item['description'], 1200)
+                    contract.get('help') or item['summary'], 1200)
                 errors = _compact_contract_errors(contract.get('errors'))
                 if errors:
                     item['errors'] = errors

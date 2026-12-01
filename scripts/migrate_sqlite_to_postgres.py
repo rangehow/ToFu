@@ -253,7 +253,7 @@ def open_sqlite_snapshot(path: Path) -> Iterator[SQLiteSnapshot]:
 
 @contextmanager
 def _project_lease(data_dir: Path):
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
 
     lease = ProjectLease(
         data_dir,

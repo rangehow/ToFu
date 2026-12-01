@@ -1,18 +1,17 @@
 """The Rust core-side stdio link behind Python's AdapterHost (packages/tofu-channel-stdio).
 
-``RustStdioLink`` (lib/channels/protocol/rust_stdio.py) must keep every
-promise of ``StdioLink``: the stdio contract tests of
+``RustStdioLink`` (lib/channels/protocol/rust_stdio.py) is the sole core-side
+stdio binding: it must pass the stdio contract tests of
 test_protocol_contract.py, and every conformance case of the ``reference-stdio``
 driver with exactly the statuses ``baseline.json`` records for it. The link
-binary comes from ``TOFU_CHANNEL_STDIO_LINK_BIN``, else Cargo builds it into a
-target directory under pytest's temporary root.
+binary comes from ``TOFU_CHANNEL_STDIO_LINK_BIN``, the release output or
+``PATH``, else Cargo builds it into a target directory under pytest's temporary
+root (``conftest.py``).
 """
 from __future__ import annotations
 
 import json
 import os
-import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -20,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from lib.channels.protocol.contract import ERRORS, ProtocolError
+from lib.channels.protocol.rust_stdio import LINK_BIN_ENV
 from tests.channels.conftest import OWNER
 from tests.channels.conformance.cases import CASES
 from tests.channels.conformance.drivers import ReferenceStdioDriver
@@ -29,40 +29,14 @@ from tests.channels.conformance.reference import CHANNEL as REF
 pytestmark = pytest.mark.unit
 
 _ROOT = Path(__file__).resolve().parents[3]
-_CRATE = _ROOT / 'packages' / 'tofu-channel-stdio'
-_LINK_BIN_ENV = 'TOFU_CHANNEL_STDIO_LINK_BIN'
 BASELINE = json.loads(Path(__file__).with_name('baseline.json').read_text(encoding='utf-8'))
 
 
-def _cargo() -> str | None:
-    found = shutil.which('cargo')
-    if found:
-        return found
-    for home in (os.environ.get('CARGO_HOME'), str(Path.home() / '.cargo')):
-        if home and (Path(home) / 'bin' / 'cargo').is_file():
-            return str(Path(home) / 'bin' / 'cargo')
-    return None
-
-
-@pytest.fixture(scope='session')
-def link_binary(tmp_path_factory) -> str:
-    given = os.environ.get(_LINK_BIN_ENV)
-    if given:
-        return given
-    cargo = _cargo()
-    if cargo is None:
-        pytest.skip(f'{_LINK_BIN_ENV} is unset and cargo is unavailable')
-    # Shared by xdist workers of one session; Cargo locks the directory itself.
-    target = tmp_path_factory.getbasetemp().parent / 'tofu-channel-stdio-target'
-    subprocess.run([cargo, 'build', '--bin', 'tofu-channel-stdio-link'], cwd=_CRATE, check=True,
-                   env={**os.environ, 'CARGO_TARGET_DIR': str(target)})
-    return str(target / 'debug' / 'tofu-channel-stdio-link')
-
-
 @pytest.fixture(autouse=True)
-def rust_link(link_binary, monkeypatch) -> str:
-    monkeypatch.setenv(_LINK_BIN_ENV, link_binary)
-    return link_binary
+def rust_link(compiled_link_binary, monkeypatch) -> str:
+    binary = str(compiled_link_binary)
+    monkeypatch.setenv(LINK_BIN_ENV, binary)
+    return binary
 
 
 def _eventually(predicate, *, what: str, timeout: float = 30.0) -> None:

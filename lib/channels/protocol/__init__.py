@@ -5,7 +5,7 @@ Modules:
   codec    — thread keys, external IDs, envelopes <-> core shapes, receipts and health <-> legacy vocabulary
   adapter  — the adapter-side base (``ProtocolAdapter``) and the core link it calls
   host       — the core-side endpoint of one adapter session (``AdapterHost``) and the in-process binding
-  stdio      — the JSON-RPC 2.0 stdio binding (``stdio_link`` default selector, Python ``StdioLink``, ``serve``)
+  stdio      — the JSON-RPC 2.0 stdio binding (``stdio_link`` Rust selector, ``serve`` for Python adapters)
   rust_stdio — the Rust ``tofu-channel-stdio-link`` core-side binding (``RustStdioLink``, ``link_binary``)
 
 Authority: ``contracts/channel_protocol_v1.schema.json``. This package root deliberately

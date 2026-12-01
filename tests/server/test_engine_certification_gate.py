@@ -578,6 +578,36 @@ def test_cross_filesystem_certification_preserves_failure_and_fixture(tmp_path, 
     assert control.read_text() == 'unchanged fixture'
 
 
+@pytest.mark.parametrize('fixture_location', ['external', 'inside-checkout'])
+def test_live_checkout_places_certification_work_root_outside_checkout(tmp_path, fixture_location):
+    """Same-device certification from a live checkout must not trip load_test's live-root guard."""
+    from scripts.tofudb_load_test import _refuse_live_root
+
+    root = tmp_path / 'checkout'
+    (root / 'data').mkdir(parents=True)
+    (root / 'data' / 'native-storage-connection.json').write_text('{"port": 1}\n', encoding='utf-8')
+    if fixture_location == 'external':
+        fixture = tmp_path / 'snapshot' / 'fixture'
+        expected_parent = fixture.parent
+    else:
+        fixture = root / 'data' / 'tofudb-authority'
+        expected_parent = root.parent
+    fixture.mkdir(parents=True)
+    (fixture / 'CONTROL').write_text('fixture control', encoding='utf-8')
+
+    with engines._certification_work_root(root, fixture) as work:
+        assert work.parent == expected_parent
+        assert not work.is_relative_to(root)
+        assert work.stat().st_dev == fixture.stat().st_dev
+        load_root = work / 'runs' / 'r1' / 'load'
+        load_root.mkdir(parents=True)
+        _refuse_live_root(load_root)
+        # Clean up the synthetic run dir so the empty wrapper cleans itself on exit.
+        import shutil
+        shutil.rmtree(work / 'runs')
+    assert not work.exists()
+
+
 def subprocess_head(root: Path) -> str:
     import subprocess
     return subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'], capture_output=True, text=True,

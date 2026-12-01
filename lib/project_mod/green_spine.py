@@ -145,13 +145,16 @@ def _driver_lock(common_dir: Path):
 def _default_batch_verifier(top: Path, base_sha: str, head_sha: str,
                             target_ref: str) -> dict[str, Any]:
     """Run merged-result verification for ``base_sha..head_sha`` in a private warm slot."""
-    from lib.project_mod import landing_verification
-    verdict = landing_verification.verify_merge(
-        top, base_sha, head_sha, source_ref=target_ref)
+    from lib.project_mod import landing_verification as lv
+    del target_ref
+    tree_proc = lv._git(top, 'rev-parse', '--verify', f'{head_sha}^{{tree}}')
+    tree = tree_proc.stdout.strip() if tree_proc.returncode == 0 else None
+    with lv.merge_checkout(top, head_sha) as slot:
+        verdict = lv.verify_merge(top, base_sha, head_sha, slot, tree)
     return {
         'status': verdict.status,
-        'summary': verdict.summary,
-        'failingNodeids': list(verdict.regressions or verdict.failed or ()),
+        'summary': verdict.reason,
+        'failingNodeids': list(verdict.regressions or ()),
         'evidence': verdict.evidence,
         'selected': list(verdict.selected or ()),
     }
@@ -165,10 +168,15 @@ def _default_probe_runner(top: Path, probe_sha: str, failing_nodeids: list[str])
     therefore not a pre-existing failure at that commit).
     """
     from lib.project_mod import landing_verification as lv
-    selector = lv._selector(top)
-    python = lv._python(top)
+    python = lv._project_interpreter(top)
     with tempfile.TemporaryDirectory(prefix='green-spine-probe-') as log_dir:
         with lv._warm_slot(top, probe_sha, 'bisect-probe') as slot:
+            try:
+                selector = lv._load_selector(slot)
+            except (OSError, SyntaxError, ImportError):
+                return 'skip'
+            if selector is None:
+                return 'skip'
             present = [
                 node for node in failing_nodeids
                 if (slot / node.split('::', 1)[0]).exists()

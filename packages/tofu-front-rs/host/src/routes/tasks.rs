@@ -1,0 +1,2874 @@
+//! Native Rust handlers for durable task state, cursor event replay, turn trace,
+//! conversation task listings, and metadata-only request inspector reads
+//! (mirrors `routes/api_v1/tasks.py` + `lib/tasks_pkg/{durable_chat_replay,
+//! request_inspector,turn_trace,event_log}.py` + `lib/task_replay/task_replay.py`):
+//! - `GET` / `HEAD` `/api/v4/tasks/by-conv/{conv_id}`
+//! - `GET` / `HEAD` `/api/v4/tasks/{task_id}`
+//! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/events`
+//! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/trace`
+//! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/requests`
+//!
+//! When `?view=current` (default) hits an actively running worker job in
+//! `worker_job.active.list`, or when `/trace` has live events without a settled
+//! attempt summary, the handler falls through cleanly to Python so live
+//! in-process task registries and full event-log span folds remain authoritative.
+//!
+//! Intentionally kept proxied to Python:
+//! - `GET /api/v4/tasks` (aggregates 15+ in-process `TaskRuntime` registries)
+//! - `GET /api/v4/tasks/{id}/stream` (live SSE replay over `TaskRuntime`)
+//! - `GET /api/v4/tasks/conv-wire/{conv_id}`, `/requests/{round_num}`,
+//!   `/raw-archives/{archive_id}/{part}`, `/proof` (full delta snapshot
+//!   reconstruction, raw archive chunking, proof assembly)
+//! - `POST /api/v4/tasks/start`, `POST /api/v4/tasks/{id}/{abort,tool_result}`,
+//!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
+
+use crate::auth::AuthContext;
+use crate::routes::{
+    percent_decode_segment, query_param, require_owner_id, v4_bad_request,
+    v4_conditional_read_response, v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+const TASK_REPLAY_FORMAT: &str = "tofu.task-replay/v1";
+const DURABLE_CHAT_REPLAY_FETCH_LIMIT: i64 = 129;
+const TASK_REPLAY_HTTP_PAGE_MAX_EVENTS: usize = 128;
+const TASK_REPLAY_HTTP_PAGE_MAX_EVENT_BYTES: usize = 1024 * 1024;
+const RECOVERY_RETIRED_STATUS: &str = "interrupted";
+const TERMINAL_STATUSES: [&str; 4] = ["done", "error", "aborted", "interrupted"];
+const TERMINAL_EVENT_TYPES: [&str; 3] = ["done", "error", "aborted"];
+const RESERVED_TASK_SEGMENTS: [&str; 3] = ["start", "by-conv", "conv-wire"];
+
+const PUBLIC_RESULT_METADATA_FIELDS: [&str; 31] = [
+    "finishReason",
+    "streamState",
+    "usage",
+    "preset",
+    "toolSummary",
+    "model",
+    "provider_id",
+    "routeSnapshot",
+    "thinkingDepth",
+    "costExperiment",
+    "programRuns",
+    "toolOrchestrationDecisions",
+    "programmaticAdoptionNudges",
+    "toolRoundTripNudges",
+    "todoState",
+    "todoBlocked",
+    "waitingOn",
+    "apiRounds",
+    "compactionUsage",
+    "promptAdmission",
+    "modifiedFiles",
+    "modifiedFileList",
+    "flowMode",
+    "flowPhase",
+    "flowIteration",
+    "flowProjection",
+    "turnRole",
+    "emits",
+    "vuMsgId",
+    "autopilotRunId",
+    "flowStopReason",
+];
+
+const TURN_PROJECTION_PUBLIC_FIELDS: [&str; 11] = [
+    "usage",
+    "apiRounds",
+    "todoState",
+    "waitingOn",
+    "modifiedFiles",
+    "modifiedFileList",
+    "model",
+    "preset",
+    "thinkingDepth",
+    "provider_id",
+    "routeSnapshot",
+];
+
+const TRACE_CONTRACT_VERSION: i64 = 1;
+const TRACE_MAX_SPANS: usize = 256;
+const TRACE_MAX_GAPS: usize = 128;
+const TRACE_MAX_STATUS_ENTRIES: usize = 128;
+const TRACE_MAX_CLIENT_OBSERVATIONS: usize = 64;
+const TRACE_MAX_PERSISTED_BYTES: usize = 96 * 1024;
+const TRACE_MAX_COUNTER: i64 = 2_147_483_647;
+const TRACE_SOURCES: [&str; 4] = [
+    "event-log",
+    "live-projection",
+    "turn-snapshot",
+    "attempt-receipts",
+];
+const TRACE_PAYLOAD_TYPES: [&str; 22] = [
+    "aborted",
+    "compaction",
+    "compaction_done",
+    "done",
+    "error",
+    "interrupted",
+    "memory_prefetch",
+    "model_fallback",
+    "model_request_complete",
+    "model_request_start",
+    "phase",
+    "retry_reset",
+    "round_end",
+    "round_start",
+    "round_usage",
+    "step_complete",
+    "step_start",
+    "tool_complete",
+    "tool_progress",
+    "tool_result",
+    "tool_start",
+    "workspace_admission_wait",
+];
+
+const REQUEST_INSPECTOR_PROJECTION: &str = "request-inspector/v1";
+const STRUCTURAL_EVENT_TYPES: [&str; 6] = [
+    "flow_iteration",
+    "messages_snapshot",
+    "round_end",
+    "round_start",
+    "round_usage",
+    "tool_wire_projection",
+];
+const FLOW_EVENT_PREFIXES: [&str; 2] = ["flow_", "endpoint_"];
+const DELTA_MARKER: &str = "prefixLen";
+const FOLD_CHILD_MERGE_MAX: usize = 32;
+const LEGACY_STATE_LABEL_MARKERS: [&str; 3] = ["工具结果后", "最终回复后", "Fallback"];
+
+enum TasksRoute {
+    ByConv(String),
+    TaskGet(String),
+    TaskEvents(String),
+    TaskTrace(String),
+    TaskRequests(String),
+}
+
+fn match_route(path: &str) -> Option<TasksRoute> {
+    if let Some(rest) = path.strip_prefix("/api/v4/tasks/by-conv/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            let conv_id = percent_decode_segment(rest)?;
+            return Some(TasksRoute::ByConv(conv_id));
+        }
+        return None;
+    }
+    let rest = path.strip_prefix("/api/v4/tasks/")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(raw_task) = rest.strip_suffix("/events") {
+        if !raw_task.is_empty() && !raw_task.contains('/') {
+            let task_id = percent_decode_segment(raw_task)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskEvents(task_id));
+            }
+        }
+        return None;
+    }
+    if let Some(raw_task) = rest.strip_suffix("/trace") {
+        if !raw_task.is_empty() && !raw_task.contains('/') {
+            let task_id = percent_decode_segment(raw_task)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskTrace(task_id));
+            }
+        }
+        return None;
+    }
+    if let Some(raw_task) = rest.strip_suffix("/requests") {
+        if !raw_task.is_empty() && !raw_task.contains('/') {
+            let task_id = percent_decode_segment(raw_task)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskRequests(task_id));
+            }
+        }
+        return None;
+    }
+    if !rest.contains('/') {
+        let task_id = percent_decode_segment(rest)?;
+        if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+            return Some(TasksRoute::TaskGet(task_id));
+        }
+    }
+    None
+}
+
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if !matches!(method, &Method::GET | &Method::HEAD) {
+        return None;
+    }
+    match match_route(path)? {
+        TasksRoute::ByConv(conv_id) => {
+            let decoded_path = format!("/api/v4/tasks/by-conv/{conv_id}");
+            handle_by_conv(
+                routes,
+                method,
+                &decoded_path,
+                &conv_id,
+                query,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        TasksRoute::TaskGet(task_id) => {
+            let decoded_path = format!("/api/v4/tasks/{task_id}");
+            handle_get_task(
+                routes,
+                method,
+                &decoded_path,
+                &task_id,
+                query,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        TasksRoute::TaskEvents(task_id) => {
+            let decoded_path = format!("/api/v4/tasks/{task_id}/events");
+            handle_task_events(
+                routes,
+                method,
+                &decoded_path,
+                &task_id,
+                query,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        TasksRoute::TaskTrace(task_id) => {
+            let decoded_path = format!("/api/v4/tasks/{task_id}/trace");
+            handle_task_trace(
+                routes,
+                method,
+                &decoded_path,
+                &task_id,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        TasksRoute::TaskRequests(task_id) => {
+            let decoded_path = format!("/api/v4/tasks/{task_id}/requests");
+            Some(
+                handle_task_requests(
+                    routes,
+                    method,
+                    &decoded_path,
+                    &task_id,
+                    headers,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+    }
+}
+
+// ── Shared durable task helpers ──────────────────────────────────────
+
+fn parse_task_read_view(query: Option<&str>) -> Result<bool, &'static str> {
+    let mut values = Vec::new();
+    if let Some(q) = query {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            if k == "view" {
+                values.push(v.into_owned());
+            }
+        }
+    }
+    if values.len() > 1 {
+        return Err("view must be current or durable");
+    }
+    if let Some(first) = values.first() {
+        match first.as_str() {
+            "current" => return Ok(false),
+            "durable" => return Ok(true),
+            _ => return Err("view must be current or durable"),
+        }
+    }
+    Ok(false)
+}
+
+fn nonneg_i64(val: Option<&Value>) -> i64 {
+    match val {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0)
+            .max(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0).max(0),
+        _ => 0,
+    }
+}
+
+fn json_i64(val: Option<&Value>) -> i64 {
+    match val {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn json_object(val: Option<&Value>) -> Map<String, Value> {
+    match val {
+        Some(Value::Object(map)) => map.clone(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Map::new();
+            }
+            serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default()
+        }
+        _ => Map::new(),
+    }
+}
+
+fn is_complete_error_envelope(obj: &Map<String, Value>) -> bool {
+    let str_fields = [
+        "kind", "severity", "message", "hint", "detail", "model", "context", "source", "raw",
+    ];
+    if !str_fields
+        .iter()
+        .all(|f| obj.get(*f).is_some_and(Value::is_string))
+    {
+        return false;
+    }
+    if !obj.get("retryable").is_some_and(Value::is_boolean) {
+        return false;
+    }
+    if !matches!(
+        obj.get("severity").and_then(Value::as_str),
+        Some("warning" | "error")
+    ) {
+        return false;
+    }
+    obj.get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn make_generic_error_envelope(raw_text: &str) -> Value {
+    let detail: String = raw_text.chars().take(200).collect();
+    let raw: String = raw_text.chars().take(300).collect();
+    json!({
+        "kind": "generic",
+        "severity": "error",
+        "retryable": false,
+        "message": "⚠️ 模型调用失败\nLLM call failed",
+        "hint": "解决办法 / How to fix:\n• 展开下方错误详情查看原始原因。\n• 若反复出现，请查看服务器日志（logs/error.log）定位根因；若确认是 Key/配额问题，再前往 「设置 → Keys / Providers」 处理。\n\n• Expand the error detail below for the underlying cause.\n• If it recurs, check the server logs (logs/error.log) for the root cause; only if it proves to be a key/quota problem, go to \"Settings → Keys / Providers\".",
+        "detail": detail,
+        "model": "",
+        "context": "",
+        "source": "",
+        "raw": raw,
+        "titleKey": "err.k.generic.title",
+        "hintKey": "err.k.generic.hint",
+    })
+}
+
+/// Deserialize `task_results.error` matching `lib/error_envelope/_serde.py:from_json`.
+/// Returns `Err(())` only if an incomplete typed JSON dict requires Python's
+/// full multi-kind title table to normalize.
+fn parse_error_envelope(val: Option<&Value>) -> Result<Option<Value>, ()> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        Value::Null => Ok(None),
+        Value::Object(obj) => {
+            if is_complete_error_envelope(obj) {
+                Ok(Some(Value::Object(obj.clone())))
+            } else {
+                Err(())
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.starts_with('{') {
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                    if obj.contains_key("kind") {
+                        return if is_complete_error_envelope(&obj) {
+                            Ok(Some(Value::Object(obj)))
+                        } else {
+                            Err(())
+                        };
+                    }
+                    return Ok(Some(make_generic_error_envelope(trimmed)));
+                }
+            }
+            Ok(Some(make_generic_error_envelope(trimmed)))
+        }
+        other => Ok(Some(make_generic_error_envelope(&other.to_string()))),
+    }
+}
+
+const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
+
+async fn has_active_worker_for_conv(routes: &NativeRoutes, owner: i64, conv_id: &str) -> bool {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
+    let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
+        return false;
+    };
+    rows.iter()
+        .any(|row| row.get("conversationId").and_then(Value::as_str) == Some(conv_id))
+}
+
+async fn has_active_worker_for_task(routes: &NativeRoutes, owner: i64, task_id: &str) -> bool {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
+    let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
+        return false;
+    };
+    rows.iter()
+        .any(|row| row.get("taskId").and_then(Value::as_str) == Some(task_id))
+}
+
+async fn owned_task_replay_record(
+    routes: &NativeRoutes,
+    task_id: &str,
+    owner: i64,
+    include_terminal_payload: bool,
+    include_metadata: bool,
+) -> Result<Option<(Map<String, Value>, i64)>, RouteStorageError> {
+    if task_id.is_empty() {
+        return Ok(None);
+    }
+    let mut payload = Map::new();
+    payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert(
+        "include_terminal_payload".to_owned(),
+        Value::Bool(include_terminal_payload),
+    );
+    payload.insert("include_metadata".to_owned(), Value::Bool(include_metadata));
+    let raw = routes.query("task_results.replay_get", payload).await?;
+    let Some(obj) = raw.as_object() else {
+        return Ok(None);
+    };
+    let updated_at_ms = nonneg_i64(obj.get("updated_at_ms"));
+    Ok(Some((obj.clone(), updated_at_ms)))
+}
+
+async fn read_event_bounds(
+    routes: &NativeRoutes,
+    task_id: &str,
+) -> Result<(i64, i64, i64), RouteStorageError> {
+    if task_id.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let mut payload = Map::new();
+    payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    let raw = routes.query("event.bounds", payload).await?;
+    let obj = raw.as_object();
+    let retained_count = obj
+        .map(|m| nonneg_i64(m.get("retained_count")))
+        .unwrap_or(0);
+    if retained_count == 0 {
+        return Ok((0, 0, 0));
+    }
+    let base_cursor = obj.map(|m| nonneg_i64(m.get("base_cursor"))).unwrap_or(0);
+    let next_cursor = obj
+        .map(|m| nonneg_i64(m.get("next_cursor")))
+        .unwrap_or(0)
+        .max(base_cursor + 1);
+    Ok((retained_count, base_cursor, next_cursor))
+}
+
+#[derive(Clone)]
+struct DurableSnapshot {
+    task_id: String,
+    user_id: i64,
+    status: String,
+    conv_id: String,
+    content: String,
+    thinking: String,
+    error: Option<Value>,
+    metadata: Map<String, Value>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    completed_at_ms: i64,
+    retained_count: i64,
+    base_cursor: i64,
+    next_cursor: i64,
+}
+
+impl DurableSnapshot {
+    fn is_terminal(&self) -> bool {
+        TERMINAL_STATUSES.contains(&self.status.as_str())
+    }
+
+    fn from_record(
+        task_id: &str,
+        owner: i64,
+        record: &Map<String, Value>,
+        record_updated_at_ms: i64,
+        bounds: (i64, i64, i64),
+    ) -> Result<Self, ()> {
+        let metadata = json_object(record.get("metadata"));
+        let status = record
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("running")
+            .to_ascii_lowercase();
+        let created_at_ms = nonneg_i64(record.get("created_at"));
+        let completed_at_ms = nonneg_i64(record.get("completed_at"));
+        let updated_at_ms = if record_updated_at_ms > 0 {
+            record_updated_at_ms
+        } else if completed_at_ms > 0 {
+            completed_at_ms
+        } else {
+            created_at_ms
+        };
+        let error = parse_error_envelope(record.get("error"))?;
+        Ok(Self {
+            task_id: task_id.to_owned(),
+            user_id: owner,
+            status,
+            conv_id: record
+                .get("conv_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            content: record
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            thinking: record
+                .get("thinking")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            error,
+            metadata,
+            created_at_ms,
+            updated_at_ms,
+            completed_at_ms,
+            retained_count: bounds.0,
+            base_cursor: bounds.1,
+            next_cursor: bounds.2,
+        })
+    }
+
+    fn public_task_json(&self) -> Value {
+        let created_at = if self.created_at_ms != 0 {
+            (self.created_at_ms as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let updated_at = if self.updated_at_ms != 0 {
+            (self.updated_at_ms as f64) / 1000.0
+        } else {
+            created_at
+        };
+        let finished_at = if self.is_terminal() && self.completed_at_ms != 0 {
+            json!((self.completed_at_ms as f64) / 1000.0)
+        } else {
+            Value::Null
+        };
+        let meta = if !self.conv_id.is_empty() {
+            json!({"convId": self.conv_id})
+        } else {
+            json!({})
+        };
+
+        let mut task = Map::new();
+        task.insert("id".to_owned(), Value::String(self.task_id.clone()));
+        task.insert("kind".to_owned(), Value::String("chat".to_owned()));
+        task.insert("status".to_owned(), Value::String(self.status.clone()));
+        task.insert("convId".to_owned(), Value::String(self.conv_id.clone()));
+        task.insert("content".to_owned(), Value::String(self.content.clone()));
+        task.insert("thinking".to_owned(), Value::String(self.thinking.clone()));
+        task.insert(
+            "error".to_owned(),
+            self.error.clone().unwrap_or(Value::Null),
+        );
+        task.insert("created_at".to_owned(), json!(created_at));
+        task.insert("updated_at".to_owned(), json!(updated_at));
+        task.insert("finished_at".to_owned(), finished_at);
+        task.insert(
+            "event_replay".to_owned(),
+            json!({
+                "retained_count": self.retained_count,
+                "base_cursor": self.base_cursor,
+                "next_cursor": self.next_cursor,
+            }),
+        );
+        task.insert("meta".to_owned(), meta);
+        for field in PUBLIC_RESULT_METADATA_FIELDS {
+            if let Some(val) = self.metadata.get(field) {
+                task.insert(field.to_owned(), val.clone());
+            }
+        }
+        task.insert("readSource".to_owned(), Value::String("durable".to_owned()));
+        Value::Object(task)
+    }
+}
+
+async fn bound_attempt(
+    routes: &NativeRoutes,
+    snapshot: &DurableSnapshot,
+    metadata: &Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    if snapshot.is_terminal() && snapshot.status != RECOVERY_RETIRED_STATUS {
+        return None;
+    }
+    if snapshot.conv_id.is_empty() {
+        return None;
+    }
+    let turn_id = metadata
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let attempt_id = metadata
+        .get("attemptId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let mut payload = Map::new();
+    payload.insert(
+        "attempt_id".to_owned(),
+        Value::String(attempt_id.to_owned()),
+    );
+    payload.insert("user_id".to_owned(), Value::from(snapshot.user_id));
+    let Ok(val) = routes.query("turn.attempt.get", payload).await else {
+        return None;
+    };
+    let attempt = val.as_object()?;
+    let st = attempt.get("status").and_then(Value::as_str)?;
+    let status_ok = if snapshot.is_terminal() {
+        st == snapshot.status
+    } else {
+        matches!(st, "pending" | "running")
+    };
+    if attempt.get("taskId").and_then(Value::as_str) != Some(snapshot.task_id.as_str())
+        || attempt.get("turnId").and_then(Value::as_str) != Some(turn_id)
+        || attempt.get("conversationId").and_then(Value::as_str) != Some(snapshot.conv_id.as_str())
+        || !status_ok
+    {
+        return None;
+    }
+    Some(attempt.clone())
+}
+
+async fn apply_turn_projection(
+    routes: &NativeRoutes,
+    mut snapshot: DurableSnapshot,
+) -> DurableSnapshot {
+    let Some(attempt) = bound_attempt(routes, &snapshot, &snapshot.metadata).await else {
+        return snapshot;
+    };
+    let Some(turn_id) = attempt.get("turnId").and_then(Value::as_str) else {
+        return snapshot;
+    };
+    let Some(attempt_id) = attempt.get("attemptId").and_then(Value::as_str) else {
+        return snapshot;
+    };
+    let mut turn_payload = Map::new();
+    turn_payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(snapshot.conv_id.clone()),
+    );
+    turn_payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    turn_payload.insert("user_id".to_owned(), Value::from(snapshot.user_id));
+    let Ok(turn_val) = routes.query("turn.get", turn_payload).await else {
+        return snapshot;
+    };
+    let Some(turn) = turn_val.as_object() else {
+        return snapshot;
+    };
+    if turn.get("currentAttemptId").and_then(Value::as_str) != Some(attempt_id) {
+        return snapshot;
+    }
+    let projection = turn.get("projection").and_then(Value::as_object);
+    if let Some(proj) = projection {
+        for field in TURN_PROJECTION_PUBLIC_FIELDS {
+            if let Some(val) = proj.get(field) {
+                snapshot.metadata.insert(field.to_owned(), val.clone());
+            }
+        }
+        snapshot.content = proj
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        snapshot.thinking = proj
+            .get("thinking")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+    } else {
+        snapshot.content.clear();
+        snapshot.thinking.clear();
+    }
+    if let Some(st) = attempt.get("status").and_then(Value::as_str) {
+        snapshot.status = st.to_owned();
+    }
+    let turn_updated_at_ms = nonneg_i64(turn.get("updatedAt"));
+    snapshot.updated_at_ms = snapshot.updated_at_ms.max(turn_updated_at_ms);
+    snapshot
+}
+
+// ── 1. GET /api/v4/tasks/by-conv/{conv_id} ───────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_by_conv(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    conv_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+
+    let mut conv_payload = Map::new();
+    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    conv_payload.insert("user_id".to_owned(), Value::from(owner));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
+    match routes.query("conversation.get", conv_payload).await {
+        Ok(Value::Null) => {
+            return Some(v4_not_found(
+                method,
+                "Conversation not found",
+                path,
+                request_id,
+            ));
+        }
+        Ok(Value::Object(_)) => {}
+        Ok(_) => {
+            return Some(v4_not_found(
+                method,
+                "Conversation not found",
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+
+    let limit = query_param(query, "limit")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(30)
+        .clamp(1, 100);
+
+    let before: Option<i64> = match query_param(query, "before").filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(v) => Some(v.max(0)),
+            Err(_) => {
+                return Some(v4_bad_request(
+                    method,
+                    "before must be an integer ms cursor",
+                    path,
+                    request_id,
+                ));
+            }
+        },
+    };
+
+    // On first page (no `before` cursor), if an active worker job is running
+    // for this conversation, fall through to Python so live in-memory rows
+    // (`live: true`, `userPreview`) are included.
+    if before.is_none() && has_active_worker_for_conv(routes, owner, conv_id).await {
+        return None;
+    }
+
+    let mut rows: HashMap<String, Map<String, Value>> = HashMap::new();
+    let mut persisted_ids: HashSet<String> = HashSet::new();
+    let mut read_error = false;
+    let mut durable_has_more = false;
+
+    let mut trace_payload = Map::new();
+    trace_payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    trace_payload.insert("user_id".to_owned(), Value::from(owner));
+    trace_payload.insert("limit".to_owned(), Value::from(limit));
+    if let Some(cursor_ms) = before {
+        trace_payload.insert("before_created_at".to_owned(), Value::from(cursor_ms));
+    }
+    match routes.query("turn.timing_trace.list", trace_payload).await {
+        Ok(val) => {
+            if let Some(obj) = val.as_object() {
+                durable_has_more = obj
+                    .get("has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(records) = obj.get("records").and_then(Value::as_array) {
+                    for rec in records {
+                        let Some(rec_obj) = rec.as_object() else {
+                            continue;
+                        };
+                        let tid = rec_obj.get("task_id").and_then(Value::as_str).unwrap_or("");
+                        if tid.is_empty() || rows.contains_key(tid) {
+                            continue;
+                        }
+                        let mut item = Map::new();
+                        item.insert("taskId".to_owned(), Value::String(tid.to_owned()));
+                        item.insert(
+                            "status".to_owned(),
+                            Value::String(
+                                rec_obj
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                            ),
+                        );
+                        item.insert(
+                            "createdAt".to_owned(),
+                            Value::from(json_i64(rec_obj.get("created_at"))),
+                        );
+                        item.insert(
+                            "completedAt".to_owned(),
+                            rec_obj.get("settled_at").cloned().unwrap_or(Value::Null),
+                        );
+                        item.insert(
+                            "turnId".to_owned(),
+                            Value::String(
+                                rec_obj
+                                    .get("turn_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                            ),
+                        );
+                        item.insert("live".to_owned(), Value::Bool(false));
+                        rows.insert(tid.to_owned(), item);
+                        persisted_ids.insert(tid.to_owned());
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            read_error = true;
+        }
+    }
+
+    let fetch_limit = (limit * 4).max(limit + 1).clamp(60, 1000);
+    let mut legacy_has_more = false;
+    let mut summary_payload = Map::new();
+    summary_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    summary_payload.insert("limit".to_owned(), Value::from(fetch_limit));
+    summary_payload.insert("user_id".to_owned(), Value::from(owner));
+    summary_payload.insert("scan_limit".to_owned(), Value::from(10_000));
+    summary_payload.insert(
+        "order_by".to_owned(),
+        Value::String("created_at_desc".to_owned()),
+    );
+    match routes
+        .query("task_results.summary_list", summary_payload)
+        .await
+    {
+        Ok(val) => {
+            if let Some(records) = val
+                .as_object()
+                .and_then(|o| o.get("records"))
+                .and_then(Value::as_array)
+            {
+                legacy_has_more = (records.len() as i64) >= fetch_limit;
+                for row in records {
+                    let Some(row_obj) = row.as_object() else {
+                        continue;
+                    };
+                    let Some(tid) = row_obj.get("key").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if rows.contains_key(tid) {
+                        continue;
+                    }
+                    let created_at = json_i64(row_obj.get("created_at"));
+                    if let Some(b) = before {
+                        if created_at >= b {
+                            continue;
+                        }
+                    }
+                    let mut item = Map::new();
+                    item.insert("taskId".to_owned(), Value::String(tid.to_owned()));
+                    item.insert(
+                        "status".to_owned(),
+                        Value::String(
+                            row_obj
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        ),
+                    );
+                    item.insert("createdAt".to_owned(), Value::from(created_at));
+                    item.insert(
+                        "completedAt".to_owned(),
+                        row_obj.get("completed_at").cloned().unwrap_or(Value::Null),
+                    );
+                    item.insert("live".to_owned(), Value::Bool(false));
+                    rows.insert(tid.to_owned(), item);
+                    persisted_ids.insert(tid.to_owned());
+                }
+            }
+        }
+        Err(_) => {
+            read_error = true;
+        }
+    }
+
+    let mut tasks: Vec<Map<String, Value>> = rows.into_values().collect();
+    tasks.sort_by(|a, b| {
+        let ca = json_i64(a.get("createdAt"));
+        let cb = json_i64(b.get("createdAt"));
+        cb.cmp(&ca)
+    });
+    tasks.truncate(limit as usize);
+
+    let parent_ids: BTreeSet<String> = tasks
+        .iter()
+        .filter_map(|t| t.get("taskId").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+
+    if !parent_ids.is_empty() {
+        let mut ev_payload = Map::new();
+        ev_payload.insert(
+            "task_ids".to_owned(),
+            Value::Array(parent_ids.iter().cloned().map(Value::String).collect()),
+        );
+        match routes.query("event.inspector_summary", ev_payload).await {
+            Ok(summary_val) => {
+                let records = summary_val
+                    .as_object()
+                    .and_then(|o| o.get("records"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let parent_created: HashMap<String, i64> = tasks
+                    .iter()
+                    .filter_map(|t| {
+                        let id = t.get("taskId").and_then(Value::as_str)?.to_owned();
+                        Some((id, json_i64(t.get("createdAt"))))
+                    })
+                    .collect();
+
+                for record in &records {
+                    let Some(rec_obj) = record.as_object() else {
+                        continue;
+                    };
+                    let tid = rec_obj.get("task_id").and_then(Value::as_str).unwrap_or("");
+                    if let Some((parent, agent_id)) = tid.split_once("#agent:") {
+                        if !agent_id.is_empty() && parent_ids.contains(parent) {
+                            let first_ms = json_i64(rec_obj.get("first_event_at_ms"));
+                            let created = if first_ms != 0 {
+                                first_ms
+                            } else {
+                                *parent_created.get(parent).unwrap_or(&0)
+                            };
+                            let mut child = Map::new();
+                            child.insert("taskId".to_owned(), Value::String(tid.to_owned()));
+                            child.insert(
+                                "parentTaskId".to_owned(),
+                                Value::String(parent.to_owned()),
+                            );
+                            child.insert("agentId".to_owned(), Value::String(agent_id.to_owned()));
+                            child.insert("isSwarmAgent".to_owned(), Value::Bool(true));
+                            child.insert(
+                                "status".to_owned(),
+                                Value::String("swarm-agent".to_owned()),
+                            );
+                            child.insert("createdAt".to_owned(), Value::from(created));
+                            child.insert("completedAt".to_owned(), Value::Null);
+                            child.insert("live".to_owned(), Value::Bool(false));
+                            tasks.push(child);
+                        }
+                    }
+                }
+
+                tasks.sort_by(|a, b| {
+                    let ca = json_i64(a.get("createdAt"));
+                    let cb = json_i64(b.get("createdAt"));
+                    let ta = a.get("taskId").and_then(Value::as_str).unwrap_or("");
+                    let tb = b.get("taskId").and_then(Value::as_str).unwrap_or("");
+                    (cb, tb).cmp(&(ca, ta))
+                });
+
+                let mut summary_by_id: HashMap<String, &Map<String, Value>> = HashMap::new();
+                for record in &records {
+                    if let Some(rec_obj) = record.as_object() {
+                        if let Some(tid) = rec_obj.get("task_id").and_then(Value::as_str) {
+                            summary_by_id.insert(tid.to_owned(), rec_obj);
+                        }
+                    }
+                }
+                for task in &mut tasks {
+                    if let Some(tid) = task.get("taskId").and_then(Value::as_str) {
+                        if let Some(rec) = summary_by_id.get(tid) {
+                            task.insert(
+                                "requestCount".to_owned(),
+                                Value::from(json_i64(rec.get("request_count"))),
+                            );
+                            task.insert(
+                                "stateCount".to_owned(),
+                                Value::from(json_i64(rec.get("state_count"))),
+                            );
+                            task.insert(
+                                "legacyCount".to_owned(),
+                                Value::from(json_i64(rec.get("legacy_count"))),
+                            );
+                            let has_ev = json_i64(rec.get("event_count")) != 0;
+                            task.insert("hasEvents".to_owned(), Value::Bool(has_ev));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                read_error = true;
+                for task in &mut tasks {
+                    task.insert("readError".to_owned(), Value::Bool(true));
+                }
+            }
+        }
+    }
+
+    let mut selected_persisted_ids: HashSet<String> = HashSet::new();
+    for task in &mut tasks {
+        let req_c = json_i64(task.get("requestCount"));
+        let st_c = json_i64(task.get("stateCount"));
+        let leg_c = json_i64(task.get("legacyCount"));
+        task.entry("requestCount".to_owned())
+            .or_insert_with(|| Value::from(0));
+        task.entry("stateCount".to_owned())
+            .or_insert_with(|| Value::from(0));
+        task.entry("legacyCount".to_owned())
+            .or_insert_with(|| Value::from(0));
+        let prev_has = task
+            .get("hasEvents")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        task.insert(
+            "hasEvents".to_owned(),
+            Value::Bool(prev_has || req_c != 0 || st_c != 0 || leg_c != 0),
+        );
+        if !task.get("live").and_then(Value::as_bool).unwrap_or(false) {
+            if let Some(tid) = task.get("taskId").and_then(Value::as_str) {
+                selected_persisted_ids.insert(tid.to_owned());
+            }
+        }
+    }
+
+    let has_more =
+        durable_has_more || legacy_has_more || persisted_ids.len() > selected_persisted_ids.len();
+    let mut out = Map::new();
+    out.insert("convId".to_owned(), Value::String(conv_id.to_owned()));
+    out.insert(
+        "tasks".to_owned(),
+        Value::Array(tasks.into_iter().map(Value::Object).collect()),
+    );
+    out.insert("hasMore".to_owned(), Value::Bool(has_more));
+    if read_error {
+        out.insert("readError".to_owned(), Value::Bool(true));
+    }
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &Value::Object(out),
+        request_id,
+    ))
+}
+
+// ── 2. GET /api/v4/tasks/{task_id} ───────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_get_task(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    task_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let durable_only = match parse_task_read_view(query) {
+        Ok(flag) => flag,
+        Err(detail) => return Some(v4_bad_request(method, detail, path, request_id)),
+    };
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+
+    if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
+        return None;
+    }
+
+    let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
+        Ok(res) => res,
+        Err(_) => {
+            return Some(v4_problem(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+                "Internal server error",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some((record, updated_at_ms)) = owned else {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    };
+    let bounds = match read_event_bounds(routes, task_id).await {
+        Ok(b) => b,
+        Err(_) => {
+            return Some(v4_problem(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+                "Internal server error",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Ok(snapshot) = DurableSnapshot::from_record(task_id, owner, &record, updated_at_ms, bounds)
+    else {
+        return None;
+    };
+    let snapshot = apply_turn_projection(routes, snapshot).await;
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &snapshot.public_task_json(),
+        request_id,
+    ))
+}
+
+// ── 3. GET /api/v4/tasks/{task_id}/events ────────────────────────────
+
+fn safe_replay_cursor(query: Option<&str>) -> i64 {
+    query_param(query, "cursor")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0)
+}
+
+async fn read_durable_events(
+    routes: &NativeRoutes,
+    task_id: &str,
+    since_event_id: i64,
+    limit: i64,
+) -> Result<Vec<(i64, Value)>, RouteStorageError> {
+    let mut out = Vec::new();
+    let mut after = since_event_id;
+    let requested = limit.clamp(1, 100_000) as usize;
+    while out.len() < requested {
+        let page_limit = (requested - out.len()).min(1000) as i64;
+        let mut payload = Map::new();
+        payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+        payload.insert("after_sequence".to_owned(), Value::from(after));
+        payload.insert("limit".to_owned(), Value::from(page_limit));
+        let raw = routes.query("event.list", payload).await?;
+        let Some(rows) = raw.as_array() else {
+            break;
+        };
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            let seq = json_i64(row.get("sequence"));
+            let ev = row.get("event").cloned().unwrap_or_else(|| json!({}));
+            out.push((seq, ev));
+        }
+        after = json_i64(rows.last().and_then(|r| r.get("sequence")));
+        if (rows.len() as i64) < page_limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn project_bounded_replay_payload(payload: &Map<String, Value>) -> Map<String, Value> {
+    let source_events = payload
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut delivered: Vec<Value> = Vec::new();
+    let mut encoded_bytes: usize = 2; // "[]"
+    for event in source_events.iter().take(TASK_REPLAY_HTTP_PAGE_MAX_EVENTS) {
+        let event_bytes = serde_json::to_string(event).map(|s| s.len()).unwrap_or(2);
+        let sep_bytes = usize::from(!delivered.is_empty());
+        if !delivered.is_empty()
+            && encoded_bytes + sep_bytes + event_bytes > TASK_REPLAY_HTTP_PAGE_MAX_EVENT_BYTES
+        {
+            break;
+        }
+        delivered.push(event.clone());
+        encoded_bytes += sep_bytes + event_bytes;
+    }
+
+    let full_next_cursor = nonneg_i64(payload.get("next_cursor"));
+    let page_start_cursor = (full_next_cursor - source_events.len() as i64).max(0);
+    let caught_up = delivered.len() == source_events.len();
+    let page_next_cursor = if caught_up {
+        full_next_cursor
+    } else {
+        let delivered_seq = delivered
+            .last()
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("seq"))
+            .and_then(Value::as_i64)
+            .filter(|s| *s >= 0);
+        match delivered_seq {
+            Some(seq) => seq + 1,
+            None => page_start_cursor + delivered.len() as i64,
+        }
+    };
+
+    let mut projected = payload.clone();
+    projected.insert("events".to_owned(), Value::Array(delivered));
+    projected.insert("next_cursor".to_owned(), Value::from(page_next_cursor));
+    projected.insert("caught_up".to_owned(), Value::Bool(caught_up));
+    if let Some(Value::Object(mut cursor_state)) = projected.get("cursor").cloned() {
+        cursor_state.insert("next".to_owned(), Value::from(page_next_cursor));
+        projected.insert("cursor".to_owned(), Value::Object(cursor_state));
+    }
+
+    if !caught_up {
+        projected.insert("done".to_owned(), Value::Bool(false));
+        for field in [
+            "finishedAt",
+            "artifact_quality",
+            "error",
+            "result",
+            "content",
+            "thinking",
+        ] {
+            projected.remove(field);
+        }
+    }
+    projected
+}
+
+fn enrich_terminal_replay(
+    snapshot: &DurableSnapshot,
+    payload: &Map<String, Value>,
+) -> Map<String, Value> {
+    if !snapshot.is_terminal() {
+        return payload.clone();
+    }
+    let mut enriched = payload.clone();
+    if !snapshot.content.is_empty() {
+        enriched.insert(
+            "content".to_owned(),
+            Value::String(snapshot.content.clone()),
+        );
+    }
+    if !snapshot.thinking.is_empty() {
+        enriched.insert(
+            "thinking".to_owned(),
+            Value::String(snapshot.thinking.clone()),
+        );
+    }
+    if let Some(err) = &snapshot.error {
+        enriched.insert("error".to_owned(), err.clone());
+    }
+    if let Some(events) = payload.get("events").and_then(Value::as_array) {
+        let mut out_events = Vec::with_capacity(events.len());
+        for ev in events {
+            if let Some(obj) = ev.as_object() {
+                let mut cloned = obj.clone();
+                if obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| TERMINAL_EVENT_TYPES.contains(&t))
+                {
+                    if !snapshot.content.is_empty() && !cloned.contains_key("content") {
+                        cloned.insert(
+                            "content".to_owned(),
+                            Value::String(snapshot.content.clone()),
+                        );
+                    }
+                    if !snapshot.thinking.is_empty() && !cloned.contains_key("thinking") {
+                        cloned.insert(
+                            "thinking".to_owned(),
+                            Value::String(snapshot.thinking.clone()),
+                        );
+                    }
+                    if let Some(err) = &snapshot.error {
+                        if !cloned.contains_key("error") {
+                            cloned.insert("error".to_owned(), err.clone());
+                        }
+                    }
+                }
+                out_events.push(Value::Object(cloned));
+            } else {
+                out_events.push(ev.clone());
+            }
+        }
+        enriched.insert("events".to_owned(), Value::Array(out_events));
+    }
+    enriched
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_task_events(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    task_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let durable_only = match parse_task_read_view(query) {
+        Ok(flag) => flag,
+        Err(detail) => return Some(v4_bad_request(method, detail, path, request_id)),
+    };
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
+        return None;
+    }
+
+    let requested_cursor = safe_replay_cursor(query);
+    let owned = match owned_task_replay_record(routes, task_id, owner, false, false).await {
+        Ok(res) => res,
+        Err(_) => {
+            return Some(v4_problem(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+                "Internal server error",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some((record, updated_at_ms)) = owned else {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    };
+    let bounds = match read_event_bounds(routes, task_id).await {
+        Ok(b) => b,
+        Err(_) => {
+            return Some(v4_problem(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+                "Internal server error",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Ok(mut snapshot) =
+        DurableSnapshot::from_record(task_id, owner, &record, updated_at_ms, bounds)
+    else {
+        return None;
+    };
+
+    if !snapshot.is_terminal() && !snapshot.conv_id.is_empty() {
+        if let Ok(Some((meta_rec, _))) =
+            owned_task_replay_record(routes, task_id, owner, false, true).await
+        {
+            let metadata = json_object(meta_rec.get("metadata"));
+            if let Some(attempt) = bound_attempt(routes, &snapshot, &metadata).await {
+                if let Some(st) = attempt.get("status").and_then(Value::as_str) {
+                    snapshot.status = st.to_owned();
+                }
+            }
+        }
+    }
+
+    let base_cursor = snapshot.base_cursor;
+    let boundary = snapshot.next_cursor;
+    let effective = requested_cursor.min(boundary).max(base_cursor);
+    let rows = if effective < boundary {
+        match read_durable_events(
+            routes,
+            task_id,
+            effective - 1,
+            DURABLE_CHAT_REPLAY_FETCH_LIMIT,
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(_) => {
+                return Some(v4_problem(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error",
+                    "Internal server error",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut events = Vec::new();
+    for (seq, ev_val) in rows {
+        if seq < effective || seq >= boundary {
+            continue;
+        }
+        let Some(mut ev_obj) = ev_val.as_object().cloned() else {
+            return Some(v4_problem(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+                "Internal server error",
+                path,
+                request_id,
+            ));
+        };
+        ev_obj.insert("seq".to_owned(), Value::from(seq));
+        events.push(Value::Object(ev_obj));
+    }
+
+    let mut replay = Map::new();
+    replay.insert(
+        "format".to_owned(),
+        Value::String(TASK_REPLAY_FORMAT.to_owned()),
+    );
+    replay.insert("events".to_owned(), Value::Array(events));
+    replay.insert("next_cursor".to_owned(), Value::from(boundary.max(0)));
+    replay.insert("status".to_owned(), Value::String(snapshot.status.clone()));
+    replay.insert("done".to_owned(), Value::Bool(snapshot.is_terminal()));
+    replay.insert(
+        "cursor".to_owned(),
+        json!({
+            "requested": requested_cursor.max(0),
+            "next": boundary.max(0),
+            "reset": effective != requested_cursor,
+        }),
+    );
+    replay.insert("taskId".to_owned(), Value::String(snapshot.task_id.clone()));
+    replay.insert("createdAt".to_owned(), Value::from(snapshot.created_at_ms));
+    let updated_val = if snapshot.updated_at_ms != 0 {
+        snapshot.updated_at_ms
+    } else {
+        snapshot.created_at_ms
+    };
+    replay.insert("updatedAt".to_owned(), Value::from(updated_val));
+    if let Some(req_id) = snapshot
+        .metadata
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        replay.insert("requestId".to_owned(), Value::String(req_id.to_owned()));
+    }
+    if let Some(model) = snapshot
+        .metadata
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        replay.insert("model".to_owned(), Value::String(model.to_owned()));
+    }
+    if snapshot.is_terminal() {
+        replay.insert(
+            "finishedAt".to_owned(),
+            Value::from(snapshot.completed_at_ms),
+        );
+        if let Some(err) = &snapshot.error {
+            replay.insert("error".to_owned(), err.clone());
+        }
+    }
+
+    let mut projected = project_bounded_replay_payload(&replay);
+    if snapshot.is_terminal()
+        && projected
+            .get("caught_up")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        let retired_conv =
+            snapshot.status == RECOVERY_RETIRED_STATUS && !snapshot.conv_id.is_empty();
+        let full_owned =
+            match owned_task_replay_record(routes, task_id, owner, true, retired_conv).await {
+                Ok(Some(res)) => res,
+                _ => {
+                    return Some(v4_problem(
+                        method,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "Internal server error",
+                        "Internal server error",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+        let Ok(full_snap) =
+            DurableSnapshot::from_record(task_id, owner, &full_owned.0, full_owned.1, bounds)
+        else {
+            return None;
+        };
+        let full_snap = if retired_conv {
+            apply_turn_projection(routes, full_snap).await
+        } else {
+            full_snap
+        };
+        let enriched = enrich_terminal_replay(&full_snap, &replay);
+        projected = project_bounded_replay_payload(&enriched);
+    }
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &Value::Object(projected),
+        request_id,
+    ))
+}
+
+// ── 4. GET /api/v4/tasks/{task_id}/trace ─────────────────────────────
+
+fn bounded_trace_text(val: &Value, max_chars: usize) -> String {
+    match val {
+        Value::Null => String::new(),
+        Value::String(s) => s.chars().take(max_chars).collect(),
+        other => other.to_string().chars().take(max_chars).collect(),
+    }
+}
+
+fn sanitize_trace_value(value: &Value, depth: usize) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) => value.clone(),
+        Value::Number(num) => {
+            if num.is_i64() || num.is_u64() {
+                value.clone()
+            } else if let Some(f) = num.as_f64() {
+                if f.is_finite() {
+                    value.clone()
+                } else {
+                    Value::Null
+                }
+            } else {
+                Value::Null
+            }
+        }
+        Value::String(s) => Value::String(s.chars().take(400).collect()),
+        other if depth >= 5 => Value::String(bounded_trace_text(other, 200)),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map.iter().take(32) {
+                let name: String = k.chars().take(100).collect();
+                if name.is_empty() || name.starts_with('_') {
+                    continue;
+                }
+                out.insert(name, sanitize_trace_value(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .take(32)
+                .map(|child| sanitize_trace_value(child, depth + 1))
+                .collect(),
+        ),
+    }
+}
+
+fn bounded_trace_rows(
+    rows: Option<&Value>,
+    max_items: usize,
+    keep_recent: bool,
+) -> (Vec<Value>, i64) {
+    let clean: Vec<Value> = rows
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| item.is_object())
+                .map(|item| sanitize_trace_value(item, 0))
+                .collect()
+        })
+        .unwrap_or_default();
+    if clean.len() <= max_items {
+        return (clean, 0);
+    }
+    let dropped = (clean.len() - max_items) as i64;
+    if keep_recent {
+        let start = clean.len() - max_items;
+        (clean[start..].to_vec(), dropped)
+    } else {
+        let head = max_items / 2;
+        let tail = max_items - head;
+        let mut combined = Vec::with_capacity(max_items);
+        combined.extend_from_slice(&clean[..head]);
+        combined.extend_from_slice(&clean[clean.len() - tail..]);
+        (combined, dropped)
+    }
+}
+
+fn compact_trace_document(document: &Map<String, Value>, source_override: Option<&str>) -> Value {
+    let scalar_fields = [
+        "version",
+        "taskId",
+        "eventsAvailable",
+        "eventLogAvailable",
+        "status",
+        "running",
+        "coverage",
+        "coverageReason",
+        "clockSource",
+        "tStart",
+        "tEnd",
+        "totalMs",
+    ];
+    let mut out = Map::new();
+    for key in scalar_fields {
+        if let Some(val) = document.get(key) {
+            out.insert(key.to_owned(), sanitize_trace_value(val, 0));
+        }
+    }
+    if let Some(src) = source_override.or_else(|| document.get("source").and_then(Value::as_str)) {
+        if !src.is_empty() {
+            out.insert(
+                "source".to_owned(),
+                Value::String(src.chars().take(40).collect()),
+            );
+        }
+    }
+    if document
+        .get("detailCompacted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        out.insert("detailCompacted".to_owned(), Value::Bool(true));
+    }
+    if document
+        .get("compacted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        out.insert("compacted".to_owned(), Value::Bool(true));
+    }
+
+    let mut dropped_over_budget = 0i64;
+    if let Some(summary_val) = document.get("summary").filter(|v| v.is_object()) {
+        let mut sanitized_summary = sanitize_trace_value(summary_val, 0);
+        if let Some(raw_ob) = summary_val.get("overBudget").filter(|v| v.is_array()) {
+            let (rows, dropped) = bounded_trace_rows(Some(raw_ob), TRACE_MAX_SPANS, false);
+            dropped_over_budget = dropped;
+            if let Some(sum_obj) = sanitized_summary.as_object_mut() {
+                sum_obj.insert("overBudget".to_owned(), Value::Array(rows));
+            }
+        }
+        out.insert("summary".to_owned(), sanitized_summary);
+    }
+
+    let (spans, dropped_spans) = bounded_trace_rows(document.get("spans"), TRACE_MAX_SPANS, false);
+    let (gaps, dropped_gaps) = bounded_trace_rows(document.get("gaps"), TRACE_MAX_GAPS, false);
+    let (statuses, dropped_statuses) = bounded_trace_rows(
+        document.get("statusHistory"),
+        TRACE_MAX_STATUS_ENTRIES,
+        true,
+    );
+    let (observations, dropped_observations) = bounded_trace_rows(
+        document.get("clientObservations"),
+        TRACE_MAX_CLIENT_OBSERVATIONS,
+        true,
+    );
+
+    if !spans.is_empty() || document.contains_key("spans") {
+        out.insert("spans".to_owned(), Value::Array(spans));
+    }
+    if !gaps.is_empty() || document.contains_key("gaps") {
+        out.insert("gaps".to_owned(), Value::Array(gaps));
+    }
+    if !statuses.is_empty() || document.contains_key("statusHistory") {
+        out.insert("statusHistory".to_owned(), Value::Array(statuses));
+    }
+    if !observations.is_empty() || document.contains_key("clientObservations") {
+        out.insert("clientObservations".to_owned(), Value::Array(observations));
+    }
+
+    for (key, newly_dropped) in [
+        ("droppedSpans", dropped_spans),
+        ("droppedGaps", dropped_gaps),
+        ("statusDroppedCount", dropped_statuses),
+        ("clientObservationDroppedCount", dropped_observations),
+        ("overBudgetDroppedCount", dropped_over_budget),
+    ] {
+        let total = (nonneg_i64(document.get(key)) + newly_dropped).min(TRACE_MAX_COUNTER);
+        if total > 0 {
+            out.insert(key.to_owned(), Value::from(total));
+            out.insert("compacted".to_owned(), Value::Bool(true));
+        }
+    }
+
+    let encoded_size = |map: &Map<String, Value>| -> usize {
+        serde_json::to_string(&Value::Object(map.clone()))
+            .map(|s| s.len())
+            .unwrap_or(0)
+    };
+
+    if encoded_size(&out) <= TRACE_MAX_PERSISTED_BYTES {
+        let markers = [
+            "droppedSpans",
+            "droppedGaps",
+            "statusDroppedCount",
+            "clientObservationDroppedCount",
+            "overBudgetDroppedCount",
+            "detailCompacted",
+        ];
+        if markers.iter().any(|k| {
+            out.get(*k).is_some_and(|v| match v {
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                _ => false,
+            })
+        }) {
+            out.insert("compacted".to_owned(), Value::Bool(true));
+        }
+        return Value::Object(out);
+    }
+
+    for (key, floor, dropped_key, from_front) in [
+        ("spans", 24usize, "droppedSpans", false),
+        ("statusHistory", 16, "statusDroppedCount", true),
+        ("gaps", 16, "droppedGaps", false),
+        (
+            "clientObservations",
+            16,
+            "clientObservationDroppedCount",
+            true,
+        ),
+    ] {
+        while encoded_size(&out) > TRACE_MAX_PERSISTED_BYTES {
+            let len = out
+                .get(key)
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if len <= floor {
+                break;
+            }
+            let remove = (len / 4).max(1);
+            if let Some(Value::Array(rows)) = out.get_mut(key) {
+                if from_front {
+                    rows.drain(0..remove);
+                } else {
+                    let middle = ((rows.len() - remove) / 2).max(1);
+                    let end = (middle + remove).min(rows.len());
+                    rows.drain(middle..end);
+                }
+            }
+            let total = (nonneg_i64(out.get(dropped_key)) + remove as i64).min(TRACE_MAX_COUNTER);
+            out.insert(dropped_key.to_owned(), Value::from(total));
+            out.insert("compacted".to_owned(), Value::Bool(true));
+        }
+    }
+
+    if encoded_size(&out) > TRACE_MAX_PERSISTED_BYTES {
+        if let Some(Value::Array(spans_arr)) = out.get_mut("spans") {
+            for span in spans_arr.iter_mut() {
+                if let Some(obj) = span.as_object_mut() {
+                    if obj
+                        .get("attrs")
+                        .and_then(Value::as_object)
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        obj.insert("attrs".to_owned(), Value::Object(Map::new()));
+                    }
+                }
+            }
+        }
+        out.insert("detailCompacted".to_owned(), Value::Bool(true));
+        out.insert("compacted".to_owned(), Value::Bool(true));
+    }
+
+    Value::Object(out)
+}
+
+async fn read_persisted_task_trace(
+    routes: &NativeRoutes,
+    task_id: &str,
+    owner: i64,
+) -> Option<Value> {
+    if task_id.is_empty() {
+        return None;
+    }
+    let mut payload = Map::new();
+    payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    let Ok(result) = routes.query("turn.timing_trace.get", payload).await else {
+        return None;
+    };
+    let trace = result
+        .as_object()
+        .and_then(|o| o.get("timingTrace"))
+        .and_then(Value::as_object)?;
+    let mut document = trace.clone();
+    let has_evidence = document
+        .get("eventsAvailable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || document.get("summary").is_some_and(Value::is_object)
+        || document
+            .get("spans")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || document
+            .get("statusHistory")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || document
+            .get("clientObservations")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || document.get("tStart").is_some_and(|v| !v.is_null());
+    document.insert("version".to_owned(), Value::from(TRACE_CONTRACT_VERSION));
+    document.insert("taskId".to_owned(), Value::String(task_id.to_owned()));
+    document.insert("eventsAvailable".to_owned(), Value::Bool(has_evidence));
+    document.insert("eventLogAvailable".to_owned(), Value::Bool(false));
+    let source = document
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| TRACE_SOURCES.contains(s))
+        .unwrap_or("attempt-receipts")
+        .to_owned();
+    Some(compact_trace_document(&document, Some(&source)))
+}
+
+async fn persisted_task_accessible(routes: &NativeRoutes, task_id: &str, owner: i64) -> bool {
+    let parent = task_id.split("#agent:").next().unwrap_or(task_id);
+    let parent = if parent.is_empty() { task_id } else { parent };
+    owned_task_replay_record(routes, parent, owner, false, false)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+async fn handle_task_trace(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    task_id: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+
+    let durable = read_persisted_task_trace(routes, task_id, owner).await;
+    if durable.is_none() {
+        if has_active_worker_for_task(routes, owner, task_id).await {
+            return None;
+        }
+        if !persisted_task_accessible(routes, task_id, owner).await {
+            return Some(v4_not_found(method, "Task not found", path, request_id));
+        }
+    }
+
+    if let Some(ref doc) = durable {
+        if doc.get("running").and_then(Value::as_bool) == Some(false)
+            && doc.get("summary").is_some_and(Value::is_object)
+        {
+            return Some(v4_conditional_read_response(
+                method, headers, doc, request_id,
+            ));
+        }
+    }
+
+    // Probe whether any trace events exist in storage.
+    let mut probe_payload = Map::new();
+    probe_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    probe_payload.insert("after_sequence".to_owned(), Value::from(-1));
+    probe_payload.insert("limit".to_owned(), Value::from(1));
+    probe_payload.insert("payload_types".to_owned(), json!(TRACE_PAYLOAD_TYPES));
+    match routes.query("event.list", probe_payload).await {
+        Err(_) => {
+            if let Some(ref doc) = durable {
+                if doc.get("running").and_then(Value::as_bool) == Some(false) {
+                    return Some(v4_conditional_read_response(
+                        method, headers, doc, request_id,
+                    ));
+                }
+            }
+            Some(v4_problem(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "Service unavailable",
+                "Trace evidence temporarily unavailable",
+                path,
+                request_id,
+            ))
+        }
+        Ok(Value::Array(rows)) if rows.is_empty() => {
+            let answer = durable.unwrap_or_else(|| {
+                json!({
+                    "version": TRACE_CONTRACT_VERSION,
+                    "taskId": task_id,
+                    "eventsAvailable": false,
+                    "eventLogAvailable": false,
+                    "source": "event-log",
+                })
+            });
+            Some(v4_conditional_read_response(
+                method, headers, &answer, request_id,
+            ))
+        }
+        Ok(_) => {
+            // Live events exist without a terminal durable trace summary;
+            // proxy to Python for the full span-tree fold.
+            None
+        }
+    }
+}
+
+// ── 5. GET /api/v4/tasks/{task_id}/requests ──────────────────────────
+
+fn is_flow_event_type(event_type: &str) -> bool {
+    FLOW_EVENT_PREFIXES
+        .iter()
+        .any(|prefix| event_type.starts_with(prefix))
+}
+
+fn snapshot_kind(payload: &Map<String, Value>) -> &'static str {
+    if let Some(kind) = payload.get("kind").and_then(Value::as_str) {
+        if kind == "request" {
+            return "request";
+        }
+        if kind == "state" {
+            return "state";
+        }
+    }
+    if let Some(rn) = payload.get("roundNum").and_then(Value::as_str) {
+        if rn == "final" || rn == "fallback" {
+            return "state";
+        }
+    }
+    let label = payload.get("label").and_then(Value::as_str).unwrap_or("");
+    if LEGACY_STATE_LABEL_MARKERS.iter().any(|m| label.contains(m)) {
+        return "state";
+    }
+    "request"
+}
+
+fn snapshot_message_count(payload: &Map<String, Value>) -> i64 {
+    if let Some(n) = payload.get("messageCount").and_then(Value::as_i64) {
+        return n;
+    }
+    payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|a| a.len() as i64)
+        .unwrap_or(0)
+}
+
+fn snapshot_tools_count(payload: &Map<String, Value>) -> i64 {
+    if let Some(n) = payload.get("toolsCount").and_then(Value::as_i64) {
+        return n;
+    }
+    payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|a| a.len() as i64)
+        .unwrap_or(0)
+}
+
+fn shared_prefix_len(a: &[Value], b: &[Value]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn snapshot_tail<'a>(
+    payload: &'a Map<String, Value>,
+    full_prev: &mut HashMap<String, Vec<Value>>,
+) -> Vec<&'a Map<String, Value>> {
+    if payload.contains_key(DELTA_MARKER) {
+        return payload
+            .get("newMessages")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+            .unwrap_or_default();
+    }
+    let Some(messages) = payload.get("messages").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let turn = payload
+        .get("turn")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let k = full_prev
+        .get(&turn)
+        .map(|prev| shared_prefix_len(prev, messages))
+        .unwrap_or(0);
+    full_prev.insert(turn, messages.clone());
+    messages[k..].iter().filter_map(Value::as_object).collect()
+}
+
+fn tool_call_names(messages: &[&Map<String, Value>]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |name: Option<&str>| {
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            if seen.insert(n.to_owned()) {
+                names.push(n.to_owned());
+            }
+        }
+    };
+    for msg in messages {
+        if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                if let Some(c_obj) = call.as_object() {
+                    let name = c_obj
+                        .get("function")
+                        .and_then(Value::as_object)
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| c_obj.get("name").and_then(Value::as_str));
+                    add(name);
+                }
+            }
+        }
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if let Some(b_obj) = block.as_object() {
+                    if b_obj.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        add(b_obj.get("name").and_then(Value::as_str));
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+fn called_in_round(payload: &Map<String, Value>, kind: &str) -> Option<i64> {
+    let rn = match payload.get("roundNum")? {
+        Value::Bool(_) => return None,
+        Value::Number(n) => n.as_i64()?,
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse::<i64>().ok()?
+        }
+        _ => return None,
+    };
+    if kind == "state" && !payload.contains_key("kind") {
+        Some(rn)
+    } else {
+        Some(rn - 1)
+    }
+}
+
+fn normalize_cache_usage(u: &Map<String, Value>) -> (i64, i64) {
+    let read_keys = [
+        "cache_read_tokens",
+        "cache_read_input_tokens",
+        "cached_tokens",
+        "effectiveCachedTokens",
+        "prompt_cache_hit_tokens",
+        "cached_content_token_count",
+    ];
+    let write_keys = ["cache_write_tokens", "cache_creation_input_tokens"];
+    let mut cache_read = 0i64;
+    for k in read_keys {
+        let v = json_i64(u.get(k));
+        if v != 0 {
+            cache_read = v;
+            break;
+        }
+    }
+    if cache_read == 0 {
+        if let Some(nested) = u.get("prompt_tokens_details").and_then(Value::as_object) {
+            cache_read = json_i64(nested.get("cached_tokens"));
+        }
+    }
+    let mut cache_write = 0i64;
+    for k in write_keys {
+        let v = json_i64(u.get(k));
+        if v != 0 {
+            cache_write = v;
+            break;
+        }
+    }
+    (cache_read, cache_write)
+}
+
+fn wire_projection_payload(payload: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert(
+        "backend".to_owned(),
+        Value::String(
+            payload
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        ),
+    );
+    out.insert(
+        "toolNames".to_owned(),
+        payload
+            .get("toolNames")
+            .and_then(Value::as_array)
+            .cloned()
+            .map(Value::Array)
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "toolCount".to_owned(),
+        Value::from(json_i64(payload.get("toolCount"))),
+    );
+    out.insert(
+        "schemaTokens".to_owned(),
+        Value::from(json_i64(payload.get("schemaTokens"))),
+    );
+    out.insert(
+        "schemaFingerprint".to_owned(),
+        Value::String(
+            payload
+                .get("schemaFingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        ),
+    );
+    if let Some(lineage) = payload.get("contextLineage").filter(|v| v.is_object()) {
+        out.insert("contextLineage".to_owned(), lineage.clone());
+    }
+    out.insert(
+        "schemaBudgetTokens".to_owned(),
+        Value::from(json_i64(payload.get("schemaBudgetTokens"))),
+    );
+    out.insert(
+        "budgetDroppedNames".to_owned(),
+        payload
+            .get("budgetDroppedNames")
+            .and_then(Value::as_array)
+            .cloned()
+            .map(Value::Array)
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "compactedNames".to_owned(),
+        payload
+            .get("compactedNames")
+            .and_then(Value::as_array)
+            .cloned()
+            .map(Value::Array)
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "executableToolCount".to_owned(),
+        Value::from(json_i64(payload.get("executableToolCount"))),
+    );
+    for key in ["toolNameBytes", "toolNameBudgetBytes"] {
+        if let Some(n) = payload.get(key).and_then(Value::as_i64) {
+            out.insert(key.to_owned(), Value::from(n));
+        }
+    }
+    if let Some(span) = payload
+        .get("parentSpanId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert(
+            "requestSpanId".to_owned(),
+            Value::String(span.chars().take(160).collect()),
+        );
+    }
+    if let Some(seq) = payload.get("dispatchSeq").and_then(Value::as_i64) {
+        out.insert("dispatchSeq".to_owned(), Value::from(seq));
+    }
+    out
+}
+
+fn round_key_str(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => "None".to_owned(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_owned(),
+        Some(other) => other.to_string(),
+    }
+}
+
+struct StructuralEventRow {
+    event_type: String,
+    payload: Map<String, Value>,
+    ts_ms: i64,
+}
+
+async fn read_structural_events(
+    routes: &NativeRoutes,
+    task_id: &str,
+) -> (Vec<StructuralEventRow>, Option<Value>, bool) {
+    let mut structural: Vec<StructuralEventRow> = Vec::new();
+    let mut after = -1i64;
+    let mut scanned = 0usize;
+    let mut page_limit = 1000i64;
+    let mut read_bound: Option<Value> = None;
+
+    loop {
+        let mut payload = Map::new();
+        payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+        payload.insert("after_sequence".to_owned(), Value::from(after));
+        payload.insert("limit".to_owned(), Value::from(page_limit));
+        payload.insert("types".to_owned(), json!(STRUCTURAL_EVENT_TYPES));
+        payload.insert("type_prefixes".to_owned(), json!(FLOW_EVENT_PREFIXES));
+        payload.insert(
+            "payload_projection".to_owned(),
+            Value::String(REQUEST_INSPECTOR_PROJECTION.to_owned()),
+        );
+
+        let rows = match routes.query("event.list", payload).await {
+            Ok(Value::Array(items)) => items,
+            Ok(_) => Vec::new(),
+            Err(error) => {
+                if error.is_resource_bound_refusal() && page_limit > 1 {
+                    page_limit = (page_limit / 2).max(1);
+                    continue;
+                }
+                return (Vec::new(), None, false);
+            }
+        };
+        if rows.is_empty() {
+            break;
+        }
+        scanned += rows.len();
+        for row in &rows {
+            let seq = json_i64(row.get("sequence"));
+            if seq <= after {
+                return (Vec::new(), None, false);
+            }
+            after = seq;
+            let ev_obj = row
+                .get("event")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let ev_type = ev_obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !STRUCTURAL_EVENT_TYPES.contains(&ev_type.as_str()) && !is_flow_event_type(&ev_type)
+            {
+                continue;
+            }
+            structural.push(StructuralEventRow {
+                event_type: ev_type,
+                payload: ev_obj,
+                ts_ms: json_i64(row.get("created_at_ms")),
+            });
+        }
+        if (rows.len() as i64) < page_limit {
+            break;
+        }
+        if structural.len() >= 10_000 || scanned >= 200_000 {
+            let mut more_payload = Map::new();
+            more_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+            more_payload.insert("after_sequence".to_owned(), Value::from(after));
+            more_payload.insert("limit".to_owned(), Value::from(1));
+            more_payload.insert("types".to_owned(), json!(STRUCTURAL_EVENT_TYPES));
+            more_payload.insert("type_prefixes".to_owned(), json!(FLOW_EVENT_PREFIXES));
+            more_payload.insert(
+                "payload_projection".to_owned(),
+                Value::String(REQUEST_INSPECTOR_PROJECTION.to_owned()),
+            );
+            match routes.query("event.list", more_payload).await {
+                Ok(Value::Array(more)) if !more.is_empty() => {
+                    let next_seq = json_i64(more[0].get("sequence"));
+                    if next_seq <= after {
+                        return (Vec::new(), None, false);
+                    }
+                    read_bound = Some(json!({
+                        "reason": if structural.len() >= 10_000 { "event-limit" } else { "scan-limit" },
+                        "afterSequence": after,
+                        "structuralCount": structural.len(),
+                        "scannedCount": scanned,
+                        "taskId": task_id,
+                    }));
+                }
+                Ok(_) => {}
+                Err(_) => return (Vec::new(), None, false),
+            }
+            break;
+        }
+    }
+
+    (structural, read_bound, true)
+}
+
+fn fold_event_rows(events: &[StructuralEventRow]) -> (Vec<Map<String, Value>>, bool) {
+    let mut requests: Vec<Map<String, Value>> = Vec::new();
+    let mut attempts: HashMap<(String, String), Vec<Map<String, Value>>> = HashMap::new();
+    let mut wire_projections: HashMap<(String, String), Vec<Map<String, Value>>> = HashMap::new();
+    let mut tool_names: HashMap<(String, i64), Vec<String>> = HashMap::new();
+    let mut full_prev: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut flow_seen = false;
+
+    for e in events {
+        let p = &e.payload;
+        match e.event_type.as_str() {
+            "messages_snapshot" => {
+                let kind = snapshot_kind(p);
+                let tail = snapshot_tail(p, &mut full_prev);
+                let tail_names = tool_call_names(&tail);
+                if let Some(called) = called_in_round(p, kind) {
+                    if !tail_names.is_empty() && called >= 1 {
+                        let turn = p
+                            .get("turn")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let bucket = tool_names.entry((turn, called)).or_default();
+                        for name in tail_names {
+                            if !bucket.contains(&name) {
+                                bucket.push(name);
+                            }
+                        }
+                    }
+                }
+                if kind == "state" {
+                    continue;
+                }
+                let mut row = Map::new();
+                row.insert(
+                    "roundNum".to_owned(),
+                    p.get("roundNum").cloned().unwrap_or(Value::Null),
+                );
+                row.insert("ts".to_owned(), Value::from(e.ts_ms));
+                row.insert(
+                    "model".to_owned(),
+                    Value::String(
+                        p.get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    ),
+                );
+                row.insert(
+                    "turn".to_owned(),
+                    Value::String(
+                        p.get("turn")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    ),
+                );
+                row.insert(
+                    "params".to_owned(),
+                    p.get("params")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .map(Value::Object)
+                        .unwrap_or_else(|| Value::Object(Map::new())),
+                );
+                row.insert(
+                    "messageCount".to_owned(),
+                    Value::from(snapshot_message_count(p)),
+                );
+                row.insert(
+                    "toolsCount".to_owned(),
+                    Value::from(snapshot_tools_count(p)),
+                );
+                row.insert(
+                    "label".to_owned(),
+                    Value::String(
+                        p.get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    ),
+                );
+                row.insert("legacy".to_owned(), Value::Bool(!p.contains_key("kind")));
+                if let Some(aid) = p
+                    .get("agentId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    row.insert("agentId".to_owned(), Value::String(aid.to_owned()));
+                    row.insert(
+                        "agentRole".to_owned(),
+                        Value::String(
+                            p.get("agentRole")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        ),
+                    );
+                }
+                if p.get("degraded").and_then(Value::as_bool).unwrap_or(false) {
+                    row.insert("degraded".to_owned(), Value::Bool(true));
+                    row.insert(
+                        "degradedReason".to_owned(),
+                        Value::String(
+                            p.get("degradedReason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        ),
+                    );
+                }
+                requests.push(row);
+            }
+            "round_usage" => {
+                let u_empty = Map::new();
+                let u = p
+                    .get("usage")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&u_empty);
+                let (cache_read, cache_write) = normalize_cache_usage(u);
+                let turn = p
+                    .get("turn")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let rn = round_key_str(p.get("roundNum"));
+                let mut att = Map::new();
+                att.insert(
+                    "tag".to_owned(),
+                    Value::String(
+                        p.get("tag")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    ),
+                );
+                att.insert(
+                    "model".to_owned(),
+                    Value::String(
+                        p.get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    ),
+                );
+                att.insert(
+                    "tokensIn".to_owned(),
+                    Value::from(json_i64(p.get("tokensIn"))),
+                );
+                att.insert(
+                    "tokensOut".to_owned(),
+                    Value::from(json_i64(p.get("tokensOut"))),
+                );
+                att.insert(
+                    "traceId".to_owned(),
+                    Value::String(
+                        u.get("trace_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    ),
+                );
+                att.insert(
+                    "requestSpanId".to_owned(),
+                    Value::String(
+                        u.get("request_span_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .chars()
+                            .take(160)
+                            .collect(),
+                    ),
+                );
+                att.insert(
+                    "dispatchSeq".to_owned(),
+                    u.get("request_dispatch_seq")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+                att.insert(
+                    "streamElapsedMs".to_owned(),
+                    Value::from(json_i64(u.get("stream_elapsed_ms"))),
+                );
+                att.insert("cacheRead".to_owned(), Value::from(cache_read));
+                att.insert("cacheWrite".to_owned(), Value::from(cache_write));
+                att.insert("ts".to_owned(), Value::from(e.ts_ms));
+                attempts.entry((turn, rn)).or_default().push(att);
+            }
+            "tool_wire_projection" => {
+                let turn = p
+                    .get("turn")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let rn = round_key_str(p.get("roundNum"));
+                wire_projections
+                    .entry((turn, rn))
+                    .or_default()
+                    .push(wire_projection_payload(p));
+            }
+            other if is_flow_event_type(other) => {
+                flow_seen = true;
+            }
+            _ => {}
+        }
+    }
+
+    for row in &mut requests {
+        let turn = row
+            .get("turn")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let rn_key = round_key_str(row.get("roundNum"));
+        let mut row_attempts = attempts
+            .get(&(turn.clone(), rn_key.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let projections = wire_projections
+            .get(&(turn.clone(), rn_key))
+            .cloned()
+            .unwrap_or_default();
+
+        // Join attempt wire projections.
+        let attempts_len = row_attempts.len();
+        for att in &mut row_attempts {
+            let span = att
+                .get("requestSpanId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let dispatch = att.get("dispatchSeq").and_then(Value::as_i64);
+            let candidates: Vec<&Map<String, Value>> = if !span.is_empty() {
+                projections
+                    .iter()
+                    .filter(|proj| {
+                        proj.get("requestSpanId").and_then(Value::as_str) == Some(span.as_str())
+                            && (dispatch.is_none()
+                                || proj.get("dispatchSeq").and_then(Value::as_i64) == dispatch)
+                    })
+                    .collect()
+            } else if attempts_len == 1 {
+                projections.iter().collect()
+            } else {
+                Vec::new()
+            };
+            if candidates.len() == 1 {
+                att.insert(
+                    "wireProjection".to_owned(),
+                    Value::Object(candidates[0].clone()),
+                );
+                att.insert(
+                    "wireProjectionStatus".to_owned(),
+                    Value::String(
+                        if !span.is_empty() {
+                            "request_identity"
+                        } else {
+                            "unique_round"
+                        }
+                        .to_owned(),
+                    ),
+                );
+            } else {
+                let status = if candidates.len() > 1 || (span.is_empty() && !projections.is_empty())
+                {
+                    "ambiguous"
+                } else {
+                    "missing"
+                };
+                att.insert(
+                    "wireProjectionStatus".to_owned(),
+                    Value::String(status.to_owned()),
+                );
+            }
+        }
+        row.insert(
+            "attempts".to_owned(),
+            Value::Array(row_attempts.into_iter().map(Value::Object).collect()),
+        );
+
+        let rn_int = match row.get("roundNum") {
+            Some(Value::Number(n)) => n.as_i64(),
+            Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<i64>().ok()
+            }
+            _ => None,
+        };
+        let names = rn_int
+            .and_then(|n| tool_names.get(&(turn, n)))
+            .cloned()
+            .unwrap_or_default();
+        row.insert(
+            "toolNames".to_owned(),
+            Value::Array(names.into_iter().map(Value::String).collect()),
+        );
+
+        let wp_status = if projections.len() == 1 {
+            "unique_round"
+        } else if !projections.is_empty() {
+            "ambiguous"
+        } else {
+            "missing"
+        };
+        row.insert(
+            "wireProjectionStatus".to_owned(),
+            Value::String(wp_status.to_owned()),
+        );
+        if projections.len() == 1 {
+            let wire = &projections[0];
+            row.insert(
+                "wireToolsCount".to_owned(),
+                Value::from(json_i64(wire.get("toolCount"))),
+            );
+            row.insert(
+                "wireSchemaTokens".to_owned(),
+                Value::from(json_i64(wire.get("schemaTokens"))),
+            );
+            row.insert(
+                "wireSchemaFingerprint".to_owned(),
+                Value::String(
+                    wire.get("schemaFingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                ),
+            );
+            row.insert(
+                "wireBackend".to_owned(),
+                Value::String(
+                    wire.get("backend")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                ),
+            );
+            row.insert(
+                "schemaBudgetTokens".to_owned(),
+                Value::from(json_i64(wire.get("schemaBudgetTokens"))),
+            );
+            let dropped_len = wire
+                .get("budgetDroppedNames")
+                .and_then(Value::as_array)
+                .map(|a| a.len() as i64)
+                .unwrap_or(0);
+            row.insert("budgetDroppedCount".to_owned(), Value::from(dropped_len));
+        }
+    }
+
+    (requests, flow_seen)
+}
+
+async fn inspector_child_belongs_to_parent(
+    routes: &NativeRoutes,
+    child_task_id: &str,
+    parent_task_id: &str,
+) -> bool {
+    let Some((parent, agent_id)) = child_task_id.split_once("#agent:") else {
+        return false;
+    };
+    if parent != parent_task_id || agent_id.is_empty() {
+        return false;
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "task_ids".to_owned(),
+        Value::Array(vec![Value::String(parent_task_id.to_owned())]),
+    );
+    let Ok(summary) = routes.query("event.inspector_summary", payload).await else {
+        return false;
+    };
+    let Some(records) = summary
+        .as_object()
+        .and_then(|o| o.get("records"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    for rec in records {
+        if rec.get("task_id").and_then(Value::as_str) != Some(child_task_id) {
+            continue;
+        }
+        let snaps = json_i64(rec.get("request_count"))
+            + json_i64(rec.get("state_count"))
+            + json_i64(rec.get("legacy_count"));
+        return snaps > 0;
+    }
+    false
+}
+
+async fn child_snapshot_sources(routes: &NativeRoutes, task_id: &str) -> (Vec<String>, bool, bool) {
+    if task_id.is_empty() || task_id.contains("#agent:") {
+        return (Vec::new(), true, false);
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "task_ids".to_owned(),
+        Value::Array(vec![Value::String(task_id.to_owned())]),
+    );
+    let Ok(summary) = routes.query("event.inspector_summary", payload).await else {
+        return (Vec::new(), false, false);
+    };
+    let prefix = format!("{task_id}#agent:");
+    let mut children = Vec::new();
+    if let Some(records) = summary
+        .as_object()
+        .and_then(|o| o.get("records"))
+        .and_then(Value::as_array)
+    {
+        for rec in records {
+            let child_id = rec.get("task_id").and_then(Value::as_str).unwrap_or("");
+            if !child_id.starts_with(&prefix) {
+                continue;
+            }
+            let snaps = json_i64(rec.get("request_count"))
+                + json_i64(rec.get("state_count"))
+                + json_i64(rec.get("legacy_count"));
+            if snaps > 0 {
+                children.push(child_id.to_owned());
+            }
+        }
+    }
+    children.sort();
+    let limit_reached = children.len() > FOLD_CHILD_MERGE_MAX;
+    children.truncate(FOLD_CHILD_MERGE_MAX);
+    (children, true, limit_reached)
+}
+
+async fn handle_task_requests(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    task_id: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+
+    let accessible = if let Some((parent, _)) = task_id.split_once("#agent:") {
+        persisted_task_accessible(routes, parent, owner).await
+            && inspector_child_belongs_to_parent(routes, task_id, parent).await
+    } else {
+        persisted_task_accessible(routes, task_id, owner).await
+    };
+    if !accessible {
+        return v4_not_found(method, "Task not found", path, request_id);
+    }
+
+    let (events, parent_bound, mut read_ok) = read_structural_events(routes, task_id).await;
+    let mut read_bounds: Vec<Value> = parent_bound.into_iter().collect();
+    let (mut requests, mut flow_seen) = fold_event_rows(&events);
+    let mut events_available = !events.is_empty();
+
+    let (child_ids, discovery_ok, child_limit_reached) =
+        child_snapshot_sources(routes, task_id).await;
+    read_ok = read_ok && discovery_ok;
+
+    for child_id in &child_ids {
+        let (child_events, child_bound, child_ok) = read_structural_events(routes, child_id).await;
+        if let Some(bound) = child_bound {
+            read_bounds.push(bound);
+        }
+        read_ok = read_ok && child_ok;
+        if !child_events.is_empty() {
+            events_available = true;
+        }
+        let (mut child_requests, child_flow) = fold_event_rows(&child_events);
+        flow_seen = flow_seen || child_flow;
+        for row in &mut child_requests {
+            row.insert("sourceTaskId".to_owned(), Value::String(child_id.clone()));
+        }
+        requests.extend(child_requests);
+    }
+
+    if !child_ids.is_empty() {
+        requests.sort_by(|a, b| {
+            let ta = json_i64(a.get("ts"));
+            let tb = json_i64(b.get("ts"));
+            let sa = a.get("sourceTaskId").and_then(Value::as_str).unwrap_or("");
+            let sb = b.get("sourceTaskId").and_then(Value::as_str).unwrap_or("");
+            (ta, sa).cmp(&(tb, sb))
+        });
+    }
+
+    let has_turn_tags = requests.iter().any(|r| {
+        r.get("turn")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    });
+
+    let mut out = Map::new();
+    out.insert("taskId".to_owned(), Value::String(task_id.to_owned()));
+    let request_count = requests.len();
+    out.insert(
+        "requests".to_owned(),
+        Value::Array(requests.into_iter().map(Value::Object).collect()),
+    );
+    out.insert("eventsAvailable".to_owned(), Value::Bool(events_available));
+    out.insert("requestCount".to_owned(), Value::from(request_count));
+    if !read_ok {
+        out.insert("readError".to_owned(), Value::Bool(true));
+    }
+    if !read_bounds.is_empty() {
+        out.insert("coverage".to_owned(), Value::String("partial".to_owned()));
+        if let Some(reason) = read_bounds[0].get("reason").cloned() {
+            out.insert("coverageReason".to_owned(), reason);
+        }
+        out.insert("eventReadBounds".to_owned(), Value::Array(read_bounds));
+    } else if child_limit_reached {
+        out.insert("coverage".to_owned(), Value::String("partial".to_owned()));
+        out.insert(
+            "coverageReason".to_owned(),
+            Value::String("child-limit".to_owned()),
+        );
+    } else if flow_seen && request_count > 0 && !has_turn_tags {
+        out.insert("coverage".to_owned(), Value::String("partial".to_owned()));
+        out.insert(
+            "coverageReason".to_owned(),
+            Value::String("flow-untagged".to_owned()),
+        );
+    } else {
+        out.insert("coverage".to_owned(), Value::String("full".to_owned()));
+    }
+
+    v4_conditional_read_response(method, headers, &Value::Object(out), request_id)
+}

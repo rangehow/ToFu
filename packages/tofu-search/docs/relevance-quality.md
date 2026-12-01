@@ -412,10 +412,15 @@ English document whose script is already present in that query. The common
 in either direction, requiring an actual body. For queries without quoted or
 structured identifiers, the existing fetched cross-language path keeps the
 document accessible while preserving `weak_match`/`unverified`; it does not
-grant lexical or factual support. For a quoted or structured subject, a weak
-or absent lexical match stays in the unverified candidate sidecar, even when a
-fetched body uses another script: language and successful fetching cannot
-establish the requested literal or identifier. Same-script misses
+grant lexical or factual support. For a quoted subject, a weak or absent
+lexical match stays in the unverified candidate sidecar, even when a fetched
+body uses another script: language and successful fetching cannot establish the
+requested literal. A structured subject uses the same identifier grammar as
+`query_identifiers`, including camel-case model names such as `vLLM`; the
+identifier must literally occur in the fetched body, and an occurrence only in
+the URL or the extractor's Page Links inventory does not count. Script families
+distinguish Han, Kana and Hangul, so a Chinese query against a Japanese page is
+not mistaken for a same-language miss. Same-script misses
 and snippet-only listings retain their existing candidate boundary. Lowering the lexical coverage
 threshold instead would mislabel unrelated same-script pages. The public pipeline
 tests in `test_search_evidence_recovery.py` exercise both directions and retain

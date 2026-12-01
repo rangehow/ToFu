@@ -559,7 +559,7 @@ pub fn unrelated_serp_evidence(
 
 fn subject_anchors(query: &str) -> Vec<String> {
     let mut all = quoted_subjects(query);
-    all.extend(find_identifiers(&query_subject(query), false));
+    all.extend(find_identifiers(&query_subject(query), true));
     all.into_iter()
         .filter(|s| !subject_terms(&format!("\"{s}\"")).is_empty())
         .collect()
@@ -803,16 +803,23 @@ pub fn classify_relevance(row: &RowFields<'_>, query: &str) -> RelevanceEvidence
 pub fn is_established_evidence(
     relevance: &str,
     query: &str,
-    has_full_content: bool,
+    full_content: &str,
     cross_language: bool,
 ) -> bool {
     if relevance != "weak_match" && relevance != "unverified" {
         return true;
     }
-    if !quoted_subjects(query).is_empty() || !query_identifiers(query).is_empty() {
+    if !quoted_subjects(query).is_empty() {
         return false;
     }
-    has_full_content && cross_language
+    let identifiers = query_identifiers(query);
+    if !identifiers.is_empty() {
+        let body = fetched_body(full_content);
+        return identifiers
+            .iter()
+            .any(|identifier| contains_subject(identifier, body));
+    }
+    !full_content.is_empty() && cross_language
 }
 
 /// Numeric ordering for SERP evidence comparison (`candidates._SERP_EVIDENCE_ORDER`).

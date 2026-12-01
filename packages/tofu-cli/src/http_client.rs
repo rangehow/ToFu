@@ -264,6 +264,95 @@ pub fn post_json(
     request_json(host, port, "POST", path, Some(body), timeout_secs)
 }
 
+/// Perform one bounded HTTP/1.1 GET and return `(status, raw_body_bytes)` without JSON parsing.
+pub fn get_raw(
+    host: &str,
+    port: u16,
+    path: &str,
+    timeout_secs: f64,
+) -> Result<(u16, Vec<u8>), HttpError> {
+    let duration = Duration::from_secs_f64(timeout_secs.clamp(0.05, 3600.0));
+    let mut stream = connect_host(host, port, duration)?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .set_read_timeout(Some(duration))
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+    stream
+        .set_write_timeout(Some(duration))
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+
+    let host_header = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+    stream
+        .flush()
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                raw.extend_from_slice(&buf[..read]);
+                if raw.len() > MAX_RESPONSE_BYTES + MAX_HEADER_OVERHEAD {
+                    return Err(HttpError::Protocol(format!(
+                        "response exceeds {MAX_RESPONSE_BYTES} bytes"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
+                break;
+            }
+            Err(err) => return Err(HttpError::Io(err.to_string())),
+        }
+    }
+
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| HttpError::Protocol("response missing header terminator".into()))?;
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| HttpError::Protocol("response missing HTTP status code".into()))?;
+
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
+            }
+        }
+    }
+
+    let mut body_bytes = raw[header_end + 4..].to_vec();
+    if chunked {
+        body_bytes = decode_chunked(&body_bytes)?;
+    } else if let Some(expected_len) = content_length {
+        if body_bytes.len() > expected_len {
+            body_bytes.truncate(expected_len);
+        }
+    }
+    Ok((status, body_bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

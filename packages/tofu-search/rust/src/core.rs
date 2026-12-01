@@ -647,12 +647,8 @@ fn dispatch_quality(payload: &JsonValue) -> Result<JsonValue, String> {
                 source: row.get_str("source").unwrap_or(""),
             };
             let ev = classify_relevance(&rf, query);
-            let established = is_established_evidence(
-                &ev.status,
-                query,
-                !rf.full_content.is_empty(),
-                ev.cross_language,
-            );
+            let established =
+                is_established_evidence(&ev.status, query, rf.full_content, ev.cross_language);
             let mut obj = match relevance_evidence_to_json(&ev) {
                 JsonValue::Object(pairs) => pairs,
                 _ => Vec::new(),

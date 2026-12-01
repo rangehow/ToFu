@@ -466,7 +466,22 @@ impl FrontHost {
                 _ => {}
             }
         }
-        Ok(self.proxy(request, peer, principal.as_ref()).await)
+        let is_desktop_poll = matches!(
+            request.uri().path(),
+            "/api/desktop/poll" | "/api/v4/desktop/poll"
+        );
+        if is_desktop_poll {
+            if let Some(routes) = &self.native_routes {
+                routes.note_desktop_poll();
+            }
+        }
+        let response = self.proxy(request, peer, principal.as_ref()).await;
+        if is_desktop_poll {
+            if let Some(routes) = &self.native_routes {
+                routes.note_desktop_poll();
+            }
+        }
+        Ok(response)
     }
 
     fn health(&self, method: &Method) -> Response<BoxBody> {

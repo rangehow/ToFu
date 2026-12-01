@@ -89,8 +89,21 @@ async fn start_host(
 }
 
 async fn send(address: std::net::SocketAddr, method: &str, path: &str) -> ParsedResponse {
+    send_with_headers(address, method, path, &[]).await
+}
+
+async fn send_with_headers(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> ParsedResponse {
     let mut stream = TcpStream::connect(address).await.unwrap();
-    let raw = format!("{method} {path} HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n");
+    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: front\r\n");
+    for (name, value) in extra_headers {
+        raw.push_str(&format!("{name}: {value}\r\n"));
+    }
+    raw.push_str("Connection: close\r\n\r\n");
     stream.write_all(raw.as_bytes()).await.unwrap();
     let mut bytes = Vec::new();
     tokio::time::timeout(
@@ -177,37 +190,37 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
             "/login",
             login_bytes,
             "text/html; charset=utf-8",
-            "no-store",
+            "public, max-age=43200",
         ),
         (
             "/login/",
             login_bytes,
             "text/html; charset=utf-8",
-            "no-store",
+            "public, max-age=43200",
         ),
         (
             "/signup",
             login_bytes,
             "text/html; charset=utf-8",
-            "no-store",
+            "public, max-age=43200",
         ),
         (
             "/signup/",
             login_bytes,
             "text/html; charset=utf-8",
-            "no-store",
+            "public, max-age=43200",
         ),
         (
             "/dashboard",
             dashboard_bytes,
             "text/html; charset=utf-8",
-            "no-store",
+            "public, max-age=43200",
         ),
         (
             "/dashboard/",
             dashboard_bytes,
             "text/html; charset=utf-8",
-            "no-store",
+            "public, max-age=43200",
         ),
         (
             "/sw.js",
@@ -218,7 +231,7 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
         (
             "/manifest.json",
             manifest_bytes,
-            "application/json; charset=utf-8",
+            "application/json",
             "public, max-age=86400",
         ),
         (
@@ -230,7 +243,7 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
         (
             "/static/vite/manifest.json",
             vite_manifest_bytes,
-            "application/json; charset=utf-8",
+            "application/json",
             "no-store",
         ),
         (
@@ -323,7 +336,7 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
         assert_eq!(get.status, 200, "GET {path}");
         assert_eq!(
             get.headers.get("content-type").map(String::as_str),
-            Some("image/svg+xml"),
+            Some("image/svg+xml; charset=utf-8"),
             "{path}"
         );
         assert_eq!(
@@ -432,6 +445,371 @@ async fn static_404_and_traversal_never_receive_immutable_cache_or_asset_mime() 
             }
         }
     }
+
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn conditional_etag_last_modified_and_304_preserve_cache_and_font_cors() {
+    let (upstream, server) = dummy_upstream().await;
+    let root = temp_static_dir("conditional");
+    std::fs::create_dir_all(root.join("vite/assets")).unwrap();
+    std::fs::create_dir_all(root.join("fonts")).unwrap();
+
+    let asset_bytes = b"export const answer = 42;\n";
+    let font_bytes = b"wOF2font-payload-bytes";
+    std::fs::write(root.join("vite/assets/main-deadbeef.js"), asset_bytes).unwrap();
+    std::fs::write(root.join("fonts/inter.woff2"), font_bytes).unwrap();
+
+    let address = start_host(upstream, root.clone(), root.join("index.html")).await;
+
+    let path = "/static/vite/assets/main-deadbeef.js";
+    let get = send_with_headers(address, "GET", path, &[("X-Request-ID", "static-cond-1")]).await;
+    assert_eq!(get.status, 200);
+    assert_eq!(get.body.as_slice(), asset_bytes);
+    assert_eq!(
+        get.headers.get("accept-ranges").map(String::as_str),
+        Some("bytes")
+    );
+    assert_eq!(
+        get.headers.get("x-request-id").map(String::as_str),
+        Some("static-cond-1")
+    );
+    let etag = get
+        .headers
+        .get("etag")
+        .expect("200 static response must carry ETag")
+        .clone();
+    let last_modified = get
+        .headers
+        .get("last-modified")
+        .expect("200 static response must carry Last-Modified")
+        .clone();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "etag={etag}");
+    assert!(last_modified.ends_with(" GMT"), "lm={last_modified}");
+
+    // HEAD carries identical ETag, Last-Modified, Accept-Ranges, Cache-Control, Content-Length.
+    let head = send(address, "HEAD", path).await;
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(head.headers.get("etag"), Some(&etag));
+    assert_eq!(head.headers.get("last-modified"), Some(&last_modified));
+    assert_eq!(
+        head.headers.get("accept-ranges").map(String::as_str),
+        Some("bytes")
+    );
+
+    // Exact strong If-None-Match -> 304 Not Modified with empty body and preserved Cache-Control & ETag.
+    for method in ["GET", "HEAD"] {
+        let not_mod = send_with_headers(address, method, path, &[("If-None-Match", &etag)]).await;
+        assert_eq!(not_mod.status, 304, "{method} strong ETag 304");
+        assert!(not_mod.body.is_empty(), "{method} 304 body must be empty");
+        assert_eq!(not_mod.headers.get("etag"), Some(&etag));
+        assert_eq!(not_mod.headers.get("last-modified"), Some(&last_modified));
+        assert_eq!(
+            not_mod.headers.get("cache-control").map(String::as_str),
+            Some("public, max-age=31536000, immutable")
+        );
+    }
+
+    // Weak ETag and multi-tag list match under RFC 9110 weak comparison.
+    let weak = format!("\"stale\", W/{etag}, \"other\"");
+    let weak_304 = send_with_headers(address, "GET", path, &[("If-None-Match", &weak)]).await;
+    assert_eq!(weak_304.status, 304);
+    assert!(weak_304.body.is_empty());
+
+    // Wildcard If-None-Match -> 304.
+    let wild_304 = send_with_headers(address, "GET", path, &[("If-None-Match", "*")]).await;
+    assert_eq!(wild_304.status, 304);
+    assert!(wild_304.body.is_empty());
+
+    // Mismatched If-None-Match -> 200 OK even if If-Modified-Since matches (RFC 9110 §13.1.3).
+    let mismatch = send_with_headers(
+        address,
+        "GET",
+        path,
+        &[
+            ("If-None-Match", "\"wrong-etag\""),
+            ("If-Modified-Since", &last_modified),
+        ],
+    )
+    .await;
+    assert_eq!(mismatch.status, 200);
+    assert_eq!(mismatch.body.as_slice(), asset_bytes);
+
+    // If-Modified-Since without If-None-Match -> 304 when unchanged, 200 when older.
+    let ims_304 = send_with_headers(
+        address,
+        "GET",
+        path,
+        &[("If-Modified-Since", &last_modified)],
+    )
+    .await;
+    assert_eq!(ims_304.status, 304);
+    assert!(ims_304.body.is_empty());
+
+    let ims_200 = send_with_headers(
+        address,
+        "GET",
+        path,
+        &[("If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")],
+    )
+    .await;
+    assert_eq!(ims_200.status, 200);
+    assert_eq!(ims_200.body.as_slice(), asset_bytes);
+
+    // Public font 304 preserves Access-Control-Allow-Origin: *.
+    let font_200 = send(address, "GET", "/static/fonts/inter.woff2").await;
+    let font_etag = font_200.headers.get("etag").unwrap().clone();
+    let font_304 = send_with_headers(
+        address,
+        "GET",
+        "/static/fonts/inter.woff2",
+        &[("If-None-Match", &font_etag)],
+    )
+    .await;
+    assert_eq!(font_304.status, 304);
+    assert!(font_304.body.is_empty());
+    assert_eq!(
+        font_304
+            .headers
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("*")
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn byte_ranges_if_range_and_416_enforce_rfc9110_and_no_store_on_error() {
+    let (upstream, server) = dummy_upstream().await;
+    let root = temp_static_dir("ranges");
+    std::fs::create_dir_all(root.join("vite/assets")).unwrap();
+    std::fs::create_dir_all(root.join("fonts")).unwrap();
+
+    let payload = b"0123456789abcdef"; // 16 bytes
+    std::fs::write(root.join("vite/assets/chunk-1234.js"), payload).unwrap();
+    std::fs::write(root.join("vite/assets/empty.js"), b"").unwrap();
+    std::fs::write(root.join("fonts/glyphs.woff2"), payload).unwrap();
+
+    let address = start_host(upstream, root.clone(), root.join("index.html")).await;
+    let path = "/static/vite/assets/chunk-1234.js";
+
+    let full = send(address, "GET", path).await;
+    assert_eq!(full.status, 200);
+    let etag = full.headers.get("etag").unwrap().clone();
+    let last_modified = full.headers.get("last-modified").unwrap().clone();
+
+    // 1. Bounded range: bytes=2-5 -> "2345"
+    let bounded = send_with_headers(address, "GET", path, &[("Range", "bytes=2-5")]).await;
+    assert_eq!(bounded.status, 206);
+    assert_eq!(bounded.body.as_slice(), b"2345");
+    assert_eq!(
+        bounded.headers.get("content-range").map(String::as_str),
+        Some("bytes 2-5/16")
+    );
+    assert_eq!(
+        bounded.headers.get("content-length").map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        bounded.headers.get("accept-ranges").map(String::as_str),
+        Some("bytes")
+    );
+    assert_eq!(bounded.headers.get("etag"), Some(&etag));
+    assert_eq!(bounded.headers.get("last-modified"), Some(&last_modified));
+    assert_eq!(
+        bounded.headers.get("cache-control").map(String::as_str),
+        Some("public, max-age=31536000, immutable")
+    );
+
+    // HEAD parity on 206 Partial Content.
+    let bounded_head = send_with_headers(address, "HEAD", path, &[("Range", "bytes=2-5")]).await;
+    assert_eq!(bounded_head.status, 206);
+    assert!(bounded_head.body.is_empty());
+    assert_eq!(
+        bounded_head.headers.get("content-range"),
+        bounded.headers.get("content-range")
+    );
+    assert_eq!(
+        bounded_head.headers.get("content-length"),
+        bounded.headers.get("content-length")
+    );
+    assert_eq!(bounded_head.headers.get("etag"), Some(&etag));
+
+    // 2. Open-ended range: bytes=12- -> "cdef"
+    let open = send_with_headers(address, "GET", path, &[("Range", "bytes=12-")]).await;
+    assert_eq!(open.status, 206);
+    assert_eq!(open.body.as_slice(), b"cdef");
+    assert_eq!(
+        open.headers.get("content-range").map(String::as_str),
+        Some("bytes 12-15/16")
+    );
+    assert_eq!(
+        open.headers.get("content-length").map(String::as_str),
+        Some("4")
+    );
+
+    // 3. Suffix range: bytes=-5 -> "bcdef", and suffix exceeding length clamps to 0-15.
+    let suffix = send_with_headers(address, "GET", path, &[("Range", "bytes=-5")]).await;
+    assert_eq!(suffix.status, 206);
+    assert_eq!(suffix.body.as_slice(), b"bcdef");
+    assert_eq!(
+        suffix.headers.get("content-range").map(String::as_str),
+        Some("bytes 11-15/16")
+    );
+
+    let huge_suffix = send_with_headers(address, "GET", path, &[("Range", "bytes=-999")]).await;
+    assert_eq!(huge_suffix.status, 206);
+    assert_eq!(huge_suffix.body.as_slice(), payload);
+    assert_eq!(
+        huge_suffix.headers.get("content-range").map(String::as_str),
+        Some("bytes 0-15/16")
+    );
+
+    // 4. End past EOF clamps to total - 1.
+    let clamped = send_with_headers(address, "GET", path, &[("Range", "bytes=10-99")]).await;
+    assert_eq!(clamped.status, 206);
+    assert_eq!(clamped.body.as_slice(), b"abcdef");
+    assert_eq!(
+        clamped.headers.get("content-range").map(String::as_str),
+        Some("bytes 10-15/16")
+    );
+
+    // 5. If-Range strong ETag match -> 206; weak ETag or mismatch -> full 200;
+    //    matching Last-Modified -> 206; older Last-Modified -> full 200.
+    let if_range_match = send_with_headers(
+        address,
+        "GET",
+        path,
+        &[("Range", "bytes=0-3"), ("If-Range", &etag)],
+    )
+    .await;
+    assert_eq!(if_range_match.status, 206);
+    assert_eq!(if_range_match.body.as_slice(), b"0123");
+
+    let weak_etag = format!("W/{etag}");
+    let if_range_weak = send_with_headers(
+        address,
+        "GET",
+        path,
+        &[("Range", "bytes=0-3"), ("If-Range", &weak_etag)],
+    )
+    .await;
+    assert_eq!(if_range_weak.status, 200);
+    assert_eq!(if_range_weak.body.as_slice(), payload);
+
+    let if_range_mismatch = send_with_headers(
+        address,
+        "GET",
+        path,
+        &[("Range", "bytes=0-3"), ("If-Range", "\"stale\"")],
+    )
+    .await;
+    assert_eq!(if_range_mismatch.status, 200);
+    assert_eq!(if_range_mismatch.body.as_slice(), payload);
+
+    let if_range_date_ok = send_with_headers(
+        address,
+        "GET",
+        path,
+        &[("Range", "bytes=0-3"), ("If-Range", &last_modified)],
+    )
+    .await;
+    assert_eq!(if_range_date_ok.status, 206);
+    assert_eq!(if_range_date_ok.body.as_slice(), b"0123");
+
+    let if_range_date_old = send_with_headers(
+        address,
+        "GET",
+        path,
+        &[
+            ("Range", "bytes=0-3"),
+            ("If-Range", "Thu, 01 Jan 1970 00:00:00 GMT"),
+        ],
+    )
+    .await;
+    assert_eq!(if_range_date_old.status, 200);
+    assert_eq!(if_range_date_old.body.as_slice(), payload);
+
+    // 6. Unsatisfiable ranges -> 416 with Content-Range: bytes */<size> and Cache-Control: no-store.
+    for (target, range, expected_cr) in [
+        (path, "bytes=16-20", "bytes */16"),
+        (path, "bytes=16-", "bytes */16"),
+        (path, "bytes=-0", "bytes */16"),
+        ("/static/vite/assets/empty.js", "bytes=0-0", "bytes */0"),
+        ("/static/fonts/glyphs.woff2", "bytes=99-100", "bytes */16"),
+    ] {
+        for method in ["GET", "HEAD"] {
+            let reply = send_with_headers(address, method, target, &[("Range", range)]).await;
+            assert_eq!(reply.status, 416, "{method} {target} {range}");
+            assert!(reply.body.is_empty());
+            assert_eq!(
+                reply.headers.get("content-range").map(String::as_str),
+                Some(expected_cr)
+            );
+            assert_eq!(
+                reply.headers.get("accept-ranges").map(String::as_str),
+                Some("bytes")
+            );
+            assert_eq!(
+                reply.headers.get("cache-control").map(String::as_str),
+                Some("no-store")
+            );
+            assert_eq!(
+                reply.headers.get("content-type").map(String::as_str),
+                Some("text/plain; charset=utf-8")
+            );
+            assert!(!reply.headers.contains_key("access-control-allow-origin"));
+        }
+    }
+
+    // 7. Font 206 preserves anonymous CORS; multi-range or invalid range falls back to 200.
+    let font_206 = send_with_headers(
+        address,
+        "GET",
+        "/static/fonts/glyphs.woff2",
+        &[("Range", "bytes=0-3")],
+    )
+    .await;
+    assert_eq!(font_206.status, 206);
+    assert_eq!(font_206.body.as_slice(), b"0123");
+    assert_eq!(
+        font_206
+            .headers
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("*")
+    );
+
+    for ignored_range in ["bytes=0-1, 4-5", "bytes=9-2", "items=0-3"] {
+        let reply = send_with_headers(address, "GET", path, &[("Range", ignored_range)]).await;
+        assert_eq!(reply.status, 200, "ignored range {ignored_range}");
+        assert_eq!(reply.body.as_slice(), payload);
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unrendered_index_template_proxies_to_upstream() {
+    let (upstream, server) = dummy_upstream().await;
+    let root = temp_static_dir("index-template");
+    let index_file = root.join("index.html");
+    std::fs::write(
+        &index_file,
+        b"<!doctype html><html><body><!-- TOFU_APP_ASSETS --></body></html>",
+    )
+    .unwrap();
+
+    let address = start_host(upstream, root.clone(), index_file).await;
+    let reply = send(address, "GET", "/").await;
+    assert_eq!(reply.status, 201);
+    assert_eq!(reply.body.as_slice(), b"upstream");
 
     let _ = std::fs::remove_dir_all(root);
     server.abort();

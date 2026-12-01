@@ -40,23 +40,44 @@ pub fn decide(method: &str, path: &str, context: Option<&AuthContext>) -> AuthDe
 }
 
 /// Find the published operation for one method/path. Exact OpenAPI paths win;
-/// dynamic Flask rules are matched second.
+/// dynamic Flask rules are matched second. `HEAD` falls back to `GET`,
+/// matching Flask/Quart's automatic HEAD registration.
 pub fn operation_for(method: &str, path: &str) -> Option<&'static Operation> {
     let method = method.to_ascii_uppercase();
+    find_operation(&method, path).or_else(|| {
+        if method == "HEAD" {
+            find_operation("GET", path)
+        } else {
+            None
+        }
+    })
+}
+
+fn find_operation(method: &str, path: &str) -> Option<&'static Operation> {
     OPERATIONS
         .iter()
         .filter(|operation| operation.path.is_some())
         .filter(|operation| operation.transport == Transport::Http)
-        .filter(|operation| operation.method.eq_ignore_ascii_case(&method))
+        .filter(|operation| operation.method.eq_ignore_ascii_case(method))
         .find(|operation| operation.path == Some(path))
         .or_else(|| {
             OPERATIONS.iter().find(|operation| {
                 operation.path.is_some()
                     && operation.transport == Transport::Http
-                    && operation.method.eq_ignore_ascii_case(&method)
+                    && operation.method.eq_ignore_ascii_case(method)
                     && rule_matches(operation.rule, path)
             })
         })
+}
+
+/// Whether `path` matches any published HTTP operation regardless of method
+/// (used to distinguish `405 Method Not Allowed` from `404 Not Found`).
+pub fn path_has_any_operation(path: &str) -> bool {
+    OPERATIONS.iter().any(|operation| {
+        operation.path.is_some()
+            && operation.transport == Transport::Http
+            && (operation.path == Some(path) || rule_matches(operation.rule, path))
+    })
 }
 
 /// Match a Flask rule (`/a/<int:id>`, `/a/<path:rest>`) against a request path.

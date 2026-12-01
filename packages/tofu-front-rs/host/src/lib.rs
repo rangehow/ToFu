@@ -15,19 +15,20 @@
 //! sized here; the runtime is created by the caller.
 
 use bytes::Bytes;
-use http::header::{
-    HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_LENGTH,
-    CONTENT_TYPE,
-};
+use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 pub mod auth;
 pub mod auth_mode;
 pub mod authz;
+pub mod conversation_sse;
 pub mod credential;
 pub mod proxy_identity;
+pub mod static_http;
 pub mod storage_auth;
 use crate::auth::AuthContext;
+use crate::conversation_sse::ConversationSse;
+use crate::static_http::StaticOptions;
 use crate::storage_auth::{AuthGate, GateDecision};
-use http::{Method, Request, Response, StatusCode, Uri};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -36,12 +37,16 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
 use std::error::Error;
-use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tofu_front_push::PushFrontDoor;
 use tokio::net::TcpListener;
+
+const INDEX_TEMPLATE_MARKER: &[u8] = b"<!-- TOFU_APP_ASSETS -->";
+const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Embedded SVG favicon matching `routes/common.py:FAVICON_SVG` byte-for-byte.
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
@@ -129,6 +134,7 @@ pub struct FrontHost {
     push: Option<Arc<PushFrontDoor>>,
     proxy_secret: Option<String>,
     auth: Option<Arc<AuthGate>>,
+    conversation_sse: Option<Arc<ConversationSse>>,
 }
 
 impl FrontHost {
@@ -156,6 +162,7 @@ impl FrontHost {
             push,
             proxy_secret: config.proxy_secret,
             auth: None,
+            conversation_sse: None,
         }))
     }
 
@@ -165,6 +172,16 @@ impl FrontHost {
         Arc::get_mut(&mut self)
             .expect("auth attaches before the host is shared")
             .auth = Some(gate);
+        self
+    }
+
+    /// Attach the native storage-backed conversation SSE owner
+    /// (`/api/v4/conversation-events` and `/api/v4/conversations/{id}/events`).
+    /// Without it those paths remain proxied to the Python application.
+    pub fn with_conversation_sse(mut self: Arc<Self>, sse: Arc<ConversationSse>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("conversation SSE attaches before the host is shared")
+            .conversation_sse = Some(sse);
         self
     }
 
@@ -179,14 +196,21 @@ impl FrontHost {
                 return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
             }
         }
+        let request_id = resolve_request_id(request.headers(), request.uri().query());
         let mut principal: Option<AuthContext> = None;
         if let Some(auth) = &self.auth {
             let path = request.uri().path();
             // Match Python's `_API_PREFIXES`; an Upgrade header is not an
             // authentication bypass. `/api/push` is handled above by the push
-            // door or by the upstream's own socket gate.
+            // door or by the upstream's own socket gate. Retired legacy majors
+            // (`/api/v1`, `/api/v3`) bypass auth so Python's pre-auth 426 gate
+            // answers `api_version_upgrade_required` before authentication.
+            let retired_legacy = path == "/api/v1"
+                || path.starts_with("/api/v1/")
+                || path == "/api/v3"
+                || path.starts_with("/api/v3/");
             let gated = path.starts_with("/api/") || path.starts_with("/v1/") || path == "/metrics";
-            if gated && path != "/api/push" {
+            if gated && path != "/api/push" && !retired_legacy {
                 let host = request
                     .headers()
                     .get(http::header::HOST)
@@ -205,93 +229,140 @@ impl FrontHost {
                     .await
                 {
                     GateDecision::Allow(context) => principal = context,
-                    decision => return Ok(gate_response(decision)),
+                    decision => {
+                        return Ok(with_request_id(
+                            gate_response(decision, path, &request_id),
+                            &request_id,
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(sse) = &self.conversation_sse {
+            if request.method() == Method::GET {
+                let path = request.uri().path();
+                if path == "/api/v4/conversation-events" {
+                    let response = sse
+                        .handle_multiplexed(request.uri().query(), principal.as_ref(), &request_id)
+                        .await;
+                    return Ok(with_request_id(response, &request_id));
+                }
+                if let Some(conversation_id) = conversation_sse::match_single_events_path(path) {
+                    let response = sse
+                        .handle_single(
+                            &conversation_id,
+                            request.headers(),
+                            request.uri().query(),
+                            principal.as_ref(),
+                            &request_id,
+                        )
+                        .await;
+                    return Ok(with_request_id(response, &request_id));
                 }
             }
         }
         if matches!(request.method(), &Method::GET | &Method::HEAD) {
             let method = request.method();
+            let headers = request.headers();
             let path = request.uri().path();
             let query = request.uri().query();
             match path {
-                "/healthz" => return Ok(self.health(method)),
+                "/healthz" => return Ok(with_request_id(self.health(method), &request_id)),
                 "/" | "/index.html" => {
-                    if let Some(response) = self
-                        .serve_optional_file(
-                            method,
-                            &self.index_file,
-                            Some(HeaderValue::from_static("text/html; charset=utf-8")),
-                            "no-store",
-                            false,
-                        )
-                        .await
-                    {
-                        return Ok(response);
+                    if let Some(response) = self.serve_index_file(method, headers).await {
+                        return Ok(with_request_id(response, &request_id));
                     }
                 }
                 "/login" | "/login/" | "/signup" | "/signup/" => {
                     if let Some(response) = self
                         .serve_optional_file(
                             method,
+                            headers,
                             &self.static_root.join("login.html"),
-                            Some(HeaderValue::from_static("text/html; charset=utf-8")),
-                            "no-store",
-                            false,
+                            StaticOptions {
+                                content_type: Some(HeaderValue::from_static(
+                                    "text/html; charset=utf-8",
+                                )),
+                                cache_control: "public, max-age=43200",
+                                is_font: false,
+                                advertise_accept_ranges: false,
+                            },
                         )
                         .await
                     {
-                        return Ok(response);
+                        return Ok(with_request_id(response, &request_id));
                     }
                 }
                 "/dashboard" | "/dashboard/" => {
                     if let Some(response) = self
                         .serve_optional_file(
                             method,
+                            headers,
                             &self.static_root.join("dashboard.html"),
-                            Some(HeaderValue::from_static("text/html; charset=utf-8")),
-                            "no-store",
-                            false,
+                            StaticOptions {
+                                content_type: Some(HeaderValue::from_static(
+                                    "text/html; charset=utf-8",
+                                )),
+                                cache_control: "public, max-age=43200",
+                                is_font: false,
+                                advertise_accept_ranges: false,
+                            },
                         )
                         .await
                     {
-                        return Ok(response);
+                        return Ok(with_request_id(response, &request_id));
                     }
                 }
                 "/favicon.ico" | "/favicon.svg" => {
-                    return Ok(self.favicon(method, path).await);
+                    return Ok(with_request_id(
+                        self.favicon(method, headers, path).await,
+                        &request_id,
+                    ));
                 }
                 "/sw.js" => {
-                    return Ok(self
-                        .root_static_file(
+                    return Ok(with_request_id(
+                        self.root_static_file(
                             method,
+                            headers,
                             "sw.js",
                             HeaderValue::from_static("text/javascript; charset=utf-8"),
                             "no-cache",
                         )
-                        .await);
+                        .await,
+                        &request_id,
+                    ));
                 }
                 "/manifest.json" => {
-                    return Ok(self
-                        .root_static_file(
+                    return Ok(with_request_id(
+                        self.root_static_file(
                             method,
+                            headers,
                             "manifest.json",
-                            HeaderValue::from_static("application/json; charset=utf-8"),
+                            HeaderValue::from_static("application/json"),
                             "public, max-age=86400",
                         )
-                        .await);
+                        .await,
+                        &request_id,
+                    ));
                 }
                 "/robots.txt" => {
-                    return Ok(self
-                        .root_static_file(
+                    return Ok(with_request_id(
+                        self.root_static_file(
                             method,
+                            headers,
                             "robots.txt",
                             HeaderValue::from_static("text/plain; charset=utf-8"),
                             "public, max-age=86400",
                         )
-                        .await);
+                        .await,
+                        &request_id,
+                    ));
                 }
                 _ if path.starts_with("/static/") => {
-                    return Ok(self.static_file(method, path, query).await);
+                    return Ok(with_request_id(
+                        self.static_file(method, headers, path, query).await,
+                        &request_id,
+                    ));
                 }
                 _ => {}
             }
@@ -323,32 +394,71 @@ impl FrontHost {
         response
     }
 
-    async fn favicon(&self, method: &Method, path: &str) -> Response<BoxBody> {
+    async fn serve_index_file(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Option<Response<BoxBody>> {
+        // The checkout's `index.html` is a server-rendered shell carrying
+        // `<!-- TOFU_APP_ASSETS -->` (Vite graph, boot config, pushOriginProof,
+        // crash reporting headers, and auth gate). Only serve a pre-rendered
+        // static file directly; otherwise proxy to the application shell owner.
+        let sample = tokio::fs::read(&self.index_file).await.ok()?;
+        if sample
+            .windows(INDEX_TEMPLATE_MARKER.len())
+            .any(|window| window == INDEX_TEMPLATE_MARKER)
+        {
+            return None;
+        }
+        self.serve_optional_file(
+            method,
+            headers,
+            &self.index_file,
+            StaticOptions {
+                content_type: Some(HeaderValue::from_static("text/html; charset=utf-8")),
+                cache_control: "no-store",
+                is_font: false,
+                advertise_accept_ranges: true,
+            },
+        )
+        .await
+    }
+
+    async fn favicon(&self, method: &Method, headers: &HeaderMap, path: &str) -> Response<BoxBody> {
         let file = self.static_root.join(&path[1..]);
         if let Some(response) = self
             .serve_optional_file(
                 method,
+                headers,
                 &file,
-                content_type(&file),
-                "public, max-age=86400",
-                false,
+                StaticOptions {
+                    content_type: content_type(&file),
+                    cache_control: "public, max-age=86400",
+                    is_font: false,
+                    advertise_accept_ranges: false,
+                },
             )
             .await
         {
             return response;
         }
-        static_bytes_response(
+        static_http::serve_bytes(
             method,
+            headers,
             Bytes::from_static(FAVICON_SVG.as_bytes()),
-            Some(HeaderValue::from_static("image/svg+xml")),
-            "public, max-age=86400",
-            false,
+            StaticOptions {
+                content_type: Some(HeaderValue::from_static("image/svg+xml; charset=utf-8")),
+                cache_control: "public, max-age=86400",
+                is_font: false,
+                advertise_accept_ranges: false,
+            },
         )
     }
 
     async fn root_static_file(
         &self,
         method: &Method,
+        headers: &HeaderMap,
         filename: &str,
         content_type_header: HeaderValue,
         cache_control: &'static str,
@@ -356,10 +466,14 @@ impl FrontHost {
         let file = self.static_root.join(filename);
         self.serve_file(
             method,
+            headers,
             &file,
-            Some(content_type_header),
-            cache_control,
-            false,
+            StaticOptions {
+                content_type: Some(content_type_header),
+                cache_control,
+                is_font: false,
+                advertise_accept_ranges: true,
+            },
         )
         .await
     }
@@ -367,73 +481,25 @@ impl FrontHost {
     async fn serve_optional_file(
         &self,
         method: &Method,
+        headers: &HeaderMap,
         file: &Path,
-        content_type_header: Option<HeaderValue>,
-        cache_control: &'static str,
-        is_font: bool,
+        options: StaticOptions,
     ) -> Option<Response<BoxBody>> {
-        let meta = tokio::fs::metadata(file).await.ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        if method == Method::HEAD {
-            return Some(static_head_response(
-                meta.len(),
-                content_type_header,
-                cache_control,
-                is_font,
-            ));
-        }
-        let bytes = tokio::fs::read(file).await.ok()?;
-        Some(static_bytes_response(
-            method,
-            Bytes::from(bytes),
-            content_type_header,
-            cache_control,
-            is_font,
-        ))
+        static_http::serve_file_result(method, headers, file, options)
+            .await
+            .ok()
     }
 
     async fn serve_file(
         &self,
         method: &Method,
+        headers: &HeaderMap,
         file: &Path,
-        content_type_header: Option<HeaderValue>,
-        cache_control: &'static str,
-        is_font: bool,
+        options: StaticOptions,
     ) -> Response<BoxBody> {
-        let meta = match tokio::fs::metadata(file).await {
-            Ok(meta) => meta,
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                return static_error_response(method, StatusCode::NOT_FOUND, "not found");
-            }
-            Err(_) => {
-                return static_error_response(
-                    method,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal server error",
-                );
-            }
-        };
-        if !meta.is_file() {
-            return static_error_response(method, StatusCode::NOT_FOUND, "not found");
-        }
-        if method == Method::HEAD {
-            return static_head_response(meta.len(), content_type_header, cache_control, is_font);
-        }
-        match tokio::fs::read(file).await {
-            Ok(bytes) => static_bytes_response(
-                method,
-                Bytes::from(bytes),
-                content_type_header,
-                cache_control,
-                is_font,
-            ),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
+        match static_http::serve_file_result(method, headers, file, options).await {
+            Ok(response) => response,
+            Err(StatusCode::NOT_FOUND) => {
                 static_error_response(method, StatusCode::NOT_FOUND, "not found")
             }
             Err(_) => static_error_response(
@@ -447,6 +513,7 @@ impl FrontHost {
     async fn static_file(
         &self,
         method: &Method,
+        headers: &HeaderMap,
         path: &str,
         query: Option<&str>,
     ) -> Response<BoxBody> {
@@ -462,16 +529,33 @@ impl FrontHost {
         let normalized_path = format!("/static/{}", relative.to_string_lossy());
         let cache_control = static_cache_control(&normalized_path, query);
         let is_font = is_public_font(&file);
-        self.serve_file(method, &file, content_type(&file), cache_control, is_font)
-            .await
+        self.serve_file(
+            method,
+            headers,
+            &file,
+            StaticOptions {
+                content_type: content_type(&file),
+                cache_control,
+                is_font,
+                advertise_accept_ranges: true,
+            },
+        )
+        .await
     }
 
     async fn proxy(
         &self,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         peer: SocketAddr,
         principal: Option<&AuthContext>,
     ) -> Response<BoxBody> {
+        let is_upgrade = request
+            .headers()
+            .get(http::header::UPGRADE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+        let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut request));
+
         let (parts, body) = request.into_parts();
         let path_and_query = parts
             .uri
@@ -495,7 +579,8 @@ impl FrontHost {
         }
         let mut upstream = Request::builder().method(parts.method).uri(target);
         for (name, value) in parts.headers.iter() {
-            if !hop_by_hop(name) && !proxy_identity::is_claim_header(name) {
+            let preserve_upgrade = is_upgrade && matches!(name.as_str(), "connection" | "upgrade");
+            if (preserve_upgrade || !hop_by_hop(name)) && !proxy_identity::is_claim_header(name) {
                 upstream = upstream.header(name, value);
             }
         }
@@ -526,8 +611,35 @@ impl FrontHost {
             }
         };
         match self.client.request(upstream).await {
-            Ok(response) => {
-                let (parts, body) = response.into_parts();
+            Ok(mut upstream_response) => {
+                if upstream_response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                    if let Some(client_upgrade) = client_upgrade {
+                        let upstream_upgrade = hyper::upgrade::on(&mut upstream_response);
+                        let mut response = Response::new(full_body(Bytes::new()));
+                        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                        *response.version_mut() = upstream_response.version();
+                        for (name, value) in upstream_response.headers().iter() {
+                            let preserve_upgrade =
+                                matches!(name.as_str(), "connection" | "upgrade");
+                            if preserve_upgrade || !hop_by_hop(name) {
+                                response.headers_mut().append(name, value.clone());
+                            }
+                        }
+                        tokio::spawn(async move {
+                            if let (Ok(client_io), Ok(upstream_io)) =
+                                tokio::join!(client_upgrade, upstream_upgrade)
+                            {
+                                let mut client_io = TokioIo::new(client_io);
+                                let mut upstream_io = TokioIo::new(upstream_io);
+                                let _ =
+                                    tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io)
+                                        .await;
+                            }
+                        });
+                        return response;
+                    }
+                }
+                let (parts, body) = upstream_response.into_parts();
                 let mut response = Response::new(body.map_err(BoxError::from).boxed());
                 *response.status_mut() = parts.status;
                 *response.version_mut() = parts.version;
@@ -572,72 +684,162 @@ pub async fn serve(
     }
 }
 
-fn gate_response(decision: GateDecision) -> Response<BoxBody> {
-    let status = decision.status();
-    let body = decision.body();
-    let mut response = json_response(status, body);
+fn rid_is_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Mirror `lib/log.py:resolve_inbound_rid`: accept a safe client `X-Request-ID`
+/// header or `_rid` query value, else mint a 12-hex correlation token.
+pub(crate) fn resolve_request_id(headers: &HeaderMap, query: Option<&str>) -> String {
+    if let Some(header_val) = headers
+        .get(&X_REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+    {
+        if rid_is_safe(header_val) {
+            return header_val.to_owned();
+        }
+    }
+    if let Some(query) = query {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "_rid" && rid_is_safe(&value) {
+                return value.into_owned();
+            }
+        }
+    }
+    let seq = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    format!("{:012x}", mixed & 0xFFFF_FFFF_FFFF)
+}
+
+pub(crate) fn with_request_id(
+    mut response: Response<BoxBody>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if !response.headers().contains_key(&X_REQUEST_ID) {
+        if let Ok(value) = HeaderValue::from_str(request_id) {
+            response.headers_mut().insert(X_REQUEST_ID, value);
+        }
+    }
+    response
+}
+
+fn v4_problem_response(
+    status: StatusCode,
+    code: &str,
+    title: &str,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    // Emit exact `lib/api_v4.py:problem_response` field order so differential
+    // tests compare byte-for-byte with Python's RFC 7807 serializer.
+    let problem_type = format!("urn:tofu:problem:{code}");
+    let q = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    let body = format!(
+        "{{\"type\":{},\"title\":{},\"status\":{},\"detail\":{},\"instance\":{},\"code\":{},\"requestId\":{}}}",
+        q(&problem_type),
+        q(title),
+        status.as_u16(),
+        q(detail),
+        q(instance),
+        q(code),
+        q(request_id),
+    );
+    let len = body.len();
+    let mut response = Response::new(full_body(Bytes::from(body)));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
-fn static_head_response(
-    len: u64,
-    content_type_header: Option<HeaderValue>,
-    cache_control: &'static str,
-    is_font: bool,
-) -> Response<BoxBody> {
-    let mut response = Response::new(full_body(Bytes::new()));
-    *response.status_mut() = StatusCode::OK;
-    response
-        .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(len));
-    if let Some(content_type_header) = content_type_header {
+fn gate_response(decision: GateDecision, path: &str, request_id: &str) -> Response<BoxBody> {
+    if path == "/api/v4" || path.starts_with("/api/v4/") {
+        return match decision {
+            GateDecision::Unauthorized | GateDecision::ForbiddenCrossSite => v4_problem_response(
+                StatusCode::UNAUTHORIZED,
+                "permission",
+                "Authentication required",
+                "Authentication required. Send Authorization: Bearer tofu_live_\u{2026}",
+                path,
+                request_id,
+            ),
+            GateDecision::Forbidden { missing_scope } => v4_problem_response(
+                StatusCode::FORBIDDEN,
+                "permission",
+                "Permission denied",
+                &format!("Missing required scope: {missing_scope}"),
+                path,
+                request_id,
+            ),
+            GateDecision::MethodNotAllowed => v4_problem_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Method not allowed",
+                "This API v4 resource does not support the requested method.",
+                path,
+                request_id,
+            ),
+            GateDecision::NotFound => v4_problem_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Resource not found",
+                "The requested API v4 resource does not exist.",
+                path,
+                request_id,
+            ),
+            GateDecision::Unavailable { .. } => v4_problem_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "Storage request failed",
+                "The storage authority could not complete this request.",
+                path,
+                request_id,
+            ),
+            GateDecision::Allow(_) => unreachable!("Allow is handled before gate_response"),
+        };
+    }
+    if matches!(decision, GateDecision::NotFound) && path.starts_with("/api/") {
+        let body = serde_json::json!({
+            "error": format!("Not Found: {path}"),
+            "ok": false,
+            "request_id": request_id,
+        });
+        let mut bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+        bytes.push(b'\n');
+        let len = bytes.len();
+        let mut response = Response::new(full_body(Bytes::from(bytes)));
+        *response.status_mut() = StatusCode::NOT_FOUND;
         response
             .headers_mut()
-            .insert(CONTENT_TYPE, content_type_header);
-    }
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
-    if is_font {
+            .insert(CONTENT_LENGTH, HeaderValue::from(len));
         response
             .headers_mut()
-            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return response;
     }
-    response
-}
-
-fn static_bytes_response(
-    method: &Method,
-    bytes: Bytes,
-    content_type_header: Option<HeaderValue>,
-    cache_control: &'static str,
-    is_font: bool,
-) -> Response<BoxBody> {
-    let len = bytes.len() as u64;
-    if method == Method::HEAD {
-        return static_head_response(len, content_type_header, cache_control, is_font);
-    }
-    let mut response = Response::new(full_body(bytes));
-    *response.status_mut() = StatusCode::OK;
+    let status = decision.status();
+    let body = decision.body();
+    let mut response = json_response(status, body);
     response
         .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(len));
-    if let Some(content_type_header) = content_type_header {
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, content_type_header);
-    }
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
-    if is_font {
-        response
-            .headers_mut()
-            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    }
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -799,11 +1001,11 @@ fn content_type(path: &Path) -> Option<HeaderValue> {
     let value = match extension.as_str() {
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "webmanifest" => "application/manifest+json; charset=utf-8",
+        "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "html" | "htm" => "text/html; charset=utf-8",
         "txt" => "text/plain; charset=utf-8",
-        "svg" => "image/svg+xml",
+        "svg" => "image/svg+xml; charset=utf-8",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -812,7 +1014,7 @@ fn content_type(path: &Path) -> Option<HeaderValue> {
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
-        "map" => "application/json; charset=utf-8",
+        "map" => "application/json",
         "wasm" => "application/wasm",
         _ => return None,
     };

@@ -1,0 +1,2715 @@
+//! Native Phase 1 Rust SSE owner for `/api/v4/conversation-events`
+//! (multiplexed) and `/api/v4/conversations/{conversationId}/events` (single).
+//!
+//! Mirrors `routes/conversation_sync_v3.py`, `lib/conversation_sync/service.py`,
+//! `lib/conversation_sync/cursor.py`, `lib/conversation_sync/broker.py`, and
+//! `lib/conversation_sync/delivery_runtime.py` against `contracts/conversation_sync_v3.yaml`
+//! and `contracts/storage_v2.json`.
+//!
+//! Design invariants:
+//! - Streaming only: every SSE frame is emitted directly onto the response body
+//!   channel without whole-stream buffering (bounded catch-up window only when
+//!   `windowBytes` is explicitly requested without `cursorSource=snapshot`).
+//! - Explicit tenant/owner isolation: every `turn.sync.changes` / `event.list`
+//!   query and every cursor fingerprint uses the validated principal's explicit
+//!   `owner_user_id`; absent/non-positive owner fails closed with 401.
+//! - Cooperative disconnect cancellation: dropping the HTTP response body
+//!   immediately closes every subscription, aborts backoff waits, and cancels
+//!   any in-flight `tofu_storage_client::Cancellation` socket handle.
+//! - Zero hardware caps and zero new environment knobs.
+
+use crate::auth::AuthContext;
+use crate::{BoxBody, BoxError};
+use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use http::{HeaderMap, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tofu_storage_client::{Cancellation, StorageError, StorageV2Client};
+use tokio::sync::{mpsc, Notify};
+
+/// Contract constants from `contracts/conversation_sync_v3.yaml` and
+/// `contracts/storage_v2.json`.
+pub const HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+pub const WINDOW_BYTES_MIN: u64 = 65_536;
+pub const WINDOW_BYTES_MAX: u64 = 16_777_216;
+pub const MAX_STREAM_GENERATION: i64 = 2_147_483_647;
+pub const CHANGES_PAGE_LIMIT: u64 = 500;
+pub const MAX_CURSOR_CHARS: usize = 128;
+const HEX_DIGITS: usize = 16;
+const NO_DIGEST: &str = "-";
+const OWNER_HISTORY_CAPACITY: usize = 4096;
+const WATCH_FORMAT: &str = "storage.conversation-watch/v1";
+const WATCH_FAILURE_BACKOFF_MS: u64 = 250;
+const EVENT_FORMAT_VERSION: i64 = 1;
+const ATTEMPT_EVIDENCE_REFERENCE_KEY: &str = "eventRef";
+
+const BROWSER_PRIVATE_TOOL_ROUND_FIELDS: [&str; 3] = [
+    "_responsesItems",
+    "_anthropicContentBlocks",
+    "thinkingSignature",
+];
+const BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS: [&str; 1] = ["signature"];
+
+const HEADER_X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
+const HEADER_X_TOFU_TASK_KIND: HeaderName = HeaderName::from_static("x-tofu-task-kind");
+const HEADER_X_TOFU_CONTRACT: HeaderName = HeaderName::from_static("x-tofu-contract");
+const HEADER_X_TOFU_STREAM_ADMISSION: HeaderName =
+    HeaderName::from_static("x-tofu-stream-admission");
+const HEADER_LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
+
+static NEXT_BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_SUB_ID: AtomicU64 = AtomicU64::new(1);
+
+// ── Cursor codec (byte-identical to lib/conversation_sync/cursor.py) ──
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplayPosition {
+    pub sequence: i64,
+    pub epoch: String,
+    pub digest: String,
+}
+
+impl ReplayPosition {
+    pub fn start() -> Self {
+        Self {
+            sequence: 0,
+            epoch: String::new(),
+            digest: String::new(),
+        }
+    }
+}
+
+fn is_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Whether `value` is a 16-hex lineage epoch or digest as reported by storage.
+pub fn is_lineage_value(value: &str) -> bool {
+    is_hex(value, HEX_DIGITS)
+}
+
+/// Stable `sha256(f"{user_id}:{conversation_id}")[:16]` scope fingerprint.
+pub fn scope_fingerprint(conversation_id: &str, user_id: i64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{user_id}:{conversation_id}").as_bytes());
+    let encoded = hex::encode(hasher.finalize());
+    encoded[..16].to_owned()
+}
+
+fn base36_encode(value: i64) -> Result<String, &'static str> {
+    if value < 0 {
+        return Err("cursor sequence cannot be negative");
+    }
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut number = value as u64;
+    if number == 0 {
+        return Ok("0".to_owned());
+    }
+    let mut digits = Vec::new();
+    while number > 0 {
+        digits.push(ALPHABET[(number % 36) as usize]);
+        number /= 36;
+    }
+    digits.reverse();
+    Ok(String::from_utf8(digits).expect("base36 is ASCII"))
+}
+
+fn base36_decode(value: &str) -> Option<i64> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
+    {
+        return None;
+    }
+    let mut number: i64 = 0;
+    for byte in value.bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => i64::from(byte - b'0'),
+            b'a'..=b'z' => i64::from(byte - b'a') + 10,
+            _ => return None,
+        };
+        number = number.checked_mul(36)?.checked_add(digit)?;
+    }
+    Some(number)
+}
+
+pub fn encode_cursor(
+    conversation_id: &str,
+    user_id: i64,
+    position: &ReplayPosition,
+) -> Result<String, &'static str> {
+    if !is_lineage_value(&position.epoch)
+        || (!position.digest.is_empty() && !is_lineage_value(&position.digest))
+    {
+        return Err("a replay cursor needs its authority epoch and change digest");
+    }
+    let sequence = base36_encode(position.sequence)?;
+    let digest = if position.digest.is_empty() {
+        NO_DIGEST
+    } else {
+        &position.digest
+    };
+    Ok(format!(
+        "c2.{}.{}.{}.{}",
+        scope_fingerprint(conversation_id, user_id),
+        position.epoch,
+        sequence,
+        digest
+    ))
+}
+
+pub fn stream_start_cursor(conversation_id: &str, user_id: i64) -> String {
+    format!("c1.{}.0", scope_fingerprint(conversation_id, user_id))
+}
+
+pub fn decode_cursor(
+    conversation_id: &str,
+    user_id: i64,
+    cursor: Option<&str>,
+) -> Result<ReplayPosition, &'static str> {
+    let Some(cursor) = cursor.filter(|value| !value.is_empty()) else {
+        return Ok(ReplayPosition::start());
+    };
+    if cursor.len() > MAX_CURSOR_CHARS {
+        return Err("cursor_invalid");
+    }
+    let scope = scope_fingerprint(conversation_id, user_id);
+    let parts: Vec<&str> = cursor.split('.').collect();
+    if parts.len() == 5
+        && parts[0] == "c2"
+        && parts[1] == scope
+        && is_hex(parts[2], HEX_DIGITS)
+        && (is_hex(parts[4], HEX_DIGITS) || parts[4] == NO_DIGEST)
+    {
+        if let Some(sequence) = base36_decode(parts[3]) {
+            return Ok(ReplayPosition {
+                sequence,
+                epoch: parts[2].to_owned(),
+                digest: if parts[4] == NO_DIGEST {
+                    String::new()
+                } else {
+                    parts[4].to_owned()
+                },
+            });
+        }
+    }
+    if parts.len() == 3 && parts[0] == "c1" && parts[1] == scope {
+        if let Some(sequence) = base36_decode(parts[2]) {
+            return Ok(ReplayPosition {
+                sequence,
+                epoch: String::new(),
+                digest: String::new(),
+            });
+        }
+    }
+    Err("cursor_invalid")
+}
+
+// ── Storage Port & Production Implementation ──────────────────────────
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangesRequest {
+    pub conversation_id: String,
+    pub user_id: i64,
+    pub after: i64,
+    pub limit: u64,
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyncStorageError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl SyncStorageError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable,
+            retry_after_ms: None,
+        }
+    }
+
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self::new("database_protocol_error", message, false)
+    }
+
+    /// Mirrors `routes/conversation_sync_v3.py:_DEGRADABLE_READ_FAILURES`.
+    pub fn is_degradable_read_failure(&self) -> bool {
+        self.retryable
+            || matches!(
+                self.code.as_str(),
+                "database_timeout" | "database_busy" | "database_unavailable"
+            )
+    }
+
+    /// Mirrors `lib/agent_core/storage_errors.py:http_status_for_storage_error`.
+    pub fn http_status(&self) -> StatusCode {
+        match self.code.as_str() {
+            "database_not_found" => StatusCode::NOT_FOUND,
+            "database_invalid_payload" => StatusCode::BAD_REQUEST,
+            "database_unsupported" => StatusCode::UNPROCESSABLE_ENTITY,
+            "storage_payload_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+            "database_forbidden" => StatusCode::FORBIDDEN,
+            "database_conflict"
+            | "conversation_authority_conflict"
+            | "turn_projection_stale"
+            | "turn_in_progress"
+            | "turn_parent_invalid"
+            | "turn_lane_advanced"
+            | "turn_superseded_by_human"
+            | "turn_later_turns_unacknowledged"
+            | "turn_later_turns_changed" => StatusCode::CONFLICT,
+            "database_busy" | "database_unavailable" | "database_timeout" => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl From<StorageError> for SyncStorageError {
+    fn from(error: StorageError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+            retryable: error.retryable,
+            retry_after_ms: error.retry_after_ms,
+        }
+    }
+}
+
+/// Port for durable conversation-sync reads and optional commit-watch wakes.
+/// Production uses [`StorageConversationSyncStore`]; tests inject a mock store.
+pub trait ConversationSyncStore: Send + Sync + 'static {
+    fn changes(
+        &self,
+        request: &ChangesRequest,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<Option<Value>, SyncStorageError>;
+
+    fn task_event(
+        &self,
+        _task_id: &str,
+        _sequence: i64,
+        _user_id: i64,
+    ) -> Result<Option<Value>, SyncStorageError> {
+        Ok(None)
+    }
+
+    fn conversation_watch(
+        &self,
+        _cursor: Value,
+        _deadline_unix_ms: u64,
+        _cancellation: Option<&Cancellation>,
+    ) -> Option<Result<Value, SyncStorageError>> {
+        None
+    }
+}
+
+/// Production store backed by `tofu_storage_client::StorageV2Client`.
+pub struct StorageConversationSyncStore {
+    client: Arc<StorageV2Client>,
+}
+
+impl StorageConversationSyncStore {
+    pub fn new(client: Arc<StorageV2Client>) -> Self {
+        Self { client }
+    }
+}
+
+impl ConversationSyncStore for StorageConversationSyncStore {
+    fn changes(
+        &self,
+        request: &ChangesRequest,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<Option<Value>, SyncStorageError> {
+        let mut payload = Map::new();
+        payload.insert(
+            "conversation_id".to_owned(),
+            Value::String(request.conversation_id.clone()),
+        );
+        payload.insert("user_id".to_owned(), Value::from(request.user_id));
+        payload.insert("after".to_owned(), Value::from(request.after));
+        payload.insert("limit".to_owned(), Value::from(request.limit));
+        if let Some(max_bytes) = request.max_bytes {
+            payload.insert("max_bytes".to_owned(), Value::from(max_bytes));
+        }
+        let result = self
+            .client
+            .query("turn.sync.changes", Some(&payload), None, cancellation)
+            .map_err(SyncStorageError::from)?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        if !result.is_object() {
+            return Err(SyncStorageError::protocol(
+                "Invalid conversation sync change result",
+            ));
+        }
+        Ok(Some(result))
+    }
+
+    fn task_event(
+        &self,
+        task_id: &str,
+        sequence: i64,
+        user_id: i64,
+    ) -> Result<Option<Value>, SyncStorageError> {
+        let mut payload = Map::new();
+        payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+        payload.insert(
+            "after_sequence".to_owned(),
+            Value::from(sequence.saturating_sub(1)),
+        );
+        payload.insert("limit".to_owned(), Value::from(1u64));
+        payload.insert("user_id".to_owned(), Value::from(user_id));
+        let result = self
+            .client
+            .query("event.list", Some(&payload), None, None)
+            .map_err(SyncStorageError::from)?;
+        let Some(rows) = result.as_array() else {
+            return Ok(None);
+        };
+        let Some(row) = rows.first().and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        if row.get("sequence").and_then(Value::as_i64) != Some(sequence) {
+            return Ok(None);
+        }
+        let Some(event) = row.get("event").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        if !event_is_readable(event) {
+            return Ok(None);
+        }
+        let mut stripped = event.clone();
+        stripped.remove("v");
+        stripped.remove("ignorable");
+        Ok(Some(Value::Object(stripped)))
+    }
+
+    fn conversation_watch(
+        &self,
+        cursor: Value,
+        deadline_unix_ms: u64,
+        cancellation: Option<&Cancellation>,
+    ) -> Option<Result<Value, SyncStorageError>> {
+        Some(
+            self.client
+                .conversation_watch(cursor, deadline_unix_ms, cancellation)
+                .map_err(SyncStorageError::from),
+        )
+    }
+}
+
+fn event_is_readable(event: &Map<String, Value>) -> bool {
+    match event.get("v") {
+        None => true,
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .is_some_and(|version| version <= EVENT_FORMAT_VERSION),
+        _ => true,
+    }
+}
+
+// ── Wake Broker & Generation Supersession ─────────────────────────────
+
+type ScopeKey = (i64, String);
+type OwnerKey = (String, String, String);
+
+pub struct ConversationWakeSubscription {
+    id: u64,
+    scope: ScopeKey,
+    owner_key: Option<OwnerKey>,
+    broker: Arc<ConversationWakeBroker>,
+    notify: Notify,
+    wake_pending: AtomicBool,
+    closed: AtomicBool,
+    close_reason: Mutex<String>,
+    cancellation: Arc<Cancellation>,
+}
+
+impl ConversationWakeSubscription {
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn close_reason(&self) -> String {
+        let reason = self
+            .close_reason
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if reason.is_empty() {
+            "closed".to_owned()
+        } else {
+            reason
+        }
+    }
+
+    pub fn cancellation(&self) -> &Arc<Cancellation> {
+        &self.cancellation
+    }
+
+    pub fn wake(&self) {
+        if self.is_closed() {
+            return;
+        }
+        if !self.wake_pending.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Wait until woken by a commit hint, closed, or `timeout` elapses.
+    /// Returns `true` iff woken for a fresh durable change read.
+    pub async fn wait(&self, timeout: Duration) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_closed() {
+            return false;
+        }
+        if self.wake_pending.swap(false, Ordering::AcqRel) {
+            return !self.is_closed();
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        tokio::select! {
+            _ = notified => {
+                self.wake_pending.store(false, Ordering::Release);
+                !self.is_closed()
+            }
+            _ = tokio::time::sleep(timeout) => false,
+        }
+    }
+
+    pub fn close(&self, reason: &str) -> bool {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        {
+            let mut slot = self
+                .close_reason
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *slot = if reason.is_empty() {
+                "closed".to_owned()
+            } else {
+                reason.to_owned()
+            };
+        }
+        self.cancellation.cancel();
+        self.broker
+            .unsubscribe(self.id, &self.scope, self.owner_key.as_ref());
+        self.notify.notify_waiters();
+        true
+    }
+}
+
+struct BrokerState {
+    subscriptions: HashMap<ScopeKey, HashMap<u64, Arc<ConversationWakeSubscription>>>,
+    latest_sequence: HashMap<ScopeKey, i64>,
+    stream_owners: HashMap<OwnerKey, Arc<ConversationWakeSubscription>>,
+    owner_generations: HashMap<OwnerKey, i64>,
+    owner_order: VecDeque<OwnerKey>,
+    owner_history_capacity: usize,
+}
+
+impl BrokerState {
+    fn new(owner_history_capacity: usize) -> Self {
+        Self {
+            subscriptions: HashMap::new(),
+            latest_sequence: HashMap::new(),
+            stream_owners: HashMap::new(),
+            owner_generations: HashMap::new(),
+            owner_order: VecDeque::new(),
+            owner_history_capacity: owner_history_capacity.max(1),
+        }
+    }
+
+    fn touch_owner_order(&mut self, key: &OwnerKey) {
+        if let Some(position) = self.owner_order.iter().position(|item| item == key) {
+            self.owner_order.remove(position);
+        }
+        self.owner_order.push_back(key.clone());
+    }
+
+    fn trim_owner_history(&mut self) {
+        while self.owner_generations.len() > self.owner_history_capacity {
+            let removable = self
+                .owner_order
+                .iter()
+                .position(|key| !self.stream_owners.contains_key(key));
+            let Some(index) = removable else {
+                return;
+            };
+            if let Some(key) = self.owner_order.remove(index) {
+                self.owner_generations.remove(&key);
+            }
+        }
+    }
+}
+
+pub struct ConversationWakeBroker {
+    state: Mutex<BrokerState>,
+}
+
+impl ConversationWakeBroker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(BrokerState::new(OWNER_HISTORY_CAPACITY)),
+        })
+    }
+
+    pub fn subscribe(
+        self: &Arc<Self>,
+        user_id: i64,
+        conversation_id: &str,
+        principal_key: &str,
+        stream_client_id: &str,
+        stream_generation: i64,
+    ) -> Arc<ConversationWakeSubscription> {
+        let id = NEXT_SUB_ID.fetch_add(1, Ordering::Relaxed);
+        let scope = (user_id, conversation_id.to_owned());
+        let owner_key = if stream_client_id.is_empty() {
+            None
+        } else {
+            Some((
+                principal_key.to_owned(),
+                conversation_id.to_owned(),
+                stream_client_id.to_owned(),
+            ))
+        };
+        let subscription = Arc::new(ConversationWakeSubscription {
+            id,
+            scope: scope.clone(),
+            owner_key: owner_key.clone(),
+            broker: Arc::clone(self),
+            notify: Notify::new(),
+            wake_pending: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            close_reason: Mutex::new(String::new()),
+            cancellation: Arc::new(Cancellation::new()),
+        });
+
+        let mut stale = false;
+        let mut previous: Option<Arc<ConversationWakeSubscription>> = None;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(key) = &owner_key {
+                if let Some(&latest) = state.owner_generations.get(key) {
+                    if stream_generation < latest {
+                        stale = true;
+                    }
+                }
+                if !stale {
+                    state
+                        .owner_generations
+                        .insert(key.clone(), stream_generation);
+                    state.touch_owner_order(key);
+                    previous = state
+                        .stream_owners
+                        .insert(key.clone(), Arc::clone(&subscription));
+                    state.trim_owner_history();
+                }
+            }
+            if !stale {
+                state
+                    .subscriptions
+                    .entry(scope)
+                    .or_default()
+                    .insert(id, Arc::clone(&subscription));
+            }
+        }
+        if stale {
+            subscription.close("stale_generation");
+        } else if let Some(prev) = previous {
+            prev.close("superseded");
+        }
+        subscription
+    }
+
+    fn unsubscribe(&self, id: u64, scope: &ScopeKey, owner_key: Option<&OwnerKey>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entries) = state.subscriptions.get_mut(scope) {
+            entries.remove(&id);
+            if entries.is_empty() {
+                state.subscriptions.remove(scope);
+                state.latest_sequence.remove(scope);
+            }
+        }
+        if let Some(key) = owner_key {
+            if state
+                .stream_owners
+                .get(key)
+                .is_some_and(|current| current.id == id)
+            {
+                state.stream_owners.remove(key);
+            }
+        }
+        state.trim_owner_history();
+    }
+
+    /// Wake every active subscriber for `(user_id, conversation_id)`.
+    pub fn wake(&self, user_id: i64, conversation_id: &str, sequence: Option<i64>) {
+        let scope = (user_id, conversation_id.to_owned());
+        let subscribers: Vec<Arc<ConversationWakeSubscription>> = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !state
+                .subscriptions
+                .get(&scope)
+                .is_some_and(|entries| !entries.is_empty())
+            {
+                return;
+            }
+            if let Some(seq) = sequence {
+                let prev = state.latest_sequence.get(&scope).copied().unwrap_or(-1);
+                if seq <= prev {
+                    return;
+                }
+                state.latest_sequence.insert(scope.clone(), seq);
+            }
+            state
+                .subscriptions
+                .get(&scope)
+                .map(|entries| entries.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        for subscriber in subscribers {
+            subscriber.wake();
+        }
+    }
+
+    /// Invalidate specific scopes or (`None`) every active subscriber after an
+    /// authority epoch change or commit-watch gap.
+    pub fn invalidate(&self, scopes: Option<&[(i64, String)]>) {
+        let subscribers: Vec<Arc<ConversationWakeSubscription>> = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match scopes {
+                None => state
+                    .subscriptions
+                    .values()
+                    .flat_map(|entries| entries.values().cloned())
+                    .collect(),
+                Some(scopes) => {
+                    let mut out = Vec::new();
+                    for scope in scopes {
+                        if let Some(entries) = state.subscriptions.get(scope) {
+                            out.extend(entries.values().cloned());
+                        }
+                    }
+                    out
+                }
+            }
+        };
+        for subscriber in subscribers {
+            subscriber.wake();
+        }
+    }
+
+    /// Active subscriber count for diagnostics and tests.
+    pub fn active_count(&self) -> usize {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.subscriptions.values().map(HashMap::len).sum()
+    }
+}
+
+// ── Streaming Body + Disconnect Cancellation ──────────────────────────
+
+struct DisconnectGroup {
+    cancelled: AtomicBool,
+    notify: Notify,
+    subscriptions: Mutex<Vec<Arc<ConversationWakeSubscription>>>,
+}
+
+impl DisconnectGroup {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+            subscriptions: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn register(&self, subscription: Arc<ConversationWakeSubscription>) {
+        let mut list = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if self.is_cancelled() {
+            drop(list);
+            subscription.close("client_disconnected");
+            return;
+        }
+        list.push(subscription);
+    }
+
+    fn cancel_all(&self) {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let subs: Vec<Arc<ConversationWakeSubscription>> = {
+            let mut list = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            std::mem::take(&mut *list)
+        };
+        for sub in subs {
+            sub.close("client_disconnected");
+        }
+        self.notify.notify_waiters();
+    }
+
+    async fn sleep_or_cancelled(&self, duration: Duration) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return true;
+        }
+        tokio::select! {
+            _ = notified => true,
+            _ = tokio::time::sleep(duration) => self.is_cancelled(),
+        }
+    }
+}
+
+struct SseChannelBody {
+    rx: mpsc::Receiver<Bytes>,
+    disconnect: Arc<DisconnectGroup>,
+}
+
+impl Drop for SseChannelBody {
+    fn drop(&mut self) {
+        self.disconnect.cancel_all();
+    }
+}
+
+impl hyper::body::Body for SseChannelBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+// ── Configuration & Owner ─────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct ConversationSseConfig {
+    pub heartbeat_interval: Duration,
+    pub watch_backoff: Duration,
+    pub server_boot_id: String,
+}
+
+impl Default for ConversationSseConfig {
+    fn default() -> Self {
+        let seq = NEXT_BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = Sha256::new();
+        hasher.update(format!("tofu-front-host:{}:{nanos}:{seq}", std::process::id()).as_bytes());
+        let boot_id = hex::encode(hasher.finalize())[..32].to_owned();
+        Self {
+            heartbeat_interval: Duration::from_millis(HEARTBEAT_INTERVAL_MS),
+            watch_backoff: Duration::from_millis(WATCH_FAILURE_BACKOFF_MS),
+            server_boot_id: boot_id,
+        }
+    }
+}
+
+pub struct ConversationSse {
+    store: Arc<dyn ConversationSyncStore>,
+    broker: Arc<ConversationWakeBroker>,
+    config: ConversationSseConfig,
+    watch_started: AtomicBool,
+    watch_stop: Arc<AtomicBool>,
+    watch_cancellation: Arc<Cancellation>,
+}
+
+impl Drop for ConversationSse {
+    fn drop(&mut self) {
+        self.watch_stop.store(true, Ordering::Release);
+        self.watch_cancellation.cancel();
+    }
+}
+
+impl ConversationSse {
+    pub fn new(store: Arc<dyn ConversationSyncStore>) -> Arc<Self> {
+        Self::with_config(store, ConversationSseConfig::default())
+    }
+
+    pub fn with_config(
+        store: Arc<dyn ConversationSyncStore>,
+        config: ConversationSseConfig,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            broker: ConversationWakeBroker::new(),
+            config,
+            watch_started: AtomicBool::new(false),
+            watch_stop: Arc::new(AtomicBool::new(false)),
+            watch_cancellation: Arc::new(Cancellation::new()),
+        })
+    }
+
+    pub fn with_storage_client(client: Arc<StorageV2Client>) -> Arc<Self> {
+        Self::new(Arc::new(StorageConversationSyncStore::new(client)))
+    }
+
+    pub fn broker(&self) -> &Arc<ConversationWakeBroker> {
+        &self.broker
+    }
+
+    pub fn server_boot_id(&self) -> &str {
+        &self.config.server_boot_id
+    }
+
+    fn ensure_watch_started(&self) {
+        if self.watch_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let broker = Arc::clone(&self.broker);
+        let stop = Arc::clone(&self.watch_stop);
+        let cancellation = Arc::clone(&self.watch_cancellation);
+        let interval = self.config.heartbeat_interval;
+        let backoff = self.config.watch_backoff;
+        tokio::spawn(async move {
+            let mut cursor = Value::Null;
+            while !stop.load(Ordering::Acquire) {
+                let deadline_unix_ms = now_unix_ms().saturating_add(
+                    u64::try_from(interval.as_millis().max(1)).unwrap_or(HEARTBEAT_INTERVAL_MS),
+                );
+                let store_clone = Arc::clone(&store);
+                let cancel_clone = Arc::clone(&cancellation);
+                let req_cursor = cursor.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    store_clone.conversation_watch(
+                        req_cursor,
+                        deadline_unix_ms,
+                        Some(cancel_clone.as_ref()),
+                    )
+                })
+                .await;
+                match outcome {
+                    Ok(None) => {
+                        // Store does not expose a commit-watch loop (e.g. test mock).
+                        return;
+                    }
+                    Ok(Some(Ok(response))) => {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some((next_cursor, scopes)) =
+                            parse_watch_response(&cursor, &response)
+                        {
+                            if let Some(invalidation) = scopes {
+                                broker.invalidate(invalidation.as_deref());
+                            }
+                            cursor = next_cursor;
+                        } else {
+                            cursor = Value::Null;
+                            broker.invalidate(None);
+                            tokio::time::sleep(backoff).await;
+                        }
+                    }
+                    Ok(Some(Err(_))) | Err(_) => {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        cursor = Value::Null;
+                        broker.invalidate(None);
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Handle `GET /api/v4/conversation-events`.
+    pub async fn handle_multiplexed(
+        self: &Arc<Self>,
+        query: Option<&str>,
+        principal: Option<&AuthContext>,
+        request_id: &str,
+    ) -> Response<BoxBody> {
+        let Some((user_id, principal_key)) = resolve_owner_and_principal(principal) else {
+            return native_error_response(
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+                None,
+                request_id,
+            );
+        };
+        let parsed = match parse_multiplexed_request(query) {
+            Ok(parsed) => parsed,
+            Err(fault) => {
+                return native_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &fault.message,
+                    fault.field,
+                    request_id,
+                );
+            }
+        };
+
+        self.ensure_watch_started();
+        let (tx, rx) = mpsc::channel::<Bytes>(8);
+        let disconnect = DisconnectGroup::new();
+
+        for (index, stream) in parsed.streams.into_iter().enumerate() {
+            let sse = Arc::clone(self);
+            let tx = tx.clone();
+            let disconnect = Arc::clone(&disconnect);
+            let principal_key = principal_key.clone();
+            let stream_client_id = parsed.stream_client_id.clone();
+            let options = parsed.options;
+            tokio::spawn(async move {
+                sse.run_multiplexed_stream(
+                    index,
+                    stream,
+                    user_id,
+                    principal_key,
+                    stream_client_id,
+                    options,
+                    tx,
+                    disconnect,
+                )
+                .await;
+            });
+        }
+        drop(tx);
+
+        sse_stream_response(
+            rx,
+            disconnect,
+            "tofu.conversation-sync.multiplexed-events/v1",
+        )
+    }
+
+    /// Handle `GET /api/v4/conversations/{conversationId}/events`.
+    pub async fn handle_single(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        headers: &HeaderMap,
+        query: Option<&str>,
+        principal: Option<&AuthContext>,
+        request_id: &str,
+    ) -> Response<BoxBody> {
+        let Some((user_id, principal_key)) = resolve_owner_and_principal(principal) else {
+            return native_error_response(
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+                None,
+                request_id,
+            );
+        };
+        let parsed = match parse_single_request(conversation_id, headers, query) {
+            Ok(parsed) => parsed,
+            Err(fault) => {
+                return native_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &fault.message,
+                    fault.field,
+                    request_id,
+                );
+            }
+        };
+        let after = match decode_cursor(
+            &parsed.conversation_id,
+            user_id,
+            parsed.supplied_cursor.as_deref(),
+        ) {
+            Ok(position) => position,
+            Err(_) => {
+                return native_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid conversation sync cursor",
+                    None,
+                    request_id,
+                );
+            }
+        };
+
+        self.ensure_watch_started();
+        let subscription = self.broker.subscribe(
+            user_id,
+            &parsed.conversation_id,
+            &principal_key,
+            &parsed.stream_client_id,
+            parsed.stream_generation,
+        );
+        if subscription.is_closed() {
+            return stream_stop_response(&subscription.close_reason());
+        }
+
+        // Ownership/read probe mirrors `routes/conversation_sync_v3.py:1106`.
+        match self
+            .read_changes_page(
+                &parsed.conversation_id,
+                user_id,
+                &after,
+                1,
+                None,
+                parsed.options,
+                Some(Arc::clone(subscription.cancellation())),
+            )
+            .await
+        {
+            Ok(None) => {
+                subscription.close("setup_failed");
+                return native_error_response(
+                    StatusCode::NOT_FOUND,
+                    "Conversation not found",
+                    None,
+                    request_id,
+                );
+            }
+            Ok(Some(_)) => {}
+            Err(error) => {
+                subscription.close("setup_failed");
+                return storage_error_response(&error, request_id);
+            }
+        }
+        if subscription.is_closed() {
+            return stream_stop_response(&subscription.close_reason());
+        }
+
+        let (tx, rx) = mpsc::channel::<Bytes>(4);
+        let disconnect = DisconnectGroup::new();
+        disconnect.register(Arc::clone(&subscription));
+
+        let sse = Arc::clone(self);
+        let disconnect_task = Arc::clone(&disconnect);
+        let delivered_cursor = parsed
+            .supplied_cursor
+            .unwrap_or_else(|| stream_start_cursor(&parsed.conversation_id, user_id));
+        tokio::spawn(async move {
+            let _ = sse
+                .run_change_frames(
+                    &parsed.conversation_id,
+                    user_id,
+                    Arc::clone(&subscription),
+                    after,
+                    delivered_cursor,
+                    parsed.catch_up_budget,
+                    parsed.page_bytes,
+                    parsed.options,
+                    FrameMode::Single,
+                    &tx,
+                    &disconnect_task,
+                )
+                .await;
+            subscription.close("generator_closed");
+        });
+
+        sse_stream_response(rx, disconnect, "tofu.conversation-sync.events/v1")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_multiplexed_stream(
+        self: Arc<Self>,
+        index: usize,
+        stream: StreamSubscriptionSpec,
+        user_id: i64,
+        principal_key: String,
+        stream_client_id: String,
+        options: PayloadOptions,
+        tx: mpsc::Sender<Bytes>,
+        disconnect: Arc<DisconnectGroup>,
+    ) {
+        let frame_mode = FrameMode::Multiplexed(index);
+        let conversation_id = stream.conversation_id;
+        let catch_up_budget = if stream.cursor_source_snapshot {
+            None
+        } else {
+            stream.window_bytes
+        };
+        let page_bytes = stream.window_bytes.unwrap_or(WINDOW_BYTES_MAX);
+
+        let after = match decode_cursor(&conversation_id, user_id, stream.after.as_deref()) {
+            Ok(position) => position,
+            Err(_) => {
+                let closed = stream_closed_event(&conversation_id, 400, "invalid_cursor");
+                let _ = tx.send(format_sse_frame(frame_mode, &closed, None)).await;
+                return;
+            }
+        };
+
+        let subscription = self.broker.subscribe(
+            user_id,
+            &conversation_id,
+            &principal_key,
+            &stream_client_id,
+            stream.stream_generation,
+        );
+        disconnect.register(Arc::clone(&subscription));
+
+        if subscription.is_closed() {
+            if !disconnect.is_cancelled() {
+                let closed =
+                    stream_closed_event(&conversation_id, 204, &subscription.close_reason());
+                let _ = tx.send(format_sse_frame(frame_mode, &closed, None)).await;
+            }
+            return;
+        }
+
+        // Initial ownership/read probe.
+        match self
+            .read_changes_page(
+                &conversation_id,
+                user_id,
+                &after,
+                1,
+                None,
+                options,
+                Some(Arc::clone(subscription.cancellation())),
+            )
+            .await
+        {
+            Ok(None) => {
+                subscription.close("not_found");
+                if !disconnect.is_cancelled() {
+                    let closed = stream_closed_event(&conversation_id, 404, "not_found");
+                    let _ = tx.send(format_sse_frame(frame_mode, &closed, None)).await;
+                }
+                return;
+            }
+            Ok(Some(_)) => {}
+            Err(error) => {
+                subscription.close("storage_error");
+                if !disconnect.is_cancelled() {
+                    let closed = stream_closed_event(
+                        &conversation_id,
+                        error.http_status().as_u16(),
+                        &error.code,
+                    );
+                    let _ = tx.send(format_sse_frame(frame_mode, &closed, None)).await;
+                }
+                return;
+            }
+        }
+
+        let delivered_cursor = stream
+            .after
+            .unwrap_or_else(|| stream_start_cursor(&conversation_id, user_id));
+
+        let outcome = self
+            .run_change_frames(
+                &conversation_id,
+                user_id,
+                Arc::clone(&subscription),
+                after,
+                delivered_cursor,
+                catch_up_budget,
+                page_bytes,
+                options,
+                frame_mode,
+                &tx,
+                &disconnect,
+            )
+            .await;
+
+        if !disconnect.is_cancelled() {
+            let closed = match outcome {
+                Ok(()) => {
+                    let reason = if subscription.is_closed() {
+                        subscription.close_reason()
+                    } else {
+                        "ended".to_owned()
+                    };
+                    stream_closed_event(&conversation_id, 204, &reason)
+                }
+                Err(error) => {
+                    stream_closed_event(&conversation_id, error.http_status().as_u16(), &error.code)
+                }
+            };
+            let _ = tx.send(format_sse_frame(frame_mode, &closed, None)).await;
+        }
+        subscription.close("generator_closed");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_change_frames(
+        &self,
+        conversation_id: &str,
+        user_id: i64,
+        subscription: Arc<ConversationWakeSubscription>,
+        after: ReplayPosition,
+        delivered_cursor: String,
+        catch_up_budget: Option<u64>,
+        page_bytes: u64,
+        options: PayloadOptions,
+        frame_mode: FrameMode,
+        tx: &mpsc::Sender<Bytes>,
+        disconnect: &DisconnectGroup,
+    ) -> Result<(), SyncStorageError> {
+        let mut position = after;
+        let mut sequence = position.sequence;
+        let mut delivered = delivered_cursor;
+        let heartbeat_interval = self.config.heartbeat_interval;
+        // Confirm an idle subscription immediately, matching routes/conversation_sync_v3.py:900.
+        let mut heartbeat_at = Instant::now();
+        let mut storage_failures: u32 = 0;
+
+        let mut catch_up: Option<Vec<Bytes>> = catch_up_budget.map(|_| Vec::new());
+        let mut catch_up_bytes: u64 = 0;
+        let mut catch_up_head: Option<i64> = None;
+        let mut catch_up_head_cursor = String::new();
+        let mut held_cursor = String::new();
+        let mut needs_read = true;
+
+        while !subscription.is_closed() && !disconnect.is_cancelled() {
+            let page = if needs_read {
+                match self
+                    .read_changes_page(
+                        conversation_id,
+                        user_id,
+                        &position,
+                        CHANGES_PAGE_LIMIT,
+                        Some(page_bytes),
+                        options,
+                        Some(Arc::clone(subscription.cancellation())),
+                    )
+                    .await
+                {
+                    Ok(Some(page)) => {
+                        storage_failures = 0;
+                        Some(page)
+                    }
+                    Ok(None) => {
+                        return Err(SyncStorageError::new(
+                            "database_not_found",
+                            "Conversation not found",
+                            false,
+                        ));
+                    }
+                    Err(error) => {
+                        if !error.is_degradable_read_failure() {
+                            return Err(error);
+                        }
+                        if subscription.is_closed() || disconnect.is_cancelled() {
+                            return Ok(());
+                        }
+                        storage_failures = storage_failures.saturating_add(1);
+                        let heartbeat = self.heartbeat_event(conversation_id, &delivered, true);
+                        let frame = format_sse_frame(frame_mode, &heartbeat, Some(&delivered));
+                        if subscription.is_closed() || tx.send(frame).await.is_err() {
+                            return Ok(());
+                        }
+                        heartbeat_at = Instant::now() + heartbeat_interval;
+                        let backoff_ms =
+                            (250u64.saturating_mul(u64::from(storage_failures))).min(2_000);
+                        if disconnect
+                            .sleep_or_cancelled(Duration::from_millis(backoff_ms))
+                            .await
+                        {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            if subscription.is_closed() || disconnect.is_cancelled() {
+                return Ok(());
+            }
+
+            if let Some(page) = page {
+                if let Some(reset) = page.reset {
+                    let cursor = reset
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let frame = format_sse_frame(frame_mode, &reset, Some(&cursor));
+                    if !subscription.is_closed() {
+                        let _ = tx.send(frame).await;
+                    }
+                    return Ok(());
+                }
+
+                position = page.position;
+                if catch_up_head.is_none() {
+                    catch_up_head = Some(page.head);
+                    catch_up_head_cursor = page.head_cursor.clone();
+                }
+
+                let had_events = !page.events.is_empty();
+                for (event, cursor) in page.events.into_iter().zip(page.cursors) {
+                    if subscription.is_closed() || disconnect.is_cancelled() {
+                        return Ok(());
+                    }
+                    sequence = event.get("syncSeq").and_then(Value::as_i64).unwrap_or(0);
+                    let frame = format_sse_frame(frame_mode, &event, Some(&cursor));
+                    if let Some(held) = catch_up.as_mut() {
+                        let budget = catch_up_budget.unwrap_or(u64::MAX);
+                        catch_up_bytes = catch_up_bytes.saturating_add(frame.len() as u64);
+                        if catch_up_bytes > budget {
+                            let reset = reset_required_event(
+                                conversation_id,
+                                &catch_up_head_cursor,
+                                "replay_exceeds_window",
+                            );
+                            let reset_frame =
+                                format_sse_frame(frame_mode, &reset, Some(&catch_up_head_cursor));
+                            if !subscription.is_closed() {
+                                let _ = tx.send(reset_frame).await;
+                            }
+                            return Ok(());
+                        }
+                        held.push(frame);
+                        held_cursor = cursor;
+                    } else {
+                        if subscription.is_closed() || tx.send(frame).await.is_err() {
+                            return Ok(());
+                        }
+                        delivered = cursor;
+                        heartbeat_at = Instant::now() + heartbeat_interval;
+                    }
+                }
+
+                if catch_up.is_some() && (sequence >= catch_up_head.unwrap_or(0) || !page.has_more)
+                {
+                    if let Some(held) = catch_up.take() {
+                        let flushed = !held.is_empty();
+                        for frame in held {
+                            if subscription.is_closed() || tx.send(frame).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        if flushed {
+                            delivered = held_cursor.clone();
+                            heartbeat_at = Instant::now() + heartbeat_interval;
+                        }
+                    }
+                }
+
+                if had_events {
+                    if page.has_more {
+                        needs_read = true;
+                        continue;
+                    }
+                } else if Instant::now() >= heartbeat_at {
+                    let heartbeat = self.heartbeat_event(conversation_id, &delivered, false);
+                    let frame = format_sse_frame(frame_mode, &heartbeat, Some(&delivered));
+                    if subscription.is_closed() || tx.send(frame).await.is_err() {
+                        return Ok(());
+                    }
+                    heartbeat_at = Instant::now() + heartbeat_interval;
+                }
+            } else if Instant::now() >= heartbeat_at {
+                let heartbeat = self.heartbeat_event(conversation_id, &delivered, false);
+                let frame = format_sse_frame(frame_mode, &heartbeat, Some(&delivered));
+                if subscription.is_closed() || tx.send(frame).await.is_err() {
+                    return Ok(());
+                }
+                heartbeat_at = Instant::now() + heartbeat_interval;
+            }
+
+            let wait_for = heartbeat_at.saturating_duration_since(Instant::now());
+            needs_read = subscription.wait(wait_for).await;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_changes_page(
+        &self,
+        conversation_id: &str,
+        user_id: i64,
+        after: &ReplayPosition,
+        limit: u64,
+        max_bytes: Option<u64>,
+        options: PayloadOptions,
+        cancellation: Option<Arc<Cancellation>>,
+    ) -> Result<Option<ChangesPage>, SyncStorageError> {
+        let store = Arc::clone(&self.store);
+        let request = ChangesRequest {
+            conversation_id: conversation_id.to_owned(),
+            user_id,
+            after: after.sequence,
+            limit,
+            max_bytes,
+        };
+        let after_clone = after.clone();
+        let conv_id = conversation_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let stored = store.changes(&request, cancellation.as_deref())?;
+            let Some(stored) = stored else {
+                return Ok(None);
+            };
+            build_changes_page(
+                &conv_id,
+                user_id,
+                &after_clone,
+                &stored,
+                options,
+                store.as_ref(),
+            )
+            .map(Some)
+        })
+        .await
+        .map_err(|_| {
+            SyncStorageError::new("database_unavailable", "storage read task failed", true)
+        })?
+    }
+
+    fn heartbeat_event(&self, conversation_id: &str, cursor: &str, degraded: bool) -> Value {
+        json!({
+            "contract": "tofu.conversation-sync.event/v1",
+            "type": "sync.heartbeat",
+            "conversationId": conversation_id,
+            "cursor": cursor,
+            "serverBootId": self.config.server_boot_id,
+            "degraded": degraded,
+            "pushWithheld": false,
+        })
+    }
+}
+
+// ── Storage Page Decoding, Lineage Verification & Projection Filtering ─
+
+struct ChangesPage {
+    head: i64,
+    events: Vec<Value>,
+    cursors: Vec<String>,
+    position: ReplayPosition,
+    head_cursor: String,
+    reset: Option<Value>,
+    has_more: bool,
+}
+
+fn stored_lineage(stored: &Map<String, Value>) -> Result<(String, String), SyncStorageError> {
+    let epoch = stored
+        .get("authorityEpoch")
+        .and_then(Value::as_str)
+        .filter(|value| is_lineage_value(value))
+        .ok_or_else(|| {
+            SyncStorageError::protocol("turn.sync.changes result carries no replay lineage")
+        })?
+        .to_owned();
+    let head_digest = match stored.get("headDigest") {
+        Some(Value::Null) => String::new(),
+        Some(Value::String(value)) if is_lineage_value(value) => value.clone(),
+        _ => {
+            return Err(SyncStorageError::protocol(
+                "turn.sync.changes result carries no replay lineage",
+            ))
+        }
+    };
+    Ok((epoch, head_digest))
+}
+
+fn lineage_reset_reason(
+    after: &ReplayPosition,
+    stored: &Map<String, Value>,
+    epoch: &str,
+) -> Result<Option<String>, SyncStorageError> {
+    if after.sequence > 0 && after.epoch.is_empty() {
+        return Ok(Some("protocol_mismatch".to_owned()));
+    }
+    if stored.get("resetRequired").and_then(Value::as_bool) == Some(true) {
+        let reason = stored
+            .get("resetReason")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("cursor_invalid");
+        return Ok(Some(reason.to_owned()));
+    }
+    if after.sequence == 0 {
+        return Ok(None);
+    }
+    match stored.get("anchorDigest") {
+        Some(Value::Null) => {
+            if after.epoch == epoch {
+                Ok(None)
+            } else {
+                Ok(Some("cursor_expired".to_owned()))
+            }
+        }
+        Some(Value::String(anchor)) if is_lineage_value(anchor) => {
+            if anchor == &after.digest {
+                Ok(None)
+            } else {
+                Ok(Some("cursor_invalid".to_owned()))
+            }
+        }
+        _ => Err(SyncStorageError::protocol(
+            "turn.sync.changes result does not name the cursor's change",
+        )),
+    }
+}
+
+fn build_changes_page(
+    conversation_id: &str,
+    user_id: i64,
+    after: &ReplayPosition,
+    stored_value: &Value,
+    options: PayloadOptions,
+    store: &dyn ConversationSyncStore,
+) -> Result<ChangesPage, SyncStorageError> {
+    let stored = stored_value
+        .as_object()
+        .ok_or_else(|| SyncStorageError::protocol("Invalid conversation sync change result"))?;
+    let head = stored.get("head").and_then(Value::as_i64).unwrap_or(0);
+    let (epoch, head_digest) = stored_lineage(stored)?;
+    let head_position = ReplayPosition {
+        sequence: head,
+        epoch: epoch.clone(),
+        digest: head_digest,
+    };
+    let head_cursor = encode_cursor(conversation_id, user_id, &head_position)
+        .map_err(SyncStorageError::protocol)?;
+
+    if let Some(reason) = lineage_reset_reason(after, stored, &epoch)? {
+        return Ok(ChangesPage {
+            head,
+            events: Vec::new(),
+            cursors: Vec::new(),
+            position: after.clone(),
+            head_cursor: head_cursor.clone(),
+            reset: Some(reset_required_event(conversation_id, &head_cursor, &reason)),
+            has_more: false,
+        });
+    }
+
+    let raw_events = stored
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let digests = stored
+        .get("changeDigests")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            SyncStorageError::protocol(
+                "turn.sync.changes result does not name each change's lineage",
+            )
+        })?;
+    if digests.len() != raw_events.len() {
+        return Err(SyncStorageError::protocol(
+            "turn.sync.changes result does not name each change's lineage",
+        ));
+    }
+
+    let mut positions = Vec::with_capacity(raw_events.len());
+    let mut events = Vec::with_capacity(raw_events.len());
+    let mut cursors = Vec::with_capacity(raw_events.len());
+    for (mut event, digest_value) in raw_events.into_iter().zip(digests.iter()) {
+        let digest = digest_value
+            .as_str()
+            .filter(|value| is_lineage_value(value))
+            .ok_or_else(|| {
+                SyncStorageError::protocol(
+                    "turn.sync.changes result does not name each change's lineage",
+                )
+            })?;
+        let seq = event.get("syncSeq").and_then(Value::as_i64).unwrap_or(0);
+        let pos = ReplayPosition {
+            sequence: seq,
+            epoch: epoch.clone(),
+            digest: digest.to_owned(),
+        };
+        let cursor =
+            encode_cursor(conversation_id, user_id, &pos).map_err(SyncStorageError::protocol)?;
+
+        if options.diagnostic_none {
+            strip_diagnostic_body(&mut event);
+        } else {
+            resolve_referenced_evidence(&mut event, user_id, store)?;
+        }
+        if options.provider_replay_none {
+            strip_provider_replay(&mut event);
+        }
+
+        positions.push(pos);
+        cursors.push(cursor);
+        events.push(event);
+    }
+
+    let position = if let Some(last) = positions.last() {
+        last.clone()
+    } else {
+        let anchor = stored
+            .get("anchorDigest")
+            .and_then(Value::as_str)
+            .filter(|value| is_lineage_value(value))
+            .map(str::to_owned)
+            .unwrap_or_else(|| after.digest.clone());
+        ReplayPosition {
+            sequence: after.sequence,
+            epoch,
+            digest: anchor,
+        }
+    };
+    let has_more = stored
+        .get("hasMore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(ChangesPage {
+        head,
+        events,
+        cursors,
+        position,
+        head_cursor,
+        reset: None,
+        has_more,
+    })
+}
+
+fn attempt_event_body_mut(change: &mut Value) -> Option<&mut Map<String, Value>> {
+    let obj = change.as_object_mut()?;
+    if obj.get("type").and_then(Value::as_str) != Some("attempt.event") {
+        return None;
+    }
+    obj.get_mut("payload")?
+        .as_object_mut()?
+        .get_mut("event")?
+        .as_object_mut()?
+        .get_mut("payload")?
+        .as_object_mut()
+}
+
+fn strip_diagnostic_body(change: &mut Value) {
+    if let Some(body) = attempt_event_body_mut(change) {
+        body.remove("event");
+        body.remove(ATTEMPT_EVIDENCE_REFERENCE_KEY);
+    }
+}
+
+fn resolve_referenced_evidence(
+    change: &mut Value,
+    user_id: i64,
+    store: &dyn ConversationSyncStore,
+) -> Result<(), SyncStorageError> {
+    let reference = {
+        let Some(body) = attempt_event_body_mut(change) else {
+            return Ok(());
+        };
+        let Some(ref_obj) = body
+            .get(ATTEMPT_EVIDENCE_REFERENCE_KEY)
+            .and_then(Value::as_object)
+        else {
+            return Ok(());
+        };
+        let task_id = ref_obj
+            .get("taskId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let sequence = ref_obj
+            .get("sequence")
+            .and_then(Value::as_i64)
+            .filter(|value| *value >= 0);
+        match (task_id, sequence) {
+            (Some(task_id), Some(sequence)) => (task_id, sequence),
+            _ => return Ok(()),
+        }
+    };
+    let frame = store.task_event(&reference.0, reference.1, user_id)?;
+    if let Some(body) = attempt_event_body_mut(change) {
+        body.remove(ATTEMPT_EVIDENCE_REFERENCE_KEY);
+        if let Some(frame) = frame {
+            body.insert("event".to_owned(), frame);
+        }
+    }
+    Ok(())
+}
+
+fn strip_keys_from_object(value: &mut Value, keys: &[&str]) {
+    if let Some(map) = value.as_object_mut() {
+        for key in keys {
+            map.remove(*key);
+        }
+    }
+}
+
+fn strip_keys_from_array(value: &mut Value, keys: &[&str]) {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            strip_keys_from_object(item, keys);
+        }
+    }
+}
+
+fn strip_projection_provider_replay(projection: &mut Value) {
+    let Some(map) = projection.as_object_mut() else {
+        return;
+    };
+    if let Some(rounds) = map.get_mut("toolRounds") {
+        strip_keys_from_array(rounds, &BROWSER_PRIVATE_TOOL_ROUND_FIELDS);
+    }
+    if let Some(segments) = map.get_mut("segments") {
+        strip_keys_from_array(segments, &BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS);
+    }
+}
+
+fn strip_patch_provider_replay(patch: &mut Value) {
+    let Some(map) = patch.as_object_mut() else {
+        return;
+    };
+    let Some(ops) = map.get_mut("operations").and_then(Value::as_array_mut) else {
+        return;
+    };
+    ops.retain_mut(|operation| {
+        let Some(op_obj) = operation.as_object_mut() else {
+            return true;
+        };
+        let path_info = op_obj.get("path").and_then(Value::as_array).map(|path| {
+            let first = path.first().and_then(Value::as_str).map(str::to_owned);
+            let second_is_pos = path.get(1).is_some_and(|v| v.is_i64() || v.is_u64());
+            let third = path.get(2).and_then(Value::as_str).map(str::to_owned);
+            (path.len(), first, second_is_pos, third)
+        });
+        let Some((len, first, second_is_pos, third)) = path_info else {
+            return true;
+        };
+        let private_keys: Option<&[&str]> = match first.as_deref() {
+            Some("toolRounds") => Some(&BROWSER_PRIVATE_TOOL_ROUND_FIELDS),
+            Some("segments") => Some(&BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS),
+            _ => None,
+        };
+        if let Some(keys) = private_keys {
+            if len >= 3
+                && second_is_pos
+                && third.as_deref().is_some_and(|field| keys.contains(&field))
+            {
+                return false;
+            }
+        }
+        let op_name = op_obj
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(val) = op_obj.get_mut("value") {
+            if len == 0 && op_name == "set" {
+                strip_projection_provider_replay(val);
+            } else if let Some(keys) = private_keys {
+                if len == 1 && matches!(op_name.as_str(), "set" | "append") {
+                    strip_keys_from_array(val, keys);
+                } else if len == 2 && op_name == "set" && second_is_pos {
+                    strip_keys_from_object(val, keys);
+                }
+            }
+        }
+        true
+    });
+}
+
+fn strip_payload_provider_replay(payload: &mut Map<String, Value>) {
+    if let Some(projection) = payload.get_mut("projection") {
+        strip_projection_provider_replay(projection);
+    }
+    if let Some(patch) = payload.get_mut("projectionPatch") {
+        strip_patch_provider_replay(patch);
+    }
+    if let Some(turns) = payload.get_mut("turns").and_then(Value::as_array_mut) {
+        for turn in turns {
+            if let Some(projection) = turn.as_object_mut().and_then(|t| t.get_mut("projection")) {
+                strip_projection_provider_replay(projection);
+            }
+        }
+    }
+    if let Some(patches) = payload.get_mut("turnPatches").and_then(Value::as_array_mut) {
+        for item in patches {
+            if let Some(patch) = item
+                .as_object_mut()
+                .and_then(|obj| obj.get_mut("projectionPatch"))
+            {
+                strip_patch_provider_replay(patch);
+            }
+        }
+    }
+}
+
+fn strip_provider_replay(change: &mut Value) {
+    let is_attempt = change
+        .as_object()
+        .and_then(|obj| obj.get("type"))
+        .and_then(Value::as_str)
+        == Some("attempt.event");
+    if is_attempt {
+        if let Some(body) = attempt_event_body_mut(change) {
+            strip_payload_provider_replay(body);
+        }
+    } else if let Some(payload) = change
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("payload"))
+        .and_then(Value::as_object_mut)
+    {
+        strip_payload_provider_replay(payload);
+    }
+}
+
+// ── Watch Response Validation ─────────────────────────────────────────
+
+type WatchInvalidation = Option<Option<Vec<(i64, String)>>>;
+
+fn parse_watch_response(
+    previous_cursor: &Value,
+    response: &Value,
+) -> Option<(Value, WatchInvalidation)> {
+    let obj = response.as_object()?;
+    if obj.len() != 3 {
+        return None;
+    }
+    if obj.get("format").and_then(Value::as_str) != Some(WATCH_FORMAT) {
+        return None;
+    }
+    let cursor = obj.get("cursor")?;
+    let cursor_obj = cursor.as_object()?;
+    if cursor_obj.len() != 2 {
+        return None;
+    }
+    let next_epoch = cursor_obj.get("epoch").and_then(Value::as_str)?;
+    let _change = cursor_obj.get("change").and_then(Value::as_u64)?;
+
+    let conversations = match obj.get("conversations")? {
+        Value::Null => None,
+        Value::Array(items) => {
+            let mut scopes = Vec::with_capacity(items.len());
+            for item in items {
+                let scope_obj = item.as_object()?;
+                if scope_obj.len() != 2 {
+                    return None;
+                }
+                let uid = scope_obj.get("userId").and_then(Value::as_i64)?;
+                if uid <= 0 {
+                    return None;
+                }
+                let cid = scope_obj.get("conversationId").and_then(Value::as_str)?;
+                if cid.is_empty() {
+                    return None;
+                }
+                scopes.push((uid, cid.to_owned()));
+            }
+            Some(scopes)
+        }
+        _ => return None,
+    };
+
+    let prev_epoch = previous_cursor
+        .as_object()
+        .and_then(|prev| prev.get("epoch"))
+        .and_then(Value::as_str);
+    let invalidation = if previous_cursor.is_null() || prev_epoch != Some(next_epoch) {
+        Some(None)
+    } else if previous_cursor != cursor {
+        Some(conversations)
+    } else {
+        None
+    };
+
+    Some((cursor.clone(), invalidation))
+}
+
+// ── Query Parsing & Validation ────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PayloadOptions {
+    diagnostic_none: bool,
+    provider_replay_none: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StreamSubscriptionSpec {
+    conversation_id: String,
+    stream_generation: i64,
+    after: Option<String>,
+    window_bytes: Option<u64>,
+    cursor_source_snapshot: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct MultiplexedRequest {
+    stream_client_id: String,
+    streams: Vec<StreamSubscriptionSpec>,
+    options: PayloadOptions,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SingleRequest {
+    conversation_id: String,
+    stream_client_id: String,
+    stream_generation: i64,
+    supplied_cursor: Option<String>,
+    catch_up_budget: Option<u64>,
+    page_bytes: u64,
+    options: PayloadOptions,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ClientFault {
+    message: String,
+    field: Option<&'static str>,
+}
+
+impl ClientFault {
+    fn new(message: impl Into<String>, field: Option<&'static str>) -> Self {
+        Self {
+            message: message.into(),
+            field,
+        }
+    }
+}
+
+fn is_valid_stream_client_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-'))
+}
+
+fn query_map(query: Option<&str>) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(query) = query else {
+        return map;
+    };
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        map.entry(key.into_owned())
+            .or_default()
+            .push(value.into_owned());
+    }
+    map
+}
+
+fn parse_payload_options(
+    params: &BTreeMap<String, Vec<String>>,
+) -> Result<PayloadOptions, ClientFault> {
+    let diagnostic_none = match params.get("diagnosticPayload") {
+        None => false,
+        Some(values) if values.len() == 1 && values[0] == "full" => false,
+        Some(values) if values.len() == 1 && values[0] == "none" => true,
+        _ => {
+            return Err(ClientFault::new(
+                "Invalid conversation diagnostic payload",
+                Some("diagnosticPayload"),
+            ));
+        }
+    };
+    let provider_replay_none = match params.get("providerReplayPayload") {
+        None => false,
+        Some(values) if values.len() == 1 && values[0] == "full" => false,
+        Some(values) if values.len() == 1 && values[0] == "none" => true,
+        _ => {
+            return Err(ClientFault::new(
+                "Invalid conversation provider replay payload",
+                Some("providerReplayPayload"),
+            ));
+        }
+    };
+    Ok(PayloadOptions {
+        diagnostic_none,
+        provider_replay_none,
+    })
+}
+
+/// Mirror `lib/request_parser.py:decode_proxy_json_value` for double-encoded
+/// IDE port-proxy query strings (`%5B...` -> `[...`).
+fn decode_proxy_json_value(raw: &str) -> String {
+    let mut current = raw.to_owned();
+    while current.starts_with('%') {
+        let decoded = unquote_percent_strict_utf8(&current);
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+    current
+}
+
+fn unquote_percent_strict_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn exact_json_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_i64(),
+        _ => None,
+    }
+}
+
+fn parse_multiplexed_request(query: Option<&str>) -> Result<MultiplexedRequest, ClientFault> {
+    let params = query_map(query);
+    let stream_client_id = params
+        .get("streamClientId")
+        .and_then(|values| values.first())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
+    if !is_valid_stream_client_id(&stream_client_id) {
+        return Err(ClientFault::new(
+            "Invalid conversation stream client id",
+            Some("streamClientId"),
+        ));
+    }
+    let raw_streams = match params.get("streams") {
+        Some(values) if values.len() == 1 => &values[0],
+        _ => {
+            return Err(ClientFault::new(
+                "streams must be supplied exactly once",
+                Some("streams"),
+            ));
+        }
+    };
+    let json_text = decode_proxy_json_value(raw_streams);
+    let parsed_json: Value = serde_json::from_str(&json_text).map_err(|_| {
+        ClientFault::new("Invalid conversation stream subscriptions", Some("streams"))
+    })?;
+    let items = parsed_json.as_array().ok_or_else(|| {
+        ClientFault::new("Invalid conversation stream subscriptions", Some("streams"))
+    })?;
+    if items.is_empty() {
+        return Err(ClientFault::new(
+            "At least one conversation stream is required",
+            Some("streams"),
+        ));
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut streams = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item.as_object().ok_or_else(|| {
+            ClientFault::new("Invalid conversation stream subscriptions", Some("streams"))
+        })?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "conversationId" | "streamGeneration" | "after" | "windowBytes" | "cursorSource"
+            ) {
+                return Err(ClientFault::new(
+                    "Invalid conversation stream subscriptions",
+                    Some("streams"),
+                ));
+            }
+        }
+        let conversation_id = obj
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && value.chars().count() <= 256)
+            .ok_or_else(|| {
+                ClientFault::new("Invalid conversation stream subscriptions", Some("streams"))
+            })?
+            .to_owned();
+        if !seen_ids.insert(conversation_id.clone()) {
+            return Err(ClientFault::new(
+                "Each conversation may be streamed once per response",
+                Some("streams"),
+            ));
+        }
+        let stream_generation = obj
+            .get("streamGeneration")
+            .and_then(exact_json_i64)
+            .filter(|value| (1..=MAX_STREAM_GENERATION).contains(value))
+            .ok_or_else(|| {
+                ClientFault::new("Invalid conversation stream subscriptions", Some("streams"))
+            })?;
+        let after = match obj.get("after") {
+            None => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            _ => {
+                return Err(ClientFault::new(
+                    "Invalid conversation stream subscriptions",
+                    Some("streams"),
+                ));
+            }
+        };
+        let window_bytes = match obj.get("windowBytes") {
+            None => None,
+            Some(value) => {
+                let bytes = exact_json_i64(value)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .filter(|v| (WINDOW_BYTES_MIN..=WINDOW_BYTES_MAX).contains(v))
+                    .ok_or_else(|| {
+                        ClientFault::new(
+                            "Invalid conversation stream subscriptions",
+                            Some("streams"),
+                        )
+                    })?;
+                Some(bytes)
+            }
+        };
+        let cursor_source_snapshot = match obj.get("cursorSource") {
+            None => false,
+            Some(Value::String(value)) if value == "snapshot" => true,
+            _ => {
+                return Err(ClientFault::new(
+                    "Invalid conversation stream subscriptions",
+                    Some("streams"),
+                ));
+            }
+        };
+        streams.push(StreamSubscriptionSpec {
+            conversation_id,
+            stream_generation,
+            after,
+            window_bytes,
+            cursor_source_snapshot,
+        });
+    }
+
+    let options = parse_payload_options(&params)?;
+    Ok(MultiplexedRequest {
+        stream_client_id,
+        streams,
+        options,
+    })
+}
+
+fn parse_single_request(
+    conversation_id: &str,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<SingleRequest, ClientFault> {
+    if conversation_id.is_empty() || conversation_id.chars().count() > 256 {
+        return Err(ClientFault::new(
+            "Invalid conversation identity",
+            Some("conversationId"),
+        ));
+    }
+    let params = query_map(query);
+    let stream_client_id = params
+        .get("streamClientId")
+        .and_then(|values| values.first())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
+    let raw_generation = params
+        .get("streamGeneration")
+        .and_then(|values| values.first())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
+
+    let (stream_client_id, stream_generation) =
+        if stream_client_id.is_empty() && raw_generation.is_empty() {
+            (String::new(), 0)
+        } else if stream_client_id.is_empty() || raw_generation.is_empty() {
+            return Err(ClientFault::new(
+                "streamClientId and streamGeneration must be supplied together",
+                Some(if stream_client_id.is_empty() {
+                    "streamClientId"
+                } else {
+                    "streamGeneration"
+                }),
+            ));
+        } else {
+            if !is_valid_stream_client_id(&stream_client_id) {
+                return Err(ClientFault::new(
+                    "Invalid conversation stream client id",
+                    Some("streamClientId"),
+                ));
+            }
+            let generation: i64 = raw_generation.parse().map_err(|_| {
+                ClientFault::new(
+                    "Invalid conversation stream generation",
+                    Some("streamGeneration"),
+                )
+            })?;
+            if !(1..=MAX_STREAM_GENERATION).contains(&generation) {
+                return Err(ClientFault::new(
+                    "Invalid conversation stream generation",
+                    Some("streamGeneration"),
+                ));
+            }
+            (stream_client_id, generation)
+        };
+
+    let options = parse_payload_options(&params)?;
+    let window_bytes = match params.get("windowBytes") {
+        None => None,
+        Some(values) if values.len() == 1 => {
+            let text = &values[0];
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ClientFault::new(
+                    "Invalid conversation windowBytes",
+                    Some("windowBytes"),
+                ));
+            }
+            let parsed: u64 = text.parse().map_err(|_| {
+                ClientFault::new("Invalid conversation windowBytes", Some("windowBytes"))
+            })?;
+            if !(WINDOW_BYTES_MIN..=WINDOW_BYTES_MAX).contains(&parsed) {
+                return Err(ClientFault::new(
+                    "Invalid conversation windowBytes",
+                    Some("windowBytes"),
+                ));
+            }
+            Some(parsed)
+        }
+        _ => {
+            return Err(ClientFault::new(
+                "Invalid conversation windowBytes",
+                Some("windowBytes"),
+            ));
+        }
+    };
+
+    let cursor_source_snapshot = match params.get("cursorSource") {
+        None => false,
+        Some(values) if values.len() == 1 && values[0] == "snapshot" => true,
+        _ => {
+            return Err(ClientFault::new(
+                "Invalid conversation cursor source",
+                Some("cursorSource"),
+            ));
+        }
+    };
+
+    // Last-Event-ID takes precedence over ?after= (matches routes/conversation_sync_v3.py:1069).
+    let last_event_id = headers
+        .get(&HEADER_LAST_EVENT_ID)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let query_after = params
+        .get("after")
+        .and_then(|values| values.first())
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let supplied_cursor = last_event_id.clone().or(query_after);
+    let catch_up_budget = if cursor_source_snapshot && last_event_id.is_none() {
+        None
+    } else {
+        window_bytes
+    };
+    let page_bytes = window_bytes.unwrap_or(WINDOW_BYTES_MAX);
+
+    Ok(SingleRequest {
+        conversation_id: conversation_id.to_owned(),
+        stream_client_id,
+        stream_generation,
+        supplied_cursor,
+        catch_up_budget,
+        page_bytes,
+        options,
+    })
+}
+
+// ── Route Matching & Formatting Helpers ───────────────────────────────
+
+/// Extract `{conversationId}` from `/api/v4/conversations/{conversationId}/events`.
+pub fn match_single_events_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/v4/conversations/")?;
+    let raw_id = rest.strip_suffix("/events")?;
+    if raw_id.is_empty() || raw_id.contains('/') {
+        return None;
+    }
+    let decoded = unquote_percent_strict_utf8(raw_id);
+    if decoded.is_empty() || decoded.contains('/') || decoded.contains('\0') {
+        return None;
+    }
+    Some(decoded)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FrameMode {
+    Single,
+    Multiplexed(usize),
+}
+
+fn format_sse_frame(mode: FrameMode, event: &Value, cursor: Option<&str>) -> Bytes {
+    let event_type = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("message");
+    let encoded_json = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
+    let mut out = String::with_capacity(encoded_json.len() + 96);
+    if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
+        out.push_str("id: ");
+        out.push_str(cursor);
+        out.push('\n');
+    }
+    out.push_str("event: ");
+    out.push_str(event_type);
+    out.push('\n');
+    if let FrameMode::Multiplexed(index) = mode {
+        out.push_str("data: ");
+        out.push_str(&index.to_string());
+        out.push('\n');
+    }
+    out.push_str("data: ");
+    out.push_str(&encoded_json);
+    out.push_str("\n\n");
+    Bytes::from(out)
+}
+
+fn reset_required_event(conversation_id: &str, cursor: &str, reason: &str) -> Value {
+    json!({
+        "contract": "tofu.conversation-sync.event/v1",
+        "type": "sync.reset_required",
+        "conversationId": conversation_id,
+        "cursor": cursor,
+        "reason": reason,
+    })
+}
+
+fn stream_closed_event(conversation_id: &str, status: u16, code: &str) -> Value {
+    let trimmed = if code.is_empty() { "closed" } else { code };
+    let bounded: String = trimmed.chars().take(128).collect();
+    json!({
+        "contract": "tofu.conversation-sync.stream-closed/v1",
+        "type": "stream.closed",
+        "conversationId": conversation_id,
+        "status": status,
+        "code": bounded,
+    })
+}
+
+fn resolve_owner_and_principal(principal: Option<&AuthContext>) -> Option<(i64, String)> {
+    let context = principal?;
+    let owner = context.owner_user_id.filter(|id| *id > 0)?;
+    Some((owner, format!("owner:{owner}")))
+}
+
+fn sse_stream_response(
+    rx: mpsc::Receiver<Bytes>,
+    disconnect: Arc<DisconnectGroup>,
+    contract: &'static str,
+) -> Response<BoxBody> {
+    let body = SseChannelBody { rx, disconnect }.boxed();
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    response
+        .headers_mut()
+        .insert(HEADER_X_ACCEL_BUFFERING, HeaderValue::from_static("no"));
+    response.headers_mut().insert(
+        HEADER_X_TOFU_TASK_KIND,
+        HeaderValue::from_static("conversation-sync"),
+    );
+    response
+        .headers_mut()
+        .insert(HEADER_X_TOFU_CONTRACT, HeaderValue::from_static(contract));
+    response
+}
+
+fn stream_stop_response(reason: &str) -> Response<BoxBody> {
+    let mut response = Response::new(full_body(Bytes::new()));
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(value) = HeaderValue::from_str(reason) {
+        response
+            .headers_mut()
+            .insert(HEADER_X_TOFU_STREAM_ADMISSION, value);
+    }
+    response
+}
+
+fn native_error_response(
+    status: StatusCode,
+    message: &str,
+    field: Option<&str>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let mut body = Map::new();
+    body.insert("ok".to_owned(), Value::Bool(false));
+    body.insert("error".to_owned(), Value::String(message.to_owned()));
+    if let Some(field) = field {
+        body.insert("field".to_owned(), Value::String(field.to_owned()));
+    }
+    if !request_id.is_empty() {
+        body.insert(
+            "request_id".to_owned(),
+            Value::String(request_id.to_owned()),
+        );
+    }
+    let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(full_body(Bytes::from(bytes)));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn storage_error_response(error: &SyncStorageError, request_id: &str) -> Response<BoxBody> {
+    let status = error.http_status();
+    let retry_after = error
+        .retry_after_ms
+        .map(|ms| (ms / 1000).max(1))
+        .unwrap_or(1);
+    let mut body = Map::new();
+    body.insert("ok".to_owned(), Value::Bool(false));
+    body.insert("error".to_owned(), Value::String(error.code.clone()));
+    body.insert("message".to_owned(), Value::String(error.message.clone()));
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        body.insert("retryAfter".to_owned(), Value::from(retry_after));
+    }
+    if !request_id.is_empty() {
+        body.insert(
+            "request_id".to_owned(),
+            Value::String(request_id.to_owned()),
+        );
+    }
+    let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(full_body(Bytes::from(bytes)));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+            response.headers_mut().insert(RETRY_AFTER, value);
+        }
+    }
+    response
+}
+
+fn full_body(bytes: Bytes) -> BoxBody {
+    Full::new(bytes)
+        .map_err(|never| -> BoxError { match never {} })
+        .boxed()
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPOCH: &str = "0123456789abcdef";
+    const DIGEST: &str = "fedcba9876543210";
+
+    #[test]
+    fn cursor_codec_matches_python_and_enforces_owner_scope() {
+        let pos = ReplayPosition {
+            sequence: 42,
+            epoch: EPOCH.to_owned(),
+            digest: DIGEST.to_owned(),
+        };
+        let encoded = encode_cursor("conv-1", 7, &pos).unwrap();
+        assert!(encoded.starts_with("c2."));
+        assert_eq!(decode_cursor("conv-1", 7, Some(&encoded)), Ok(pos));
+        // Wrong user or wrong conversation fails closed.
+        assert_eq!(
+            decode_cursor("conv-1", 8, Some(&encoded)),
+            Err("cursor_invalid")
+        );
+        assert_eq!(
+            decode_cursor("conv-2", 7, Some(&encoded)),
+            Err("cursor_invalid")
+        );
+        // Empty/omitted cursor is stream start.
+        assert_eq!(
+            decode_cursor("conv-1", 7, None),
+            Ok(ReplayPosition::start())
+        );
+        assert_eq!(
+            decode_cursor("conv-1", 7, Some("")),
+            Ok(ReplayPosition::start())
+        );
+        // Legacy c1 cursor decodes with empty epoch (triggering protocol_mismatch if seq > 0).
+        let start = stream_start_cursor("conv-1", 7);
+        assert_eq!(
+            decode_cursor("conv-1", 7, Some(&start)),
+            Ok(ReplayPosition::start())
+        );
+    }
+
+    #[test]
+    fn proxy_double_encoded_streams_query_decodes_cleanly() {
+        let raw = r#"[{"conversationId":"alpha","streamGeneration":1}]"#;
+        let once = url::form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>();
+        let twice = url::form_urlencoded::byte_serialize(once.as_bytes()).collect::<String>();
+        let query = format!("streamClientId=page-a&streams={twice}&diagnosticPayload=none");
+        let parsed = parse_multiplexed_request(Some(&query)).unwrap();
+        assert_eq!(parsed.stream_client_id, "page-a");
+        assert!(parsed.options.diagnostic_none);
+        assert_eq!(parsed.streams.len(), 1);
+        assert_eq!(parsed.streams[0].conversation_id, "alpha");
+        assert_eq!(parsed.streams[0].stream_generation, 1);
+    }
+
+    #[test]
+    fn malformed_multiplexed_queries_fail_with_400_fault() {
+        for query in [
+            "",
+            "streamClientId=page-a",
+            "streamClientId=page-a&streams=not-json",
+            "streamClientId=page-a&streams=%5B%5D",
+            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%7D%5D",
+            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A0%7D%5D",
+            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22windowBytes%22%3A1024%7D%5D",
+            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22unknown%22%3Atrue%7D%5D",
+            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%2C%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A2%7D%5D",
+            "streamClientId=&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D",
+            "streamClientId=page-a&streams=%25zz",
+            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D&diagnosticPayload=partial",
+        ] {
+            assert!(
+                parse_multiplexed_request(Some(query)).is_err(),
+                "expected 400 for query: {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_events_path_matcher_extracts_conversation_id_only() {
+        assert_eq!(
+            match_single_events_path("/api/v4/conversations/abc-123/events"),
+            Some("abc-123".to_owned())
+        );
+        assert_eq!(
+            match_single_events_path("/api/v4/conversations/a%20b/events"),
+            Some("a b".to_owned())
+        );
+        assert_eq!(
+            match_single_events_path("/api/v4/conversations//events"),
+            None
+        );
+        assert_eq!(
+            match_single_events_path("/api/v4/conversations/a/b/events"),
+            None
+        );
+        assert_eq!(
+            match_single_events_path("/api/v4/conversations/abc/sync"),
+            None
+        );
+    }
+
+    #[test]
+    fn provider_replay_stripping_removes_only_declared_private_keys() {
+        let mut change = json!({
+            "type": "attempt.event",
+            "payload": {
+                "event": {
+                    "payload": {
+                        "projection": {
+                            "toolRounds": [
+                                {"id": "r1", "_responsesItems": [1], "_anthropicContentBlocks": [2], "thinkingSignature": "sig"}
+                            ],
+                            "segments": [
+                                {"type": "thinking", "text": "hi", "signature": "secret"}
+                            ]
+                        },
+                        "projectionPatch": {
+                            "operations": [
+                                {"op": "set", "path": ["toolRounds", 0, "_responsesItems"], "value": [1]},
+                                {"op": "set", "path": ["segments", 0, "signature"], "value": "x"},
+                                {"op": "set", "path": ["segments", 0], "value": {"type": "thinking", "text": "ok", "signature": "drop"}},
+                                {"op": "set", "path": ["text"], "value": "keep"}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        strip_provider_replay(&mut change);
+        let body = &change["payload"]["event"]["payload"];
+        assert_eq!(body["projection"]["toolRounds"][0], json!({"id": "r1"}));
+        assert_eq!(
+            body["projection"]["segments"][0],
+            json!({"type": "thinking", "text": "hi"})
+        );
+        let ops = body["projectionPatch"]["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0]["value"], json!({"type": "thinking", "text": "ok"}));
+        assert_eq!(ops[1]["value"], json!("keep"));
+    }
+}

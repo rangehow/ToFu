@@ -317,6 +317,7 @@ __pycache__/
 !/scripts/resource_inventory.py
 !/scripts/cargo_footprint.py
 !/scripts/remote_cargo.py
+!/scripts/local_rust_parity.py
 !/scripts/generate_research_progress.py
 !/scripts/gen_tofudb_cert_binding.py
 !/scripts/audit_model_configuration.py

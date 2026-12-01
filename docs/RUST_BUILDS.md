@@ -1,7 +1,9 @@
 # Rust builds run locally
 
-Owner: the owning crate and its Cargo invocation. The retired compatibility
-entry is `scripts/remote_cargo.py` (specification: `tests/meta/test_remote_cargo.py`);
+Owner: the owning crate and its Cargo invocation. The local source-bound
+post-build parity runner is `scripts/local_rust_parity.py` (specification:
+`tests/meta/test_local_rust_parity.py`); the retired compatibility entry is
+`scripts/remote_cargo.py` (specification: `tests/meta/test_remote_cargo.py`);
 `scripts/cargo_footprint.py` remains a read-only census. Root `AGENTS.md` is the
 agent rule.
 
@@ -27,7 +29,7 @@ executes trusted build scripts, tests and plugins with the caller's permissions;
 it is not an OS, network or credential sandbox. Continue to respect existing
 storage, authentication, and test isolation requirements.
 
-## Legacy compatibility and pending post-build oracles
+## Legacy compatibility and local source-bound post-build oracles
 
 `scripts/remote_cargo.py` never submits Hope jobs. It accepts literal `build`,
 `test` and `check` with the legacy `-C DIR` option and optional `--`, executing
@@ -53,26 +55,73 @@ an alias and invoke it directly with Cargo; a direct `cargo clean` can delete a
 real target and needs separate authorization and target inspection. Refusal here
 is an execution safety boundary, **not** a hardware limit or tuning setting.
 
-The former `--after-build` coupled a verified source snapshot, fresh binary,
-source and binary hashes, a constrained runner environment, and oracle-specific
-identity checks. It is temporarily unavailable, not silently replaced by a
-local build plus shell. As a non-equivalent debugging step one may run the
-original `build ...` locally in its crate and explicitly supply the resulting
-binary to a suitable test; this does **not** prove snapshot provenance,
-identity continuity or parity. The parity/SQL post-build gates remain pending
-until a separately reviewed local source-bound runner provides those properties
-without claiming host OS isolation. For engine-parity debugging with the
-crate's default target directory, from the repository root:
+### Local source-bound post-build parity runner (`scripts/local_rust_parity.py`)
+
+`scripts/local_rust_parity.py` replaces the retired `remote_cargo.py --after-build`
+source-to-binary parity gate for local execution:
+
+- **Local provenance guarantees (`provenance_kind: "local-source-bound"`):**
+  - Requires a clean Git working tree by default and fails closed (exit 125) on
+    modified, staged, or untracked non-ignored files. `--allow-dirty` is
+    strictly for non-certifying debug runs: it still exports committed `HEAD`
+    only, records `"clean_tree": false` in the receipt, and omits
+    `TOFU_REMOTE_SOURCE_COMMIT`/`TOFU_REMOTE_SOURCE_TREE` so clean-source gates
+    fail closed.
+  - Exports exact `HEAD` via deterministic `git archive --format=tar <commit>`
+    into a fresh `$TMPDIR` snapshot and records `commit_sha`, `tree_sha`, and
+    `archive_sha256`.
+  - Runs `cargo build --locked --offline` inside the extracted snapshot with an
+    isolated `CARGO_TARGET_DIR` under `$TMPDIR`, without mutating the working
+    tree or shared Cargo targets.
+  - Verifies the compiled binary exists inside the isolated target directory,
+    is executable, computes its exact `binary_sha256`, and re-verifies that
+    digest after the oracle exits.
+  - Executes the parity oracle with `cwd` and `PYTHONPATH` pinned to the clean
+    extracted snapshot, isolated `HOME`/`TMPDIR`, and the existing provenance
+    environment variables (`TOFU_REMOTE_PYTHON`, `TOFU_REMOTE_SOURCE_SHA256`,
+    `TOFU_REMOTE_BINARY_SHA256`, plus `TOFU_REMOTE_SOURCE_COMMIT` and
+    `TOFU_REMOTE_SOURCE_TREE` on clean runs, and existing binary selectors
+    `TOFU_CORE_RS_BIN` / `TOFU_TEST_SQL_AUTHORITY_BIN`). No new environment
+    knobs are introduced.
+  - Writes a structured JSON receipt (`--receipt PATH`, or stdout when omitted)
+    recording `provenance_kind`, `commit_sha`, `tree_sha`, `archive_sha256`,
+    `binary_relpath`, `binary_sha256`, `clean_tree`, `command`, `exit_code`,
+    and `elapsed_seconds`, then removes `$TMPDIR` on exit (pass `--keep-temp`
+    to retain scratch files for debugging).
+- **Explicit non-claim (no OS/container isolation):** `scripts/local_rust_parity.py`
+  runs Cargo build scripts and parity oracles on the local host with the
+  caller's permissions. It does **not** claim OS, container, network, or
+  credential isolation; keep respecting existing storage, authentication, and
+  test isolation boundaries. Do not rewrite historic remote receipts.
+
+From a clean repository root, run the Phase 4 (`tofu-core-rs`) and Phase 3b
+(`tofu-sql-authority`) source-bound parity gates locally:
+
+```sh
+# Phase 4: tofu-core-rs (tofu-engine) shared engine_session parity gate
+PYTHONPATH=$PWD .venv/bin/python3 scripts/local_rust_parity.py \
+  --crate-dir packages/tofu-core-rs \
+  --bin tofu-engine \
+  --receipt "$TMPDIR/tofu-core-rs-parity-receipt.json" \
+  --oracle-cmd sh tests/rust_parity_engine/remote_gate.sh '{binary}'
+
+# Phase 3b: tofu-sql-authority identity, wire, replay, seam & changed differential gate
+PYTHONPATH=$PWD .venv/bin/python3 scripts/local_rust_parity.py \
+  --crate-dir packages/tofu-sql-authority \
+  --bin tofu-sql-authority \
+  --receipt "$TMPDIR/tofu-sql-authority-parity-receipt.json" \
+  --oracle-cmd sh tests/storage_authority_sql/run_rust_sql_changed.sh '{binary}'
+```
+
+For quick non-certifying iteration on an uncommitted edit, a manual local build
+plus explicit binary invocation remains available, but it does **not** produce
+source-bound snapshot provenance or a receipt:
 
 ```sh
 (cd packages/tofu-core-rs && cargo build --locked --offline --release --bin tofu-engine)
 PYTHONPATH=$PWD .venv/bin/python3 -m tests.rust_parity_engine.shared_harness \
   --rust "$PWD/packages/tofu-core-rs/target/release/tofu-engine"
 ```
-
-This alternative has not established the former gate's source provenance; use
-the actual configured Cargo target path if it differs. Do not rewrite historic
-remote receipts.
 
 ## Historical remote design (superseded 2026-11-27)
 

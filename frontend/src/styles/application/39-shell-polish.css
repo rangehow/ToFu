@@ -310,27 +310,3 @@
     opacity: 1;
   }
 }
-
-/* ── 6. Paper Empty State & Button Coherence ───────────────────────────── */
-.paper-mode-container[data-has-paper="false"] .paper-pdf-toolbar {
-  display: none;
-}
-.paper-fetch-btn,
-.paper-rec-btn {
-  background: var(--accent);
-  color: var(--text-on-accent);
-  border: var(--control-edge-inset) solid transparent;
-  border-radius: var(--radius-sm);
-  box-shadow: var(--s-shadow-xs);
-  font-family: var(--font-ui);
-  font-weight: var(--weight-semibold);
-  text-shadow: none;
-  transition: background var(--motion-fast) var(--ease-standard);
-}
-.paper-fetch-btn:hover,
-.paper-rec-btn:hover {
-  background: var(--accent-hover);
-  color: var(--text-on-accent);
-  transform: none;
-  box-shadow: var(--s-shadow-sm);
-}

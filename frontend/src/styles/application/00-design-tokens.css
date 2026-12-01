@@ -200,9 +200,9 @@
   --focus-ring:0 0 0 3px rgba(110,86,207,0.35);
   --knob-shadow:0 1px 2px rgba(0,0,0,0.30);
   /* Theme picker swatches depict each theme, so they are fixed in every theme. */
-  --theme-swatch-dark:linear-gradient(135deg,#0a0a0c 0%,#1a1a21 40%,#6e56cf 100%);
-  --theme-swatch-light:linear-gradient(135deg,#ffffff 0%,#f0f2f5 40%,#6366f1 100%);
-  --theme-swatch-tofu:linear-gradient(135deg,#F5F3ED 0%,#E9E5DC 40%,#BB9572 100%);
+  --theme-swatch-dark:linear-gradient(135deg,#1c1b18 0%,#2b2824 55%,#d9c3a1 100%);
+  --theme-swatch-light:linear-gradient(135deg,#ffffff 0%,#eef0f4 55%,#4F46E5 100%);
+  --theme-swatch-tofu:linear-gradient(135deg,#FFFEFA 0%,#EFE8DA 55%,#8F5126 100%);
 
   /* ── Office game palette ──
      Theme-invariant art direction for the pixel office (features/office-game):
@@ -402,6 +402,8 @@
   --s-radius:10px;
   --s-radius-sm:6px;
   --s-radius-lg:16px;
+  --s-toggle-track:#34302a;
+  --s-toggle-thumb:#d8cebe;
 }
 
 :root[data-theme="light"]{
@@ -462,6 +464,8 @@
   --backdrop:rgba(30,28,20,0.28);
   --focus-ring:0 0 0 3px rgba(79,70,229,0.22);
   --knob-shadow:0 1px 2px rgba(0,0,0,0.18);
+  --s-toggle-track:#d7dbe3;
+  --s-toggle-thumb:#ffffff;
 }
 
 :root[data-theme="tofu"]{
@@ -491,6 +495,8 @@
   --s-danger:#9E4838;
   --s-line:rgba(44,38,29,0.09);
   --s-line-strong:rgba(44,38,29,0.16);
+  --s-toggle-track:#dfd5c2;
+  --s-toggle-thumb:#fffefa;
   --s-shadow:0 4px 10px rgba(74,56,32,0.06),0 18px 44px rgba(74,56,32,0.12);
   --s-shadow-md:0 2px 4px rgba(74,56,32,0.05),0 8px 22px rgba(74,56,32,0.09);
   --s-shadow-sm:0 1px 2px rgba(74,56,32,0.04),0 3px 8px rgba(74,56,32,0.06);

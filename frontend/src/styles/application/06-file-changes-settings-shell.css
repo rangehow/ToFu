@@ -749,7 +749,7 @@ input.settings-mono {
   height: var(--stg-toggle-height);
   border: 1px solid var(--s-line-strong);
   border-radius: var(--stg-toggle-track-radius);
-  background: var(--surface-sunken);
+  background: var(--s-toggle-track);
   box-shadow: none;
   transition: background var(--motion-base) var(--ease-standard), border-color var(--motion-base) var(--ease-standard);
 }
@@ -762,7 +762,7 @@ input.settings-mono {
   height: var(--stg-toggle-thumb-size);
   border: 0;
   border-radius: var(--stg-toggle-thumb-radius);
-  background: var(--surface-elevated);
+  background: var(--s-toggle-thumb);
   box-shadow: var(--knob-shadow);
   transition: transform var(--motion-base) var(--ease-standard);
 }

@@ -253,12 +253,12 @@
           <button type="button" class="ui-btn ui-btn--sm w-classic" data-world-classic>${tr('world.hud.classic', '经典界面')}</button>
         </header>
         <div class="w-stage lab-world-floor" data-part="stage">
-          <div class="w-empty" data-part="empty">
-            <div class="w-empty-badge">${tr('world.switch.office', '办公室')}</div>
-            <h2 class="w-empty-title">${lang === 'en' ? 'Your team workspace is ready' : '你的 AI 团队办公室已就绪'}</h2>
-            <p class="w-empty-copy">${tr('world.empty', '还没有团队。总负责人、各项目负责人和他们的 Worker 出现后会在这里就座；所有会话都在经典界面。')}</p>
-            <div class="w-empty-actions">
-              <button type="button" class="ui-btn ui-btn--primary ui-btn--sm" data-world-enter-chat>${lang === 'en' ? 'Start a conversation' : '进入对话开始任务'}</button>
+          <div class="w-empty" data-surface="world-empty" data-surface-owner="frontend/src/surfaces/world-empty/index.ts">
+            <div class="w-empty-badge" data-part="eyebrow">${tr('world.title', 'Tofu 办公室')}</div>
+            <h2 class="w-empty-title" data-part="title">${tr('world.office.owner', '你的办公室')}</h2>
+            <p class="w-empty-copy" data-part="copy">${tr('world.empty', '还没有团队。总负责人、各项目负责人和他们的 Worker 出现后会在这里就座；所有会话都在经典界面。')}</p>
+            <div class="w-empty-actions" data-part="actions">
+              <button type="button" class="ui-btn ui-btn--sm w-empty-primary" data-world-enter-chat>${tr('world.brief.openClassic', '在经典界面打开')}</button>
             </div>
           </div>
         </div>
@@ -277,8 +277,7 @@
     } else if (scene === 'settings') {
       const modal = document.getElementById('settingsModal');
       if (modal) modal.classList.add('open');
-      // Make General tab panel visible for visual inspection of toggles, selects, theme cards
-      const firstPane = document.querySelector('#settingsModal .settings-tab-content, #settingsModal [id^="settingsTab_"]');
+      const firstPane = document.querySelector('#settingsModal .settings-tab-panel, #settingsModal [id^="settingsTab_"]');
       if (firstPane) {
         firstPane.classList.add('active');
         firstPane.style.display = 'block';
@@ -286,6 +285,12 @@
       document.querySelectorAll('#settingsModal .theme-option').forEach(opt => {
         opt.classList.toggle('active', opt.getAttribute('data-theme-value') === theme || opt.dataset.theme === theme);
       });
+      const langSelect = document.getElementById('settingLanguage');
+      if (langSelect) {
+        langSelect.innerHTML = `<option value="${lang}" selected>${lang === 'en' ? 'English' : '简体中文'}</option>`;
+      }
+      const autoTitle = document.getElementById('settingAutoGenerateTitle');
+      if (autoTitle) autoTitle.checked = true;
       const hint = document.getElementById('settingsFooterHint');
       if (hint) hint.textContent = '';
     } else if (scene === 'onboarding') {
@@ -293,24 +298,31 @@
     } else if (scene === 'paper-empty') {
       document.body.dataset.workspace = 'paper';
       const paper = document.getElementById('paperModeContainer');
-      if (paper) {
-        paper.style.display = 'flex';
-        paper.dataset.hasPaper = 'false';
-      }
+      if (paper) paper.style.display = 'flex';
       document.querySelectorAll('.chat-wrapper, .input-area').forEach(el => { el.style.display = 'none'; });
       const viewer = document.getElementById('paperPdfViewer');
       if (viewer) {
         viewer.innerHTML = `
-          <div class="paper-landing">
-            <div class="paper-landing-card">
-              <h3>${tr('paper.title', '论文阅读')}</h3>
-              <p>${tr('paper.landingHint', '上传 PDF，或粘贴 arXiv 链接 / PDF 直链以开始')}</p>
-              <button class="paper-upload-drop-btn">${tr('paper.uploadPdf', '上传 PDF')}</button>
-              <div class="paper-url-row">
-                <input class="paper-url-input" placeholder="${tr('paper.urlPlaceholder', '搜索标题，或粘贴 arXiv / PDF 直链')}" />
-                <button class="paper-fetch-btn">${tr('paper.fetchBtn', '搜索 / 获取')}</button>
+          <div class="paper-landing" data-surface="paper-landing">
+            <div class="paper-landing-icon"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></div>
+            <h3>${tr('paper.title', '论文阅读')}</h3>
+            <p>${tr('paper.landingDesc', '上传 PDF，或粘贴 arXiv 链接 / 搜索标题以开始精读')}</p>
+            <div class="paper-landing-actions">
+              <label class="paper-upload-btn">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                ${tr('paper.uploadPdf', '上传 PDF')}
+              </label>
+              <div class="paper-arxiv-input">
+                <svg class="paper-arxiv-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input type="text" id="paperArxivUrl" placeholder="${tr('paper.arxivPlaceholder', '搜索标题，或粘贴 arXiv / PDF 直链')}">
+                <button class="paper-arxiv-btn">${tr('paper.search', '搜索 / 获取')}</button>
               </div>
-              <button class="paper-rec-btn">${tr('paper.recommendBtn', '推荐论文')}</button>
+              <div class="paper-describe-divider"><span>${tr('paper.describeOr', '或者描述研究问题，让 Tofu 为你推荐')}</span></div>
+              <div class="paper-describe-box">
+                <div class="paper-describe-label">${tr('paper.describeLabel', '描述你想读的论文方向')}</div>
+                <textarea id="paperDescribeInput" class="paper-describe-input" rows="3" placeholder="${tr('paper.describePlaceholder', '例如：长上下文推理加速与 KV Cache 压缩的代表工作…')}"></textarea>
+                <button class="paper-describe-btn">${tr('paper.describeBtn', '推荐论文')}</button>
+              </div>
             </div>
           </div>
         `;

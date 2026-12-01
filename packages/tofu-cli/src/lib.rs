@@ -1,0 +1,251 @@
+//! Unified single `tofu` CLI binary (`packages/tofu-cli`).
+//!
+//! Responsibility: provide one canonical Rust entrypoint across Tofu's
+//! lifecycle manager, control plane, health diagnostics, and standalone
+//! Rust subsystem binaries (`docs/RUST_REWRITE_EVIDENCE.md`):
+//!
+//! - `tofu manager ...` — in-process `tofu-manager` lifecycle supervisor (zero fork)
+//! - `tofu ctl <start|stop|restart|status|reload|logs|health|doctor> ...` — native Rust
+//!   replacement for `serverctl.py` over loopback HTTP
+//! - `tofu doctor ...` — native Rust replacement for `healthcheck.py` and `serverctl.py doctor`
+//! - `tofu version [--json]` — root `VERSION` + Rust binary inventory
+//! - `tofu <serve|engine|db|sql-authority|node|mcp-host|channel-stdio-link|agent-runtime|fabric|xtask> ...`
+//!   — deterministic sibling -> repo target -> `PATH` discovery + Unix `exec`
+
+pub mod ctl;
+pub mod dispatch;
+pub mod doctor;
+pub mod http_client;
+pub mod manager_cmd;
+
+use crate::ctl::CtlConfig;
+use crate::doctor::DoctorMode;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tofu_manager::json::python_pretty;
+
+/// Compile-time application version embedded from repository root `VERSION` by `build.rs`.
+pub const BUILTIN_APP_VERSION: &str = env!("TOFU_APP_VERSION");
+
+fn looks_like_tofu_root(dir: &Path) -> bool {
+    (dir.join("Cargo.toml").is_file() && dir.join("VERSION").is_file())
+        || (dir.join("server.py").is_file() && dir.join("stop.sh").is_file())
+}
+
+fn find_root_upward(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        if looks_like_tofu_root(dir) {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// Resolve the active Tofu project/repository root deterministically.
+pub fn resolve_project_root(explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    }
+    if let Ok(env_path) = std::env::var("TOFU_PROJECT_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            return std::fs::canonicalize(&path).unwrap_or(path);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(found) = find_root_upward(&cwd) {
+            return std::fs::canonicalize(&found).unwrap_or(found);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if let Some(found) = find_root_upward(parent) {
+                return std::fs::canonicalize(&found).unwrap_or(found);
+            }
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Read live `<project_root>/VERSION` if present, else the compile-time root `VERSION`.
+pub fn resolve_version(project_root: Option<&Path>) -> String {
+    if let Some(root) = project_root {
+        if let Ok(text) = std::fs::read_to_string(root.join("VERSION")) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    BUILTIN_APP_VERSION.to_owned()
+}
+
+/// Build the structured `tofu version --json` payload.
+pub fn build_version_payload(project_root: &Path) -> Value {
+    let canonical =
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let version = resolve_version(Some(&canonical));
+    let binaries = dispatch::binary_inventory(Some(&canonical));
+    let found = binaries
+        .iter()
+        .filter(|entry| entry.get("found") == Some(&Value::Bool(true)))
+        .count();
+    json!({
+        "binary": "tofu",
+        "crate": "tofu-cli",
+        "crateVersion": env!("CARGO_PKG_VERSION"),
+        "version": version,
+        "builtinVersion": BUILTIN_APP_VERSION,
+        "projectPath": canonical.to_string_lossy(),
+        "supervisorVersion": tofu_manager::fingerprint::SUPERVISOR_VERSION,
+        "supervisorProtocolVersion": tofu_manager::fingerprint::SUPERVISOR_PROTOCOL_VERSION,
+        "binaries": binaries,
+        "binariesFound": found,
+        "binariesTotal": binaries.len(),
+    })
+}
+
+fn cmd_version(args: &[String]) -> i32 {
+    let mut json_output = false;
+    let mut explicit_project: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--project" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --project requires a path");
+                    return 2;
+                };
+                explicit_project = Some(PathBuf::from(val));
+                i += 2;
+            }
+            s if s.starts_with("--project=") => {
+                explicit_project = Some(PathBuf::from(&s["--project=".len()..]));
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!("Usage: tofu version [--project PATH] [--json]");
+                return 0;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}` for `tofu version`");
+                return 2;
+            }
+        }
+    }
+
+    let root = resolve_project_root(explicit_project.as_deref());
+    let payload = build_version_payload(&root);
+    if json_output {
+        println!("{}", python_pretty(&payload));
+    } else {
+        println!(
+            "tofu {} (supervisor protocol v{}, {}/{} Rust binaries available)",
+            payload["version"].as_str().unwrap_or(BUILTIN_APP_VERSION),
+            payload["supervisorProtocolVersion"].as_u64().unwrap_or(1),
+            payload["binariesFound"].as_u64().unwrap_or(0),
+            payload["binariesTotal"].as_u64().unwrap_or(0),
+        );
+        if let Some(items) = payload["binaries"].as_array() {
+            for item in items {
+                let name = item["name"].as_str().unwrap_or("");
+                let status = if item["found"].as_bool().unwrap_or(false) {
+                    "ok"
+                } else {
+                    "missing"
+                };
+                let extra = item["path"]
+                    .as_str()
+                    .map(|p| format!(" -> {p}"))
+                    .unwrap_or_default();
+                println!("  [{status:7}] {name}{extra}");
+            }
+        }
+    }
+    0
+}
+
+fn run_top_level_doctor(args: &[String]) -> i32 {
+    // Route through `ctl` flag parsing so `--project`, `--supervisor-port`,
+    // `--supervisor-host`, `--port`, `--front-port`, `--timeout`, `--json`
+    // work identically on `tofu doctor` and `tofu ctl doctor`.
+    let mut forwarded = Vec::with_capacity(args.len() + 1);
+    forwarded.push("doctor".into());
+    forwarded.extend(args.iter().cloned());
+    // Ensure a bare `--help` prints `tofu doctor` usage cleanly.
+    if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
+        let cfg = CtlConfig::from_environment();
+        return ctl::cmd_doctor_like(&cfg, args, DoctorMode::Doctor);
+    }
+    ctl::run(&forwarded)
+}
+
+fn print_top_usage() {
+    println!(
+        "\
+tofu {BUILTIN_APP_VERSION} — unified Tofu CLI
+
+Usage: tofu <COMMAND> [ARGS...]
+
+Core commands:
+  manager              Run the Rust lifecycle manager in-process
+  ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor)
+  doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
+  version              Print Tofu version and compiled Rust binary inventory
+
+Dispatched Rust subsystem binaries:
+  serve                tofu-front-host          (Rust HTTP/SSE/WS front-door server)
+  engine               tofu-engine              (Rust agent execution engine)
+  db                   tofu-db                  (Native TofuDB storage engine)
+  sql-authority        tofu-sql-authority       (Rust SQL storage authority)
+  node                 tofu-node                (Peer node daemon)
+  mcp-host             tofu-mcp-host            (Rust MCP client host)
+  channel-stdio-link   tofu-channel-stdio-link  (Rust stdio channel bridge)
+  agent-runtime        tofu-agent-runtime       (External agent runtime adapter)
+  fabric               tofu-fabric              (Resource Fabric 2.0 CLI)
+  xtask                tofu-xtask               (Contract & schema generator)"
+    );
+}
+
+/// Top-level `tofu` CLI dispatcher.
+pub fn run(args: &[String]) -> i32 {
+    let Some(command) = args.get(1).map(String::as_str) else {
+        print_top_usage();
+        return 0;
+    };
+    let rest = &args[2..];
+
+    match command {
+        "-h" | "--help" | "help" => {
+            print_top_usage();
+            0
+        }
+        "-V" | "--version" | "version" => cmd_version(rest),
+        "manager" => manager_cmd::run(args, rest),
+        "ctl" => ctl::run(rest),
+        "doctor" => run_top_level_doctor(rest),
+        other => {
+            if let Some(spec) = dispatch::find_dispatched_subcommand(other) {
+                let project = resolve_project_root(None);
+                match dispatch::exec_dispatched(spec, rest, Some(&project)) {
+                    Ok(()) => 0,
+                    Err(message) => {
+                        eprintln!("{message}");
+                        127
+                    }
+                }
+            } else {
+                eprintln!("error: unknown command `{other}`\n");
+                print_top_usage();
+                2
+            }
+        }
+    }
+}

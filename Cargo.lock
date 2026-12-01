@@ -1351,6 +1351,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-cli"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "tofu-manager",
+]
+
+[[package]]
 name = "tofu-manager"
 version = "0.1.0"
 dependencies = [

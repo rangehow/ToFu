@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.commercial-entitlements/v1",
+  "title": "ToFu commercial tier, signed offline license, and entitlement evaluation contract v1",
+  "description": "Single source of truth for ToFu commercial tiers (Community Open Core, Pro Studio, Research Lab/Team, Enterprise), Ed25519 offline-verifiable license payloads, and deterministic feature access verdicts. Entitlements are explicit commercial license policy, never hardware-derived limits.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "tier", "status", "subject", "features"],
+  "properties": {
+    "schema": { "const": "tofu.commercial-entitlements/v1" },
+    "tier": { "$ref": "#/$defs/commercialTier" },
+    "status": { "$ref": "#/$defs/licenseStatus" },
+    "subject": { "$ref": "#/$defs/licenseSubject" },
+    "license_id": { "type": ["string", "null"], "maxLength": 128 },
+    "key_id": { "type": ["string", "null"], "maxLength": 64 },
+    "issued_at": { "type": ["integer", "null"], "minimum": 0 },
+    "expires_at": { "type": ["integer", "null"], "minimum": 0 },
+    "grace_until": { "type": ["integer", "null"], "minimum": 0 },
+    "seats": { "type": "integer", "minimum": 1 },
+    "max_devices": { "type": ["integer", "null"], "minimum": 1 },
+    "features": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/accessDecision" }
+    }
+  },
+  "$defs": {
+    "commercialTier": {
+      "type": "string",
+      "enum": ["community", "pro", "lab", "enterprise"]
+    },
+    "licenseStatus": {
+      "type": "string",
+      "enum": [
+        "community_default",
+        "active",
+        "grace_period",
+        "expired",
+        "invalid_signature",
+        "malformed",
+        "revoked"
+      ]
+    },
+    "commercialFeature": {
+      "type": "string",
+      "enum": [
+        "office_world_full",
+        "paper_studio_clean_export",
+        "pdf_relayout_full_export",
+        "slides_morph_clean_export",
+        "motion_video_hd_export",
+        "cloud_channel_relay",
+        "multi_subscription_overflow",
+        "resource_fabric_cluster",
+        "team_private_overlay",
+        "priority_support"
+      ]
+    },
+    "licenseSubject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner_user_id"],
+      "properties": {
+        "owner_user_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenant_id": { "type": ["string", "null"], "maxLength": 128 },
+        "display_name": { "type": ["string", "null"], "maxLength": 256 },
+        "billing_email": { "type": ["string", "null"], "maxLength": 256 }
+      }
+    },
+    "licensePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "license_id",
+        "issuer",
+        "subject",
+        "tier",
+        "seats",
+        "issued_at"
+      ],
+      "properties": {
+        "schema": { "const": "tofu.license-payload/v1" },
+        "license_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "issuer": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "subject": { "$ref": "#/$defs/licenseSubject" },
+        "tier": { "$ref": "#/$defs/commercialTier" },
+        "seats": { "type": "integer", "minimum": 1 },
+        "max_devices": { "type": ["integer", "null"], "minimum": 1 },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": ["integer", "null"], "minimum": 0 },
+        "grace_until": { "type": ["integer", "null"], "minimum": 0 },
+        "extra_features": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/commercialFeature" }
+        },
+        "denied_features": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/commercialFeature" }
+        },
+        "order_ref": { "type": ["string", "null"], "maxLength": 128 }
+      }
+    },
+    "accessDecision": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict"],
+          "properties": {
+            "verdict": { "const": "allowed" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict", "preview_limit", "upgrade_tier", "reason"],
+          "properties": {
+            "verdict": { "const": "preview_only" },
+            "preview_limit": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "upgrade_tier": { "$ref": "#/$defs/commercialTier" },
+            "reason": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict", "required_tier", "reason"],
+          "properties": {
+            "verdict": { "const": "requires_upgrade" },
+            "required_tier": { "$ref": "#/$defs/commercialTier" },
+            "reason": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        }
+      ]
+    }
+  }
+}

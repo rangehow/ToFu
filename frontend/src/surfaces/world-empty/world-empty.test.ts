@@ -7,26 +7,37 @@ function makeProps(overrides: Partial<WorldEmptyProps> = {}): WorldEmptyProps {
   return {
     visible: true,
     loadFailed: false,
+    activating: false,
     eyebrow: 'Tofu 办公室',
     title: '你的办公室',
     description: '还没有团队。',
     classicLabel: '在经典界面打开',
     retryLabel: '重试',
+    activateLabel: '激活办公室',
+    activatingLabel: '正在激活…',
+    openPaperLabel: '论文阅读',
+    connectSubsLabel: '连接订阅',
     ...overrides,
   };
 }
 
 describe('WorldEmptySurface', () => {
-  it('stamps provenance, renders classic CTA, and toggles retry on load failure', () => {
+  it('stamps provenance, renders launchpad + classic CTAs, and toggles retry on load failure', () => {
     const host = document.createElement('div');
     host.className = 'w-empty';
     document.body.append(host);
     const onClassic = vi.fn();
     const onRetry = vi.fn();
+    const onActivate = vi.fn();
+    const onOpenPaper = vi.fn();
+    const onConnectSubs = vi.fn();
 
     const handle = mountWorldEmptySurface(host, makeProps({ visible: false }), {
       onClassic,
       onRetry,
+      onActivate,
+      onOpenPaper,
+      onConnectSubs,
     });
 
     try {
@@ -37,11 +48,17 @@ describe('WorldEmptySurface', () => {
 
       handle.update(makeProps({ visible: true, loadFailed: false }));
       expect(host.hidden).toBe(false);
-      expect(host.querySelector('[data-office-discovery-retry]')).toBeNull();
-      const enterBtn = host.querySelector<HTMLButtonElement>('[data-world-enter-chat]')!;
-      expect(enterBtn.textContent?.trim()).toBe('在经典界面打开');
-      enterBtn.click();
+      expect(host.querySelector<HTMLElement>('.w-empty-actions')!.hidden).toBe(false);
+      expect(host.querySelector<HTMLButtonElement>('[data-office-discovery-retry]')!.hidden).toBe(true);
+
+      host.querySelector<HTMLButtonElement>('[data-office-activate]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-world-enter-chat]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-office-open-paper]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-office-connect-subs]')!.click();
+      expect(onActivate).toHaveBeenCalledTimes(1);
       expect(onClassic).toHaveBeenCalledTimes(1);
+      expect(onOpenPaper).toHaveBeenCalledTimes(1);
+      expect(onConnectSubs).toHaveBeenCalledTimes(1);
 
       handle.update(
         makeProps({
@@ -51,8 +68,9 @@ describe('WorldEmptySurface', () => {
         }),
       );
       expect(host.textContent).toContain('办公室暂不可读');
+      expect(host.querySelector<HTMLElement>('.w-empty-actions')!.hidden).toBe(true);
       const retryBtn = host.querySelector<HTMLButtonElement>('[data-office-discovery-retry]')!;
-      expect(retryBtn).not.toBeNull();
+      expect(retryBtn.hidden).toBe(false);
       retryBtn.click();
       expect(onRetry).toHaveBeenCalledTimes(1);
     } finally {

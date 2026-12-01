@@ -701,7 +701,7 @@ pub fn author_surnames(authors: &[String]) -> BTreeSet<String> {
 }
 
 /// Three-state verification verdict (`verified` | `suspicious` | `unverifiable`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VerificationVerdict {
     pub state: String,
     pub tier: Option<u8>,

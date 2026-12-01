@@ -43,6 +43,10 @@ export interface WorldShell {
   confirmDefault(conversationId: string, guidanceId: string): Promise<void>;
   dock(mode: ConversationDock): void;
   classic(): void;
+  /** Optional first-run Studio Launchpad actions rendered on a clean empty office floor. */
+  activateOffice?(): Promise<void> | void;
+  openPaper?(): void;
+  openSubscriptions?(): void;
   push: PushPort | null;
 }
 export interface WorldOptions {
@@ -111,20 +115,41 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   });
   const empty = document.createElement('div');
   empty.className = 'w-empty';
+  let activatingOffice = false;
+  const emptyProps = (visible: boolean, loadFailed: boolean) => ({
+    visible,
+    loadFailed,
+    activating: activatingOffice,
+    eyebrow: t('world.title'),
+    title: t(loadFailed ? 'leadOffice.readFailed' : 'world.office.owner'),
+    description: t('world.empty'),
+    classicLabel: t('world.brief.openClassic'),
+    retryLabel: t('world.brief.retry'),
+    activateLabel: shell.activateOffice ? t('world.empty.activateOffice') : undefined,
+    activatingLabel: shell.activateOffice ? t('world.empty.activating') : undefined,
+    openPaperLabel: shell.openPaper ? t('world.empty.openPaper') : undefined,
+    connectSubsLabel: shell.openSubscriptions ? t('world.empty.connectSubs') : undefined,
+  });
   const emptySurface = mountWorldEmptySurface(
     empty,
-    {
-      visible: false,
-      loadFailed: false,
-      eyebrow: t('world.title'),
-      title: t('world.office.owner'),
-      description: t('world.empty'),
-      classicLabel: t('world.brief.openClassic'),
-      retryLabel: t('world.brief.retry'),
-    },
+    emptyProps(false, false),
     {
       onClassic: () => shell.classic(),
       onRetry: () => live.retryDiscovery(),
+      onActivate: shell.activateOffice
+        ? async () => {
+            activatingOffice = true;
+            emptySurface.update(emptyProps(Boolean(live.state.error), live.state.error === 'load-failed'));
+            try {
+              await shell.activateOffice?.();
+            } finally {
+              activatingOffice = false;
+              emptySurface.update(emptyProps(Boolean(live.state.error), live.state.error === 'load-failed'));
+            }
+          }
+        : undefined,
+      onOpenPaper: shell.openPaper ? () => shell.openPaper?.() : undefined,
+      onConnectSubs: shell.openSubscriptions ? () => shell.openSubscriptions?.() : undefined,
     },
   );
   // The office's loading card: what share of its first reads has answered, over the already painted floor.
@@ -391,15 +416,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       if (loaderCount.textContent !== count) loaderCount.textContent = count;
     }
     const loadFailed = live.state.error === 'load-failed';
-    emptySurface.update({
-      visible: Boolean(live.state.error),
-      loadFailed,
-      eyebrow: t('world.title'),
-      title: t(loadFailed ? 'leadOffice.readFailed' : 'world.office.owner'),
-      description: t('world.empty'),
-      classicLabel: t('world.brief.openClassic'),
-      retryLabel: t('world.brief.retry'),
-    });
+    emptySurface.update(emptyProps(Boolean(live.state.error), loadFailed));
   }
 
   // The floor plan follows the stage, which spans the workspace under the HUD: a docked panel is an inset over

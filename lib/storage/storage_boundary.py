@@ -30,7 +30,7 @@ _SQL_PREFIXES = (
     'select ', 'insert ', 'update ', 'delete ', 'create ', 'alter ',
     'drop ', 'pragma ', 'begin ', 'commit ', 'rollback ', 'vacuum ',
 )
-_BOUNDARY_CACHE_VERSION = 25
+_BOUNDARY_CACHE_VERSION = 26
 # Non-authority modules that intentionally touch sqlite3 without opening any
 # application database:
 # - lib/project_mod/impact_cache.py: reconstructible local landing-test cache.
@@ -101,7 +101,8 @@ def _python_files(project_root: Path):
     for relative in sorted(set(indexed)):
         if not relative.endswith('.py'):
             continue
-        if relative.startswith('lib/storage_authority_sql/') or relative in _NON_AUTHORITY_EXEMPT_PATHS:
+        if (relative.startswith(('lib/storage_authority_sql/', 'lib/storage/tofudb_migration/'))
+                or relative in _NON_AUTHORITY_EXEMPT_PATHS):
             continue
         yield project_root / relative
 

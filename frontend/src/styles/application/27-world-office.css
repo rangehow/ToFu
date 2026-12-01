@@ -90,6 +90,7 @@
   margin-top: var(--space-2);
   pointer-events: auto;
 }
+.w-empty-actions[hidden] { display: none; }
 .w-empty-primary {
   background: var(--studio-brass-bright);
   border-color: var(--studio-brass);
@@ -111,6 +112,7 @@
   border-color: var(--studio-brass);
   color: var(--studio-brass-bright);
 }
+.w-empty-retry[hidden] { display: none; }
 
 /* Loading card: floats over the painted floor while the first reads answer, with their real progress. */
 .w-loader {

@@ -1,18 +1,17 @@
-"""DOI vertical — CrossRef lookup."""
+"""DOI vertical — CrossRef lookup (Rust JSON parser & markdown formatter)."""
 
+import json
 import re
 from importlib import import_module
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.search.vertical.base import _FETCH_FAILED, _HEADERS, logger
 
-base = import_module('tofu_search.search.vertical.base')  # leaf, not via package: base.py
+base = import_module('tofu_search.search.vertical.base')
 
 TYPE = 'doi'
 DOMAIN = 'academic'
 
-# A DOI: 10.<registrant>/<suffix>. Matches anywhere in the query (not just at
-# the start), with an optional "doi:" prefix. Trailing sentence punctuation is
-# trimmed by the caller via _strip_doi.
 _DOI_RE = re.compile(r'(?:doi[:\s]+)?(10\.\d{4,}/\S+)', re.IGNORECASE)
 
 
@@ -32,11 +31,14 @@ def detect(q):
 def _openalex_doi_fallback(identifier):
     """Fallback DOI lookup via the keyless OpenAlex Works API."""
     from tofu_search._native_kernels import format_openalex_work
+
     try:
         resp = base.http_get(
             f'https://api.openalex.org/works/https://doi.org/{identifier}',
-            headers={'User-Agent': 'TofuSearch/0.12 (+https://github.com/tofu-search)',
-                     'Accept': 'application/json'},
+            headers={
+                'User-Agent': 'TofuSearch/0.12 (+https://github.com/tofu-search)',
+                'Accept': 'application/json',
+            },
             timeout=base._TIMEOUT,
         )
         if not resp.ok:
@@ -44,8 +46,13 @@ def _openalex_doi_fallback(identifier):
         content = format_openalex_work(resp.text)
         if not content:
             return None
-        return {'domain': DOMAIN, 'type': TYPE, 'identifier': identifier,
-                'content': content, 'source': 'OpenAlex'}
+        return {
+            'domain': DOMAIN,
+            'type': TYPE,
+            'identifier': identifier,
+            'content': content,
+            'source': 'OpenAlex',
+        }
     except Exception as e:
         logger.debug('[Vertical] OpenAlex DOI fallback failed for %s: %s', identifier, e)
         return None
@@ -56,38 +63,19 @@ def search(identifier, params):
     try:
         data = base._fetch_json(
             f'https://api.crossref.org/works/{identifier}',
-            headers={**_HEADERS, 'Accept': 'application/json'}, label='DOI',
+            headers={**_HEADERS, 'Accept': 'application/json'},
+            label='DOI',
         )
         if data is _FETCH_FAILED:
             return _openalex_doi_fallback(identifier)
-        msg = data.get('message', {})
-
-        title = (msg.get('title', [''])[0] or identifier)
-        authors = []
-        for a in msg.get('author', [])[:10]:
-            name = f"{a.get('given', '')} {a.get('family', '')}".strip()
-            if name:
-                authors.append(name)
-
-        container = (msg.get('container-title', ['']) or [''])[0]
-        pub_parts = (msg.get('published-print') or msg.get('published-online') or {}).get('date-parts', [[]])
-        published = '-'.join(str(x) for x in pub_parts[0]) if pub_parts and pub_parts[0] else ''
-        abstract = re.sub(r'<[^>]+>', '', msg.get('abstract', '')).strip()
-        url = msg.get('URL', f'https://doi.org/{identifier}')
-
-        parts = [f'## {title}', f'**DOI**: {identifier}']
-        if authors:
-            parts.append(f'**Authors**: {", ".join(authors)}')
-        if container:
-            parts.append(f'**Journal**: {container}')
-        if published:
-            parts.append(f'**Published**: {published}')
-        parts.append(f'**URL**: {url}')
-        if abstract:
-            parts.append(f'\n**Abstract**: {abstract[:1500]}')
-
-        return {'domain': DOMAIN, 'type': TYPE, 'identifier': identifier,
-                'content': '\n'.join(parts), 'source': 'CrossRef'}
+        return _rb.call(
+            'parse-vertical',
+            {
+                'kind': 'crossref',
+                'identifier': str(identifier),
+                'body': json.dumps(data, ensure_ascii=False),
+            },
+        )
     except Exception as e:
         logger.warning('[Vertical] DOI lookup failed for %s: %s', identifier, e)
         return _openalex_doi_fallback(identifier)

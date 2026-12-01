@@ -1,0 +1,26 @@
+[package]
+name = "tofu-licensing"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Offline-verifiable Ed25519 commercial licensing and tier entitlement authority for ToFu Studio"
+
+[lib]
+name = "tofu_licensing"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tofu-license"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "=0.22.1"
+ring = "=0.17.14"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151" }
+sha2 = "0.10"
+thiserror = "=2.0.21"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -102,6 +102,169 @@ fn rollback_name(name: &str) -> bool {
         && bytes.iter().enumerate().all(|(i, b)| i == 8 || i == 15 || b.is_ascii_digit())
 }
 
+pub(crate) fn rollback_retention_count() -> usize {
+    setting("TOFU_STORAGE_SQLITE_ROLLBACK_RETENTION", 1, 1).min(4) as usize
+}
+
+pub(crate) fn resolve_rollback_artifact(data_dir: &Path, basename: &str) -> Result<PathBuf, StorageError> {
+    let name = basename;
+    if Path::new(name).file_name().and_then(|v| v.to_str()) != Some(name) || !rollback_name(name) {
+        return Err(StorageError::new("database_invalid_payload", "invalid SQLite deep-clean rollback basename"));
+    }
+    let artifact = data_dir.join(name);
+    if regular(&artifact).is_none() {
+        return Err(StorageError::new("database_invalid_payload", "SQLite deep-clean rollback is missing or unsafe"));
+    }
+    Ok(artifact)
+}
+
+pub(crate) fn retained_rollback_artifacts(data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(i128, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if !rollback_name(&name) {
+            continue;
+        }
+        let Some(meta) = regular(&path) else {
+            continue;
+        };
+        let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
+        candidates.push((mtime_ns, name, path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().map(|(_, _, path)| path).collect()
+}
+
+pub(crate) fn rollback_artifact_inventory(data_dir: &Path) -> Value {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let mut artifacts = Vec::new();
+    let mut total_logical: u64 = 0;
+    let mut total_allocated: u64 = 0;
+    for path in retained_rollback_artifacts(data_dir) {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let logical = meta.len();
+        let alloc = allocated(&meta);
+        let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
+        let age_s = ((now - mtime).max(0.0)) as u64;
+        total_logical += logical;
+        total_allocated += alloc;
+        artifacts.push(json!({
+            "name": path.file_name().unwrap_or_default().to_string_lossy(),
+            "path": path.to_string_lossy(),
+            "logical_bytes": logical,
+            "allocated_bytes": alloc,
+            "modified_at_unix_s": (mtime * 1000.0).round() / 1000.0,
+            "age_s": age_s,
+        }));
+    }
+    let keep = rollback_retention_count();
+    let count = artifacts.len();
+    json!({
+        "retention_count": keep,
+        "count": count,
+        "excess_count": count.saturating_sub(keep),
+        "total_logical_bytes": total_logical,
+        "total_allocated_bytes": total_allocated,
+        "artifacts": artifacts,
+    })
+}
+
+pub(crate) fn verified_backup_inventory(backups: &Path) -> Value {
+    let mut artifacts: Vec<(f64, String, Value, u64, u64)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(backups) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if !name.starts_with("storage-sqlite-") || !name.ends_with(".sqlite3") {
+                continue;
+            }
+            let Some(meta) = regular(&path) else {
+                continue;
+            };
+            let logical = meta.len();
+            let alloc = allocated(&meta);
+            let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
+            let rounded_mtime = (mtime * 1000.0).round() / 1000.0;
+            let manifest = appended(&path, ".manifest.json");
+            let manifest_present = regular(&manifest).is_some();
+            let valid = publication_valid(&path, logical);
+            let item = json!({
+                "name": name,
+                "path": path.to_string_lossy(),
+                "logical_bytes": logical,
+                "allocated_bytes": alloc,
+                "modified_at_unix_s": rounded_mtime,
+                "manifest_present": manifest_present,
+                "publication_valid": valid,
+            });
+            artifacts.push((rounded_mtime, name, item, logical, alloc));
+        }
+    }
+    artifacts.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let keep = retention();
+    let count = artifacts.len();
+    let total_logical: u64 = artifacts.iter().map(|a| a.3).sum();
+    let total_allocated: u64 = artifacts.iter().map(|a| a.4).sum();
+    let rows: Vec<Value> = artifacts.into_iter().map(|a| a.2).collect();
+    json!({
+        "retention_count": keep,
+        "count": count,
+        "excess_count": count.saturating_sub(keep),
+        "total_logical_bytes": total_logical,
+        "total_allocated_bytes": total_allocated,
+        "artifacts": rows,
+    })
+}
+
+pub(crate) fn prune_retained_rollbacks(data_dir: &Path, preserve: &Path) -> Value {
+    let candidates = retained_rollback_artifacts(data_dir);
+    let keep_count = rollback_retention_count();
+    if !candidates.iter().any(|p| p == preserve) {
+        return json!({
+            "retention_count": keep_count,
+            "removed": [],
+            "errors": ["new rollback recovery point is missing or unsafe"],
+        });
+    }
+    let mut keep: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    keep.insert(preserve.to_path_buf());
+    for artifact in candidates.iter().filter(|p| p.as_path() != preserve).take(keep_count.saturating_sub(1)) {
+        keep.insert(artifact.clone());
+    }
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+    for artifact in candidates {
+        if keep.contains(&artifact) {
+            continue;
+        }
+        let name = artifact.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if appended(&artifact, "-wal").exists() || appended(&artifact, "-shm").exists() {
+            errors.push(format!("{name}: unexpected WAL/SHM companion"));
+            continue;
+        }
+        match fs::remove_file(&artifact) {
+            Ok(()) => removed.push(name),
+            Err(error) => errors.push(format!("{name}: OSError: {error}")),
+        }
+    }
+    if !removed.is_empty() {
+        if let Err(error) = super::sync_directory(data_dir) {
+            errors.push(format!("directory fsync: OSError: {error:?}"));
+        }
+    }
+    json!({
+        "retention_count": keep_count,
+        "removed": removed,
+        "errors": errors,
+    })
+}
+
 pub(crate) fn capacity(backups: &Path, estimate: u64) -> OpResult<Value> {
     capacity_with_rotation(backups, estimate, false)
 }

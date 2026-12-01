@@ -7177,5 +7177,18 @@
   "devicesPage.fabric.sshSaved": "已保存 SSH 主机 {name}。",
   "coordinatorProgress.sidebar.stalled": "{count} 项已停滞",
   "coordinatorProgress.status.stalled": "已停滞",
-  "projectCoordination.graph.status.ended": "已结束"
+  "projectCoordination.graph.status.ended": "已结束",
+  "world.empty.activateOffice": "启动 AI 办公室",
+  "world.empty.activating": "正在启动…",
+  "world.empty.openPaper": "论文与科研工坊",
+  "world.empty.connectSubs": "连接 AI 订阅",
+  "welcome.studio.officeTitle": "AI 虚拟办公室",
+  "welcome.studio.officeDesc": "看 AI 团队协作交付，支持微信 / 飞书遥控",
+  "welcome.studio.paperTitle": "论文与科研工坊",
+  "welcome.studio.paperDesc": "零幻觉审稿、真引文核查、双栏精译、播客与宣讲视频",
+  "welcome.studio.deliverableTitle": "一键交付工坊",
+  "welcome.studio.deliverableDesc": "启动顶会论文精修、Morph PPT 或动画讲解视频",
+  "welcome.studio.deliverablePrompt": "请帮我启动一份可验证交付物（顶会论文审稿与引文核查 / Morph 演示 PPT / 动画讲解视频 / 深度研报）：\n主题与目标：",
+  "welcome.studio.subsTitle": "聚合订阅与多机",
+  "welcome.studio.subsDesc": "合体 ChatGPT / Claude / Gemini / Kimi 额度与多台电脑"
 }

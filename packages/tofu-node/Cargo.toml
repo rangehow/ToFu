@@ -20,7 +20,7 @@ name = "tofu_node"
 path = "src/lib.rs"
 
 [dependencies]
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 # Project grep/find: the regex and glob dialects ripgrep uses (pure Rust).

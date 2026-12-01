@@ -1,14 +1,16 @@
-"""Hugging Face Daily Papers vertical — trending/curated AI papers."""
+"""Hugging Face Daily Papers vertical — trending/curated AI papers (Rust parser)."""
 
+import json
 import re
 from concurrent.futures import as_completed
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.search.vertical.base import _HEADERS, _TIMEOUT, logger
 
-base = import_module('tofu_search.search.vertical.base')  # leaf, not via package: base.py
+base = import_module('tofu_search.search.vertical.base')
 
 TYPE = 'hf_papers'
 DOMAIN = 'academic'
@@ -27,57 +29,32 @@ _STOPWORDS_RE = re.compile(
 
 
 def detect(q):
-    """Detect a Hugging Face Daily Papers intent. Returns tuple or None.
-
-    Triggers on phrases like 'hf daily papers', 'huggingface papers',
-    'trending papers', 'daily papers [topic]', optionally carrying a
-    day/week/month window. The topic (if any) becomes the identifier;
-    the window goes into params['period'].
-    """
+    """Detect a Hugging Face Daily Papers intent. Returns tuple or None."""
     if not _TRIGGER_RE.search(q):
         return None
-
     period = 'day'
     if re.search(r'\b(this\s+)?week|weekly|past\s+7\s+days?\b', q, re.IGNORECASE):
         period = 'week'
     elif re.search(r'\b(this\s+)?month|monthly|past\s+30\s+days?\b', q, re.IGNORECASE):
         period = 'month'
-
-    # Topic = the query minus the trigger / period words.
-    topic = _STOPWORDS_RE.sub(' ', q).strip()
-    topic = re.sub(r'\s+', ' ', topic)
-
+    topic = re.sub(r'\s+', ' ', _STOPWORDS_RE.sub(' ', q).strip())
     return (TYPE, topic, {'period': period})
 
 
-def _format_paper(p):
-    """Format one HF paper record (the inner ``paper`` dict) into a bullet."""
-    pid = p.get('id', '')
-    title = (p.get('title') or '').strip().replace('\n', ' ')
-    upvotes = p.get('upvotes', 0)
-    summary = (p.get('ai_summary') or p.get('summary') or '').strip().replace('\n', ' ')
-    line = f'- **{title}** (arXiv:{pid}, ▲{upvotes})'
-    if summary:
-        line += f'\n  {summary[:300]}'
-    line += f'\n  https://huggingface.co/papers/{pid}'
-    return line
-
-
 def search(identifier, params):
-    """HF Daily Papers: trending/curated papers by topic or period.
-
-    With a topic (``identifier``), uses the keyword search endpoint. Without
-    one, pulls the curated daily list for the period (day/week/month) and
-    ranks by upvotes. All endpoints are public and unauthenticated.
-    """
+    """HF Daily Papers: trending/curated papers by topic or period."""
     period = (params or {}).get('period', 'day')
     topic = (identifier or '').strip()
 
     try:
         records = []
         if topic:
-            resp = base.http_get('https://huggingface.co/api/papers/search',
-                                 params={'q': topic}, headers=_HEADERS, timeout=_TIMEOUT)
+            resp = base.http_get(
+                'https://huggingface.co/api/papers/search',
+                params={'q': topic},
+                headers=_HEADERS,
+                timeout=_TIMEOUT,
+            )
             if not resp.ok:
                 logger.warning('[Vertical] HF search HTTP %d for %r', resp.status_code, topic)
                 return None
@@ -89,9 +66,12 @@ def search(identifier, params):
             dates = [(today - timedelta(days=i)).isoformat() for i in range(days)]
 
             def _one_day(date_str):
-                r = base.http_get('https://huggingface.co/api/daily_papers',
-                                  params={'date': date_str, 'limit': 50},
-                                  headers=_HEADERS, timeout=_TIMEOUT)
+                r = base.http_get(
+                    'https://huggingface.co/api/daily_papers',
+                    params={'date': date_str, 'limit': 50},
+                    headers=_HEADERS,
+                    timeout=_TIMEOUT,
+                )
                 return r.json() if r.ok else []
 
             with ThreadPoolExecutor(max_workers=min(8, max(1, days))) as pool:
@@ -106,43 +86,39 @@ def search(identifier, params):
         if not records:
             return None
 
-        # Each record wraps the paper under 'paper'; flatten + dedup by id.
-        papers, seen = [], set()
-        for rec in records:
-            p = rec.get('paper') if isinstance(rec, dict) else None
-            if not p:
-                continue
-            pid = p.get('id')
-            if pid and pid not in seen:
-                seen.add(pid)
-                papers.append(p)
-
-        # The keyword endpoint already ranks by relevance; only the curated
-        # daily list is ordered by popularity. Re-sorting a keyword search by
-        # upvotes dropped the exact title match (rank 2 of 120) below 15
-        # popular but unrelated papers.
-        if not topic:
-            papers.sort(key=lambda p: p.get('upvotes', 0), reverse=True)
-        top = papers[:15]
-        if not top:
+        parsed = _rb.call(
+            'parse-vertical',
+            {
+                'kind': 'hf_papers',
+                'sort_by_upvotes': not bool(topic),
+                'heading': heading,
+                'body': json.dumps(records, ensure_ascii=False),
+                'max_results': 15,
+            },
+        )
+        papers = parsed.get('papers') or []
+        if not papers:
             return None
-
-        parts = [heading, ''] + [_format_paper(p) for p in top]
-        items = []
-        for p in top:
-            pid = p.get('id', '')
-            items.append({
-                'title': (p.get('title') or '').strip().replace('\n', ' '),
-                'snippet': (p.get('ai_summary') or p.get('summary') or '').strip()[:240],
-                'url': f'https://huggingface.co/papers/{pid}' if pid else '',
-                'arxiv_id': pid,
-                'upvotes': p.get('upvotes', 0),
+        items = [
+            {
+                'title': p['title'],
+                'snippet': (p.get('summary') or '')[:240],
+                'url': p['url'],
+                'arxiv_id': p['id'],
+                'upvotes': p['upvotes'],
                 'type': TYPE,
                 'source': 'Hugging Face Papers',
-            })
-        return {'domain': DOMAIN, 'type': TYPE, 'identifier': topic or period,
-                'content': '\n'.join(parts), 'source': 'Hugging Face Papers',
-                'items': items}
+            }
+            for p in papers
+        ]
+        return {
+            'domain': DOMAIN,
+            'type': TYPE,
+            'identifier': topic or period,
+            'content': parsed['content'],
+            'source': 'Hugging Face Papers',
+            'items': items,
+        }
     except Exception as e:
         logger.warning('[Vertical] HF Papers lookup failed for %r: %s', identifier, e)
         return None

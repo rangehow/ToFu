@@ -16,6 +16,10 @@
       "guard": "packages/tofu-workspace/tests/workspace.rs"
     },
     {
+      "path": "contracts/commercial_entitlements_v1.schema.json",
+      "guard": "packages/tofu-licensing/src/lib.rs"
+    },
+    {
       "path": "contracts/context_lineage_v1.schema.json",
       "guard": "tests/context/test_context_lineage.py"
     },
@@ -598,6 +602,7 @@
     "docs/TOFUDB_PUBLICATION_LATENCY.md",
     "docs/SITE_PACKS.md",
     "docs/PUBLIC_CORE.md",
+    "docs/COMMERCIALIZATION.md",
     "docs/RUN_CONTINUITY.md",
     "docs/RESOURCE_CONTROL.md",
     "docs/TOFUDB_JSON_MATERIALIZATION.md",

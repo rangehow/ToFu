@@ -942,7 +942,11 @@ below: the common tool-dispatch write/ordered-state policy intersected with the
 admitted read catalog, where a subset narrows it and `[]` selects ordered
 dispatch. Standalone stdio/SDK omission of both retains ordered dispatch. Older
 artifacts reject either field before provider/tool effects and require a
-matching build.
+matching build. The Python application pipeline accepts the same
+`parallel_tool_names` field as an explicit read-only qualification (`[]` is its
+full serial rollback) while its default remains the all-call scheduler; see
+"Read-only qualification and the serial rollback" in
+[TOOL_EXECUTION_POLICY.md](contracts/TOOL_EXECUTION_POLICY.md).
 
 Problem: the CLI, stdio callback reader and application gateway each serialized
 independent reads even when the shared executor could overlap them. Decision:

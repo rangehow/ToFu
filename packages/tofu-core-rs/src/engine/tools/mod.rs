@@ -3,22 +3,32 @@
 //! Surface:
 //! - Read-only (`EffectClass::ReadOnly`, zero `tool_effect` intent overhead):
 //!   `read_file` / `read_files`, `list_dir` / `list_files`, `glob`,
-//!   `grep_search` / `search_files`, plus explicitly verified read-only MCP tools.
+//!   `grep_search` / `search_files`, `web_search`, `web_fetch` / `fetch_url`,
+//!   `search_memories` / `recall_memory`, `schedule_list`,
+//!   `get_agent_result` / `list_agents` / `subagent_status`,
+//!   `read_artifact` / `list_artifacts`, plus explicitly verified read-only MCP tools.
 //! - Mutating (`EffectClass::Mutating`, durable `tool_effect` intent barrier
 //!   committed before entry):
 //!   `write_file`, `edit_file`, `run_command`, `mcp_call` (and namespaced
-//!   `mcp__*` calls unless explicitly verified read-only).
+//!   `mcp__*` calls unless explicitly verified read-only),
+//!   `create_memory` / `save_memory`, `update_memory`, `delete_memory`,
+//!   `merge_memories`, `schedule_create`, `schedule_manage`,
+//!   `spawn_agents` / `spawn_subagent`, `manage_agents` / `terminate_subagent`,
+//!   and `store_artifact`.
 
 pub mod command;
 pub mod fs_ops;
 pub mod mcp;
 pub mod search;
+pub mod storage_tools;
+pub mod web;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
+use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
 use super::ports::ToolPort;
@@ -34,15 +44,26 @@ pub use fs_ops::{
 };
 pub use mcp::{McpCallError, McpHostClient};
 pub use search::glob_matches;
+pub use storage_tools::{
+    format_utc_iso8601, StorageToolContext, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE,
+};
+pub use web::{
+    extract_html_fallback, http_fetch, is_forbidden_ip, HttpFetchError, HttpResponse,
+    SearchCliClient, SearchProviderKind, WebToolConfig, WEB_SEARCH_MAX_QUERY_CHARS,
+};
 
 /// Production `ToolPort` wired into `tofu-engine serve`.
 pub struct ProductionToolPort {
     pub workspace: PathBuf,
     pub owner_user_id: u64,
     pub task_id: String,
+    pub conversation_id: String,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
+    pub storage_client: Option<Arc<StorageV2Client>>,
+    pub web_config: WebToolConfig,
+    pub search_cli: Option<Arc<SearchCliClient>>,
     pub default_command_timeout: Option<Duration>,
 }
 
@@ -58,11 +79,55 @@ impl ProductionToolPort {
             workspace,
             owner_user_id,
             task_id: task_id.into(),
+            conversation_id: String::new(),
             registry,
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
+            storage_client: None,
+            web_config: WebToolConfig::default(),
+            search_cli: None,
             default_command_timeout: None,
         }
+    }
+
+    pub fn with_storage(
+        mut self,
+        client: Arc<StorageV2Client>,
+        conversation_id: impl Into<String>,
+    ) -> Self {
+        self.storage_client = Some(client);
+        self.conversation_id = conversation_id.into();
+        self
+    }
+
+    pub fn with_web(
+        mut self,
+        web_config: WebToolConfig,
+        search_cli: Option<Arc<SearchCliClient>>,
+    ) -> Self {
+        self.web_config = web_config;
+        self.search_cli = search_cli;
+        self
+    }
+
+    fn run_storage_tool(
+        &self,
+        call: &ToolCall,
+        f: impl FnOnce(&StorageToolContext<'_>) -> ToolRun,
+    ) -> ToolRun {
+        let Some(ref client) = self.storage_client else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: format!("tool {:?} requires a configured storage client", call.name),
+            };
+        };
+        let ctx = StorageToolContext {
+            client,
+            owner_user_id: self.owner_user_id,
+            conversation_id: &self.conversation_id,
+            task_id: &self.task_id,
+            call_id: &call.id,
+        };
+        f(&ctx)
     }
 }
 
@@ -70,7 +135,9 @@ impl ToolPort for ProductionToolPort {
     fn effect_class(&self, name: &str) -> EffectClass {
         match name {
             "read_file" | "read_files" | "list_dir" | "list_files" | "glob" | "grep_search"
-            | "search_files" => EffectClass::ReadOnly,
+            | "search_files" | "web_search" | "web_fetch" | "fetch_url" | "search_memories"
+            | "recall_memory" | "schedule_list" | "get_agent_result" | "list_agents"
+            | "subagent_status" | "read_artifact" | "list_artifacts" => EffectClass::ReadOnly,
             mcp_name if mcp_name.starts_with("mcp__") => {
                 if self
                     .mcp_client
@@ -127,6 +194,65 @@ impl ToolPort for ProductionToolPort {
                 let (output, is_error) = search::tool_grep_search(&self.workspace, &args);
                 ToolRun::Finished { output, is_error }
             }
+            "web_fetch" | "fetch_url" => {
+                web::tool_web_fetch(&self.web_config, self.search_cli.as_ref(), &args, cancel)
+            }
+            "web_search" => {
+                web::tool_web_search(&self.web_config, self.search_cli.as_ref(), &args, cancel)
+            }
+            "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_search_memories(ctx, &args, cancel)
+            }),
+            "create_memory" | "save_memory" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_create_memory(ctx, &args, cancel)
+            }),
+            "update_memory" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_update_memory(ctx, &args, cancel)
+            }),
+            "delete_memory" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_delete_memory(ctx, &args, cancel)
+            }),
+            "merge_memories" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_merge_memories(ctx, &args, cancel)
+            }),
+            "schedule_create" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_schedule_create(ctx, &args, cancel)
+            }),
+            "schedule_list" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_schedule_list(ctx, &args, cancel)
+            }),
+            "schedule_manage" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_schedule_manage(ctx, &args, cancel)
+            }),
+            "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_spawn_agents(ctx, &args, cancel)
+            }),
+            "get_agent_result" | "list_agents" | "subagent_status" => self
+                .run_storage_tool(call, |ctx| {
+                    storage_tools::tool_get_agent_result(ctx, &args, cancel)
+                }),
+            "manage_agents" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_manage_agents(ctx, &args, cancel)
+            }),
+            "terminate_subagent" => {
+                let mut normalized = args.clone();
+                if let Some(obj) = normalized.as_object_mut() {
+                    obj.entry("action".to_owned())
+                        .or_insert_with(|| Value::String("terminate".into()));
+                }
+                self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_manage_agents(ctx, &normalized, cancel)
+                })
+            }
+            "store_artifact" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_store_artifact(ctx, &args, cancel)
+            }),
+            "read_artifact" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_read_artifact(ctx, &args, cancel)
+            }),
+            "list_artifacts" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_list_artifacts(ctx, &args, cancel)
+            }),
             "run_command" => command::tool_run_command(
                 &self.workspace,
                 self.owner_user_id,

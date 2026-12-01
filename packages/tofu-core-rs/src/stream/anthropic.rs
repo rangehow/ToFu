@@ -80,6 +80,10 @@ fn parse_tool_input(raw: &str) -> Flow<Option<bool>> {
 }
 
 impl AnthropicTranslator {
+    pub(crate) fn is_block_stopped(&self, index: i64) -> bool {
+        self.block_stopped.contains(&index)
+    }
+
     fn input_json(&self, index: i64) -> &str {
         self.input_json
             .iter()

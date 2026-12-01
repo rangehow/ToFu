@@ -63,6 +63,10 @@ fn maintenance_timeout_seconds(command: &str) -> u64 {
         .unwrap_or(3600)
 }
 
+pub(crate) fn refuse_if_fastpath_shadowed_pub(data_dir: &Path, command: &str) -> Result<(), StorageError> {
+    refuse_if_fastpath_shadowed(data_dir, command)
+}
+
 fn refuse_if_fastpath_shadowed(data_dir: &Path, command: &str) -> Result<(), StorageError> {
     let shadow_dir = data_dir.join(fastpath::SHADOW_DIRNAME);
     if let Some(manifest) = map_op(fastpath::read_shadow_manifest(&shadow_dir), false)? {
@@ -779,7 +783,18 @@ fn lease_is_live(data_dir: &Path, lease: &Map<String, Value>) -> bool {
     false
 }
 
-fn location_from_live_lease(data_dir: &Path, lease: &Map<String, Value>) -> Result<Option<PathBuf>, StorageError> {
+/// Credential-free result of fail-closed read-only SQLite authority discovery.
+#[derive(Debug, Clone)]
+pub struct ResolvedReadonlyAuthority {
+    pub path: PathBuf,
+    pub source: &'static str,
+    pub fastpath_active: bool,
+}
+
+fn location_from_live_lease(
+    data_dir: &Path,
+    lease: &Map<String, Value>,
+) -> Result<Option<ResolvedReadonlyAuthority>, StorageError> {
     let Some(locator) = lease.get("storage_locator").and_then(Value::as_object) else {
         return Ok(None);
     };
@@ -790,33 +805,33 @@ fn location_from_live_lease(data_dir: &Path, lease: &Map<String, Value>) -> Resu
     if backend != "sqlite" {
         let label = if backend.is_empty() { "unknown" } else { backend };
         return Err(StorageError::new(
-            "database_unavailable",
+            "database_forbidden",
             format!("active storage backend is {label}, not SQLite; use a backend-neutral Sidecar diagnostic"),
         ));
     }
     let raw_path = locator.get("authority_path").and_then(Value::as_str).unwrap_or("").trim();
     if raw_path.is_empty() {
-        return Err(StorageError::new("database_unavailable", "active SQLite lease has no authority_path"));
+        return Err(StorageError::new("database_forbidden", "active SQLite lease has no authority_path"));
     }
     let candidate = PathBuf::from(raw_path);
     let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
     if !resolved.is_file() {
         return Err(StorageError::new(
-            "database_unavailable",
+            "database_forbidden",
             format!("active SQLite lease names a missing authority: {}", resolved.display()),
         ));
     }
     let fastpath_active = locator.get("fastpath_active").is_some_and(crate::json::truthy);
     if fastpath_active && !map_op(fastpath::local_front_matches_shadow(&resolved, data_dir), false)? {
         return Err(StorageError::new(
-            "database_unavailable",
+            "database_forbidden",
             "active lease locator does not match this deployment's fastpath shadow lineage",
         ));
     }
-    Ok(Some(resolved))
+    Ok(Some(ResolvedReadonlyAuthority { path: resolved, source: "live_lease_locator", fastpath_active }))
 }
 
-fn locations_from_process_fds(data_dir: &Path, lease: &Map<String, Value>) -> Vec<PathBuf> {
+fn locations_from_process_fds(data_dir: &Path, lease: &Map<String, Value>) -> Vec<ResolvedReadonlyAuthority> {
     let Some(pid) = lease_pid(lease) else {
         return Vec::new();
     };
@@ -825,7 +840,7 @@ fn locations_from_process_fds(data_dir: &Path, lease: &Map<String, Value>) -> Ve
         return Vec::new();
     };
     let classic = fs::canonicalize(data_dir.join("tofu.db")).unwrap_or_else(|_| data_dir.join("tofu.db"));
-    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut found: BTreeMap<String, ResolvedReadonlyAuthority> = BTreeMap::new();
     for entry in entries.take(4096).flatten() {
         let Ok(raw_target) = fs::read_link(entry.path()) else {
             continue;
@@ -839,17 +854,23 @@ fn locations_from_process_fds(data_dir: &Path, lease: &Map<String, Value>) -> Ve
         if target.file_name().and_then(|n| n.to_str()) != Some("tofu.db") || !target.is_file() {
             continue;
         }
-        if target == classic || fastpath::local_front_matches_shadow(&target, data_dir).unwrap_or(false) {
-            found.insert(target.display().to_string(), target);
+        if target == classic {
+            found.insert(
+                target.display().to_string(),
+                ResolvedReadonlyAuthority { path: target, source: "live_sidecar_open_file", fastpath_active: false },
+            );
+        } else if fastpath::local_front_matches_shadow(&target, data_dir).unwrap_or(false) {
+            found.insert(
+                target.display().to_string(),
+                ResolvedReadonlyAuthority { path: target, source: "live_sidecar_open_fastpath", fastpath_active: true },
+            );
         }
     }
     found.into_values().collect()
 }
 
-/// Fail-closed read-only SQLite authority discovery
-/// (`lib/storage_authority_sql/offline.py::resolve_readonly_sqlite_authority`).
-/// Never writes and never creates any directory or database file.
-pub fn resolve_readonly_sqlite_authority(data_dir: &Path) -> Result<PathBuf, StorageError> {
+/// Fail-closed read-only SQLite authority discovery with discovery metadata.
+pub fn resolve_readonly_sqlite_authority_info(data_dir: &Path) -> Result<ResolvedReadonlyAuthority, StorageError> {
     let resolved_root = match fs::canonicalize(data_dir) {
         Ok(root) if root.is_dir() => root,
         _ => {
@@ -869,9 +890,10 @@ pub fn resolve_readonly_sqlite_authority(data_dir: &Path) -> Result<PathBuf, Sto
                 return Ok(open_locations.into_iter().next().expect("one location"));
             }
             if open_locations.len() > 1 {
-                let choices = open_locations.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+                let choices =
+                    open_locations.iter().map(|item| item.path.display().to_string()).collect::<Vec<_>>().join(", ");
                 return Err(StorageError::new(
-                    "database_unavailable",
+                    "database_forbidden",
                     format!("live Sidecar has multiple plausible SQLite authorities: {choices}"),
                 ));
             }
@@ -880,18 +902,22 @@ pub fn resolve_readonly_sqlite_authority(data_dir: &Path) -> Result<PathBuf, Sto
     let fronts = map_op(fastpath::matching_local_fronts(&resolved_root), false)?;
     if fronts.len() == 1 {
         let front = fronts.into_iter().next().expect("one front");
-        return Ok(fs::canonicalize(&front).unwrap_or(front));
+        return Ok(ResolvedReadonlyAuthority {
+            path: fs::canonicalize(&front).unwrap_or(front),
+            source: "fastpath_manifest_lineage",
+            fastpath_active: true,
+        });
     }
     if fronts.len() > 1 {
         let choices = fronts.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
         return Err(StorageError::new(
-            "database_unavailable",
+            "database_forbidden",
             format!("multiple fastpath fronts match this deployment: {choices}"),
         ));
     }
     if resolved_root.join(fastpath::SHADOW_DIRNAME).join("manifest.json").exists() {
         return Err(StorageError::new(
-            "database_unavailable",
+            "database_forbidden",
             "a fastpath shadow exists but no unique live write front can be proven; \
              refusing to inspect possibly stale data/tofu.db. Start the Sidecar or \
              pass an explicitly verified --db path.",
@@ -899,13 +925,67 @@ pub fn resolve_readonly_sqlite_authority(data_dir: &Path) -> Result<PathBuf, Sto
     }
     let classic = resolved_root.join("tofu.db");
     if classic.is_file() {
-        return Ok(fs::canonicalize(&classic).unwrap_or(classic));
+        return Ok(ResolvedReadonlyAuthority {
+            path: fs::canonicalize(&classic).unwrap_or(classic),
+            source: "classic_data_path",
+            fastpath_active: false,
+        });
     }
     Err(StorageError::new(
         "database_not_found",
         format!("SQLite authority does not exist under: {}", resolved_root.display()),
     ))
 }
+
+/// Fail-closed read-only SQLite authority discovery
+/// (`lib/storage_authority_sql/offline.py::resolve_readonly_sqlite_authority`).
+/// Never writes and never creates any directory or database file.
+pub fn resolve_readonly_sqlite_authority(data_dir: &Path) -> Result<PathBuf, StorageError> {
+    resolve_readonly_sqlite_authority_info(data_dir).map(|resolved| resolved.path)
+}
+
+/// `storagectl handoff --target-host HOST [--force --reason TEXT]` for SQLite.
+pub fn handoff(project_root: &Path, target_host: &str, force: bool, reason: &str) -> Result<Value, StorageError> {
+    let (_project_root, data_dir) = prepare_project_root(project_root)?;
+    refuse_if_fastpath_shadowed(&data_dir, "handoff")?;
+    if force && reason.trim().is_empty() {
+        return Err(StorageError::new("database_protocol_error", "forced handoff requires an audit reason"));
+    }
+    let mut lease = ProjectLease::acquire_with_owner(&data_dir, None, "offline_maintenance", "Storage handoff")?;
+    let (_, iso_at) = backup::timestamps();
+    let record = json!({
+        "at": iso_at,
+        "from_host": hostname(),
+        "target_host": target_host,
+        "backend": "sqlite",
+        "forced": force,
+        "reason": if force { reason.trim() } else { "" },
+        "actor_pid": std::process::id(),
+    });
+    let audit = data_dir.join("storage-handoff-audit.jsonl");
+    let write_outcome = (|| -> Result<(), StorageError> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(&audit).map_err(io_err)?;
+        let encoded = crate::json::dumps(&record);
+        file.write_all(&encoded).map_err(io_err)?;
+        file.write_all(b"\n").map_err(io_err)?;
+        file.flush().map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
+        Ok(())
+    })();
+    lease.release();
+    write_outcome?;
+    Ok(json!({
+        "ok": true,
+        "handoff": record,
+    }))
+}
+
+pub use crate::maintenance_cutover::cutover_check;
+pub use crate::maintenance_deep_clean::{
+    analyze as deep_clean_analyze, offline_compact as deep_clean_offline, retire_rollback as deep_clean_retire_rollback,
+};
+pub use crate::maintenance_inspect::inspect_conversation;
 
 /// Read-only `integration.status` projection from the persisted SQLite
 /// authority (`lib/project_mod/offline_integration.py::readonly_status`).

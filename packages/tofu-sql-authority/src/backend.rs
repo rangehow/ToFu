@@ -730,6 +730,7 @@ impl BackendCore {
             "turn_projection_cache": self.turn_projection_cache.stats(),
             "queries": {"queries": metrics.queries, "query_failures": metrics.query_failures},
             "writer": {
+                "submitted": metrics.commands + metrics.command_failures + metrics.cancelled_before_start,
                 "commands": metrics.commands,
                 "command_failures": metrics.command_failures,
                 "transaction_retries": metrics.transaction_retries,

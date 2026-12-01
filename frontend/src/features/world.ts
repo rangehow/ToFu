@@ -87,6 +87,22 @@ export function openWorld(): void {
       if (!leaving) document.body.dataset.conversationDock = mode;
     },
     classic: () => { rememberLanding('chat'); goToWorkspace('chat'); },
+    async activateOffice() {
+      const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+      const router = await project.ensureGlobalRouter();
+      if (router?.conversationId) {
+        leaveFor(() => openConversationTurn(router.conversationId, null));
+      } else {
+        goToWorkspace('chat');
+      }
+    },
+    openPaper: () => { goToWorkspace('paper'); },
+    openSubscriptions: () => {
+      leaveFor(() => {
+        const jump = window.TofuModules?.resolveAction?.('jumpToSetting');
+        if (typeof jump === 'function') jump('oauth');
+      });
+    },
     push: pushPort(),
   };
   const page = mountWorld(root, shell);

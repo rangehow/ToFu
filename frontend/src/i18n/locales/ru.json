@@ -7177,5 +7177,18 @@
   "devicesPage.fabric.sshSaved": "SSH-хост {name} сохранен.",
   "coordinatorProgress.sidebar.stalled": "Приостановлено: {count}",
   "coordinatorProgress.status.stalled": "Приостановлено",
-  "projectCoordination.graph.status.ended": "Завершено"
+  "projectCoordination.graph.status.ended": "Завершено",
+  "world.empty.activateOffice": "Запустить ИИ-офис",
+  "world.empty.activating": "Запуск…",
+  "world.empty.openPaper": "Студия статей и исследований",
+  "world.empty.connectSubs": "Подключить ИИ-подписки",
+  "welcome.studio.officeTitle": "Виртуальный ИИ-офис",
+  "welcome.studio.officeDesc": "Следите за работой команды ИИ и управляйте через WeChat или Feishu",
+  "welcome.studio.paperTitle": "Студия статей и исследований",
+  "welcome.studio.paperDesc": "Проверенное рецензирование, аудит цитат, двуязычный PDF, подкаст и видео",
+  "welcome.studio.deliverableTitle": "Проверенные результаты",
+  "welcome.studio.deliverableDesc": "Запустите доработку статьи, презентацию Morph PPTX или видеообзор",
+  "welcome.studio.deliverablePrompt": "Запустите проверенный результат (рецензирование и аудит цитат / Morph PPTX / видеообзор / исследовательский отчёт):\nТема и цель:",
+  "welcome.studio.subsTitle": "Подписки и устройства",
+  "welcome.studio.subsDesc": "Объедините лимиты ChatGPT, Claude, Gemini и Kimi на всех устройствах"
 }

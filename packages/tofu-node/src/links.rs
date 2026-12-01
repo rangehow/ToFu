@@ -379,3 +379,190 @@ impl NodeLinks {
         rows
     }
 }
+
+/// Parse one `tofu-node` `Link status (<label>): <Status>` log line into
+/// `(label, status_json)` (matching `lib/desktop_agent/links.py::_parse_rust_status_line`).
+pub fn parse_status_line(line: &str) -> Option<(String, Value)> {
+    let marker = "Link status (";
+    let start = line.find(marker)? + marker.len();
+    let rest = &line[start..];
+    let sep = rest.find("): ")?;
+    let label = rest[..sep].trim().to_string();
+    let raw = rest[sep + 3..].trim();
+
+    let status = if raw.starts_with("Ok") {
+        let via_browser = raw.contains("via_browser: true");
+        serde_json::json!({
+            "state": "ok",
+            "transport": if via_browser { "browser" } else { "direct" },
+        })
+    } else if raw.starts_with("Pending(") {
+        let fp = extract_quoted(raw).unwrap_or_default();
+        serde_json::json!({"state": "pending", "fingerprint": fp})
+    } else if raw == "Auth" {
+        serde_json::json!({"state": "auth"})
+    } else if raw == "Proxy" {
+        serde_json::json!({"state": "proxy"})
+    } else if raw.starts_with("Conflict") {
+        let reason = extract_quoted(raw).unwrap_or_default();
+        serde_json::json!({"state": "conflict", "reason": reason})
+    } else if let Some(inner) = raw.strip_prefix("Http(").and_then(|s| s.strip_suffix(')')) {
+        let code: i64 = inner.trim().parse().unwrap_or(0);
+        serde_json::json!({"state": "http", "code": code})
+    } else if raw == "Unreachable" {
+        serde_json::json!({"state": "unreachable"})
+    } else {
+        let detail: String = raw.chars().take(120).collect();
+        serde_json::json!({"state": "error", "detail": detail})
+    };
+    Some((label, status))
+}
+
+fn extract_quoted(raw: &str) -> Option<String> {
+    let start = raw.find('"')? + 1;
+    let bytes = raw.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(raw[start..i].to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Build UI-facing status rows for the optional local link and every joined server
+/// (matching `lib/desktop_agent/links.py::RustNodeLinks.statuses`).
+pub fn build_status_rows(
+    local_url: Option<&str>,
+    running: bool,
+    alive: bool,
+    live_statuses: &Map<String, Value>,
+    records: &[Map<String, Value>],
+) -> Vec<Value> {
+    let mut rows = Vec::new();
+    if let Some(url) = local_url {
+        if running || alive {
+            let last_status = live_statuses
+                .get(url)
+                .and_then(Value::as_object)
+                .cloned()
+                .map(Value::Object)
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            rows.push(serde_json::json!({
+                "id": LOCAL_LINK,
+                "label": url,
+                "local": true,
+                "state": "active",
+                "enabled": alive,
+                "last_status": last_status,
+            }));
+        }
+    }
+    for record in records {
+        let url = text(record, "url");
+        let label = Some(text(record, "label"))
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| url.clone());
+        let status = live_statuses
+            .get(&label)
+            .or_else(|| live_statuses.get(&url))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let saved_state = text(record, "state");
+        let saved_refused = match saved_state.as_str() {
+            "revoked" | "conflict" => Some(saved_state.as_str()),
+            _ => None,
+        };
+        let live_state = status.get("state").and_then(Value::as_str).unwrap_or("");
+        let live_refused = match live_state {
+            "auth" => Some("revoked"),
+            "conflict" => Some("conflict"),
+            _ => None,
+        };
+        let refused = live_refused.or(saved_refused);
+        rows.push(serde_json::json!({
+            "id": text(record, "id"),
+            "label": label,
+            "url": url,
+            "local": false,
+            "state": refused.unwrap_or("active"),
+            "fingerprint": text(record, "fingerprint"),
+            "enabled": alive && refused.is_none(),
+            "last_status": Value::Object(status),
+        }));
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_status_line_handles_all_variants() {
+        assert_eq!(
+            parse_status_line("1.0 INFO [tofu-node] Link status (http://127.0.0.1:15000): Ok { via_browser: false }"),
+            Some((
+                "http://127.0.0.1:15000".into(),
+                json!({"state": "ok", "transport": "direct"})
+            ))
+        );
+        assert_eq!(
+            parse_status_line("Link status (Home): Ok { via_browser: true }"),
+            Some((
+                "Home".into(),
+                json!({"state": "ok", "transport": "browser"})
+            ))
+        );
+        assert_eq!(
+            parse_status_line("Link status (Home): Pending(\"ABCD-1234\")"),
+            Some((
+                "Home".into(),
+                json!({"state": "pending", "fingerprint": "ABCD-1234"})
+            ))
+        );
+        assert_eq!(
+            parse_status_line("Link status (Home): Auth"),
+            Some(("Home".into(), json!({"state": "auth"})))
+        );
+        assert_eq!(
+            parse_status_line("Link status (Home): Conflict { reason: \"duplicate_boot\" }"),
+            Some((
+                "Home".into(),
+                json!({"state": "conflict", "reason": "duplicate_boot"})
+            ))
+        );
+        assert_eq!(
+            parse_status_line("Link status (Home): Http(503)"),
+            Some(("Home".into(), json!({"state": "http", "code": 503})))
+        );
+        assert_eq!(
+            parse_status_line("Link status (Home): Unreachable"),
+            Some(("Home".into(), json!({"state": "unreachable"})))
+        );
+        assert_eq!(parse_status_line("unrelated log line"), None);
+    }
+
+    #[test]
+    fn build_status_rows_marks_live_and_saved_refusals() {
+        let mut live = Map::new();
+        live.insert("https://a.example".into(), json!({"state": "auth"}));
+        let mut rec = Map::new();
+        rec.insert("id".into(), json!("id1"));
+        rec.insert("url".into(), json!("https://a.example"));
+        rec.insert("state".into(), json!("active"));
+        let rows = build_status_rows(Some("http://127.0.0.1:15000"), true, true, &live, &[rec]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], json!("local"));
+        assert_eq!(rows[0]["enabled"], json!(true));
+        assert_eq!(rows[1]["state"], json!("revoked"));
+        assert_eq!(rows[1]["enabled"], json!(false));
+    }
+}

@@ -9,8 +9,9 @@
 //!   [--control-file FILE] [--state-file FILE] [--service-id ID]
 //!   [--manager-pid PID] [--manager-start TICKS] [--manager-fd FD]
 //!   [--lease-fd FD] [--provider-base-url URL] [--proxy-url URL]
-//!   [--mcp-host-bin PATH] [--worker-id ID]` runs the resident execution host
-//!   daemon supervised by `tofu-manager` or invoked standalone.
+//!   [--mcp-host-bin PATH] [--search-cli-bin PATH] [--search-endpoint URL]
+//!   [--worker-id ID]` runs the resident execution host daemon supervised by
+//!   `tofu-manager` or invoked standalone.
 
 use std::io;
 use std::path::PathBuf;
@@ -56,6 +57,8 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
     let mut provider_base_url: Option<String> = None;
     let mut proxy_url: Option<String> = None;
     let mut mcp_host_bin: Option<PathBuf> = None;
+    let mut search_cli_bin: Option<PathBuf> = None;
+    let mut search_endpoint: Option<String> = None;
     let mut worker_id: Option<String> = None;
     let mut service_id: Option<String> = None;
     let mut manager_pid: Option<u32> = None;
@@ -114,6 +117,20 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     .get(idx)
                     .ok_or_else(|| "--mcp-host-bin requires a path".to_owned())?;
                 mcp_host_bin = Some(PathBuf::from(value));
+            }
+            "--search-cli-bin" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--search-cli-bin requires a path".to_owned())?;
+                search_cli_bin = Some(PathBuf::from(value));
+            }
+            "--search-endpoint" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--search-endpoint requires a URL".to_owned())?;
+                search_endpoint = Some(value.clone());
             }
             "--worker-id" => {
                 idx += 1;
@@ -213,6 +230,8 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
         provider_base_url,
         proxy_url,
         mcp_host_bin,
+        search_cli_bin,
+        search_endpoint,
         worker_id,
         service_id,
         manager_pid,
@@ -277,7 +296,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tofu-engine parity | tofu-engine process-recovery --storage-config FILE --data-root ROOT | tofu-engine serve [--storage-config FILE] [--data-root ROOT] [--control-file FILE] [--state-file FILE] [--service-id ID] [--manager-pid PID] [--manager-start TICKS] [--manager-fd FD] [--lease-fd FD] [--provider-base-url URL] [--proxy-url URL] [--mcp-host-bin PATH] [--worker-id ID]"
+                "usage: tofu-engine parity | tofu-engine process-recovery --storage-config FILE --data-root ROOT | tofu-engine serve [--storage-config FILE] [--data-root ROOT] [--control-file FILE] [--state-file FILE] [--service-id ID] [--manager-pid PID] [--manager-start TICKS] [--manager-fd FD] [--lease-fd FD] [--provider-base-url URL] [--proxy-url URL] [--mcp-host-bin PATH] [--search-cli-bin PATH] [--search-endpoint URL] [--worker-id ID]"
             );
             ExitCode::from(2)
         }

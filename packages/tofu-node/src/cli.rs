@@ -5,8 +5,8 @@ use crate::links::NodeLinks;
 use crate::permissions::Permissions;
 use crate::poll::{run_link, LinkOptions};
 use crate::util::Stop;
-use crate::{autostart, config, host_identity, log, pairing, tray};
-use serde_json::{json, Value};
+use crate::{autostart, config, host_identity, links, log, pairing, post_install, tray};
+use serde_json::{json, Map, Value};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -19,9 +19,11 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
                  [--allow-codex-login] [--allow-all] [--poll-interval SECONDS]
                  [--root NAME=PATH]... [--tray] [--local-server URL]
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
-       tofu node config [show | set-permissions | remove-service <ID> | list-services] [--json]
+       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services] [--json]
        tofu node host-identity [--json]
        tofu node attach <PAIR_CODE_OR_LINK> [--server URL] [--json]
+       tofu node links [parse <INPUT> | parse-status --stdin | status-rows --stdin] [--json]
+       tofu node post-install [status | mark-prompted | install | check-chromium] [--data-dir DIR] [--json]
 
 Tofu node — let Tofu servers use this computer. Read-only unless --allow-* is
 given; a newly joined node waits until the Home's owner confirms it (compare
@@ -126,6 +128,8 @@ fn node_main(argv: &[String]) -> ExitCode {
         Some("config") => return config_main(&argv[1..]),
         Some("host-identity") => return host_identity_main(&argv[1..]),
         Some("attach") => return attach_main(&argv[1..]),
+        Some("links") => return links_main(&argv[1..]),
+        Some("post-install") => return post_install_main(&argv[1..]),
         _ => {}
     }
     let args = match parse(argv) {
@@ -432,6 +436,21 @@ fn autostart_error(as_json: bool, err: &autostart::AutostartError) -> ExitCode {
 #[derive(Debug, PartialEq, Eq)]
 enum ConfigAction {
     Show,
+    Identity {
+        clear_predecessor: bool,
+    },
+    Attachments {
+        raw: bool,
+    },
+    SaveAttachment {
+        renew_route: bool,
+    },
+    UpdateAttachment(String),
+    MergeRoots,
+    SaveSnapshot,
+    ComputerControl {
+        set: bool,
+    },
     SetPermissions {
         enabled: Option<bool>,
         allow_all: Option<bool>,
@@ -445,11 +464,21 @@ enum ConfigAction {
 struct ConfigArgs {
     action: ConfigAction,
     json: bool,
+    stdin: bool,
     simulate: Option<(String, String, String)>,
+    platform: Option<String>,
 }
 
-const CONFIG_USAGE: &str = "usage: tofu node config [show | set-permissions | remove-service <ID> | list-services] [--json]
+const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services] [--json]
   show                              print the node config snapshot
+  identity [--clear-predecessor]    resolve & persist this host's node_id and predecessor
+  attachments [--raw]               list this host's joined servers (--raw includes secrets)
+  save-attachment --stdin [--renew-route]
+                                    atomically save one attachment JSON from stdin
+  update-attachment <ID> --stdin    atomically update fields of one attachment from stdin
+  computer-control [--set --stdin]  read or persist tray computer-control state
+  merge-roots --stdin               merge --root NAME=PATH specs from stdin JSON
+  save --stdin                      atomically replace full config snapshot from stdin JSON
   set-permissions [--enable|--disable] [--allow-write|--deny-write] [--allow-exec|--deny-exec]
                   [--allow-gui|--deny-gui] [--allow-egress|--deny-egress]
                   [--allow-codex-login|--deny-codex-login] [--allow-all|--deny-all]
@@ -458,16 +487,28 @@ const CONFIG_USAGE: &str = "usage: tofu node config [show | set-permissions | re
 
 fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     let mut json = false;
+    let mut stdin = false;
+    let mut raw = false;
+    let mut clear_predecessor = false;
+    let mut renew_route = false;
+    let mut set_flag = false;
     let mut simulate = None;
+    let mut platform = None;
     let mut positional: Vec<String> = Vec::new();
     let mut enabled: Option<bool> = None;
     let mut allow_all: Option<bool> = None;
     let mut tiers: Vec<(&'static str, bool)> = Vec::new();
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
-        let (flag, _inline) = split_flag(arg);
+        let (flag, inline) = split_flag(arg);
         match flag {
             "--json" => json = true,
+            "--stdin" => stdin = true,
+            "--raw" => raw = true,
+            "--clear-predecessor" => clear_predecessor = true,
+            "--renew-route" => renew_route = true,
+            "--set" => set_flag = true,
+            "--platform" => platform = Some(next_flag_value(&mut it, flag, inline)?),
             "--enable" => {
                 if enabled == Some(false) {
                     return Err("--enable and --disable are mutually exclusive".into());
@@ -527,6 +568,49 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
             }
             ConfigAction::Show
         }
+        "identity" => {
+            if positional.len() > 1 || has_perm_flags {
+                return Err("unexpected arguments for `config identity`".into());
+            }
+            ConfigAction::Identity { clear_predecessor }
+        }
+        "attachments" => {
+            if positional.len() > 1 || has_perm_flags {
+                return Err("unexpected arguments for `config attachments`".into());
+            }
+            ConfigAction::Attachments { raw }
+        }
+        "save-attachment" => {
+            if positional.len() > 1 || has_perm_flags || !stdin {
+                return Err("`config save-attachment` requires --stdin".into());
+            }
+            ConfigAction::SaveAttachment { renew_route }
+        }
+        "update-attachment" => {
+            if has_perm_flags || !stdin || positional.len() != 2 || positional[1].trim().is_empty()
+            {
+                return Err("`config update-attachment` requires <ID> and --stdin".into());
+            }
+            ConfigAction::UpdateAttachment(positional[1].trim().to_string())
+        }
+        "merge-roots" => {
+            if positional.len() > 1 || has_perm_flags || !stdin {
+                return Err("`config merge-roots` requires --stdin".into());
+            }
+            ConfigAction::MergeRoots
+        }
+        "save" => {
+            if positional.len() > 1 || has_perm_flags || !stdin {
+                return Err("`config save` requires --stdin".into());
+            }
+            ConfigAction::SaveSnapshot
+        }
+        "computer-control" => {
+            if positional.len() > 1 || has_perm_flags || (set_flag && !stdin) {
+                return Err("`config computer-control --set` requires --stdin".into());
+            }
+            ConfigAction::ComputerControl { set: set_flag }
+        }
         "set-permissions" => {
             if positional.len() > 1 {
                 return Err("unexpected positional arguments for `config set-permissions`".into());
@@ -554,8 +638,28 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     Ok(ConfigArgs {
         action,
         json,
+        stdin,
         simulate,
+        platform,
     })
+}
+
+fn read_stdin_json() -> Result<Value, String> {
+    use std::io::Read;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("stdin: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid JSON on stdin: {e}"))
+}
+
+fn config_error(as_json: bool, sub: &str, kind: &str, message: &str) -> ExitCode {
+    if as_json {
+        println!("{}", json!({"error": message, "error_kind": kind}));
+    } else {
+        eprintln!("tofu node config {sub}: error: {message}");
+    }
+    ExitCode::from(1)
 }
 
 fn config_main(argv: &[String]) -> ExitCode {
@@ -564,12 +668,16 @@ fn config_main(argv: &[String]) -> ExitCode {
         Err(message) => return subcommand_usage_error("config", CONFIG_USAGE, &message),
     };
     if let Some((machine, hostname, container)) = &args.simulate {
-        host_identity::simulate(machine, hostname, container);
+        let scoped = args
+            .platform
+            .as_deref()
+            .is_none_or(|p| p.starts_with("linux"));
+        host_identity::simulate_with_scope(machine, hostname, container, scoped);
     }
     match args.action {
         ConfigAction::Show => {
             let cfg = config::load();
-            let (cc_enabled, cc_perms) = tray::load_computer_control(&cfg);
+            let (cc_enabled, cc_perms) = config::load_computer_control_from(&cfg);
             let share_roots = cfg.get("share_roots").cloned().unwrap_or_else(|| json!([]));
             let path = config::config_path().display().to_string();
             let payload = json!({
@@ -588,6 +696,210 @@ fn config_main(argv: &[String]) -> ExitCode {
                 println!("computer_control: enabled={cc_enabled}");
             }
             ExitCode::SUCCESS
+        }
+        ConfigAction::Identity { clear_predecessor } => {
+            if clear_predecessor {
+                if let Err(err) = config::clear_predecessor() {
+                    return config_error(args.json, "identity", "io", &err);
+                }
+                if args.json {
+                    println!("{}", json!({"cleared": true}));
+                } else {
+                    println!("cleared predecessor");
+                }
+                return ExitCode::SUCCESS;
+            }
+            match config::node_identity() {
+                Ok(id) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            json!({"node_id": id.node_id, "predecessor": id.predecessor})
+                        );
+                    } else {
+                        println!("node_id={}", id.node_id);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => config_error(args.json, "identity", "io", &err),
+            }
+        }
+        ConfigAction::Attachments { raw } => match config::attachments() {
+            Ok(rows) => {
+                let items: Vec<Value> = if raw {
+                    rows.into_iter().map(Value::Object).collect()
+                } else {
+                    rows.into_iter()
+                        .map(|mut row| {
+                            row.shift_remove("secret");
+                            Value::Object(row)
+                        })
+                        .collect()
+                };
+                if args.json {
+                    println!("{}", json!({"attachments": items}));
+                } else {
+                    println!("{} attachments", items.len());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => config_error(args.json, "attachments", "io", &err),
+        },
+        ConfigAction::SaveAttachment { renew_route } => {
+            let val = match read_stdin_json() {
+                Ok(v) => v,
+                Err(e) => return config_error(args.json, "save-attachment", "value", &e),
+            };
+            let Some(record) = val.as_object().cloned() else {
+                return config_error(
+                    args.json,
+                    "save-attachment",
+                    "value",
+                    "attachment must be a JSON object",
+                );
+            };
+            match config::save_attachment_renew(record, renew_route) {
+                Ok(saved) => {
+                    if args.json {
+                        println!("{}", Value::Object(saved));
+                    } else {
+                        println!(
+                            "saved {}",
+                            saved.get("id").and_then(Value::as_str).unwrap_or("")
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    let kind = if err.contains("multiple saved attachments") {
+                        "value"
+                    } else {
+                        "io"
+                    };
+                    config_error(args.json, "save-attachment", kind, &err)
+                }
+            }
+        }
+        ConfigAction::UpdateAttachment(id) => {
+            let val = match read_stdin_json() {
+                Ok(v) => v,
+                Err(e) => return config_error(args.json, "update-attachment", "value", &e),
+            };
+            let Some(spec) = val.as_object() else {
+                return config_error(
+                    args.json,
+                    "update-attachment",
+                    "value",
+                    "update payload must be a JSON object",
+                );
+            };
+            let expected_secret = spec.get("expected_secret").and_then(Value::as_str);
+            let fields = spec
+                .get("fields")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            match config::update_attachment_checked(&id, expected_secret, fields) {
+                Ok(updated) => {
+                    let row_val = updated.map(Value::Object).unwrap_or(Value::Null);
+                    if args.json {
+                        println!("{}", json!({"attachment": row_val}));
+                    } else {
+                        println!("updated {id}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => config_error(args.json, "update-attachment", "io", &err),
+            }
+        }
+        ConfigAction::MergeRoots => {
+            let val = match read_stdin_json() {
+                Ok(v) => v,
+                Err(e) => return config_error(args.json, "merge-roots", "value", &e),
+            };
+            let existing = val.get("existing").cloned().unwrap_or_else(|| json!([]));
+            let specs: Vec<String> = val
+                .get("specs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            match config::merge_cli_roots(&existing, &specs) {
+                Ok(roots) => {
+                    if args.json {
+                        println!("{}", json!({"roots": roots}));
+                    } else {
+                        println!("{} roots", roots.len());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => config_error(args.json, "merge-roots", "value", &err),
+            }
+        }
+        ConfigAction::SaveSnapshot => {
+            let val = match read_stdin_json() {
+                Ok(v) => v,
+                Err(e) => return config_error(args.json, "save", "value", &e),
+            };
+            let Some(snapshot) = val.as_object().cloned() else {
+                return config_error(
+                    args.json,
+                    "save",
+                    "value",
+                    "config snapshot must be a JSON object",
+                );
+            };
+            match config::save_snapshot(snapshot) {
+                Ok(saved) => {
+                    if args.json {
+                        println!("{}", Value::Object(saved));
+                    } else {
+                        println!("saved");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => config_error(args.json, "save", "io", &err),
+            }
+        }
+        ConfigAction::ComputerControl { set } => {
+            if set {
+                let val = match read_stdin_json() {
+                    Ok(v) => v,
+                    Err(e) => return config_error(args.json, "computer-control", "value", &e),
+                };
+                let enabled = val.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                let perms = val
+                    .get("perms")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                match config::save_computer_control_raw(enabled, &perms) {
+                    Ok(state) => {
+                        if args.json {
+                            println!("{state}");
+                        } else {
+                            println!("computer_control saved");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => config_error(args.json, "computer-control", "io", &err),
+                }
+            } else {
+                let cfg = config::load();
+                let (enabled, perms) = config::load_computer_control_from(&cfg);
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({"enabled": enabled, "perms": Value::Object(perms)})
+                    );
+                } else {
+                    println!("enabled={enabled}");
+                }
+                ExitCode::SUCCESS
+            }
         }
         ConfigAction::SetPermissions {
             enabled,
@@ -775,7 +1087,7 @@ fn host_identity_main(argv: &[String]) -> ExitCode {
         let scoped = args
             .platform
             .as_deref()
-            .map_or(true, |p| p.starts_with("linux"));
+            .is_none_or(|p| p.starts_with("linux"));
         host_identity::simulate_with_scope(machine, hostname, container, scoped);
     }
     let mut payload = host_identity::summary();
@@ -1046,6 +1358,351 @@ fn attach_error(as_json: bool, code: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
+const LINKS_USAGE: &str = "usage: tofu node links parse <INPUT> [--json]
+       tofu node links parse-status --stdin [--json]
+       tofu node links status-rows --stdin [--json]";
+
+fn links_main(argv: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut stdin = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in argv {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--stdin" => stdin = true,
+            "-h" | "--help" => {
+                println!("{LINKS_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                return subcommand_usage_error(
+                    "links",
+                    LINKS_USAGE,
+                    &format!("unrecognized arguments: {other}"),
+                );
+            }
+            other => positional.push(other.to_string()),
+        }
+    }
+    let Some(action) = positional.first().map(String::as_str) else {
+        return subcommand_usage_error(
+            "links",
+            LINKS_USAGE,
+            "expected parse, parse-status, or status-rows",
+        );
+    };
+    match action {
+        "parse" => {
+            let input = if stdin {
+                use std::io::Read;
+                let mut raw = String::new();
+                if std::io::stdin().read_to_string(&mut raw).is_err() {
+                    return ExitCode::from(1);
+                }
+                raw
+            } else if positional.len() >= 2 {
+                positional[1..].join(" ")
+            } else {
+                return subcommand_usage_error("links", LINKS_USAGE, "expected <INPUT> or --stdin");
+            };
+            match pairing::parse_join_input(&input) {
+                Ok(pairing::JoinInput::Pairing(link)) => {
+                    let payload = json!({
+                        "kind": "pairing",
+                        "server_url": link.server_url,
+                        "secret": link.secret,
+                        "candidates": link.candidates,
+                        "attachment_id": pairing::attachment_id(&link.server_url),
+                    });
+                    if json {
+                        println!("{payload}");
+                    } else {
+                        println!("pairing {}", link.server_url);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(pairing::JoinInput::LegacyConnectLine { server_url, secret }) => {
+                    let payload = json!({
+                        "kind": "legacy",
+                        "server_url": server_url,
+                        "secret": secret,
+                        "candidates": [server_url],
+                        "attachment_id": pairing::attachment_id(&server_url),
+                    });
+                    if json {
+                        println!("{payload}");
+                    } else {
+                        println!("legacy {server_url}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if json {
+                        println!("{}", json!({"error": err.0}));
+                    } else {
+                        eprintln!("tofu node links parse: error: {}", err.0);
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "parse-status" => {
+            if !stdin {
+                return subcommand_usage_error(
+                    "links",
+                    LINKS_USAGE,
+                    "parse-status requires --stdin",
+                );
+            }
+            use std::io::Read;
+            let mut raw = String::new();
+            if std::io::stdin().read_to_string(&mut raw).is_err() {
+                return ExitCode::from(1);
+            }
+            let mut statuses = Map::new();
+            let mut lines_out = Vec::new();
+            for line in raw.lines() {
+                if let Some((label, status)) = links::parse_status_line(line) {
+                    statuses.insert(label.clone(), status.clone());
+                    lines_out.push(json!({"label": label, "status": status}));
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    json!({"statuses": Value::Object(statuses), "parsed": lines_out})
+                );
+            } else {
+                println!("parsed {} status line(s)", lines_out.len());
+            }
+            ExitCode::SUCCESS
+        }
+        "status-rows" => {
+            if !stdin {
+                return subcommand_usage_error(
+                    "links",
+                    LINKS_USAGE,
+                    "status-rows requires --stdin",
+                );
+            }
+            let spec = match read_stdin_json() {
+                Ok(v) => v,
+                Err(e) => return config_error(json, "links", "value", &e),
+            };
+            let local_url = spec.get("local_url").and_then(Value::as_str);
+            let running = spec
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let alive = spec.get("alive").and_then(Value::as_bool).unwrap_or(false);
+            let live_statuses = spec
+                .get("live_statuses")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let records: Vec<Map<String, Value>> =
+                match spec.get("attachments").and_then(Value::as_array) {
+                    Some(arr) => arr.iter().filter_map(|v| v.as_object().cloned()).collect(),
+                    None => match config::attachments() {
+                        Ok(rows) => rows,
+                        Err(err) => return config_error(json, "links", "io", &err),
+                    },
+                };
+            let rows =
+                links::build_status_rows(local_url, running, alive, &live_statuses, &records);
+            if json {
+                println!("{}", json!({"rows": rows}));
+            } else {
+                println!("{} rows", rows.len());
+            }
+            ExitCode::SUCCESS
+        }
+        other => {
+            subcommand_usage_error("links", LINKS_USAGE, &format!("unknown action: {other:?}"))
+        }
+    }
+}
+
+const POST_INSTALL_USAGE: &str =
+    "usage: tofu node post-install [status | mark-prompted | install | check-chromium]
+                               [--data-dir DIR] [--component chromium] [--no-system]
+                               [--python PATH | --frozen-exe PATH] [--timeout SECONDS] [--json]";
+
+#[derive(Debug, PartialEq, Eq)]
+enum PostInstallAction {
+    Status,
+    MarkPrompted,
+    Install,
+    CheckChromium,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PostInstallArgs {
+    action: PostInstallAction,
+    data_dir: Option<String>,
+    component: String,
+    include_system: bool,
+    python_exe: Option<String>,
+    frozen_exe: Option<String>,
+    timeout_secs: u64,
+    json: bool,
+}
+
+fn parse_post_install_args(argv: &[String]) -> Result<PostInstallArgs, String> {
+    let mut data_dir = None;
+    let mut component = post_install::COMPONENT_CHROMIUM_KEY.to_string();
+    let mut include_system = true;
+    let mut python_exe = None;
+    let mut frozen_exe = None;
+    let mut timeout_secs = 600u64;
+    let mut json = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut it = argv.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "--data-dir" => data_dir = Some(next_flag_value(&mut it, flag, inline)?),
+            "--component" => component = next_flag_value(&mut it, flag, inline)?,
+            "--no-system" => include_system = false,
+            "--python" => python_exe = Some(next_flag_value(&mut it, flag, inline)?),
+            "--frozen-exe" => frozen_exe = Some(next_flag_value(&mut it, flag, inline)?),
+            "--timeout" => {
+                let raw = next_flag_value(&mut it, flag, inline)?;
+                timeout_secs = raw
+                    .parse()
+                    .map_err(|_| format!("argument --timeout: invalid integer: {raw:?}"))?;
+            }
+            "--json" => json = true,
+            "-h" | "--help" => {
+                println!("{POST_INSTALL_USAGE}");
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized arguments: {other}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+    }
+    if positional.len() > 1 {
+        return Err(format!("unexpected extra argument: {}", positional[1]));
+    }
+    let action = match positional.first().map(String::as_str).unwrap_or("status") {
+        "status" => PostInstallAction::Status,
+        "mark-prompted" => PostInstallAction::MarkPrompted,
+        "install" => PostInstallAction::Install,
+        "check-chromium" => PostInstallAction::CheckChromium,
+        other => return Err(format!("unknown post-install action: {other:?}")),
+    };
+    Ok(PostInstallArgs {
+        action,
+        data_dir,
+        component,
+        include_system,
+        python_exe,
+        frozen_exe,
+        timeout_secs,
+        json,
+    })
+}
+
+fn post_install_main(argv: &[String]) -> ExitCode {
+    let args = match parse_post_install_args(argv) {
+        Ok(a) => a,
+        Err(msg) => return subcommand_usage_error("post-install", POST_INSTALL_USAGE, &msg),
+    };
+    let dir = post_install::resolve_data_dir(args.data_dir.as_deref());
+    match args.action {
+        PostInstallAction::Status => {
+            let payload = post_install::status_json(&dir, args.include_system);
+            if args.json {
+                println!("{payload}");
+            } else {
+                println!(
+                    "first_launch={} uninstalled={}",
+                    payload["first_launch"], payload["uninstalled"]
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        PostInstallAction::MarkPrompted => match post_install::mark_prompted(&dir) {
+            Ok(marker) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({"marked": true, "marker_path": marker.to_string_lossy()})
+                    );
+                } else {
+                    println!("marked {}", marker.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                if args.json {
+                    println!("{}", json!({"error": err}));
+                } else {
+                    eprintln!("tofu node post-install mark-prompted: error: {err}");
+                }
+                ExitCode::from(1)
+            }
+        },
+        PostInstallAction::CheckChromium => {
+            let exe = post_install::chromium_executable(args.include_system);
+            let installed = exe.is_some();
+            if args.json {
+                println!(
+                    "{}",
+                    json!({
+                        "installed": installed,
+                        "executable": exe.map(|p| p.to_string_lossy().into_owned()),
+                    })
+                );
+            } else if let Some(path) = exe {
+                println!("{}", path.display());
+            } else {
+                println!("not installed");
+            }
+            ExitCode::SUCCESS
+        }
+        PostInstallAction::Install => {
+            if args.component != post_install::COMPONENT_CHROMIUM_KEY {
+                let err = format!("unknown component: {:?}", args.component);
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({"success": false, "message": format!("detail:{err}")})
+                    );
+                } else {
+                    eprintln!("tofu node post-install install: error: {err}");
+                }
+                return ExitCode::from(1);
+            }
+            let (success, message) = post_install::install_chromium(
+                args.python_exe.as_deref(),
+                args.frozen_exe.as_deref(),
+                args.timeout_secs,
+            );
+            if args.json {
+                println!(
+                    "{}",
+                    json!({"component": args.component, "success": success, "message": message})
+                );
+            } else {
+                println!(
+                    "[{}] {}: {}",
+                    if success { "OK" } else { "FAIL" },
+                    post_install::COMPONENT_CHROMIUM_NAME,
+                    message
+                );
+            }
+            if success {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
 fn relay_pair_main() -> ExitCode {
     use std::io::Read;
 
@@ -1281,5 +1938,71 @@ mod tests {
         assert!(att.json);
         assert!(parse_attach_args(&svec(&[])).is_err());
         assert!(parse_attach_args(&svec(&["--stdin", "--json"])).is_ok());
+    }
+
+    #[test]
+    fn parses_extended_config_and_post_install_subcommands() {
+        assert_eq!(
+            parse_config_args(&svec(&["identity", "--clear-predecessor", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::Identity {
+                clear_predecessor: true
+            }
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["attachments", "--raw", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::Attachments { raw: true }
+        );
+        assert_eq!(
+            parse_config_args(&svec(&[
+                "save-attachment",
+                "--stdin",
+                "--renew-route",
+                "--json"
+            ]))
+            .unwrap()
+            .action,
+            ConfigAction::SaveAttachment { renew_route: true }
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["update-attachment", "abc123", "--stdin", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::UpdateAttachment("abc123".into())
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["merge-roots", "--stdin", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::MergeRoots
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["computer-control", "--set", "--stdin", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::ComputerControl { set: true }
+        );
+        assert!(parse_config_args(&svec(&["save-attachment"])).is_err());
+
+        let pi = parse_post_install_args(&svec(&[
+            "install",
+            "--data-dir",
+            "/tmp/tofu",
+            "--component=chromium",
+            "--no-system",
+            "--timeout=120",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(pi.action, PostInstallAction::Install);
+        assert_eq!(pi.data_dir.as_deref(), Some("/tmp/tofu"));
+        assert_eq!(pi.component, "chromium");
+        assert!(!pi.include_system);
+        assert_eq!(pi.timeout_secs, 120);
+        assert!(pi.json);
+        assert!(parse_post_install_args(&svec(&["bogus"])).is_err());
     }
 }

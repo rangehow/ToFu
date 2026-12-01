@@ -460,3 +460,118 @@ def test_a_round_of_slow_writes_takes_about_its_slowest_call(
     assert seconds <= elapsed < seconds * count * 0.6, (
         f'{count} writes of {seconds}s took {elapsed:.2f}s; serial would be '
         f'{seconds * count:.1f}s')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Read-only qualification and the serial rollback switch
+# ═══════════════════════════════════════════════════════════════════
+
+
+def test_empty_parallel_tool_names_serializes_the_round_in_call_order(script, rec):
+    """``parallel_tool_names=[]`` is the explicit serial rollback.
+
+    Every call waits for the earlier call, results still replay in provider
+    order, and every occurrence keeps its own receipt.
+    """
+    calls = [_call('first', 'web_search', 1, {'query': 'alpha'}),
+             _call('second', 'run_command', 2, {'command': 'make'}),
+             _call('third', 'web_search', 3, {'query': 'beta'})]
+
+    replies, messages = _run(
+        _task(), calls,
+        cfg={'autoApply': True, 'parallel_tool_names': []})
+
+    assert script.index('enter', 'second') > script.index('exit', 'first')
+    assert script.index('enter', 'third') > script.index('exit', 'second')
+    assert [row['tool_call_id'] for row in messages if row.get('role') == 'tool'] == [
+        'first', 'second', 'third']
+    assert set(replies) == {'first', 'second', 'third'}
+    assert all(rec.count(call_id, 'tool_complete') == 1
+               for call_id in ('first', 'second', 'third'))
+
+
+def test_parallel_tool_names_overlaps_only_qualified_reads(script, rec):
+    """A declared read run overlaps itself; every other call is a barrier.
+
+    The write holds the reads issued before it (they finish first) and every
+    later read (it finishes first), so a read can never observe a write that
+    was issued before it or race a write that follows it.
+    """
+    after_barrier = script.rendezvous('read-2', 'read-3')
+    calls = [_call('read-1', 'web_search', 1, {'query': 'alpha'}),
+             _call('write', 'write_file', 2,
+                   {'path': 'notes.txt', 'content': 'x'}),
+             _call('read-2', 'web_search', 3, {'query': 'beta'}),
+             _call('read-3', 'web_search', 4, {'query': 'gamma'})]
+
+    replies, messages = _run(
+        _task(), calls,
+        cfg={'autoApply': True, 'parallel_tool_names': ['web_search']})
+
+    assert script.index('exit', 'read-1') < script.index('enter', 'write')
+    assert script.index('exit', 'write') < script.index('enter', 'read-2')
+    assert script.overlapped(after_barrier, 'read-2', 'read-3'), (
+        'declared read-only calls did not overlap: %r' % (script.log,))
+    assert [row['tool_call_id'] for row in messages if row.get('role') == 'tool'] == [
+        'read-1', 'write', 'read-2', 'read-3']
+    assert set(replies) == {'read-1', 'write', 'read-2', 'read-3'}
+
+
+@pytest.mark.parametrize('names', [
+    ['write_file'], ['run_command'], ['todo_write'], ['execute_tools'],
+    ['web_search', 'web_search'], 'web_search', [1],
+])
+def test_invalid_parallel_tool_names_refuses_before_any_handler(script, rec, names):
+    """A bad rollback/qualification selector never reaches a tool effect."""
+    calls = [_call('read', 'web_search', 1, {'query': 'alpha'})]
+
+    with pytest.raises(ValueError, match='parallel_tool_names'):
+        _run(_task(), calls,
+             cfg={'autoApply': True, 'parallel_tool_names': names})
+
+    assert script.log == [], 'a refused selector still executed a tool'
+
+
+def test_qualified_round_reports_each_failure_and_keeps_later_calls(script, rec):
+    """One failing sibling does not erase the others or skip later calls."""
+    def fail(_task):
+        raise RuntimeError('synthetic read failure')
+
+    script.behaviors['bad'] = fail
+    calls = [_call('first', 'web_search', 1, {'query': 'alpha'}),
+             _call('bad', 'web_search', 2, {'query': 'beta'}),
+             _call('last', 'write_file', 3,
+                   {'path': 'notes.txt', 'content': 'x'})]
+
+    replies, messages = _run(
+        _task(), calls,
+        cfg={'autoApply': True, 'parallel_tool_names': ['web_search']})
+
+    assert set(replies) == {'first', 'bad', 'last'}
+    assert 'synthetic read failure' in replies['bad']
+    assert replies['first'] == 'web_search first'
+    assert replies['last'] == 'write_file last'
+    assert [row['tool_call_id'] for row in messages if row.get('role') == 'tool'] == [
+        'first', 'bad', 'last']
+    assert rec.find('bad', 'tool_complete')['status'] == 'error'
+    assert script.index('exit', 'bad') < script.index('enter', 'last')
+
+
+def test_parallel_and_serial_modes_produce_the_same_final_state(script, rec):
+    """The rollback changes overlap only; results and replay order stay equal."""
+    calls = [_call('one', 'web_search', 1, {'query': 'alpha'}),
+             _call('two', 'run_command', 2, {'command': 'make'}),
+             _call('three', 'write_file', 3,
+                   {'path': 'notes.txt', 'content': 'x'})]
+
+    parallel_replies, parallel_messages = _run(_task(), calls)
+    serial_replies, serial_messages = _run(
+        _task(), calls,
+        cfg={'autoApply': True, 'parallel_tool_names': []})
+
+    def tool_rows(messages):
+        return [(row['tool_call_id'], row['content']) for row in messages
+                if row.get('role') == 'tool']
+
+    assert parallel_replies == serial_replies
+    assert tool_rows(parallel_messages) == tool_rows(serial_messages)

@@ -1492,24 +1492,27 @@ class StorageSupervisor:
         """Select the child command for one SQL storage authority launch.
 
         Explicit ``sql_authority_command`` always wins (preserving exact
-        Python-vs-Rust identity isolation in differential tests). Otherwise,
-        all SQLite launches (including configured native-checkpoint control)
-        select the compiled Rust ``tofu-sql-authority`` binary when present,
-        falling back to Python ``lib.storage_authority_sql`` when absent or
-        when PostgreSQL is selected.
+        identity isolation in tests). Otherwise, all SQLite launches fail
+        closed to the compiled Rust ``tofu-sql-authority`` binary (no silent
+        fallback to Python ``lib.storage_authority_sql``); only PostgreSQL
+        continues to launch ``lib.storage_authority_sql``.
         """
         del environ
         if self._sql_authority_command is not None:
             return list(self._sql_authority_command)
         if expected_backend == 'sqlite':
             rust_binary = _resolve_sql_authority_binary()
-            if rust_binary is not None:
-                root = (
-                    self._project_root
-                    if self._project_root is not None
-                    else self._native_data_directory().parent
-                )
-                return [rust_binary, '--root', str(root)]
+            if rust_binary is None:
+                raise RuntimeError(
+                    'SQLite storage authority requires the compiled Rust '
+                    'tofu-sql-authority binary; build packages/tofu-sql-authority '
+                    'or place tofu-sql-authority on PATH')
+            root = (
+                self._project_root
+                if self._project_root is not None
+                else self._native_data_directory().parent
+            )
+            return [rust_binary, '--root', str(root)]
         return [sys.executable, '-m', 'lib.storage_authority_sql']
 
     def start(self) -> StorageClient:
@@ -1531,10 +1534,10 @@ class StorageSupervisor:
         # can be slow, and status() must keep answering meanwhile.
         self._defer_while_lease_held()
         expected_protocol = PROTOCOL_VERSION
-        launch_command = (
+        launch_command: list[str] = (
             self._resolve_sql_authority_command(expected_backend)
             if native_scope is None
-            else [sys.executable, '-m', 'lib.storage_authority_sql'])
+            else [])
         verified_artifact = ''
         native_plan = None
         if native_scope is not None:

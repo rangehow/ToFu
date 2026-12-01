@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Storage maintenance CLI; delegates SQLite maintenance to tofu-sql-authority when built."""
+"""Storage maintenance CLI; delegates all SQLite maintenance exclusively to Rust tofu-sql-authority."""
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 
@@ -27,6 +29,8 @@ _RUST_MAINTENANCE_COMMANDS = frozenset({
     'integrity-check',
     'restore',
     'retire-fastpath',
+    'cutover-check',
+    'handoff',
 })
 _ONLINE_COMMANDS = frozenset({'status', 'preflight'})
 
@@ -60,6 +64,12 @@ def _emit_error(exc: BaseException) -> int:
         'message': str(exc),
     }, separators=(',', ':'), sort_keys=True), file=sys.stderr)
     return 2
+
+
+def _maintenance_timeout_seconds(command: str) -> int:
+    from runtime_guards import storage_backup_timeout_seconds
+
+    return storage_backup_timeout_seconds() if command == 'backup' else 3600
 
 
 def _resolve_target(args: argparse.Namespace) -> tuple[str, Path]:
@@ -127,6 +137,12 @@ def _rust_maintenance_command(
         command.extend(['--backup', str(args.backup.resolve()), '--confirm'])
     elif args.command == 'retire-fastpath':
         command.append('--confirm')
+    elif args.command == 'handoff':
+        command.extend(['--target-host', str(args.target_host)])
+        if args.force:
+            command.append('--force')
+        if args.reason:
+            command.extend(['--reason', str(args.reason)])
     command.append('--json')
     return command
 
@@ -156,29 +172,117 @@ def _delegate_to_rust(
     return completed.returncode
 
 
+def _online(project_root: Path, backend: str, command: str) -> dict:
+    from lib.storage import StorageSupervisor
+
+    with StorageSupervisor(
+        project_root=project_root,
+        backend=backend,
+        startup_timeout=30,
+    ) as supervisor:
+        if command == 'status':
+            return supervisor.client.health()
+        if command == 'preflight':
+            return supervisor.client.maintenance('system.preflight', deadline=30)
+        if command == 'integrity-check':
+            return supervisor.client.maintenance('system.integrity_check', deadline=60)
+        if command == 'backup':
+            return supervisor.client.maintenance(
+                'system.backup',
+                deadline=float(_maintenance_timeout_seconds(command)),
+            )
+        if command == 'baseline':
+            return supervisor.client.maintenance('system.baseline', deadline=3600)
+    raise RuntimeError('unknown online maintenance command')
+
+
+def _handoff_non_sqlite(
+    project_root: Path,
+    backend: str,
+    target_host: str,
+    force: bool,
+    reason: str,
+) -> dict:
+    from lib.storage.preflight import ProjectLease
+
+    if force and not reason.strip():
+        raise RuntimeError('forced handoff requires an audit reason')
+    data_dir = project_root / 'data'
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lease = ProjectLease(
+        data_dir,
+        owner_kind='offline_maintenance',
+        owner_label='Storage handoff',
+    )
+    lease.acquire()
+    try:
+        record = {
+            'at': datetime.now(timezone.utc).isoformat(),
+            'from_host': socket.gethostname(),
+            'target_host': target_host,
+            'backend': backend,
+            'forced': bool(force),
+            'reason': reason.strip() if force else '',
+            'actor_pid': os.getpid(),
+        }
+        audit = data_dir / 'storage-handoff-audit.jsonl'
+        with audit.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(record, separators=(',', ':')) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        return {'ok': True, 'handoff': record}
+    finally:
+        lease.release()
+
+
+def _run_non_rust_maintenance(
+    args: argparse.Namespace,
+    project_root: Path,
+    backend: str,
+) -> dict:
+    if args.command == 'cutover-check':
+        from lib.storage.storage_boundary import cutover_report
+
+        return cutover_report(project_root)
+    if args.command in {'preflight', 'status', 'backup', 'integrity-check', 'baseline'}:
+        return _online(project_root, backend, args.command)
+    if args.command == 'restore':
+        raise RuntimeError(
+            'external PostgreSQL restore is platform-managed and cannot run '
+            'through an application maintenance process')
+    if args.command == 'retire-fastpath':
+        raise RuntimeError('fastpath retirement applies only to SQLite')
+    if args.command == 'handoff':
+        return _handoff_non_sqlite(
+            project_root, backend, args.target_host, args.force, args.reason)
+    raise RuntimeError(f'unknown storage maintenance command: {args.command}')
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if args.command in _RUST_MAINTENANCE_COMMANDS:
-        try:
-            backend, project_root = _resolve_target(args)
-        except BaseException as exc:
-            return _emit_error(exc)
+    try:
+        backend, project_root = _resolve_target(args)
         if backend == 'sqlite':
-            from lib.storage.supervisor import _resolve_sql_authority_binary
-
             external_sidecar = bool(
                 os.environ.get('TOFU_STORAGE_CONNECTION_FILE', '').strip())
-            can_delegate = not (
-                args.command in _ONLINE_COMMANDS and external_sidecar
-            )
-            if can_delegate:
-                rust_binary = _resolve_sql_authority_binary()
-                if rust_binary is not None:
-                    return _delegate_to_rust(args, project_root, rust_binary)
+            if args.command in _ONLINE_COMMANDS and external_sidecar:
+                result = _online(project_root, backend, args.command)
+                print(json.dumps(result, separators=(',', ':'), sort_keys=True))
+                return 0
+            from lib.storage.supervisor import _resolve_sql_authority_binary
 
-    from lib.storage_authority_sql.cli import main as _python_main
-
-    return _python_main(argv)
+            rust_binary = _resolve_sql_authority_binary()
+            if rust_binary is None:
+                raise RuntimeError(
+                    'SQLite storage maintenance requires the compiled Rust '
+                    'tofu-sql-authority binary; build packages/tofu-sql-authority '
+                    'or place tofu-sql-authority on PATH')
+            return _delegate_to_rust(args, project_root, rust_binary)
+        result = _run_non_rust_maintenance(args, project_root, backend)
+        print(json.dumps(result, separators=(',', ':'), sort_keys=True))
+        return 0
+    except BaseException as exc:
+        return _emit_error(exc)
 
 
 if __name__ == '__main__':

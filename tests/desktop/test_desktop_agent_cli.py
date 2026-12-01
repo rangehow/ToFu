@@ -29,6 +29,19 @@ sys.path.insert(0, _REPO_ROOT)
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def _use_built_node(monkeypatch):
+    from lib.desktop_wire import node_protocol
+    from tests.support.tofu_node import node_binary as built_node_binary
+
+    binary = str(built_node_binary())
+    monkeypatch.setattr(
+        node_protocol,
+        'node_binary',
+        lambda explicit=None: binary if explicit is None else str(explicit),
+    )
+
+
 # ══════════════════════════════════════════════════════════
 #  1. merge_cli_roots — pure merge semantics
 # ══════════════════════════════════════════════════════════

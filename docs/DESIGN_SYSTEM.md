@@ -560,3 +560,46 @@ tests under a temporary pytest root and failing if a preview is missing or
 produced twice. Alternatives rejected: an environment switch that lets tests
 write `previews/` keeps a test as the writer of shipped files; copying images
 by hand from pytest's temporary directories has no stable, reviewable owner.
+
+## Calm editorial chrome & three-theme parity
+
+**Problem:** Across Tofu, Dark, and Light themes, the application had accumulated
+four competing visual eras: Settings and Onboarding hardcoded light `--s-*`
+tokens (blinding white cards in Dark mode) alongside legacy teal `#0c8a80`
+toggles and SNES/3D-bevel Tofu overrides; the Topbar surfaced low-value ops
+widgets (`netLatencyBadge`, neon `OPTIMIZER` pill, sidebar bug icon) at
+primary hierarchy; empty chats showed a duplicate `添加项目` control and dead
+`上下文 — / 轮次 —/—` placeholders; Paper Reader's Dark mode kept an old
+midnight-purple aurora palette while its Tofu landing mixed 3D tan buttons with
+flat accent buttons; and visual iteration required booting the full backend.
+
+**Decision:**
+- Extend `00-design-tokens.css` with unified `--surface-*`, `--shadow-*`,
+  theme-aware `--s-*`, and `--s-toggle-{track,thumb}` tokens across all three
+  themes (preserving Tofu's warm washi paper `#F7F1E6`/`#FFFEFA` + `#8F5126`,
+  deepening Light's `--accent` to `#4F46E5` for AA contrast, and grounding Dark
+  in warm charcoal `#24221f`/`#1c1b18` + parchment `#d9c3a1`).
+- Retire hardcoded light overrides, teal toggles, spinning purple Search glow,
+  neo-brutalist comic bevels, SNES cartridge modal skins, and Paper Reader's
+  midnight-purple / 3D-tan theme overrides so every surface inherits one flat
+  editorial grammar.
+- Consolidate `#netLatencyBadge`, `#optimizerBadge`, and `#debugToggle` into one
+  native `<details class="topbar-status-menu">` popover in `.topbar`, preserving
+  all existing element IDs and delegated `data-tofu-action` handlers.
+- Auto-collapse idle `.conv-status-strip` via CSS `:has()` whenever
+  `#projectBar[data-active="false"]` and `#turnNav[data-empty="true"]`, and
+  hide `.paper-pdf-toolbar` automatically when `#paperPdfViewer > .paper-landing`
+  is mounted.
+- Add `designs/ui-lab/` (`index.html` + `audit.py`): a pure-static visual
+  workbench that captures 20 scenes across `tofu`, `dark`, `light`, and 390px
+  mobile in ~13 seconds without booting the backend, producing screenshots plus
+  machine-readable contrast, luminance, overflow, provenance, and CSS-debt JSON.
+
+**Alternatives rejected:** A full big-bang CSS rewrite breaks existing visual
+contracts and drifts past the `1,500,000 B` stylesheet budget; keeping separate
+per-theme override blocks in `11/12/13-tofu-theme-*.css` and
+`04-paper-reader-themes.css` caused the multi-era drift in the first place;
+removing `#debugToggle` or `#optimizerBadge` from DOM instead of folding them
+into a native `<details>` popover would break keyboard/diagnostic flows and
+existing tests.
+

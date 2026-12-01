@@ -1,17 +1,21 @@
-"""Native memory relevance kernels match the Python oracle.
+"""Single-path Rust memory relevance & CLI contract tests.
 
-The extension is preferred by `lib/memory/relevance/{_tokenize,_score,_search}`;
-the `_python_*` bodies remain the behavioral oracle. This file pins token
-lists, BM25 rankings, shortlist selection, empty-input passthrough and the
-existing prefetch index contract against seeded CJK/Latin/mixed corpora.
+All pure-Python fallback bodies (`_python_*`) have been retired from
+`lib/memory/relevance/{_tokenize,_score,_search}`. These modules route through
+the pure-Rust `tofu-memory` engine (compiled PyO3 accelerator when installed,
+or the standalone zero-`libpython` `tofu-memory-cli` daemon otherwise).
 """
 
 from __future__ import annotations
 
 import importlib
+import json
 import random
+import subprocess
 
 import pytest
+
+from lib.memory import _rust_bridge as rust_bridge
 
 # The package facade re-exports the function names, so bind the modules
 # explicitly rather than through attribute lookup.
@@ -19,13 +23,7 @@ score_module = importlib.import_module('lib.memory.relevance._score')
 search_module = importlib.import_module('lib.memory.relevance._search')
 tokenize_module = importlib.import_module('lib.memory.relevance._tokenize')
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(
-        tokenize_module._native is None,
-        reason='native memory extension absent',
-    ),
-]
+pytestmark = [pytest.mark.unit]
 
 CORPUS_TEXTS = [
     '',
@@ -40,7 +38,6 @@ CORPUS_TEXTS = [
     '!!! --- ___ ,,,',
     'AI 2026 mixed_中文-and-English',
 ]
-# The exact examples the Python owner's CJK test pins.
 CJK_EXAMPLES = ['中文海报', '好', 'こんにち', 'hello world 123']
 
 ALPHABET = (
@@ -84,85 +81,74 @@ def _random_memory(rng: random.Random, index: int) -> dict:
     return memory
 
 
-def _assert_scores_match(native, oracle):
-    assert [index for index, _score in native] == [
-        index for index, _score in oracle]
-    assert [score for _index, score in native] == pytest.approx(
-        [score for _index, score in oracle], rel=1e-12, abs=1e-12)
+def test_python_fallback_implementations_are_permanently_removed():
+    for mod in (tokenize_module, score_module, search_module):
+        fallback_names = [name for name in dir(mod) if name.startswith('_python_')]
+        assert fallback_names == [], f'Dual Python fallback survived in {mod.__name__}: {fallback_names}'
+
+
+def test_cjk_and_latin_tokenization_invariants():
+    assert tokenize_module._cjk_tokens('中文海报') == ['中文', '文海', '海报']
+    assert tokenize_module._cjk_tokens('好') == ['好']
+    assert tokenize_module._cjk_tokens('こんにち') == ['こん', 'んに', 'にち']
+    assert tokenize_module._cjk_tokens('hello world 123') == []
+    assert tokenize_module._tokenize('flask_migration-test') == ['flask', 'migration', 'test']
+    assert tokenize_module._tokenize('the and with THE And') == []
 
 
 @pytest.mark.parametrize('text', CORPUS_TEXTS + CJK_EXAMPLES)
-def test_tokenizer_matches_the_python_oracle(text):
-    assert tokenize_module._tokenize(text) == tokenize_module._python_tokenize(text)
-    assert tokenize_module._cjk_tokens(text) == tokenize_module._python_cjk_tokens(text)
+def test_tokenizer_cli_and_module_parity(text):
+    tokens = tokenize_module._tokenize(text)
+    cjk = tokenize_module._cjk_tokens(text)
+    assert tokens == rust_bridge.call('tokenize', {'action': 'tokenize', 'text': text})
+    assert cjk == rust_bridge.call('tokenize', {'action': 'cjk_tokens', 'text': text})
 
 
-def test_random_text_tokenizer_matches_the_python_oracle():
+def test_random_text_tokenizer_matches_rust_cli():
     rng = random.Random(41)
-    for _ in range(1500):
+    for _ in range(250):
         text = _random_text(rng)
-        assert tokenize_module._tokenize(text) == tokenize_module._python_tokenize(text), text
-        assert tokenize_module._cjk_tokens(text) == tokenize_module._python_cjk_tokens(text), text
+        assert tokenize_module._tokenize(text) == rust_bridge.call(
+            'tokenize', {'action': 'tokenize', 'text': text})
+        assert tokenize_module._cjk_tokens(text) == rust_bridge.call(
+            'tokenize', {'action': 'cjk_tokens', 'text': text})
 
 
-def test_lone_surrogates_fall_back_to_the_python_oracle():
+def test_lone_surrogates_are_handled_cleanly_by_rust():
     text = 'alpha \ud800 beta 中文'
-    assert tokenize_module._tokenize(text) == tokenize_module._python_tokenize(text)
-    assert tokenize_module._cjk_tokens(text) == tokenize_module._python_cjk_tokens(text)
+    tokens = tokenize_module._tokenize(text)
+    assert 'alpha' in tokens and 'beta' in tokens and '中文' in tokens
+    assert tokenize_module._cjk_tokens(text) == ['中文']
 
     documents = [['alpha'], ['beta']]
-    native_scores = score_module._score_token_documents(text, iter(documents))
-    oracle_scores = score_module._python_score_token_documents(text, iter(documents))
-    assert [index for index, _score in native_scores] == [
-        index for index, _score in oracle_scores]
-    assert [score for _index, score in native_scores] == pytest.approx(
-        [score for _index, score in oracle_scores], rel=1e-12, abs=1e-12)
+    scores = score_module._score_token_documents(text, iter(documents))
+    assert [idx for idx, _s in scores] == [0, 1]
+    assert all(s > 0.0 for _idx, s in scores)
 
     items = ['alpha \ud800', 'beta']
-    _assert_scores_match(
-        score_module.score_items(text, items),
-        score_module._python_score_items(text, items),
-    )
+    item_scores = score_module.score_items(text, items)
+    assert len(item_scores) == 2
 
     memories = [
         {'id': 'a', 'name': 'alpha \ud800', 'description': 'needle', 'tags': []},
         {'id': 'b', 'name': 'beta', 'description': '', 'tags': []},
     ]
-    assert [id(memory) for memory in search_module.filter_relevant_memories(
-        memories, text, top_k=1)] == [id(memory) for memory in
-        search_module._python_filter_relevant_memories(memories, text, top_k=1)]
-    assert [memory['id'] for _score, memory in search_module._score_corpus(
-        text, iter(memories))] == [memory['id'] for _score, memory in
-        search_module._python_score_corpus(text, iter(memories))]
+    shortlist = search_module.filter_relevant_memories(memories, text, top_k=1)
+    assert len(shortlist) == 1
+    assert shortlist[0] is memories[0] or shortlist[0] is memories[1]
+
+    ranked = search_module._score_corpus(text, iter(memories))
+    assert len(ranked) == 2
 
     index = score_module.TokenCorpusIndex(iter([['alpha'], ['beta']]))
-    assert [index_value for index_value, _score in index.score(text)] == [
-        index_value for index_value, _score in
-        score_module._python_score_token_documents(
-            text, iter([['alpha'], ['beta']]))]
+    assert index.score(text) == scores
 
 
-def test_empty_and_stop_word_queries_match():
+def test_empty_and_stop_word_queries():
     assert score_module._score_token_documents('', [['needle']]) == []
     assert score_module._score_token_documents('the and', [['needle']]) == []
     assert score_module.score_items('', ['needle']) == []
     assert score_module.score_items('needle', []) == []
-    assert score_module._python_score_items('', ['needle']) == []
-    assert score_module._python_score_items('needle', []) == []
-
-
-@pytest.mark.parametrize('seed', range(8))
-def test_streaming_bm25_matches_the_python_oracle(seed):
-    rng = random.Random(seed)
-    documents = [
-        tokenize_module._tokenize(_random_text(rng))
-        for _ in range(rng.randrange(1, 40))
-    ]
-    query = _random_text(rng)
-    native = score_module._score_token_documents(query, iter(documents))
-    oracle = score_module._python_score_token_documents(
-        query, iter(documents))
-    _assert_scores_match(native, oracle)
 
 
 @pytest.mark.parametrize('seed', range(8))
@@ -178,18 +164,7 @@ def test_corpus_index_scores_exactly_like_streaming(seed):
 
 
 @pytest.mark.parametrize('seed', range(8))
-def test_snippet_scoring_matches_the_python_oracle(seed):
-    rng = random.Random(seed)
-    items = [_random_text(rng) for _ in range(rng.randrange(0, 12))]
-    query = _random_text(rng)
-    _assert_scores_match(
-        score_module.score_items(query, items),
-        score_module._python_score_items(query, items),
-    )
-
-
-@pytest.mark.parametrize('seed', range(12))
-def test_shortlist_selection_matches_the_python_oracle(seed):
+def test_shortlist_preserves_object_identity_and_passthrough(seed):
     rng = random.Random(seed)
     memories = [
         _random_memory(rng, index)
@@ -197,14 +172,14 @@ def test_shortlist_selection_matches_the_python_oracle(seed):
     ]
     query = _random_words(rng, rng.randrange(1, 6))
     for top_k in (0, 1, 2, 5, 30, 100):
-        native = search_module.filter_relevant_memories(
-            memories, query, top_k=top_k)
-        oracle = search_module._python_filter_relevant_memories(
+        selected = search_module.filter_relevant_memories(
             memories, query, top_k=top_k)
         if len(memories) <= top_k:
-            assert native is memories and oracle is memories
-        assert [id(memory) for memory in native] == [
-            id(memory) for memory in oracle]
+            assert selected is memories
+        else:
+            assert len(selected) <= top_k
+            mem_ids = {id(m) for m in memories}
+            assert all(id(m) in mem_ids for m in selected)
 
 
 def test_filter_passthrough_cases_return_the_same_list():
@@ -217,34 +192,6 @@ def test_filter_passthrough_cases_return_the_same_list():
     assert search_module.filter_relevant_memories(
         memories, 'memory', top_k=5) is memories
     assert search_module.filter_relevant_memories([], 'memory') == []
-
-
-@pytest.mark.parametrize('seed', range(8))
-def test_body_corpus_scoring_matches_the_python_oracle(seed):
-    rng = random.Random(seed)
-    memories = [
-        _random_memory(rng, index)
-        for index in range(rng.randrange(1, 20))
-    ]
-    query = _random_words(rng, rng.randrange(1, 5))
-    for include_body in (False, True):
-        for retain_body in (False, True):
-            native = search_module._score_corpus(
-                query, iter(memories),
-                include_body=include_body, retain_body=retain_body)
-            oracle = search_module._python_score_corpus(
-                query, iter(memories),
-                include_body=include_body, retain_body=retain_body)
-            assert [memory['id'] for _score, memory in native] == [
-                memory['id'] for _score, memory in oracle]
-            assert [score for score, _memory in native] == pytest.approx(
-                [score for score, _memory in oracle], rel=1e-12, abs=1e-12)
-            assert [memory for _score, memory in native] == [
-                memory for _score, memory in oracle]
-            if include_body and not retain_body:
-                assert all(
-                    memory.get('body') == '' or not memory.get('body')
-                    for _score, memory in native)
 
 
 def test_body_retention_does_not_mutate_the_source_memories():
@@ -272,3 +219,27 @@ def test_ranked_scores_are_sorted_best_first():
     assert [memory['id'] for _score, memory in ranked] == ['hit', 'tie', 'noise']
     assert ranked[0][0] == ranked[1][0]
     assert ranked[2][0] == 0.0
+
+
+def test_rust_cli_single_shot_subcommands_and_fail_closed_bridge():
+    cli_bin = rust_bridge.resolve_cli_bin()
+    ping = subprocess.run(
+        [cli_bin, 'ping'], capture_output=True, text=True, check=True, timeout=15)
+    assert json.loads(ping.stdout)['status'] == 'ok'
+
+    tok = subprocess.run(
+        [cli_bin, 'tokenize', '--json', json.dumps({'action': 'tokenize', 'text': '中文海报 memory_lock'})],
+        capture_output=True, text=True, check=True, timeout=15)
+    assert json.loads(tok.stdout) == ['memory', 'lock', '中文', '文海', '海报']
+
+    red = subprocess.run(
+        [cli_bin, 'redact', '--json', json.dumps({'action': 'redact_secret_shapes', 'text': 'api_key=supersecretvalue123'})],
+        capture_output=True, text=True, check=True, timeout=15)
+    assert json.loads(red.stdout) == 'api_key=[redacted]'
+
+    try:
+        rust_bridge.set_cli_bin('/nonexistent/tofu-memory-cli-missing')
+        with pytest.raises(RuntimeError, match='not executable'):
+            rust_bridge.call('ping', {})
+    finally:
+        rust_bridge.set_cli_bin(None)

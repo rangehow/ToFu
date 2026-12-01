@@ -1,14 +1,31 @@
-//! Native relevance kernels for Tofu memory.
+//! Pure-Rust memory engine for Tofu (`rlib`, standalone `tofu-memory-cli`, and
+//! optional PyO3 `cdylib` under `--features python`).
 //!
-//! Pure Rust, byte-compatible with the Python owner:
-//! `lib/memory/relevance/_tokenize.py` (CJK bigram + Latin tokenizer),
-//! `_score.py` (BM25 scoring pass and retained corpus index) and
-//! `_search.py` (memory shortlist selection). The Python modules keep their
-//! `_python_*` bodies as the oracle and fall back to them whenever this
-//! extension is absent or a value cannot be represented natively.
+//! Owns CJK/Latin tokenization, BM25 streaming & corpus-index scoring, memory
+//! contracts & trust derivation, credential-shape scanning & redaction,
+//! YAML/JSON frontmatter parsing & serialization, storage record assembly &
+//! eligibility & snapshot merging, bounded LRU metadata caching, per-turn
+//! prefetch selection & `<relevant_memories>` rendering, owner-memory lookup &
+//! provenance formatting, My Context structured store & profile consolidation,
+//! working-facts pure kernels, trigger backfill, verdict ledgers, and canonical
+//! tool schemas.
 
+pub mod cache;
+pub mod consolidate;
+pub mod contracts;
+pub mod frontmatter;
+pub mod owner_memory;
+pub mod prefetch;
+pub mod profile;
 #[cfg(feature = "python")]
 pub mod python;
+pub mod redact;
+pub mod rpc;
+pub mod schemas;
 pub mod score;
 pub mod search;
+pub mod storage;
 pub mod tokenize;
+pub mod triggers;
+pub mod verification;
+pub mod working_facts;

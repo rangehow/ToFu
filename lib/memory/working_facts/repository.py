@@ -4,11 +4,11 @@ The explicit conversation check precedes every read/write. No SQL, filesystem
 storage, module-global owner, or model-controlled namespace crosses this seam.
 """
 from copy import deepcopy
-import hashlib
 import json
 
 from lib.error_envelope import BadRequest
 from lib.identity import PrincipalContext
+from lib.memory import _rust_bridge as _rb
 from lib.storage import StorageError, get_storage_client
 from .contract import limit
 
@@ -26,13 +26,16 @@ class FactNotFound(FactsUnavailable):
 
 
 def digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-        separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+    return _rb.call('working-facts', {'action': 'digest', 'value': value})
 
 
 def record_payload(owner, tenant, conversation_id):
-    key = digest([owner, tenant, str(conversation_id)])
-    return {'namespace': 'working_facts_v1', 'key': key, 'user_id': owner}
+    return _rb.call('working-facts', {
+        'action': 'record_payload',
+        'owner': owner,
+        'tenant': tenant,
+        'conversation_id': str(conversation_id),
+    })
 
 
 def facts_read_request(conversation_id: str, principal: PrincipalContext):

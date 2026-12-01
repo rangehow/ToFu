@@ -1,218 +1,152 @@
-"""Single BM25 formula: streaming core, reusable corpus index, text scorer.
+"""Single-path Rust BM25 scorer: streaming core, reusable corpus index, snippet scorer."""
 
-The streaming core retains only each document's length and query-term
-frequencies, never the corpus-wide token lists; body search uses it. The
-immutable :class:`TokenCorpusIndex` keeps one tokenized corpus's per-document
-term counts so repeated queries over an unchanged metadata corpus skip
-re-tokenization. Both feed the same final scoring pass, and memory search,
-automatic prefetch, and generic snippet ranking share it, so cost
-optimizations cannot drift scores.
-"""
+from __future__ import annotations
 
-import math
-from collections import Counter
 from collections.abc import Iterable
+import weakref
 
 from lib.log import get_logger
-from lib.memory.relevance._tokenize import (
-    BM25_B,
-    BM25_K1,
-    _python_tokenize,
-    _tokenize,
-)
+from lib.memory import _rust_bridge as _rb
+from lib.memory.relevance._tokenize import BM25_B, BM25_K1, _tokenize, _utf8_safe
 
 logger = get_logger(__name__)
 
 try:
     import tofu_memory as _native
-except ImportError:  # source checkout / pure install: Python oracle below.
+except ImportError:
     _native = None
 
+_STREAM_BATCH_SIZE = 8
+_STREAM_BATCH_MAX_TOKENS = 512
 
-def _python_score_token_documents(
-    query: str,
-    token_documents: Iterable[list[str]],
-) -> list[tuple[int, float]]:
-    """Return source-ordered BM25 scores while consuming documents once.
 
-    Only query-term frequencies survive each iteration. Peak retained state is
-    therefore ``O(document_count × distinct_query_terms)`` instead of
-    ``O(all_corpus_tokens)``. Every source document, including a zero-score
-    document, receives one result so callers can preserve legacy fallback and
-    stable-tie behavior.
-    """
-    query_tokens = _python_tokenize(query)
-    if not query_tokens:
-        return []
-
-    query_terms = set(query_tokens)
-    document_stats: list[tuple[int, dict[str, int]]] = []
-    document_frequency = {term: 0 for term in query_terms}
-    total_document_length = 0
-
-    for tokens in token_documents:
-        document_length = len(tokens)
-        total_document_length += document_length
-        term_frequency: dict[str, int] = {}
-        for token in tokens:
-            if token in query_terms:
-                term_frequency[token] = term_frequency.get(token, 0) + 1
-        for term in term_frequency:
-            document_frequency[term] += 1
-        document_stats.append((document_length, term_frequency))
-
-    return _python_score_query_term_frequencies(
-        query_terms, document_stats, document_frequency, total_document_length)
+def _drop_corpus_handle(handle: int, gen: int) -> None:
+    if _rb.daemon_generation() != gen:
+        return
+    try:
+        _rb.call('bm25', {'action': 'corpus_drop', 'handle': handle}, retry=False)
+    except Exception:
+        pass
 
 
 def _score_token_documents(
     query: str,
     token_documents: Iterable[list[str]],
 ) -> list[tuple[int, float]]:
-    """Native streaming BM25 pass, with the Python oracle as fallback."""
-    if _native is not None and isinstance(query, str):
+    """Stream token documents into the Rust BM25 scorer with O(1) Python retention."""
+    if not isinstance(query, str):
+        raise TypeError('query must be a string')
+    safe_query = _utf8_safe(query)
+    if _native is not None:
         return _native.score_token_documents(
-            _tokenize(query), token_documents, BM25_K1, BM25_B)
-    return _python_score_token_documents(query, token_documents)
+            _tokenize(safe_query), token_documents, BM25_K1, BM25_B)
 
-
-def _python_score_query_term_frequencies(
-    query_terms: set[str],
-    document_stats: list[tuple[int, dict[str, int]]],
-    document_frequency: dict[str, int],
-    total_document_length: int,
-) -> list[tuple[int, float]]:
-    """Final BM25 pass shared by the streaming core and the corpus index."""
-    document_count = len(document_stats)
-    if not document_count:
+    begin = _rb.call('bm25', {'action': 'stream_begin', 'query': safe_query})
+    handle = begin['handle']
+    if begin.get('empty_query'):
+        _rb.call('bm25', {'action': 'stream_drop', 'handle': handle}, retry=False)
         return []
-    average_document_length = total_document_length / document_count
-
-    scores: list[tuple[int, float]] = []
-    for index, (document_length, term_frequency) in enumerate(document_stats):
-        score = 0.0
-        for term in query_terms:
-            frequency = term_frequency.get(term, 0)
-            if frequency == 0:
-                continue
-            frequency_in_documents = document_frequency[term]
-            inverse_document_frequency = math.log(
-                (document_count - frequency_in_documents + 0.5)
-                / (frequency_in_documents + 0.5)
-                + 1.0
-            )
-            numerator = frequency * (BM25_K1 + 1)
-            denominator = frequency + BM25_K1 * (
-                1 - BM25_B
-                + BM25_B * document_length / average_document_length
-            )
-            score += inverse_document_frequency * numerator / denominator
-        scores.append((index, score))
-    return scores
+    try:
+        batch: list[list[str]] = []
+        batch_tokens = 0
+        for tokens in token_documents:
+            batch.append(tokens)
+            batch_tokens += len(tokens)
+            if len(batch) >= _STREAM_BATCH_SIZE or batch_tokens >= _STREAM_BATCH_MAX_TOKENS:
+                _rb.call('bm25', {
+                    'action': 'stream_push_tokens',
+                    'handle': handle,
+                    'batch': batch,
+                }, retry=False)
+                batch.clear()
+                batch_tokens = 0
+        if batch:
+            _rb.call('bm25', {
+                'action': 'stream_push_tokens',
+                'handle': handle,
+                'batch': batch,
+            }, retry=False)
+            batch.clear()
+        rows = _rb.call('bm25', {
+            'action': 'stream_finish',
+            'handle': handle,
+            'k1': BM25_K1,
+            'b': BM25_B,
+            'sort': False,
+        }, retry=False)
+        return [(int(idx), float(sc)) for idx, sc in rows]
+    except BaseException:
+        try:
+            _rb.call('bm25', {'action': 'stream_drop', 'handle': handle}, retry=False)
+        except Exception:
+            pass
+        raise
 
 
 class TokenCorpusIndex:
-    """Immutable per-document term counts of one source-ordered corpus.
+    """Rust-backed immutable per-document term counts for repeated BM25 queries."""
 
-    ``score(query)`` returns exactly what :func:`_score_token_documents`
-    returns for the same token documents: it derives the same query-term
-    statistics from retained counts and runs the same final pass. Equal token
-    strings share one object, so retention follows the corpus vocabulary.
-    """
-
-    __slots__ = (
-        '_document_lengths',
-        '_term_counts',
-        '_total_document_length',
-        '_native_index',
-    )
+    __slots__ = ('_native_index', '_handle', '_finalizer', '__weakref__')
 
     def __init__(self, token_documents: Iterable[list[str]]) -> None:
         if _native is not None:
             self._native_index = _native._TokenCorpusIndex(token_documents)
+            self._handle = None
+            self._finalizer = None
             return
         self._native_index = None
-        vocabulary: dict[str, str] = {}
-        document_lengths: list[int] = []
-        term_counts: list[dict[str, int]] = []
+        created = _rb.call('bm25', {'action': 'corpus_create'})
+        handle = int(created['handle'])
+        self._handle = handle
+        self._finalizer = weakref.finalize(self, _drop_corpus_handle, handle, _rb.daemon_generation())
+        batch: list[list[str]] = []
         for tokens in token_documents:
-            document_lengths.append(len(tokens))
-            term_counts.append({
-                vocabulary.setdefault(term, term): frequency
-                for term, frequency in Counter(tokens).items()
-            })
-        self._document_lengths = tuple(document_lengths)
-        self._term_counts = tuple(term_counts)
-        self._total_document_length = sum(document_lengths)
+            batch.append(tokens)
+            if len(batch) >= _STREAM_BATCH_SIZE:
+                _rb.call('bm25', {
+                    'action': 'corpus_push',
+                    'handle': handle,
+                    'batch': batch,
+                }, retry=False)
+                batch.clear()
+        if batch:
+            _rb.call('bm25', {
+                'action': 'corpus_push',
+                'handle': handle,
+                'batch': batch,
+            }, retry=False)
 
     def score(self, query: str) -> list[tuple[int, float]]:
         """Return source-ordered BM25 scores for every indexed document."""
-        if self._native_index is not None and isinstance(query, str):
-            return self._native_index.score(
-                _tokenize(query), BM25_K1, BM25_B)
-        return self._python_score(query)
-
-    def _python_score(self, query: str) -> list[tuple[int, float]]:
-        query_tokens = _python_tokenize(query)
-        if not query_tokens:
-            return []
-
-        query_terms = set(query_tokens)
-        document_stats: list[tuple[int, dict[str, int]]] = []
-        document_frequency = {term: 0 for term in query_terms}
-        for document_length, counts in zip(
-                self._document_lengths, self._term_counts):
-            term_frequency = {
-                term: counts[term] for term in query_terms if term in counts}
-            for term in term_frequency:
-                document_frequency[term] += 1
-            document_stats.append((document_length, term_frequency))
-
-        return _python_score_query_term_frequencies(
-            query_terms,
-            document_stats,
-            document_frequency,
-            self._total_document_length,
-        )
-
-
-def _python_score_items(query: str, items: list[str]) -> list[tuple[int, float]]:
-    """Score each snippet in *items* against *query* with BM25.
-
-    A thin reuse of the same tokenizer + BM25 formula that backs
-    :func:`filter_relevant_memories` / :func:`search_memories`, generalised
-    to plain strings so callers (e.g. the preference-profile detail tier) can
-    relevance-gate arbitrary text without re-implementing a scorer.
-
-    Args:
-        query: The query text (typically the last user message).
-        items: Snippets to score (e.g. profile bullet lines).
-
-    Returns:
-        ``[(index, score), ...]`` sorted by score descending (index-stable on
-        ties), covering ONLY items with score > 0. An empty query or empty
-        item list yields ``[]``.
-    """
-    if not query or not items:
-        return []
-    scored = [
-        (index, score)
-        for index, score in _python_score_token_documents(
-            query, (_python_tokenize(item) for item in items))
-        if score > 0
-    ]
-
-    scored.sort(key=lambda x: (-x[1], x[0]))
-    return scored
+        if not isinstance(query, str):
+            raise TypeError('query must be a string')
+        safe_query = _utf8_safe(query)
+        if self._native_index is not None:
+            return self._native_index.score(_tokenize(safe_query), BM25_K1, BM25_B)
+        rows = _rb.call('bm25', {
+            'action': 'corpus_score',
+            'handle': self._handle,
+            'query': safe_query,
+            'k1': BM25_K1,
+            'b': BM25_B,
+        }, retry=False)
+        return [(int(idx), float(sc)) for idx, sc in rows]
 
 
 def score_items(query: str, items: list[str]) -> list[tuple[int, float]]:
-    """Native snippet scorer, with the Python oracle as fallback."""
-    if (_native is not None and isinstance(query, str) and isinstance(items, list)
-            and all(isinstance(item, str) for item in items)):
-        try:
-            return _native.score_items(
-                _tokenize(query), items, BM25_K1, BM25_B)
-        except UnicodeEncodeError:
-            return _python_score_items(query, items)
-    return _python_score_items(query, items)
+    """Score plain text snippets against *query* using Rust BM25 (score > 0, best first)."""
+    if not query or not items:
+        return []
+    safe_query = _utf8_safe(query)
+    safe_items = [_utf8_safe(item) if isinstance(item, str) else item for item in items]
+    if _native is not None and isinstance(safe_query, str) and isinstance(safe_items, list) and all(
+            isinstance(item, str) for item in safe_items):
+        return _native.score_items(_tokenize(safe_query), safe_items, BM25_K1, BM25_B)
+    rows = _rb.call('bm25', {
+        'action': 'score_items',
+        'query': safe_query,
+        'items': safe_items,
+        'k1': BM25_K1,
+        'b': BM25_B,
+    })
+    return [(int(idx), float(sc)) for idx, sc in rows]

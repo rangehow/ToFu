@@ -6,6 +6,7 @@ The seal retains the selected quote's provenance, not a second result archive.
 """
 from dataclasses import dataclass
 
+from lib.memory import _rust_bridge as _rb
 from .repository import digest
 
 
@@ -20,9 +21,13 @@ class VerifiedToolQuote:
 def prune_tool_seals(document):
     if '_toolSources' not in document:
         return
-    retained = {digest(source) for fact in document['facts'].values()
-                for source in fact['sources'] if source['kind'] == 'tool_result'}
-    document['_toolSources'] = {key: value for key, value in document['_toolSources'].items() if key in retained}
+    updated = _rb.call('working-facts', {
+        'action': 'prune_seals',
+        'document': document,
+        'source_kind': 'tool_result',
+        'seal_field': '_toolSources',
+    })
+    document['_toolSources'] = updated.get('_toolSources', {})
 
 
 class ToolSources:

@@ -5,7 +5,7 @@
 //! task results in `core/records.rs`, events and rate limits in
 //! `core/events.rs`, recent projects and relink in `core/project.rs`.
 
-mod codecs;
+pub(crate) mod codecs;
 mod events;
 mod invocations;
 mod project;

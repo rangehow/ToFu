@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from lib.storage_authority_sql.migration import tofudb_migration_import as importer
+from lib.storage.tofudb_migration import tofudb_migration_import as importer
 
 pytestmark = pytest.mark.unit
 

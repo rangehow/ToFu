@@ -5,7 +5,7 @@
 This subpackage owns the one-way, offline SQLite → native TofuDB import. It is
 an operator-only boundary: never a startup, wire, or live serving path. The
 single runtime consumer is `lib/database_panel/switch.py`, which launches
-`lib.storage_authority_sql.migration.tofudb_migration_import` as a separate
+`lib.storage.tofudb_migration.tofudb_migration_import` as a separate
 subprocess. Native migration semantics are defined in `docs/STORAGE_TOFUDB.md`;
 operational bounds in `docs/STORAGE_OPERATIONS.md`.
 

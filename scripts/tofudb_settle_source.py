@@ -15,7 +15,7 @@ what it would settle. It never deletes user content: each running Turn becomes
 conversation revision, exactly as ``turn.recover`` does.
 
 The settling implementation lives in
-``lib/storage_authority_sql/migration/source_settlement.py`` so the Settings →
+``lib/storage/tofudb_migration/source_settlement.py`` so the Settings →
 Database migration can settle its own snapshot copy through the same authority.
 """
 
@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lib.storage_authority_sql.migration.source_settlement import (  # noqa: E402
+from lib.storage.tofudb_migration.source_settlement import (  # noqa: E402
     SettlementRefused,
     settle_source,
 )

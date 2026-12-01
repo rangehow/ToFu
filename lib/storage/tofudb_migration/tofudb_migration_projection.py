@@ -9,7 +9,7 @@ from lib.storage_authority_sql.turn_projection_head import projection_head_state
 
 
 def require_materialized_turns(source):
-    from lib.storage_authority_sql.migration.tofudb_migration_import import MigrationImportError
+    from lib.storage.tofudb_migration.tofudb_migration_import import MigrationImportError
 
     checkpoint_table = 'storage_turn_projection_checkpoints'
     if checkpoint_table in source.tables and source.table_has_rows(checkpoint_table):

@@ -17,7 +17,7 @@ from lib.storage_authority_sql.archived_message_codec import (
 )
 from lib.storage.generated_tofudb_migration import MAX_FROZEN_TRANSCRIPT_SOURCE_BYTES
 from lib.storage_authority_sql.projection_codec import ProjectionCodecError
-from lib.storage_authority_sql.migration.tofudb_migration_source import MigrationSourceError, SQLiteMigrationSource
+from lib.storage.tofudb_migration.tofudb_migration_source import MigrationSourceError, SQLiteMigrationSource
 
 
 _JSON_STRUCTURE = re.compile(rb'["\\\\{}\[\]]')

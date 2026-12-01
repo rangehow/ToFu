@@ -26,12 +26,6 @@ from lib.storage.startup_control import StartupProgressCallback
 from lib.storage.storage_metric_policy import bounded_storage_metric_sample_capacity
 from lib.log import get_logger
 from lib.storage_authority_sql.adapters.base import Backend, Operation, receipt_cacheable
-from lib.storage_authority_sql.adapters.sqlite_checkpointer import (
-    WalCheckpointer,
-)
-from lib.storage_authority_sql.adapters.sqlite_wal_coalesce import (
-    WalCoalescing, connection_target, wal_coalescing,
-)
 from lib.storage_authority_sql.adapters.sqlite_read_pool import (
     DemandSQLiteReadPool, SQLiteReadSlot as _ReadSlot,
 )
@@ -77,36 +71,6 @@ _CONCURRENCY_VERDICT_CODES = frozenset({
 })
 logger = get_logger('tofu.storage.sidecar.sqlite')
 
-
-def _verify_readonly_backup(path: Path, deadline_at: float) -> None:
-    """Run integrity_check without allowing last-close WAL side effects."""
-    connection = sqlite3.connect(
-        f'{path.as_uri()}?mode=ro', uri=True, isolation_level=None)
-    try:
-        connection.execute('PRAGMA query_only=ON')
-        setter = getattr(connection, 'setconfig', None)
-        no_close_checkpoint = getattr(
-            sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
-        if setter is not None and no_close_checkpoint is not None:
-            setter(no_close_checkpoint, 1)
-
-        def enforce_deadline() -> int:
-            return 1 if time.monotonic() >= deadline_at else 0
-
-        connection.set_progress_handler(enforce_deadline, 10_000)
-        try:
-            result = connection.execute('PRAGMA integrity_check').fetchone()[0]
-        except sqlite3.OperationalError as exc:
-            if time.monotonic() >= deadline_at:
-                raise StorageError(
-                    'database_timeout', 'SQLite backup verification deadline expired',
-                    True, 100) from exc
-            raise
-        if result != 'ok':
-            raise StorageError(
-                'database_integrity', 'SQLite backup verification failed')
-    finally:
-        connection.close()
 
 def _open_backup_target(path: Path, deadline_at: float) -> sqlite3.Connection:
     """Open a backup target connection with deadline enforcement armed.
@@ -1457,29 +1421,21 @@ class SQLiteBackend(Backend):
         self._metrics = {'queries': 0, 'query_failures': 0, 'pool_rotations': 0}
         self._turn_projection_cache = TurnProjectionCache(
             config.turn_projection_cache_mib * 1024 * 1024)
-        # Fast-path authority (see lib/storage_authority_sql/fastpath.py): when a
-        # measured-local filesystem wins decisively, the write front opens
-        # THERE and the shipper keeps a durable shadow on the data dir.
         self._authority_path = config.sqlite_path
         self._authority_uuid = ''
-        self._fastpath_decision: Any = None
-        self._preflight_fastpath: dict[str, Any] = {'active': False}
+        self._preflight_fastpath: dict[str, Any] = {
+            'active': False, 'reason': 'retired_in_python_use_rust',
+        }
         self._authority_storage_class = 'unknown'
         self._authority_filesystem_type = 'unknown'
-        self._shipper: Any = None
-        self._checkpointer: WalCheckpointer | None = None
-        self._anchor_connection: sqlite3.Connection | None = None
         self._backup_lock = threading.Lock()
         self._turn_search_projection: Any = None
         self._turn_search_projection_error = ''
-        self._wal_coalescing = WalCoalescing(None, 'backend not started')
         self._writer_configuration: dict[str, Any] = {}
 
     def _connect(self, *, query_only: bool) -> sqlite3.Connection:
-        database, uri = connection_target(self._authority_path, self._wal_coalescing.vfs)
         connection = sqlite3.connect(
-            database,
-            uri=uri,
+            str(self._authority_path),
             timeout=self.config.acquire_timeout_s,
             isolation_level=None,
             check_same_thread=False,
@@ -1487,8 +1443,6 @@ class SQLiteBackend(Backend):
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA busy_timeout=2000')
         connection.execute('PRAGMA foreign_keys=ON')
-        if self._fastpath_active:
-            self._arm_no_checkpoint_on_close(connection)
         if query_only:
             connection.execute('PRAGMA query_only=ON')
         else:
@@ -1498,67 +1452,27 @@ class SQLiteBackend(Backend):
                 raise StorageError(
                     'database_unavailable', 'SQLite WAL mode is unavailable')
             connection.execute('PRAGMA synchronous=FULL')
-            # SQLite otherwise gives this sole cross-domain writer only 2 MiB
-            # of page cache.  On a large/FUSE authority that turns a small
-            # indexed UPSERT into avoidable random reads.  The launch-time
-            # resource profile supplies a bounded MiB budget; negative
-            # cache_size means KiB rather than a page-count guess.
             writer_cache_kib = self.config.sqlite_writer_cache_mib * 1024
             connection.execute(f'PRAGMA cache_size=-{writer_cache_kib}')
-            # Checkpoints never run inside a writer COMMIT: the fastpath
-            # shipper owns them on that path, and WalCheckpointer owns SQLite's
-            # 4,096-frame rule on its own connection on every other path. The
-            # checkpointer works with or without the coalescing VFS; only its
-            # exact frame counters come from that shim.
-            connection.execute('PRAGMA wal_autocheckpoint=0')
+            connection.execute('PRAGMA wal_autocheckpoint=1000')
         return connection
-
-    def _connect_checkpointer(self) -> sqlite3.Connection:
-        connection = self._connect(query_only=True)
-        # The checkpoint syncs the database before its backfill restarts the
-        # WAL, as the writer's own checkpoint did.
-        connection.execute('PRAGMA synchronous=FULL')
-        return connection
-
-    @property
-    def _fastpath_active(self) -> bool:
-        return self._authority_path != self.config.sqlite_path
 
     def diagnostic_locator(self) -> dict[str, Any]:
         """Describe the active file without exposing the private RPC token."""
-        locator: dict[str, Any] = {
+        return {
             'format': 'tofu.storage-locator/v1',
             'backend': self.name,
             'authority_path': str(self._authority_path.resolve()),
             'configured_path': str(self.config.sqlite_path.resolve()),
-            'fastpath_active': self._fastpath_active,
+            'fastpath_active': False,
         }
-        decision = self._fastpath_decision
-        if self._fastpath_active and decision is not None and decision.shadow_dir:
-            locator['shadow_dir'] = str(Path(decision.shadow_dir).resolve())
-        return locator
-
-    @staticmethod
-    def _arm_no_checkpoint_on_close(connection: sqlite3.Connection) -> None:
-        # A last-connection close would otherwise checkpoint the WAL outside
-        # the shipper's control.  Python 3.12+ exposes the dbconfig; the
-        # anchor connection held for the backend's lifetime covers drivers
-        # that predate it (a still-open connection means no close-checkpoint).
-        setter = getattr(connection, 'setconfig', None)
-        flag = getattr(sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
-        if setter is not None and flag is not None:
-            try:
-                setter(flag, 1)
-            except sqlite3.Error:
-                logger.debug('NO_CKPT_ON_CLOSE rejected by driver')
 
     def _scratch_recovery_preflight(self) -> None:
         path = self._authority_path.parent / '.storage-wal-preflight.sqlite3'
         for suffix in ('', '-wal', '-shm'):
             path.with_name(path.name + suffix).unlink(missing_ok=True)
         try:
-            database, uri = connection_target(path, self._wal_coalescing.vfs)
-            connection = sqlite3.connect(database, uri=uri, isolation_level=None)
+            connection = sqlite3.connect(str(path), isolation_level=None)
             connection.execute('PRAGMA journal_mode=WAL')
             connection.execute('PRAGMA synchronous=FULL')
             connection.execute('CREATE TABLE durability_probe(value TEXT NOT NULL)')
@@ -1579,46 +1493,18 @@ class SQLiteBackend(Backend):
 
     def start(self) -> dict[str, Any]:
         _place_temporary_files()
-        self._wal_coalescing = wal_coalescing()
         report = run_filesystem_preflight(self.config.data_dir)
-        from lib.storage_authority_sql import fastpath
-        decision = fastpath.decide(self.config.data_dir)
-        self._fastpath_decision = decision
-        if decision.active:
-            self._authority_path = fastpath.reconcile(
-                decision,
-                self.config.sqlite_path,
-                startup_progress=self._startup_progress,
-            )
-            report_fastpath = {
-                'active': self._fastpath_active,
-                'reason': decision.reason,
-                'benchmark': decision.benchmark,
-                'local_dir': str(decision.local_dir or ''),
-            }
-            if self._fastpath_active:
-                logger.info('[fastpath] write front at %s (shadow: %s)',
-                            self._authority_path, decision.shadow_dir)
-            else:
-                # Split-brain guard inside reconcile refused the front.
-                report_fastpath['reason'] = 'reconcile refused; classic path'
-        else:
-            fastpath.require_classic_authority_is_current(
-                self.config.data_dir)
-            report_fastpath = {
-                'active': False, 'reason': decision.reason,
-                'benchmark': decision.benchmark,
-            }
-        self._preflight_fastpath = report_fastpath
-        if self._fastpath_active:
-            from lib.storage.storage_capabilities import describe_mount
-
-            authority_mount = describe_mount(self._authority_path.parent)
-            self._authority_storage_class = authority_mount.storage_class
-            self._authority_filesystem_type = authority_mount.filesystem_type
-        else:
-            self._authority_storage_class = report.storage_class
-            self._authority_filesystem_type = report.filesystem_type
+        shadow_manifest = self.config.data_dir / 'fastpath-shadow' / 'manifest.json'
+        if shadow_manifest.exists():
+            raise StorageError(
+                'database_unavailable',
+                'fastpath shadow present; classic Python SQLite backend refuses '
+                'to open possibly stale data/tofu.db; use Rust tofu-sql-authority')
+        self._preflight_fastpath = {
+            'active': False, 'reason': 'retired_in_python_use_rust',
+        }
+        self._authority_storage_class = report.storage_class
+        self._authority_filesystem_type = report.filesystem_type
         self._scratch_recovery_preflight()
         writer_connection = self._connect(query_only=False)
         try:
@@ -1719,8 +1605,7 @@ class SQLiteBackend(Backend):
             self._writer_configuration = {
                 'journal_mode': writer_connection.execute('PRAGMA main.journal_mode').fetchone()[0],
                 'synchronous': writer_connection.execute('PRAGMA main.synchronous').fetchone()[0],
-                'coalescing_vfs_selected': bool(self._wal_coalescing.vfs and writer_connection.execute(
-                    'SELECT tofu_wal_coalescing_selected()').fetchone()[0]),
+                'coalescing_vfs_selected': False,
             }
         except BaseException:
             writer_connection.rollback()
@@ -1736,34 +1621,6 @@ class SQLiteBackend(Backend):
             event_read_epoch=self._event_read_epoch,
             worker_lease_clock=self._worker_lease_clock,
         )
-        if self._fastpath_active:
-            # Keep one connection open for the backend's lifetime so a
-            # read-pool rotation can never become the last close and trigger
-            # an uncontrolled close-checkpoint (belt-and-braces alongside
-            # NO_CKPT_ON_CLOSE).
-            self._anchor_connection = self._connect(query_only=True)
-            from lib.storage_authority_sql.shipper import WalShipper
-            self._shipper = WalShipper(
-                self._authority_path,
-                self._fastpath_decision.shadow_dir,
-                authority_uuid=self._authority_uuid,
-                checkpoint_fn=self._checkpoint_for_shipper,
-                checkpoint_deadline_fn=self._checkpoint_for_shipper,
-                wal_budget_max_bytes=(
-                    self.config.fastpath_wal_rebase_max_mib * 1024 ** 2),
-            )
-            self._shipper.start()
-            self._writer._on_commit = self._shipper.notify_commit
-            # The local half of the split-brain guard: reconcile() compares
-            # this against the shadow manifest before trusting either side.
-            fastpath.write_local_manifest(self._authority_path.parent, {
-                'authority_uuid': self._authority_uuid,
-                'shadow_dir': str(self._fastpath_decision.shadow_dir),
-            })
-        else:
-            self._checkpointer = WalCheckpointer(self._connect_checkpointer)
-            self._writer._on_commit = self._checkpointer.notify_commit
-            self._writer._between_batches = self._checkpointer.finish_on_writer
         self._preflight = report.as_dict()
         self._writer.worker_control = self.worker_control
         self._reads_started = True
@@ -1793,26 +1650,6 @@ class SQLiteBackend(Backend):
                 '[turn-search] local projection failed to start; '
                 'conversation search is degraded')
         return self.health()
-
-    def _checkpoint_for_shipper(self, deadline_at: float | None = None) -> None:
-        """Run a TRUNCATE checkpoint on the writer thread (raw, no wrapping
-        transaction) and raise if the WAL could not be fully checkpointed."""
-        if self._writer is None:
-            raise StorageError('database_unavailable', 'SQLite writer is not ready', True, 100)
-
-        def op(session: SQLiteSession) -> None:
-            row = session.fetch_one('PRAGMA wal_checkpoint(TRUNCATE)')
-            busy = int(next(iter(row.values()))) if row else 1
-            if busy:
-                raise StorageError(
-                    'database_busy', 'Fastpath checkpoint waited out readers', True, 100)
-
-        checkpoint_deadline = time.monotonic() + 120.0
-        if deadline_at is not None:
-            checkpoint_deadline = min(checkpoint_deadline, float(deadline_at))
-        self._writer.submit(
-            op, 'maintenance', checkpoint_deadline,
-            operation_name='fastpath.checkpoint', raw=True)
 
     def _acquire_read(self, deadline_at: float) -> _ReadSlot:
         if not self._reads_started:
@@ -1906,9 +1743,9 @@ class SQLiteBackend(Backend):
         # the capability decision before queueing anything on the sole writer;
         # the explicit offline compactor remains the safe whole-file path.
         if operation_name == 'system.reclaim':
-            from lib.storage_authority_sql.reclaim_policy import online_reclaim_allowed
-
-            if not online_reclaim_allowed(self._authority_storage_class):
+            if str(self._authority_storage_class or '').strip().lower() not in {
+                'local-block', 'memory-filesystem', 'container-overlay',
+            }:
                 return {
                     'reclaimed': 0,
                     'offline_required': True,
@@ -2003,12 +1840,6 @@ class SQLiteBackend(Backend):
             writer['queue_depths'] = self._writer.queue_depths()
             writer['commit_latency'] = self._writer.commit_latency_stats()
         readers = self._readers.snapshot()
-        fastpath_status = dict(self._preflight_fastpath)
-        if self._shipper is not None:
-            fastpath_status['shipper'] = self._shipper.status()
-        checkpointer = (
-            self._checkpointer.status() if self._checkpointer is not None
-            else {'active': False})
         return {
             'backend': self.name,
             'sqlite_version': sqlite3.sqlite_version,
@@ -2028,9 +1859,9 @@ class SQLiteBackend(Backend):
             'queries': {**self._metrics, 'pool_rotations': readers['rotations']},
             'writer': writer,
             'writer_configuration_at_open': dict(self._writer_configuration) if self._writer else {},
-            'fastpath': fastpath_status,
-            'wal_coalescing': self._wal_coalescing.report(),
-            'wal_checkpointer': checkpointer,
+            'fastpath': dict(self._preflight_fastpath),
+            'wal_coalescing': {'active': False, 'reason': 'retired_in_python_use_rust'},
+            'wal_checkpointer': {'active': False},
             'deferred_schema': {
                 'automatic_build': 'fresh-authority-only',
                 'missing_indexes': list(self._deferred_schema_missing),
@@ -2091,14 +1922,6 @@ class SQLiteBackend(Backend):
         temporary = backups / f'.{target.name}.tmp-{uuid.uuid4().hex}'
         if target.exists():
             raise StorageError('database_conflict', 'Backup target already exists')
-        if self._shipper is not None:
-            return self._backup_fastpath_locked(
-                backups,
-                target,
-                temporary,
-                reclaimed=reclaimed,
-                deadline_at=deadline_at,
-            )
         slot = self._acquire_read(deadline_at)
         destination = None
         try:
@@ -2192,136 +2015,6 @@ class SQLiteBackend(Backend):
                 finally:
                     retire_job_manifest(temporary)
 
-    def _backup_fastpath_locked(
-        self,
-        backups: Path,
-        target: Path,
-        temporary: Path,
-        *,
-        reclaimed: int,
-        deadline_at: float,
-    ) -> dict[str, Any]:
-        """Back up a fastpath front through one stable shipper generation."""
-        estimated_bytes = self._authority_path.stat().st_size
-        capacity = capacity_preflight(
-            backups,
-            estimated_bytes,
-            allow_verified_rotation=True,
-        )
-        budget_rotation_required = bool(
-            capacity['budget_rotation_required'])
-        retire_verified_artifacts = {
-            str(name) for name in capacity['retire_verified_artifacts']
-        }
-        if budget_rotation_required:
-            logger.info(
-                '[backup] recovery-copy peak exceeds budget; publishing one '
-                'verified hard-link replacement before retiring %d old backup(s)',
-                len(retire_verified_artifacts),
-            )
-        write_job_manifest(
-            temporary,
-            source=self._authority_path,
-            state='copying',
-            extra={
-                'estimated_bytes': capacity['estimated_bytes'],
-                'budget_rotation_required': budget_rotation_required,
-            },
-        )
-        published = False
-        try:
-            try:
-                if budget_rotation_required:
-                    pinned = self._shipper.pin_checkpointed_snapshot_for_backup(
-                        temporary,
-                        deadline_at=deadline_at,
-                        require_hardlink=True,
-                    )
-                else:
-                    pinned = self._shipper.pin_checkpointed_snapshot_for_backup(
-                        temporary,
-                        deadline_at=deadline_at,
-                    )
-            except TimeoutError as exc:
-                raise StorageError(
-                    'database_timeout', str(exc), True, 100) from exc
-            write_job_manifest(
-                temporary,
-                source=self._authority_path,
-                state='verifying',
-                extra={
-                    'estimated_bytes': capacity['estimated_bytes'],
-                    'snapshot_generation': pinned['generation'],
-                    'copy_strategy': pinned['copy_strategy'],
-                    'recovery_point_at': pinned['recovery_point_at'],
-                },
-            )
-            _verify_readonly_backup(temporary, deadline_at)
-            fsync_file(temporary)
-            size = temporary.stat().st_size
-            checksum = sha256_file(temporary, deadline_at)
-            recovery_point_at = datetime.fromtimestamp(
-                float(pinned['recovery_point_at']),
-                tz=timezone.utc,
-            ).isoformat()
-            os.replace(temporary, target)
-            fsync_directory(backups)
-            manifest = {
-                'format': 'tofu.storage-backup.v1',
-                'backend': self.name,
-                'created_at': datetime.now(timezone.utc).isoformat(),
-                'artifact': target.name,
-                'bytes': size,
-                'sha256': checksum,
-                'integrity': 'ok',
-                'source_mode': 'fastpath-checkpointed-shadow',
-                'snapshot_generation': pinned['generation'],
-                'copy_strategy': pinned['copy_strategy'],
-                'recovery_point_at': recovery_point_at,
-            }
-            manifest_path = target.with_name(target.name + '.manifest.json')
-            write_json_durable(manifest_path, manifest)
-            published = True
-            pruned = prune_verified_backups(
-                backups,
-                preserve=target,
-                retire_names=retire_verified_artifacts,
-            )
-            return {
-                'ok': True,
-                'backup': str(target.relative_to(self.config.project_root)),
-                'manifest': str(
-                    manifest_path.relative_to(self.config.project_root)),
-                'bytes': size,
-                'sha256': checksum,
-                'estimated_bytes': capacity['estimated_bytes'],
-                'recovery_copy_budget_bytes': capacity[
-                    'recovery_copy_budget_bytes'],
-                'retained_recovery_bytes': capacity[
-                    'retained_recovery_bytes'],
-                'projected_recovery_bytes': capacity[
-                    'projected_recovery_bytes'],
-                'peak_projected_recovery_bytes': capacity[
-                    'peak_projected_recovery_bytes'],
-                'same_volume_rollback_bytes': capacity[
-                    'same_volume_rollback_bytes'],
-                'budget_rotation_required': budget_rotation_required,
-                'budget_retired_backups': len(retire_verified_artifacts),
-                'reclaimed_temp_artifacts': reclaimed,
-                'pruned': pruned,
-                'source_mode': manifest['source_mode'],
-                'snapshot_generation': pinned['generation'],
-                'copy_strategy': pinned['copy_strategy'],
-                'recovery_point_at': recovery_point_at,
-            }
-        finally:
-            if not published:
-                cleanup_job_artifacts(temporary)
-                if target.exists() and not target.with_name(
-                        target.name + '.manifest.json').exists():
-                    target.unlink(missing_ok=True)
-            retire_job_manifest(temporary)
-
     def baseline(self, deadline_at: float) -> dict[str, Any]:
         def collect(session: SQLiteSession):
             rows = session.fetch_all(
@@ -2372,20 +2065,6 @@ class SQLiteBackend(Backend):
         if self._writer is not None:
             self._writer.close()
             self._writer = None
-        if self._checkpointer is not None:
-            self._checkpointer.close()
-            self._checkpointer = None
-        if self._shipper is not None:
-            # After the writer drains, the WAL tail is stable — ship it so a
-            # graceful stop leaves a fully-current shadow.
-            self._shipper.stop()
-            self._shipper = None
-        if self._anchor_connection is not None:
-            try:
-                self._anchor_connection.close()
-            except sqlite3.Error as exc:
-                logger.debug('SQLite anchor connection close failed: %s', exc)
-            self._anchor_connection = None
         self._close_complete = True
 
 

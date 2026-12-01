@@ -167,6 +167,10 @@ _EXECUTION_LAYER_PREFIXES = (
     "lib.agent_verdict",
 )
 _STORAGE_IMPORT_ROOTS = ("lib.storage",)
+# Offline TofuDB migration toolkit relocated from lib.storage_authority_sql.migration;
+# never imported on the live lib.storage client path (only invoked as an offline
+# subprocess or settlement helper during database switch).
+_STORAGE_IMPORT_EXCLUDED_PREFIXES = ("lib.storage.tofudb_migration",)
 _STORAGE_LOAD_ROOTS = (
     "lib.storage",
     "lib.storage_authority_sql.operations_pkg._archives",
@@ -398,6 +402,8 @@ def storage_execution_boundary_violations(
     violations: list[str] = []
     for module in sorted(modules):
         if not any(_matches(module, prefix) for prefix in storage_roots):
+            continue
+        if any(_matches(module, prefix) for prefix in _STORAGE_IMPORT_EXCLUDED_PREFIXES):
             continue
         for dependency in sorted(all_imports.get(module, ())):
             violations.extend(_storage_execution_edge(

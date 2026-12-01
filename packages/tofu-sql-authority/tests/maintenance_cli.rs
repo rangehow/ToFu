@@ -1,6 +1,7 @@
-//! CLI integration tests for all 7 native SQLite maintenance subcommands in
+//! CLI integration tests for all native SQLite maintenance subcommands in
 //! `tofu-sql-authority`:
-//!   status, preflight, backup, baseline, integrity-check, restore, retire-fastpath.
+//!   status, preflight, backup, baseline, integrity-check, restore, retire-fastpath,
+//!   integration-status, cutover-check, handoff, inspect, deep-clean.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -449,4 +450,291 @@ fn integration_status_reads_readonly_snapshot_and_fails_closed_without_creating_
     ));
     assert_eq!(shadowed["ok"], false);
     assert!(shadowed["message"].as_str().unwrap().contains("fastpath shadow"));
+}
+
+#[test]
+fn cutover_check_scans_python_boundaries_and_server_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let root_str = root.to_str().unwrap();
+
+    fs::create_dir_all(root.join("lib/storage/tofudb_migration")).unwrap();
+    fs::create_dir_all(root.join("lib/storage_authority_sql")).unwrap();
+    fs::write(root.join("lib/storage/tofudb_migration/ok.py"), "import sqlite3\n").unwrap();
+    fs::write(root.join("lib/storage_authority_sql/ok.py"), "import sqlite3\n").unwrap();
+    fs::write(root.join("lib/business.py"), "def ok():\n    return 1\n").unwrap();
+
+    let clean = parse_stdout(&run(&["cutover-check", "--root", root_str, "--json"], &[]));
+    assert_eq!(clean["ready"], true);
+    assert_eq!(clean["static_boundary"]["ready"], true);
+    assert_eq!(clean["static_boundary"]["violation_count"], 0);
+    assert_eq!(clean["static_boundary"]["violations"], json!([]));
+    assert_eq!(clean["ownership"]["quiescent"], true);
+
+    // Direct sqlite3 import in business layer triggers violation.
+    fs::write(root.join("lib/business.py"), "import sqlite3\nconn = sqlite3.connect('x')\n").unwrap();
+    let dirty = parse_stdout(&run(&["cutover-check", "--root", root_str, "--json"], &[]));
+    assert_eq!(dirty["ready"], false);
+    assert_eq!(dirty["static_boundary"]["ready"], false);
+    assert!(dirty["static_boundary"]["violation_count"].as_u64().unwrap() >= 1);
+
+    // Remove violation and place a live .server.lock owned by current process PID.
+    fs::write(root.join("lib/business.py"), "x = 1\n").unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(
+        root.join("data/.server.lock"),
+        serde_json::to_vec(&json!({"pid": std::process::id(), "host": "localhost"})).unwrap(),
+    )
+    .unwrap();
+    let owned = parse_stdout(&run(&["cutover-check", "--root", root_str, "--json"], &[]));
+    assert_eq!(owned["ready"], false);
+    assert_eq!(owned["static_boundary"]["ready"], true);
+    assert_eq!(owned["ownership"]["quiescent"], false);
+}
+
+#[test]
+fn handoff_checks_authority_records_forced_audit_and_refuses_shadow() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let root_str = root.to_str().unwrap();
+    create_legacy_db(&root.join("data/tofu.db"));
+
+    // Clean handoff succeeds.
+    let ok = parse_stdout(&run(&["handoff", "--target-host", "host-b", "--root", root_str, "--json"], &[]));
+    assert_eq!(ok["ok"], true);
+    assert_eq!(ok["handoff"]["target_host"], "host-b");
+    assert_eq!(ok["handoff"]["backend"], "sqlite");
+    assert_eq!(ok["handoff"]["forced"], false);
+    assert_eq!(ok["handoff"]["reason"], "");
+
+    // --force without --reason is rejected.
+    let no_reason = parse_stderr_error(&run(
+        &["handoff", "--target-host", "host-b", "--force", "--root", root_str, "--json"],
+        &[],
+    ));
+    assert_eq!(no_reason["ok"], false);
+    assert!(no_reason["message"].as_str().unwrap().contains("audit reason"));
+
+    // --force with --reason succeeds and writes audit JSONL.
+    let forced = parse_stdout(&run(
+        &["handoff", "--target-host", "host-b", "--force", "--reason", "planned failover", "--root", root_str, "--json"],
+        &[],
+    ));
+    assert_eq!(forced["ok"], true);
+    assert_eq!(forced["handoff"]["forced"], true);
+    assert_eq!(forced["handoff"]["reason"], "planned failover");
+    let audit_text = fs::read_to_string(root.join("data/storage-handoff-audit.jsonl")).unwrap();
+    assert!(audit_text.contains("planned failover"));
+
+    // Fastpath shadow blocks handoff fail-closed.
+    let shadow_dir = root.join("data/fastpath-shadow");
+    fs::create_dir_all(&shadow_dir).unwrap();
+    fs::write(shadow_dir.join("manifest.json"), b"{\"generation\":1,\"authority_uuid\":\"abc\"}").unwrap();
+    let shadowed = parse_stderr_error(&run(
+        &["handoff", "--target-host", "host-b", "--root", root_str, "--json"],
+        &[],
+    ));
+    assert_eq!(shadowed["ok"], false);
+    assert!(shadowed["message"].as_str().unwrap().contains("fastpath shadow"));
+}
+
+fn init_full_schema(db_path: &Path) {
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = Connection::open(db_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE;",
+    )
+    .unwrap();
+    {
+        let session = tofu_sql_authority::session::Session::new(&conn, "test", None, true);
+        tofu_sql_authority::schema::initialize_schema(&session).unwrap();
+    }
+    conn.execute_batch("COMMIT;").unwrap();
+}
+
+#[test]
+fn inspect_reads_conversation_turns_archive_and_fails_closed_when_missing_or_shadowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let root_str = root.to_str().unwrap();
+
+    // Missing authority fails closed with FileNotFoundError.
+    let missing = parse_stderr_error(&run(&["inspect", "--conv-id", "c-1", "--root", root_str, "--json"], &[]));
+    assert_eq!(missing["ok"], false);
+    assert_eq!(missing["error"], "FileNotFoundError");
+
+    // Initialize full sidecar schema.
+    let db_path = root.join("data/tofu.db");
+    init_full_schema(&db_path);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        conn.execute(
+            "INSERT INTO storage_conversations
+             (id, user_id, title, messages_json, created_at_ms, updated_at_ms, settings_json, msg_count, search_text, rev)
+             VALUES ('conv-1', 1, 'Inspect Demo', '[]', 1000, 2000, '{}', 2, '', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_conversation_turns
+             (turn_id, conversation_id, user_id, presentation_id, lane_id, parent_turn_id, ordinal, actor, kind,
+              run_id, status, current_attempt_id, projection_json, projection_revision,
+              model_context_display_offset, settlement_json, created_at, updated_at)
+             VALUES
+             ('t-1', 'conv-1', 1, 'p-1', 'main', NULL, 1, 'user', 'prompt', 'r-1', 'committed', NULL,
+              '{\"role\":\"user\",\"content\":\"hello inspect\"}', 1, 0, '{}', 1000, 1000),
+             ('t-2', 'conv-1', 1, 'p-2', 'main', 't-1', 2, 'assistant', 'reply', 'r-1', 'committed', 'att-1',
+              '{\"role\":\"assistant\",\"content\":\"world reply\"}', 1, 0, '{}', 1100, 1100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_compaction_archives
+             (archive_id, conversation_id, archive_scope, user_id, messages_json, summary, receipt_json,
+              trigger, task_id, round_num, model, tokens_before, tokens_after, msgs_before, msgs_after,
+              reason, payload_size, created_at_ms)
+             VALUES ('arch-1', 'conv-1', '', 1, '[{\"role\":\"user\",\"content\":\"older\"}]',
+              'earlier summary', '{}', 'force', 'task-1', 1, 'demo', 100, 50, 2, 1, 'manual', 40, 900)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_generation_attempts
+             (attempt_id, conversation_id, turn_id, command_id, task_id, operation, status,
+              base_projection_revision, error_json, created_at, settled_at)
+             VALUES ('att-1', 'conv-1', 't-2', 'cmd-1', 'task-1', 'reply', 'failed', 1,
+              '{\"message\":\"timeout\"}', 1050, 1090)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    let report = parse_stdout(&run(
+        &["inspect", "--conv-id", "conv-1", "--db", db_path.to_str().unwrap(), "--json"],
+        &[],
+    ));
+    assert_eq!(report["authority"]["source"], "explicit");
+    assert_eq!(report["document"]["metadata"]["id"], "conv-1");
+    assert_eq!(report["document"]["metadata"]["title"], "Inspect Demo");
+    assert_eq!(report["document"]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(report["document"]["messages"][0]["content"], "hello inspect");
+    assert_eq!(report["archives"].as_array().unwrap().len(), 1);
+    assert_eq!(report["archives"][0]["id"], "arch-1");
+    assert!(report["attempt_ids"].as_array().unwrap().iter().any(|v| v == "att-1"));
+    assert_eq!(report["attempt_errors"].as_array().unwrap().len(), 1);
+    assert!(report["probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["table"] == "storage_conversation_turns" && p["present"] == true));
+
+    // Non-existent conversation returns document=null cleanly.
+    let missing_conv = parse_stdout(&run(
+        &["inspect", "--conv-id", "no-such-conv", "--db", db_path.to_str().unwrap(), "--json"],
+        &[],
+    ));
+    assert!(missing_conv["document"].is_null());
+}
+
+#[test]
+fn deep_clean_analyze_offline_low_space_no_vacuum_and_retire_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let root_str = root.to_str().unwrap();
+    let db_path = root.join("data/tofu.db");
+
+    // Create full sidecar schema + bloated storage_attempt_events / storage_events / storage_records / archives.
+    init_full_schema(&db_path);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let big_payload = "A".repeat(32_768);
+        let old_ms = 1_000_000i64;
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        conn.execute(
+            "INSERT INTO storage_generation_attempts
+             (attempt_id, conversation_id, turn_id, command_id, task_id, operation, status,
+              base_projection_revision, created_at, settled_at)
+             VALUES ('att-old', 'c-1', 't-1', 'cmd-old', 't-done', 'reply', 'completed', 1, ?, ?)",
+            rusqlite::params![old_ms, old_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_attempt_events
+             (attempt_id, sequence, conversation_id, turn_id, projection_revision, type, payload_json, payload_bytes, created_at)
+             VALUES ('att-old', 1, 'c-1', 't-1', 1, 'delta', ?, ?, ?)",
+            rusqlite::params![format!("{{\"text\":\"{big_payload}\"}}"), (big_payload.len() + 12) as i64, old_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_events
+             (task_id, sequence, stream_kind, event_type, event_kind, event_json, created_at_ms)
+             VALUES ('t-done', 1, 'task', 'chunk', 'streaming', ?, ?)",
+            rusqlite::params![format!("{{\"text\":\"{big_payload}\"}}").into_bytes(), old_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_records (namespace, record_key, value_json, version, updated_at_ms)
+             VALUES ('task_results', 't-done', ?, 1, ?)",
+            rusqlite::params![format!("{{\"content\":\"{big_payload}\",\"status\":\"completed\"}}"), old_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_compaction_archives
+             (archive_id, conversation_id, archive_scope, user_id, messages_json, summary, receipt_json,
+              trigger, task_id, round_num, model, tokens_before, tokens_after, msgs_before, msgs_after,
+              reason, payload_size, created_at_ms)
+             VALUES ('arch-big', 'c-1', 'main', 1, ?, 'sum', '{}', 'force', 't-done', 1, 'demo', 100, 50, 1, 1, 'r', 100, ?)",
+            rusqlite::params![format!("[{{\"role\":\"assistant\",\"content\":\"{big_payload}\"}}]", ), old_ms],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
+
+    // 1. Analyze succeeds read-only.
+    let analysis = parse_stdout(&run(&["deep-clean", "--analyze", "--root", root_str, "--json"], &[]));
+    assert!(analysis["header"]["bytes"].as_u64().unwrap() > 0);
+    assert!(analysis["tables"]["storage_attempt_events"]["row_count"].as_u64().unwrap() >= 1);
+    assert!(analysis["compaction_plan"]["offline_maintenance"].is_object());
+
+    // 2. --offline without --confirm fails with RuntimeError (exit 2).
+    let no_confirm = parse_stderr_error(&run(&["deep-clean", "--offline", "--root", root_str, "--json"], &[]));
+    assert_eq!(no_confirm["ok"], false);
+    assert_eq!(no_confirm["error"], "RuntimeError");
+
+    // 3. --offline --confirm runs full compaction, shrinks DB, and preserves rollback artifact.
+    let compacted = parse_stdout(&run(&["deep-clean", "--offline", "--confirm", "--root", root_str, "--json"], &[]));
+    assert_eq!(compacted["ok"], true);
+    assert_eq!(compacted["vacuum"], true);
+    assert_eq!(compacted["reclaim_mode"], "verified-copy");
+    assert_eq!(compacted["deleted_rows"], 1);
+    let retained_path = PathBuf::from(compacted["retained"].as_str().unwrap());
+    assert!(retained_path.is_file());
+    let rollback_name = retained_path.file_name().unwrap().to_str().unwrap();
+
+    // 4. --low-space --confirm runs in-place incremental vacuum path.
+    let low_space = parse_stdout(&run(
+        &["deep-clean", "--offline", "--low-space", "--confirm", "--root", root_str, "--json"],
+        &[],
+    ));
+    assert_eq!(low_space["ok"], true);
+    assert_eq!(low_space["reclaim_mode"], "incremental-low-space");
+
+    // 5. --no-vacuum --confirm runs without vacuum.
+    let no_vac = parse_stdout(&run(
+        &["deep-clean", "--offline", "--no-vacuum", "--confirm", "--root", root_str, "--json"],
+        &[],
+    ));
+    assert_eq!(no_vac["ok"], true);
+    assert_eq!(no_vac["vacuum"], false);
+
+    // 6. --retire-rollback --confirm deletes the retained rollback artifact.
+    let retired = parse_stdout(&run(
+        &["deep-clean", "--retire-rollback", rollback_name, "--confirm", "--root", root_str, "--json"],
+        &[],
+    ));
+    assert_eq!(retired["ok"], true);
+    assert_eq!(retired["retired"], rollback_name);
+    assert!(!retained_path.exists());
 }

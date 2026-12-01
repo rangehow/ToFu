@@ -217,7 +217,16 @@ every true flag to adapter behavior. Interactive personal Antigravity chat turns
 are wired through the composer model picker (`externalRuntime: {runtime: "acp",
 subscription: "antigravity"}` in `contracts/conversation_settings_v1.json`) and
 a thin Python stdio client glue (`lib/tasks_pkg/external_runtime_bridge.py`) to
-the compiled Rust `tofu-agent-runtime` binary. Verified Antigravity model IDs
+the compiled Rust `tofu-agent-runtime` binary. Because durable conversation
+attempts strip raw HTTP API scopes (`executionScopes: []` in
+`contracts/conversation_execution_identity_v1.json`), an authenticated admin
+request that selects Antigravity stamps the attempt-bound
+`external_runtime.local_cli.antigravity` capability at command acceptance; the
+worker verifies that exact `(conversationId, turnId, attemptId)` binding plus
+current personal host mode and verified `local_cli` account binding before
+launching the CLI (dropping the `admin` scope check on worker validation was
+rejected because it would let non-admin `chat`-scoped API keys invoke the host
+CLI). Verified Antigravity model IDs
 are served from a reconstructible owner-scoped disk cache written on
 `/api/v4/oauth/antigravity/verify` and `/status` (never spawning `agy` on
 `GET /api/v4/server-config`).

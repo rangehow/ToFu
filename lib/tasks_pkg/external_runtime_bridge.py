@@ -40,6 +40,22 @@ _HANDOFF_MAX_TURN_CHARS = 2000
 _HANDOFF_MAX_TOTAL_CHARS = 12000
 
 
+_ENVELOPE_KIND_MAP: dict[str, tuple[str, str, bool]] = {
+    'antigravity_login_required': ('oauth_reauth', 'warning', False),
+    'external_runtime_unavailable': ('upstream_error', 'warning', True),
+    'external_runtime_protocol_error': ('upstream_error', 'warning', True),
+    'external_runtime_turn_failed': ('upstream_error', 'warning', True),
+    'external_runtime_interactive_only': ('task_start_failed', 'warning', False),
+    'external_runtime_not_connected': ('task_start_failed', 'warning', False),
+    'antigravity_cli_missing': ('task_start_failed', 'warning', False),
+    'external_runtime_model_required': ('task_start_failed', 'warning', False),
+    'external_runtime_empty_prompt': ('task_start_failed', 'warning', False),
+    'external_runtime_unsupported': ('task_start_failed', 'error', False),
+    'external_runtime_invalid': ('task_start_failed', 'error', False),
+    'external_runtime_binary_missing': ('task_start_failed', 'error', False),
+}
+
+
 class ExternalRuntimeError(RuntimeError):
     """Typed failure at the external-runtime boundary with actionable user copy."""
 
@@ -50,13 +66,19 @@ class ExternalRuntimeError(RuntimeError):
         self.hint = hint
 
     def to_envelope(self, *, model: str = '', context: str = 'external-runtime') -> dict[str, Any]:
+        envelope_kind, severity, retryable = _ENVELOPE_KIND_MAP.get(
+            self.kind, ('task_start_failed', 'error', False),
+        )
         return make_envelope(
-            self.kind,
+            envelope_kind,
             detail=self.detail,
             model=model,
             context=context,
             source='tofu-agent-runtime',
+            severity=severity,
+            retryable=retryable,
             hint=self.hint,
+            extensions={'externalRuntimeErrorKind': self.kind},
         )
 
 
@@ -78,6 +100,7 @@ def validate_external_runtime_task(
     config: Mapping[str, Any],
     *,
     principal,
+    conv_id: str = '',
     model_routing_repository=None,
     is_child: bool = False,
     transient: bool = False,
@@ -110,12 +133,28 @@ def validate_external_runtime_task(
                 'Switch to Standard mode or choose an API-routed model for Goal Mode, flows, or workers.'
             ),
         )
+    from lib.conversation_sync.execution_identity import (
+        has_external_runtime_antigravity_admission,
+    )
     from lib.oauth.antigravity import (
+        antigravity_host_owner_supported,
         antigravity_owner_supported,
         has_verified_antigravity_binding,
     )
 
-    if principal is None or not antigravity_owner_supported(principal):
+    # Durable conversation attempts deliberately strip raw HTTP API scopes
+    # (executionScopes = []). Accept either a live admin principal (direct
+    # callers) or a personal-host principal carrying the attempt-bound
+    # `external_runtime.local_cli.antigravity` capability minted when an
+    # admin request was accepted.
+    live_admin = principal is not None and antigravity_owner_supported(principal)
+    durable_grant = (
+        not live_admin
+        and principal is not None
+        and antigravity_host_owner_supported(principal)
+        and has_external_runtime_antigravity_admission(config, principal, conv_id)
+    )
+    if not (live_admin or durable_grant):
         raise ExternalRuntimeError(
             'external_runtime_unsupported',
             '当前部署或账号不支持本机 Antigravity CLI 运行时。',
@@ -124,7 +163,11 @@ def validate_external_runtime_task(
                 'Local Antigravity CLI runtime is available only to the personal owner on a private host.'
             ),
         )
-    if not has_verified_antigravity_binding(principal, repository=model_routing_repository):
+    if not has_verified_antigravity_binding(
+        principal,
+        repository=model_routing_repository,
+        require_admin_scope=live_admin,
+    ):
         raise ExternalRuntimeError(
             'external_runtime_not_connected',
             'Antigravity 订阅尚未连接或已断开，无法发送对话。',

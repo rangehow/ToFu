@@ -6,6 +6,8 @@ mod definitions;
 mod goal;
 mod runs;
 mod swarm;
+mod swarm_admission;
+pub(crate) mod swarm_teardown;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,6 +48,8 @@ pub fn register(registry: &mut Registry) {
         OperationSpec::command(true, swarm::session_quarantine_ownerless),
     );
     add(registry, "swarm.session.delete", OperationSpec::command(true, swarm::session_delete));
+    add(registry, "swarm.session.delete_exact", OperationSpec::command(true, swarm_teardown::delete_exact));
+    add(registry, "swarm.session.lifecycle.get", OperationSpec::query(swarm_teardown::read_lifecycle));
     add(registry, "swarm.agent.save", OperationSpec::command(true, swarm::agent_save));
     add(registry, "swarm.agent.append", OperationSpec::command(true, swarm::agent_append));
     add(registry, "swarm.agent.checkpoint.mark", OperationSpec::command(true, swarm::agent_checkpoint_mark));

@@ -10,7 +10,7 @@ mod events;
 mod invocations;
 mod project;
 mod py;
-mod records;
+pub(crate) mod records;
 
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use crate::payload::{integer, Payload};
 use crate::session::Session;
 
 pub fn register(registry: &mut Registry) {
+    add(registry, "record.device_policy_commit", OperationSpec::command(true, records::device_policy_commit));
     add(registry, "system.schema_version", OperationSpec::query(schema_version));
     add(registry, "tofusql.query", OperationSpec::query(tofusql_query));
     add(registry, "system.reclaim", OperationSpec::command(false, system_reclaim));
@@ -61,7 +62,29 @@ pub fn register(registry: &mut Registry) {
     add(registry, "event.bounds", OperationSpec::query(events::event_bounds));
     add(registry, "event.inspector_summary", OperationSpec::query(events::event_inspector_summary));
     add(registry, "event.prune", OperationSpec::command(false, events::event_prune));
+    add(registry, "command.receipt.prune", OperationSpec::command(false, command_receipt_prune));
     add(registry, "rate_limit.record_and_check", OperationSpec::command(true, events::rate_limit_record_and_check));
+}
+
+/// `_command_receipt_prune` (`operations_pkg/_receipts.py`).
+fn command_receipt_prune(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let created_before = integer(payload, "created_before_ms", None, Some(1), None)?;
+    let limit = integer(payload, "limit", Some(1000), Some(1), Some(20_000))?;
+    let rows = session.fetch_all(
+        "DELETE FROM storage_command_receipts_v2 \
+         WHERE command_key IN (\
+         SELECT command_key FROM storage_command_receipts_v2 \
+         WHERE committed_at_ms < ? ORDER BY committed_at_ms LIMIT ?) \
+         RETURNING command_key",
+        &params![created_before, limit],
+    )?;
+    let deleted = rows.len() as i64;
+    let remaining = session.fetch_all(
+        "SELECT 1 FROM storage_command_receipts_v2 \
+         WHERE committed_at_ms < ? LIMIT 1",
+        &params![created_before],
+    )?;
+    Ok(json!({"deleted": deleted, "has_more": !remaining.is_empty()}))
 }
 
 /// `_schema_version`.

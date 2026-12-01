@@ -310,8 +310,18 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     }
     if (input_actor == "human" && queue_id.is_empty()) || truthy(get(payload, "require_lane_idle")) {
         let live = session.fetch_one(
-            "SELECT t.* FROM storage_conversation_turns AS t JOIN storage_generation_attempts AS a ON a.attempt_id=t.current_attempt_id WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? AND a.status IN ('pending','running') AND a.queue_state='' ORDER BY t.ordinal DESC LIMIT 1",
-            &params![conv_id.clone(), user_id, lane_id.clone()],
+            &format!(
+                "SELECT t.* FROM storage_conversation_turns AS t JOIN storage_generation_attempts AS a ON a.attempt_id=t.current_attempt_id WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? AND a.status IN ('pending','running') AND a.queue_state='' AND NOT {} ORDER BY t.ordinal DESC LIMIT 1",
+                super::core::FINISHED_ATTEMPT_SQL
+            ),
+            &params![
+                conv_id.clone(),
+                user_id,
+                lane_id.clone(),
+                super::core::WORKER_TERMINAL_STATES[0],
+                super::core::WORKER_TERMINAL_STATES[1],
+                super::core::WORKER_TERMINAL_STATES[2],
+            ],
         )?;
         if live.is_some() {
             return fail("turn_in_progress", "This lane already has a live generation attempt.");
@@ -628,8 +638,18 @@ pub fn turn_queue_activate(session: &Session<'_>, payload: &Payload) -> OpResult
         return fail("database_integrity", "Queued turn pair is incomplete");
     };
     let live = session.fetch_one(
-        "SELECT a.attempt_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.current_attempt_id=a.attempt_id WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? AND a.status IN ('pending','running') AND a.queue_state='' LIMIT 1",
-        &params![conv_id.clone(), user_id, output_row.get("lane_id")],
+        &format!(
+            "SELECT a.attempt_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.current_attempt_id=a.attempt_id WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? AND a.status IN ('pending','running') AND a.queue_state='' AND NOT {} LIMIT 1",
+            super::core::FINISHED_ATTEMPT_SQL
+        ),
+        &params![
+            conv_id.clone(),
+            user_id,
+            output_row.get("lane_id"),
+            super::core::WORKER_TERMINAL_STATES[0],
+            super::core::WORKER_TERMINAL_STATES[1],
+            super::core::WORKER_TERMINAL_STATES[2],
+        ],
     )?;
     if live.is_some() {
         return fail("turn_in_progress", "This lane already has a live generation attempt.");

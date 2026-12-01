@@ -171,3 +171,54 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
 pub fn deferred_index_name(statement: &str) -> String {
     statement.split_whitespace().nth(5).unwrap_or_default().to_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn initializes_v71_and_migrates_from_v70() {
+        let connection = Connection::open_in_memory().unwrap();
+        let session = Session::new(&connection, "test", None, true);
+        initialize_schema(&session).unwrap();
+        let version = session
+            .fetch_one("SELECT meta_value FROM storage_meta WHERE meta_key = ?", &params!["schema_version"])
+            .unwrap()
+            .unwrap()
+            .text("meta_value");
+        assert_eq!(version, "71");
+        assert!(table_exists(&session, "swarm_run_lifecycle").unwrap());
+        for index in [
+            "idx_swarm_lifecycle_key",
+            "idx_swarm_sessions_run",
+            "idx_swarm_mailbox_run",
+            "idx_swarm_mailbox_disposed_key",
+        ] {
+            assert!(session.index_exists(index).unwrap(), "missing {index}");
+        }
+        assert!(contract()
+            .deferred_indexes
+            .iter()
+            .any(|s| deferred_index_name(s) == "idx_storage_command_receipts_v2_committed"));
+
+        // Simulate a v70 database lacking swarm_run_lifecycle and its indexes.
+        session.execute("DROP TABLE swarm_run_lifecycle", &[]).unwrap();
+        for index in ["idx_swarm_sessions_run", "idx_swarm_mailbox_run", "idx_swarm_mailbox_disposed_key"] {
+            session.execute(&format!("DROP INDEX {index}"), &[]).unwrap();
+        }
+        session
+            .execute("UPDATE storage_meta SET meta_value = ? WHERE meta_key = ?", &params!["70", "schema_version"])
+            .unwrap();
+        initialize_schema(&session).unwrap();
+        let upgraded = session
+            .fetch_one("SELECT meta_value FROM storage_meta WHERE meta_key = ?", &params!["schema_version"])
+            .unwrap()
+            .unwrap()
+            .text("meta_value");
+        assert_eq!(upgraded, "71");
+        assert!(table_exists(&session, "swarm_run_lifecycle").unwrap());
+        assert!(session.index_exists("idx_swarm_lifecycle_key").unwrap());
+        assert!(session.index_exists("idx_swarm_mailbox_disposed_key").unwrap());
+    }
+}

@@ -12,6 +12,7 @@ import functools
 import importlib
 import math
 import re
+import threading
 import time
 from urllib.parse import urlparse
 
@@ -28,6 +29,33 @@ from tofu_search.search.authority import (
 
 logger = get_logger(__name__)
 _native = importlib.import_module('tofu_search._native_kernels').native
+
+_native_missing_lock = threading.Lock()
+_native_missing_warned: set[str] = set()
+
+
+def _native_kernel(name: str):
+    """Return a native kernel method, or ``None`` when this build predates it.
+
+    The extension ships separately from the Python sources, so an upgraded
+    checkout can run against an older ``_native`` that lacks a newly added
+    kernel. Warn once per missing method; later calls use the Python fallback
+    without logging again.
+    """
+    if _native is None:
+        return None
+    method = getattr(_native, name, None)
+    if method is not None:
+        return method
+    with _native_missing_lock:
+        first = name not in _native_missing_warned
+        if first:
+            _native_missing_warned.add(name)
+    if first:
+        logger.warning(
+            '[Rerank] native kernel %s unavailable; using Python fallback', name)
+    return None
+
 
 __all__ = ['rerank_by_bm25', 'rerank_by_scores', 'build_scoring_texts']
 
@@ -244,16 +272,20 @@ PYTHON_KERNELS = {
     'build_scoring_texts': build_scoring_texts,
 }
 if _native is not None:
-    _bm25_scores = _native.bm25_scores
+    _bm25_scores = _native_kernel('bm25_scores')
+    if _bm25_scores is None:
+        _bm25_scores = PYTHON_KERNELS['_bm25_scores']
 
     @functools.wraps(PYTHON_KERNELS['_build_doc_text'])
     def _build_doc_text(r: dict, query: str) -> str:
         fields = (r.get('full_content'), r.get('title'), r.get('snippet'))
         if type(query) is str and all(type(value) in (str, type(None)) for value in fields):
-            try:
-                return _native.build_doc_text(*fields, query)
-            except UnicodeEncodeError:  # lone surrogates cannot cross into Rust
-                pass
+            native_fn = _native_kernel('build_doc_text')
+            if native_fn is not None:
+                try:
+                    return native_fn(*fields, query)
+                except UnicodeEncodeError:  # lone surrogates cannot cross into Rust
+                    pass
         return PYTHON_KERNELS['_build_doc_text'](r, query)
 
     @functools.wraps(PYTHON_KERNELS['_diversify_by_entity'])
@@ -261,28 +293,32 @@ if _native is not None:
         query: str, scored: list[tuple[float, int, dict]], top_k: int
     ) -> list[dict] | None:
         if type(query) is str and type(top_k) is int:
-            try:
-                scores = [row[0] for row in scored]
-                urls = []
-                for _score, _idx, result in scored:
-                    url = result.get('url') or ''
-                    if type(url) is not str:
-                        raise TypeError
-                    urls.append(url)
-                deferred, ranks = _native.diversify_by_entity(query, scores, urls, top_k)
-                if not deferred:
-                    return None if ranks is None else [scored[rank][2] for rank in ranks]
-            except (UnicodeEncodeError, OverflowError, TypeError):
-                pass
+            native_fn = _native_kernel('diversify_by_entity')
+            if native_fn is not None:
+                try:
+                    scores = [row[0] for row in scored]
+                    urls = []
+                    for _score, _idx, result in scored:
+                        url = result.get('url') or ''
+                        if type(url) is not str:
+                            raise TypeError
+                        urls.append(url)
+                    deferred, ranks = native_fn(query, scores, urls, top_k)
+                    if not deferred:
+                        return None if ranks is None else [scored[rank][2] for rank in ranks]
+                except (UnicodeEncodeError, OverflowError, TypeError):
+                    pass
         return PYTHON_KERNELS['_diversify_by_entity'](query, scored, top_k)
 
     @functools.wraps(PYTHON_KERNELS['_domain_key'])
     def _domain_key(url: str) -> str:
         if type(url) is str:
-            try:
-                return _native.domain_key(url)
-            except UnicodeEncodeError:  # lone surrogates cannot cross into Rust
-                pass
+            native_fn = _native_kernel('domain_key')
+            if native_fn is not None:
+                try:
+                    return native_fn(url)
+                except UnicodeEncodeError:  # lone surrogates cannot cross into Rust
+                    pass
         return PYTHON_KERNELS['_domain_key'](url)
 
     @functools.wraps(PYTHON_KERNELS['_diversify_by_domain'])
@@ -292,34 +328,38 @@ if _native is not None:
     ) -> list[dict]:
         if (type(query) in (str, type(None)) and type(top_k) is int
                 and type(max_per_domain) is int):
-            try:
-                scores = [row[0] for row in scored]
-                urls = []
-                for _score, _idx, result in scored:
-                    url = result.get('url') or ''
-                    if type(url) is not str:
-                        raise TypeError
-                    urls.append(url)
-                ranks = _native.diversify_by_domain(
-                    query, scores, urls, top_k, max_per_domain)
-                return [scored[rank][2] for rank in ranks]
-            except (UnicodeEncodeError, OverflowError, TypeError):
-                pass
+            native_fn = _native_kernel('diversify_by_domain')
+            if native_fn is not None:
+                try:
+                    scores = [row[0] for row in scored]
+                    urls = []
+                    for _score, _idx, result in scored:
+                        url = result.get('url') or ''
+                        if type(url) is not str:
+                            raise TypeError
+                        urls.append(url)
+                    ranks = native_fn(
+                        query, scores, urls, top_k, max_per_domain)
+                    return [scored[rank][2] for rank in ranks]
+                except (UnicodeEncodeError, OverflowError, TypeError):
+                    pass
         return PYTHON_KERNELS['_diversify_by_domain'](query, scored, top_k, max_per_domain)
 
     @functools.wraps(PYTHON_KERNELS['build_scoring_texts'])
     def build_scoring_texts(query: str, results: list[dict]) -> list[str]:
         if type(query) is str:
-            try:
-                rows = []
-                for row in results:
-                    fields = (row.get('full_content'), row.get('title'), row.get('snippet'))
-                    if not all(type(value) in (str, type(None)) for value in fields):
-                        raise TypeError
-                    rows.append((fields[0] if fields[0] else None, fields[1], fields[2]))
-                return _native.build_scoring_texts(query, rows)
-            except (UnicodeEncodeError, TypeError):
-                pass
+            native_fn = _native_kernel('build_scoring_texts')
+            if native_fn is not None:
+                try:
+                    rows = []
+                    for row in results:
+                        fields = (row.get('full_content'), row.get('title'), row.get('snippet'))
+                        if not all(type(value) in (str, type(None)) for value in fields):
+                            raise TypeError
+                        rows.append((fields[0] if fields[0] else None, fields[1], fields[2]))
+                    return native_fn(query, rows)
+                except (UnicodeEncodeError, TypeError):
+                    pass
         return PYTHON_KERNELS['build_scoring_texts'](query, results)
 
 

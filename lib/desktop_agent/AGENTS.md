@@ -2,27 +2,28 @@
 
 ## Scope
 
-This package is the connected-device runtime that executes explicitly addressed
-desktop, project, worktree, and egress commands. The server bridge owns routing;
-`lib/project_mod/` owns local project write semantics.
+The connected-device node runtime lives in `packages/tofu-node` (the compiled
+Rust `tofu-node` binary). This Python package is the thin Tier C shim retained
+for the desktop launcher (`desktop/launcher.py`, `desktop/role_window.py`,
+`desktop/connect_ui.py`) and the `python -m lib.desktop_agent` CLI delegator:
+
+- `__main__.py`: execs `tofu-node` and fails closed with `RustNodeBinaryError`
+  when the Rust binary is absent.
+- `links.py`: `RustNodeLinks` supervises one `tofu-node` child process.
+- `config.py`, `host_identity.py`, `_permissions.py`, `attachments.py`:
+  shared local `desktop_agent.json` persistence, host slot digests,
+  deny-by-default permission policy, and pairing-link redemption (delegating
+  SSO browser-relay pairing to `tofu-node --relay-pair`).
 
 ## Editing rules
 
-- Validate command version, capability, owner/device addressing, project root,
-  and permission before execution. Treat every server-supplied path, URL,
-  argument, and payload as untrusted.
-- Keep dispatch thin and route each command to one focused implementation.
-  Server and agent wire shapes evolve together with explicit compatibility.
-- Process execution has explicit cwd/environment, time, output, process-tree,
-  and cancellation bounds. Parent death and disconnect terminate owned work.
-- Remote worktree/file operations enforce root containment, symlink safety,
-  freshness, atomic writes, and rollback just like local project tools.
-- Egress is allow-list driven and revalidated across resolution/redirect/failover.
-  Never expose bridge/provider credentials to commands or logs.
-- Stream progress and settle exactly once; retain enough attribution for retry
-  without replaying committed side effects.
+- Do not reintroduce Python command handlers, poll loops, or execution/egress/
+  GUI/paper/browser-relay implementations here; author all node runtime changes
+  in `packages/tofu-node`.
+- Keep `import lib.desktop_agent` inert and Windows-safe (no POSIX-only stdlib
+  imports at module level, no GUI deps, no config writes at import time).
 
 ## Verification
 
-Run focused desktop-agent dispatch/project/exec/egress tests plus server-agent
-wire parity, streaming cancellation, root safety, and pairing integration tests.
+Run `packages/tofu-node` Cargo checks (`cargo fmt --check`, `cargo clippy`,
+`cargo test`) plus `tests/desktop/` and `tests/chaos/test_chaos_nodes.py`.

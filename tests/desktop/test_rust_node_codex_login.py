@@ -166,11 +166,6 @@ def test_codex_login_read_through_the_rust_node(live_server, tmp_path):
         records = [json.loads(path.read_text()) for path in config.with_suffix('.calls').glob('*.json')]
         assert records and all(row['state'] == 'sensitive_done' for row in records)
         assert all(set(row) == {'id', 'type', 'state', 'at'} for row in records)
-        from lib.desktop_agent._journal import CallJournal
-        python_journal = CallJournal(str(config.with_suffix('.calls')))
-        for row in records:
-            repeated = python_journal.begin({'id': row['id'], 'type': 'codex_login_read', 'params': {}})
-            assert repeated['result'] is None and 'not run again' in repeated['error']
     finally:
         _stop(proc)
         for listed in list(_nodes(live_server)):

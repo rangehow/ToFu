@@ -805,6 +805,8 @@ mod tests {
         }
         assert_eq!(frame["capabilities"]["write"], json!(true));
         assert_eq!(frame["capabilities"]["exec"], json!(false));
+        assert_eq!(frame["version"], json!(env!("TOFU_PRODUCT_VERSION")));
+        assert!(!env!("TOFU_PRODUCT_VERSION").is_empty());
         assert_eq!(boot_id().len(), 32);
     }
 
@@ -817,5 +819,139 @@ mod tests {
             &json!({"ok": false, "error": {"code": "x"}})
         ));
         assert!(!is_tofu_error_envelope(&json!({"error": "Unauthorized"})));
+        assert!(!is_tofu_error_envelope(
+            &json!({"error": "bridge_auth_required_extra"})
+        ));
+        assert!(!is_tofu_error_envelope(&json!({"ok": true})));
+        assert!(!is_tofu_error_envelope(&json!("not a dict")));
+        assert!(!is_tofu_error_envelope(&Value::Null));
+    }
+
+    #[test]
+    fn gateway_401_preserves_queued_results_and_status_fires_only_on_transitions() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Stop::new();
+        let stop_server = stop.clone();
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recv_server = received.clone();
+        let first_results = Arc::new(Mutex::new(None::<Value>));
+        let first_res_server = first_results.clone();
+        let retried_results = Arc::new(Mutex::new(None::<Value>));
+        let retried_res_server = retried_results.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut stage = 0u8;
+            while stage < 4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_len];
+                reader.read_exact(&mut buf).unwrap();
+                let payload: Value = serde_json::from_slice(&buf).unwrap();
+                recv_server.lock().unwrap().push(payload.clone());
+                let results = payload["results"].clone();
+                let has_results = results.as_array().is_some_and(|a| !a.is_empty());
+                let (status, body) = match stage {
+                    0 => {
+                        stage = 1;
+                        (
+                            200,
+                            json!({"commands": [{"id": "cmd-1", "type": "definitely_unknown", "params": {}}]})
+                                .to_string(),
+                        )
+                    }
+                    1 if has_results => {
+                        *first_res_server.lock().unwrap() = Some(results);
+                        stage = 2;
+                        (401, r#"{"error":"Unauthorized"}"#.to_string())
+                    }
+                    1 => (200, r#"{"commands":[]}"#.to_string()),
+                    2 => {
+                        *retried_res_server.lock().unwrap() = Some(results);
+                        stage = 3;
+                        (200, r#"{"commands":[]}"#.to_string())
+                    }
+                    _ => {
+                        stage = 4;
+                        stop_server.set();
+                        (200, r#"{"commands":[]}"#.to_string())
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let transitions = Arc::new(Mutex::new(Vec::<Status>::new()));
+        let tr_cb = transitions.clone();
+        let options = LinkOptions {
+            url: format!("http://127.0.0.1:{}", addr.port()),
+            secret: "secret".into(),
+            candidates: Vec::new(),
+            poll_interval: 0.01,
+            stop_on_refusal: false,
+            on_status: Box::new(move |status| {
+                let mut list = tr_cb.lock().unwrap();
+                list.push(status.clone());
+            }),
+            persist_route: None,
+            relay: None,
+        };
+        run_link(
+            "node-gateway-test",
+            Arc::new(std::sync::RwLock::new(Permissions::default())),
+            options,
+            stop,
+        );
+        server.join().unwrap();
+
+        // The result offered on the gateway-401 poll MUST NOT be dropped before
+        // the next 200 poll acknowledges it.
+        let first = first_results
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("result sent on 401");
+        let retried = retried_results
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("result retried after 401");
+        assert_eq!(first.as_array().unwrap().len(), 1);
+        assert_eq!(retried, first);
+        assert!(received.lock().unwrap().last().unwrap()["results"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        // Consecutive 200 polls emit Ok only once (transition-only).
+        let states = transitions.lock().unwrap().clone();
+        assert_eq!(
+            states,
+            vec![
+                Status::Ok { via_browser: false },
+                Status::Proxy,
+                Status::Ok { via_browser: false },
+            ]
+        );
     }
 }

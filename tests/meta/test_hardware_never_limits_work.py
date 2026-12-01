@@ -316,8 +316,6 @@ MEMORY_READERS = {
     'serverctl.py': 'prints the probe snapshot',
     'bootstrap_pkg/runtime_repair.py': 'native build job count',
     'serverctl_pkg/native_engine.py': 'native build job count',
-    'lib/desktop_agent/_gui.py': 'reports device memory in system info',
-    'lib/desktop_agent/_runtime.py': 'RAM-versus-file spill threshold for pending output',
     'lib/http_transport/request_body.py': 'RAM-versus-file spill hint for request bodies',
     'lib/local_serve/_probe.py': 'local-model placement hints, never a fit refusal',
     'lib/research/source_index.py': 'sizes an evict-only cache only',

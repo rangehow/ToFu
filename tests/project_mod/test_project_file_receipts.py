@@ -1,80 +1,80 @@
 """Device commits carry bounded, requested-path facts without changing tool text."""
-import json
-
 import pytest
 
 from lib.desktop import format_desktop_result
-from lib.desktop_agent import _project as project
 from lib.project_mod.receipts import FileReceiptError, decode_write_receipts
+from tests.support.tofu_node import LoopbackNode
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
-def device_project(tmp_path, monkeypatch):
+def device_project(tmp_path):
     root = tmp_path / 'paper'
     root.mkdir()
-    config = tmp_path / 'device.json'
-    config.write_text(json.dumps({'share_roots': [{'name': 'paper', 'path': str(root)}]}))
-    monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(config))
-    monkeypatch.setattr(project, '_freshness', {})
-    return root
+    with LoopbackNode(tmp_path, share_roots=[{'name': 'paper', 'path': str(root)}],
+                      flags=('--allow-write',)) as node:
+        yield root, node
 
 
-def write(path='main.tex', content='first version', **extra):
-    return project.cmd_project_write_file({'root': 'paper', 'path': path,
-        'content': content, 'file_receipts_version': 1, **extra})
+def write(node, path='main.tex', content='first version', **extra):
+    return node.call('project_write_file', {
+        'root': 'paper', 'path': path, 'content': content,
+        'file_receipts_version': 1, **extra,
+    })
 
 
 def test_committed_writes_have_distinct_receipts_and_ordinary_output(device_project):
-    first = write()
-    second = write(content='second version')
+    root, node = device_project
+    first = write(node)
+    second = write(node, content='second version')
     a = decode_write_receipts(first, ['main.tex'])[0]
     b = decode_write_receipts(second, ['main.tex'])[0]
     assert a['action'] == 'created' and b['action'] == 'written'
     assert a['changeId'] != b['changeId']
-    assert (device_project / 'main.tex').read_text() == 'second version'
+    assert (root / 'main.tex').read_text() == 'second version'
     assert format_desktop_result('project_write_file', first) == format_desktop_result(
         'project_write_file', first['output'])
-    legacy = write('legacy.tex', file_receipts_version=0)
+    legacy = write(node, 'legacy.tex', file_receipts_version=0)
     assert 'file_receipts_version' not in legacy
     assert decode_write_receipts(legacy, ['legacy.tex']) == []
 
 
-def test_failed_atomic_write_and_stale_read_produce_no_commit(device_project, monkeypatch):
-    write()
-    (device_project / 'main.tex').write_text('user edit since read')
-    stale = write(content='must not overwrite')
+def test_stale_read_produces_no_commit(device_project):
+    root, node = device_project
+    write(node)
+    (root / 'main.tex').write_text('user edit since read')
+    stale = write(node, content='must not overwrite')
     assert 'error' in stale and decode_write_receipts(stale, ['main.tex']) == []
-    assert (device_project / 'main.tex').read_text() == 'user edit since read'
-    def fail(*args):
-        raise OSError('injected atomic failure')
-    monkeypatch.setattr(project, '_atomic_write', fail)
-    with pytest.raises(OSError, match='injected atomic failure'):
-        write('new.tex')
-    assert not (device_project / 'new.tex').exists()
+    assert (root / 'main.tex').read_text() == 'user edit since read'
 
 
 def test_partial_edit_batch_only_reports_successful_siblings(device_project):
-    write(content='first version')
-    result = project.cmd_project_edit_file({'root': 'paper', 'file_receipts_version': 1,
+    root, node = device_project
+    write(node, content='first version')
+    result = node.call('project_edit_file', {
+        'root': 'paper', 'file_receipts_version': 1,
         'edits': [
             {'path': 'main.tex', 'operation': 'replace', 'anchor': 'first', 'content': 'second'},
             {'path': 'main.tex', 'operation': 'replace', 'anchor': 'missing', 'content': 'bad'},
             {'path': 'main.tex', 'operation': 'replace', 'anchor': 'second', 'content': 'third'},
-        ]})
+        ],
+    })
     entries = decode_write_receipts(result, ['main.tex'])
     assert len(entries) == 2 and len({entry['changeId'] for entry in entries}) == 2
     assert 'Applied 2/3' in result['output'] and '1 failed' in result['output']
-    assert (device_project / 'main.tex').read_text() == 'third version'
+    assert (root / 'main.tex').read_text() == 'third version'
 
 
 def test_apply_diff_delivers_a_committed_patch(device_project):
-    write()
-    result = project.cmd_project_apply_diff({'root': 'paper', 'path': 'main.tex',
-        'search': 'first', 'replace': 'second', 'file_receipts_version': 1})
+    root, node = device_project
+    write(node)
+    result = node.call('project_apply_diff', {
+        'root': 'paper', 'path': 'main.tex',
+        'search': 'first', 'replace': 'second', 'file_receipts_version': 1,
+    })
     assert decode_write_receipts(result, ['main.tex'])[0]['action'] == 'patched'
-    assert (device_project / 'main.tex').read_text() == 'second version'
+    assert (root / 'main.tex').read_text() == 'second version'
 
 
 @pytest.mark.parametrize('patch', [
@@ -82,7 +82,8 @@ def test_apply_diff_delivers_a_committed_patch(device_project):
     {'path': 'other.tex'}, {'owner_user_id': 99}, {'rootPath': 'remote:foreign:root'},
 ])
 def test_receiver_refuses_unrequested_or_spoofed_facts(device_project, patch):
-    result = write()
+    _root, node = device_project
+    result = write(node)
     result['file_changes'][0].update(patch)
     with pytest.raises(FileReceiptError):
         decode_write_receipts(result, ['main.tex'])
@@ -90,14 +91,16 @@ def test_receiver_refuses_unrequested_or_spoofed_facts(device_project, patch):
 
 @pytest.mark.parametrize('version', [True, 1.0, 2])
 def test_receiver_requires_exact_integer_protocol_version(device_project, version):
-    result = write()
+    _root, node = device_project
+    result = write(node)
     result['file_receipts_version'] = version
     with pytest.raises(FileReceiptError):
         decode_write_receipts(result, ['main.tex'])
 
 
 def test_receiver_bounds_batch_before_projection(device_project):
-    result = write()
+    _root, node = device_project
+    result = write(node)
     result['file_changes'] *= 31
     with pytest.raises(FileReceiptError):
         decode_write_receipts(result, ['main.tex'])

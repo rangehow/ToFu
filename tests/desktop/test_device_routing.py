@@ -201,18 +201,17 @@ def test_ceiling_lowered_after_enqueue_withdraws_the_command_before_claim():
 
 
 def test_claimed_command_carries_the_home_ceiling_and_the_node_rechecks_it():
-    from lib.desktop_agent._dispatch import home_tier_refusal
+    from lib.desktop_wire.node_protocol import tier_refusal
     _register('a1', caps={'write': True})
     device_policy.set_ceiling(OWNER, 'a1', {'write': True}, expected_revision=0)
     db.enqueue_desktop_command('desktop_write_file', {}, target_agent_id='a1',
                                user_id=str(OWNER))
     [wire] = db.take_pending_commands(agent_id='a1', user_id=str(OWNER))
     assert wire['home_tiers']['write'] is True and wire['home_tiers']['exec'] is False
-    assert home_tier_refusal('desktop_write_file', {}, wire['home_tiers']) is None
-    assert home_tier_refusal('desktop_run_command', {}, wire['home_tiers']).startswith(
-        'permission_denied')
-    assert home_tier_refusal('desktop_read_file', {}, {'read': True}) is None
-    assert home_tier_refusal('desktop_write_file', {}, None) is None  # pre-ceiling Home
+    assert tier_refusal('desktop_write_file', {}, wire['home_tiers']) is None
+    refusal = tier_refusal('desktop_run_command', {}, wire['home_tiers'])
+    assert refusal and 'exec permission' in refusal
+    assert tier_refusal('desktop_read_file', {}, {'read': True}) is None
 
 
 # ── node loss: settle once, never elsewhere ─────────────────────────────
@@ -274,23 +273,6 @@ def test_repeated_idempotency_key_attaches_to_the_queued_command():
     assert db.send_desktop_command('desktop_write_file', {}, timeout=0, target_agent_id='a1',
                                    user_id=str(OWNER), cmd_id=cmd_id)[1].startswith(
         'Desktop command id is already used')
-
-
-# ── node journal ────────────────────────────────────────────────────────
-
-def test_node_journal_never_reruns_a_side_effecting_command(tmp_path):
-    from lib.desktop_agent._journal import CallJournal
-    journal = CallJournal(str(tmp_path / 'calls'))
-    write = {'id': 'k1', 'type': 'desktop_write_file', 'params': {}}
-    assert journal.begin(write) is None
-    # A restart before completion: the outcome is unknown, it does not run again.
-    again = CallJournal(str(tmp_path / 'calls')).begin(write)
-    assert again['error'].startswith('device_unavailable') and 'not run again' in again['error']
-    journal.complete('desktop_write_file', {}, {'id': 'k1', 'result': {'ok': True}, 'error': None})
-    assert CallJournal(str(tmp_path / 'calls')).begin(write) == {
-        'id': 'k1', 'result': {'ok': True}, 'error': None}
-    read = {'id': 'k2', 'type': 'desktop_read_file', 'params': {}}
-    assert journal.begin(read) is None and journal.begin(read) is None  # reads re-run
 
 
 # ── browser kind ────────────────────────────────────────────────────────

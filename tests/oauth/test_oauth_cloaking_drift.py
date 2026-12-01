@@ -33,9 +33,17 @@ from pathlib import Path
 import pytest
 
 from lib.desktop import egress as _server_egress
-from lib.desktop_agent import _egress as _agent_egress
 import lib.oauth.claude as claude
 import lib.oauth.outbound as outbound
+
+_RUST_EGRESS_RS = Path(__file__).resolve().parents[2] / 'packages' / 'tofu-node' / 'src' / 'commands' / 'egress.rs'
+
+
+def _rust_node_allowed_hosts() -> frozenset[str]:
+    text = _RUST_EGRESS_RS.read_text(encoding='utf-8')
+    match = re.search(r'const\s+ALLOWED_HOSTS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];', text, re.S)
+    assert match, f'ALLOWED_HOSTS not found in {_RUST_EGRESS_RS}'
+    return frozenset(re.findall(r'"([^"]+)"', match.group(1)))
 
 pytestmark = pytest.mark.unit
 
@@ -217,7 +225,7 @@ class TestEgressWhitelistCoverage(unittest.TestCase):
             'chatgpt.com',
         }
         for wl, side in ((_server_egress.ALLOWED_EGRESS_HOSTS, 'server'),
-                         (_agent_egress._ALLOWED_HOSTS, 'agent')):
+                         (_rust_node_allowed_hosts(), 'rust-node')):
             missing = needed - set(wl)
             self.assertFalse(
                 missing, f'{side} egress whitelist missing {missing} — add '

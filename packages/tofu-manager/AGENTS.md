@@ -23,8 +23,10 @@ behind the same HTTP protocol, state file and `logs/server-manager.log` layout;
   execution-plan drift checks (`execution_plan.rs`) all run natively in Rust.
   Only the external preparation (`serverctl.py prepare-frontend`), detached
   background workers (`runtime_replica build`, `python_bytecode_cache sweep`,
-  `engine_precertify --run`), and resident host children (`resident.rs`)
-  remain subprocess boundaries.
+  `engine_precertify --run`), resident host children (`resident.rs`), and the
+  optional front-door child (`front_door.rs`, activated only when
+  `TOFU_FRONT_LISTEN` is explicitly set; zero new env knobs) remain subprocess
+  boundaries.
 - Threads: never size anything from the host; requests get a thread each.
   `resource_policy.rs` never reads CPU count; only evict-only `retention`
   defaults in `personal` mode consult memory and disk observations.

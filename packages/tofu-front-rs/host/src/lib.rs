@@ -22,10 +22,12 @@ pub mod authz;
 pub mod conversation_sse;
 pub mod credential;
 pub mod proxy_identity;
+pub mod routes;
 pub mod static_http;
 pub mod storage_auth;
 use crate::auth::AuthContext;
 use crate::conversation_sse::ConversationSse;
+use crate::routes::NativeRoutes;
 use crate::static_http::StaticOptions;
 use crate::storage_auth::{AuthGate, GateDecision};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
@@ -135,6 +137,7 @@ pub struct FrontHost {
     proxy_secret: Option<String>,
     auth: Option<Arc<AuthGate>>,
     conversation_sse: Option<Arc<ConversationSse>>,
+    native_routes: Option<Arc<NativeRoutes>>,
 }
 
 impl FrontHost {
@@ -163,6 +166,7 @@ impl FrontHost {
             proxy_secret: config.proxy_secret,
             auth: None,
             conversation_sse: None,
+            native_routes: None,
         }))
     }
 
@@ -182,6 +186,17 @@ impl FrontHost {
         Arc::get_mut(&mut self)
             .expect("conversation SSE attaches before the host is shared")
             .conversation_sse = Some(sse);
+        self
+    }
+
+    /// Attach the native Rust HTTP domain router (Phase 5 strangler highway).
+    /// Mounted AFTER `AuthGate` and BEFORE `self.proxy()` whenever the shared
+    /// storage client is attached; non-matching routes continue proxying to
+    /// the upstream application.
+    pub fn with_native_routes(mut self: Arc<Self>, routes: Arc<NativeRoutes>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("native routes attach before the host is shared")
+            .native_routes = Some(routes);
         self
     }
 
@@ -259,6 +274,21 @@ impl FrontHost {
                         .await;
                     return Ok(with_request_id(response, &request_id));
                 }
+            }
+        }
+        if let Some(routes) = &self.native_routes {
+            if let Some(response) = routes
+                .handle(
+                    request.method(),
+                    request.uri().path(),
+                    request.uri().query(),
+                    request.headers(),
+                    principal.as_ref(),
+                    &request_id,
+                )
+                .await
+            {
+                return Ok(with_request_id(response, &request_id));
             }
         }
         if matches!(request.method(), &Method::GET | &Method::HEAD) {
@@ -731,7 +761,7 @@ pub(crate) fn with_request_id(
     response
 }
 
-fn v4_problem_response(
+pub(crate) fn v4_problem_response(
     status: StatusCode,
     code: &str,
     title: &str,
@@ -782,7 +812,7 @@ fn gate_response(decision: GateDecision, path: &str, request_id: &str) -> Respon
             ),
             GateDecision::Forbidden { missing_scope } => v4_problem_response(
                 StatusCode::FORBIDDEN,
-                "permission",
+                "permission_denied",
                 "Permission denied",
                 &format!("Missing required scope: {missing_scope}"),
                 path,
@@ -969,7 +999,7 @@ fn hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
-fn full_body(bytes: Bytes) -> BoxBody {
+pub(crate) fn full_body(bytes: Bytes) -> BoxBody {
     Full::new(bytes)
         .map_err(|never| -> BoxError { match never {} })
         .boxed()

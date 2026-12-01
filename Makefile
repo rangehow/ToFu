@@ -52,10 +52,10 @@ architecture-check: ## Reject retired surfaces and incident-only source notation
 	$(PYTHON) scripts/check_architecture.py
 
 # Contract generators ported to Rust (docs/RUST_REWRITE_EVIDENCE.md, Phase 7):
-# packages/tofu-xtask renders all 73 artefacts derived from
+# packages/tofu-xtask renders all 81 artefacts derived from
 # contracts/api_v1.yaml, events_v1.json, storage_operations_v1.json,
 # storage_v2.json, api_v4.yaml, api_v1_model_routing.yaml,
-# conversation_sync_v3.yaml, tofudb_ir_v1.json, and the 23 standalone
+# conversation_sync_v3.yaml, tofudb_ir_v1.json, and the 27 standalone
 # JSON/JSON-Schema contract families (see packages/tofu-xtask/src/main.rs).
 # The gen_* scripts named after the first three only check the Python owners
 # that still implement those contracts; the remaining gen_*/generate_* scripts

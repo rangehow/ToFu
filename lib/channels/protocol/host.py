@@ -30,8 +30,8 @@ Every object crossing the boundary is validated against
 ``contracts/channel_protocol_v1.schema.json`` on the core side, whatever the
 binding. ``InProcessLink`` is the in-process binding (the adapter object is
 called directly); ``lib.channels.protocol.stdio.stdio_link`` (and
-``AdapterHost.from_stdio``) is the out-of-process one, selecting the Rust
-``tofu-channel-stdio-link`` binary by default when available.
+``AdapterHost.from_stdio``) is the out-of-process one, backed solely by the
+Rust ``tofu-channel-stdio-link`` binary.
 
 Entry points: ``AdapterHost`` (``from_stdio``, ``open``, ``events``, ``health``,
 ``tick``, ``sender``, ``close``), ``InProcessLink``, ``AdapterLink``.
@@ -144,7 +144,7 @@ class AdapterHost:
         ingest: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> 'AdapterHost':
-        """Build a host over the default stdio binding (Rust ``tofu-channel-stdio-link`` when available, else Python)."""
+        """Build a host over the stdio binding (requires the Rust ``tofu-channel-stdio-link`` binary)."""
         from lib.channels.protocol.stdio import stdio_link
         return cls(
             owner,

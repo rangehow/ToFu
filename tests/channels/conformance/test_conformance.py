@@ -41,7 +41,9 @@ def env(records, store, router, dispatch, mailbox, monkeypatch, tmp_path, vault)
 
 
 @pytest.mark.parametrize('adapter, case, expected', list(_params()))
-def test_conformance(env, adapter, case, expected):
+def test_conformance(request, env, adapter, case, expected):
+    if adapter == 'reference-stdio':
+        request.getfixturevalue('rust_stdio_link')
     driver = DRIVERS[adapter](env)
     driver.setup()
     try:

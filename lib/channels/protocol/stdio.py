@@ -11,20 +11,13 @@ request fails (an in-flight send is then unknown); the protocol adds no
 timeout. Handlers must not wait on a call to the other side from the
 dispatcher thread; an adapter delivers events from its own thread.
 
-Core side: ``stdio_link`` is the default factory, selecting ``RustStdioLink``
-whenever ``lib.channels.protocol.rust_stdio.link_binary()`` finds the compiled
-``tofu-channel-stdio-link`` binary and falling back to Python ``StdioLink``
-only when none is present. ``StdioLink`` itself stays the pure-Python oracle
-and fallback: it spawns the adapter in its own process group with the
-environment it is given (credentials reach it there, never through argv or a
-protocol message), answers its ``events`` requests and ``health``
-notifications through the bound ``AdapterHost``, keeps stderr as diagnostics
-only, and on ``close`` closes stdin (the adapter's stop signal), waits, then
-signals the process group and reaps it (docs/DEFENSIVE_PATTERNS.md, Dispose
-must reach quiescence). Adapter side, ``serve``: runs a ``ProtocolAdapter`` on
+Core side: ``stdio_link`` is the sole factory, always constructing
+``RustStdioLink`` over the compiled Rust ``tofu-channel-stdio-link`` binary
+(``packages/tofu-channel-stdio``) and failing closed with ``RuntimeError`` when
+no binary is installed. Adapter side, ``serve``: runs a ``ProtocolAdapter`` on
 stdin/stdout until stdin closes.
 
-Entry points: ``stdio_link``, ``StdioLink``, ``serve``. Dependencies: ``contract``
+Entry points: ``stdio_link``, ``serve``. Dependencies: ``contract``
 (and ``rust_stdio`` lazily inside ``stdio_link``).
 """
 from __future__ import annotations
@@ -33,8 +26,6 @@ import itertools
 import json
 import os
 import queue
-import signal
-import subprocess
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -189,70 +180,6 @@ def _response_error(error: dict[str, Any]) -> ProtocolError:
     return ProtocolError(code or ERRORS['internalError'], str(error.get('message') or ''), data=data or None)
 
 
-class StdioLink:
-    """Core side of the stdio binding: one adapter child process."""
-
-    def __init__(self, argv: list[str], *, env: Mapping[str, str] | None = None, cwd: str | None = None):
-        self._proc = subprocess.Popen(argv, cwd=cwd, env=dict(env) if env is not None else None,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      start_new_session=True)
-        self._host = None
-        # Diagnostics only: an adapter never writes message content or credentials to stderr.
-        self.stderr_tail = ''
-        self._peer = _Peer(self._proc.stdout, self._proc.stdin, self._handle, name='channel-adapter')
-        self._stderr = threading.Thread(target=self._drain, name='channel-adapter-stderr', daemon=True)
-        self._peer.start()
-        self._stderr.start()
-
-    def bind(self, host) -> None:
-        self._host = host
-
-    def _handle(self, method: str, params: dict[str, Any]) -> Any:
-        spec = METHODS.get(method)
-        if spec is None or spec['direction'] != 'adapter_to_core':
-            raise ProtocolError(ERRORS['methodNotFound'], f'The core has no method {method!r}')
-        if self._host is None:
-            raise ProtocolError(ERRORS['notInitialized'], 'No core endpoint is bound')
-        result = getattr(self._host, method)(params)
-        return result if spec['kind'] == 'request' else None
-
-    def _drain(self) -> None:
-        for raw in self._proc.stderr:
-            self.stderr_tail = raw.decode('utf-8', 'replace').strip() or self.stderr_tail
-
-    def request(self, method: str, params: dict[str, Any]) -> Any:
-        return self._peer.request(method, params)
-
-    @property
-    def returncode(self) -> int | None:
-        return self._proc.poll()
-
-    def _signal(self, sig: int) -> None:
-        try:
-            os.killpg(self._proc.pid, sig)
-        except ProcessLookupError:
-            pass  # the group already exited
-
-    def close(self, timeout: float) -> bool:
-        """Close stdin (the adapter's stop signal), then escalate; always reap."""
-        try:
-            self._proc.stdin.close()
-        except OSError:
-            pass  # the pipe is already broken: the child is gone or going
-        try:
-            self._proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self._signal(signal.SIGTERM)
-            try:
-                self._proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                self._signal(signal.SIGKILL)
-                self._proc.wait()
-        self._peer.join(timeout)
-        self._stderr.join(timeout)
-        return self._proc.poll() is not None
-
-
 class _CoreProxy:
     """The adapter's ``CoreLink`` over the stdio binding."""
 
@@ -294,19 +221,16 @@ def stdio_link(
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
 ) -> Any:
-    """Default core-side stdio binding: ``RustStdioLink`` when available, else Python ``StdioLink``.
+    """Core-side stdio binding: requires the Rust ``tofu-channel-stdio-link`` binary.
 
-    Selection follows ``lib.channels.protocol.rust_stdio.link_binary()``:
+    Resolution follows ``lib.channels.protocol.rust_stdio.link_binary()``:
     ``TOFU_CHANNEL_STDIO_LINK_BIN`` (fail-closed if invalid) > ``PATH`` >
-    the repository's compiled release binary. Falls back to Python ``StdioLink``
-    only when no binary is present.
+    the repository's compiled release binary
+    ``packages/tofu-channel-stdio/target/release/tofu-channel-stdio-link``.
+    Fails closed with ``RuntimeError`` when no binary is present.
     """
-    from lib.channels.protocol.rust_stdio import RustStdioLink, link_binary
-    binary = link_binary()
-    argv_list = list(argv)
-    if binary is not None:
-        return RustStdioLink(argv_list, env=env, cwd=cwd, binary=binary)
-    return StdioLink(argv_list, env=env, cwd=cwd)
+    from lib.channels.protocol.rust_stdio import RustStdioLink
+    return RustStdioLink(list(argv), env=env, cwd=cwd)
 
 
-__all__ = ['StdioLink', 'serve', 'stdio_link']
+__all__ = ['serve', 'stdio_link']

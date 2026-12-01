@@ -289,9 +289,9 @@ def test_the_host_calls_only_declared_capabilities(store):
     assert host.sender().history_since(codec.thread_key('wechat', {'kind': 'uid', 'id': 'x'}), 0) == []
 
 
-def test_a_stdio_request_fails_when_the_adapter_process_ends():
-    from lib.channels.protocol.stdio import StdioLink
-    link = StdioLink([sys.executable, '-c', 'import sys; sys.stdin.readline()'])
+def test_a_stdio_request_fails_when_the_adapter_process_ends(rust_stdio_link):
+    from lib.channels.protocol.stdio import stdio_link
+    link = stdio_link([sys.executable, '-c', 'import sys; sys.stdin.readline()'])
     try:
         with pytest.raises(ProtocolError) as ended:
             link.request('send', {})
@@ -320,10 +320,10 @@ for raw in sys.stdin:
     {'code': -32000, 'message': 'x', 'data': 'not-an-object'},
     {'code': -32000, 'message': 'x', 'data': [1, 2]},
 ])
-def test_a_malformed_stdio_response_fails_its_request_and_the_link_keeps_answering(malformed):
+def test_a_malformed_stdio_response_fails_its_request_and_the_link_keeps_answering(rust_stdio_link, malformed):
     import threading
-    from lib.channels.protocol.stdio import StdioLink
-    link = StdioLink([sys.executable, '-c', _MALFORMED_ADAPTER, json.dumps(malformed)])
+    from lib.channels.protocol.stdio import stdio_link
+    link = stdio_link([sys.executable, '-c', _MALFORMED_ADAPTER, json.dumps(malformed)])
     outcome: dict = {}
 
     def call(name):

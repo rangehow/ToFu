@@ -12,18 +12,20 @@ an undocumented second source of product policy.
   mode where practical, and identify generated files. Update source, generator,
   output, and drift test together.
 - Contract generators move to the Rust `packages/tofu-xtask` (Rust rewrite
-  Phase 7): `make contracts` renders all 73 artefacts derived from
+  Phase 7): `make contracts` renders all 81 artefacts derived from
   `contracts/api_v1.yaml`, `events_v1.json`, `storage_operations_v1.json`,
   `storage_v2.json`, `api_v4.yaml`, `api_v1_model_routing.yaml`,
-  `conversation_sync_v3.yaml`, `tofudb_ir_v1.json`, and the 23 standalone
+  `conversation_sync_v3.yaml`, `tofudb_ir_v1.json`, and the 27 standalone
   JSON/JSON-Schema contracts (`tofusql-catalog`, `automation`, `oauth-accounts`,
   `oauth-usage`, `project-dispatch`, `project-continuity`,
   `project-dispatch-storage`, `channels`, `artifact-review`, `working-facts`,
-  `paper-build`, `model-context-projection`, `task-event-delivery`,
-  `worker-control`, `request-inspector-projection`, `native-checkpoint-control`,
-  `resource-policy`, `tool-result-surfaces`, `command-control`,
-  `native-token-count-abi`, `tool-result-query`, `native-flow-abi`,
-  `execution-account-frontier`); `make contracts-check` rejects any stale
+  `paper-build`, `research-progress`, `model-context-projection`,
+  `task-event-delivery`, `worker-control`, `request-inspector-projection`,
+  `native-checkpoint-control`, `resource-policy`, `tool-result-surfaces`,
+  `command-control`, `native-token-count-abi`, `tool-result-query`,
+  `native-flow-abi`, `execution-account-frontier`,
+  `native-checkpoint-storage-abi`, `native-html-projection-abi`,
+  `native-usage-aggregate`); `make contracts-check` rejects any stale
   output. The scripts named after the first three (`gen_api_v1_contract.py`,
   `gen_api_endpoint_index.py`, `gen_event_contract.py`,
   `gen_storage_operation_catalog.py`) render nothing: they check the Python
@@ -33,8 +35,11 @@ an undocumented second source of product policy.
   `gen_conversation_sync_contract.py`, and `gen_tofudb_ir_contract.py` keep
   each contract's own validation and delegate writing/checking to `tofu-xtask`
   (`storage-v2`, `api-v4`, `api-v1-model-routing`, `conversation-sync`,
-  `tofudb-ir`). The 23 standalone JSON-contract wrappers delegate both
-  validation and rendering through `scripts/generated_rust.py::run_xtask_*`.
+  `tofudb-ir`). The 27 standalone JSON-contract wrappers delegate pure
+  contract validation and rendering through `scripts/generated_rust.py::run_xtask_*`
+  (`gen_native_checkpoint_storage_abi.py` and `gen_native_html_projection_abi.py`
+  retain only their Python `cffi` compilation; `gen_native_usage_aggregate.py`
+  retains only its `lib/cost.py` owner check and Python oracle fixture).
   Port a generator by matching its outputs byte for byte, then delete its Python
   renderer. `contracts/storage_operations_v1.json` is authored and never
   written; never maintain a separate handshake version in the Python wire

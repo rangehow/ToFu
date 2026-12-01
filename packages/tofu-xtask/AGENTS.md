@@ -6,14 +6,15 @@ every artefact derived from `contracts/api_v1.yaml`, `contracts/events_v1.json`,
 `contracts/storage_operations_v1.json`, `contracts/storage_v2.json`,
 `contracts/api_v4.yaml`, `contracts/api_v1_model_routing.yaml`,
 `contracts/conversation_sync_v3.yaml`, `contracts/tofudb_ir_v1.json`, and the
-23 standalone JSON/JSON-Schema contract families (TofuSQL catalog, automation,
+27 standalone JSON/JSON-Schema contract families (TofuSQL catalog, automation,
 OAuth accounts/usage, project dispatch/continuity/dispatch-storage, channels,
-artifact review, working facts, paper build, model-context projection,
-task-event delivery, worker control, request inspector projection, native
-checkpoint control, resource policy, tool result surfaces/query, command
-control, execution account frontier, and native token-count/flow ABIs — 73
-generated files total; see the table in `src/main.rs`). `make contracts`
-writes, `make contracts-check` fails on a stale output. Focused subcommands
+artifact review, working facts, paper build, research progress, model-context
+projection, task-event delivery, worker control, request inspector projection,
+native checkpoint control, resource policy, tool result surfaces/query, command
+control, execution account frontier, native token-count/flow/checkpoint-storage/
+html-projection ABIs, and native additive-usage labels — 81 generated files
+total; see the table in `src/main.rs`). `make contracts` writes,
+`make contracts-check` fails on a stale output. Focused subcommands
 render a single contract family so callers holding just that contract (the
 delivery conflict resolver and thin `scripts/gen_*.py` / `scripts/generate_*.py`
 wrappers) can delegate rendering.

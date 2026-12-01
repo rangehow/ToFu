@@ -539,6 +539,9 @@ __pycache__/
 # Canonical read-only conversation diagnostic used by serverctl and shipped
 # into source/Docker installs; all other debug scripts remain scratch-only.
 !/debug/inspect_conversation.py
+# Read-only web search & fetch health diagnostic (proxy/mihomo, DNS/SSRF,
+# engines, verticals, readers); same shipped-diagnostic posture.
+!/debug/inspect_search_health.py
 # Read-only first-attempt tool-call pass-rate report aggregating the
 # tool_call_outcome/ptc_program_outcome audit trail (Proposal A of
 # docs/TOOL_CALL_SUCCESS_RENDERING_DESIGN_PROPOSAL.md); offline evidence

@@ -326,6 +326,8 @@ def test_direction_from_research_produces_valid_direction_bib_and_brief(tmp_path
     brief = json.loads((out_dir / pl.BRIEF_FILE).read_text())
     assert brief['previous_pdf'] == 'initial_draft'
     assert brief['writer_model'] == 'deepseek-v4.1-flash-1017'
+    assert brief['project_lead']
+    assert isinstance(brief.get('venue_year'), int)
     assert (out_dir / 'survey.md').is_file()
 
 
@@ -342,6 +344,11 @@ def test_initial_draft_sentinel_passes_intake_gate(tmp_path):
            'brief': brief, 'doc_type': document_type('paper'), 'artifacts': {}}
     art = {'brief': brief, 'kit': kit, 'run_started': 100.0, 'draft': None}
     assert pl._gate_intake(ctx, art) == []
+    # Preflight input check in deliverable_launch must also allow the sentinel.
+    from lib.production import deliverable_launch as dl
+    (paper / pl.BRIEF_FILE).write_text(json.dumps(brief))
+    inputs = dl._document_inputs({'inputs': {'doc_dir': str(paper)}, 'parameters': {}})
+    assert not any(name == 'brief.previous_pdf' for name, _p, _s in inputs)
 
 
 def test_generate_vector_figures_and_slide_material_bridge(tmp_path, monkeypatch):

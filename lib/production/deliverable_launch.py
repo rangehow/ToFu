@@ -199,7 +199,10 @@ def _document_inputs(contract: dict) -> list[tuple[str, Path, str]]:
         return rows     # the brief row itself reports why
     for field, shape in (('previous_pdf', 'file'), ('template_dir', 'dir'),
                          ('main_template', 'file')):
-        if brief.get(field) and not (field == 'previous_pdf' and draft):
+        if brief.get(field) and not (
+            field == 'previous_pdf'
+            and (draft or str(brief.get(field)) == 'initial_draft')
+        ):
             rows.append((f'brief.{field}', doc_dir / str(brief[field]), shape))
     return rows
 

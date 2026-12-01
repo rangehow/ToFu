@@ -1,8 +1,7 @@
 """Fault injection through real processes: a node lost mid-tool (docs/modules/remote_execution.md,
 "Device routing and permissions").
 
-A real Hypercorn Home and a real node subprocess, run once with each implementation of
-the one node program (``python -m lib.desktop_agent`` and the Rust ``tofu node``):
+A real Hypercorn Home and a real Rust ``tofu-node`` subprocess:
 
 1. Home enforcement over the wire: a new node is read-only on the Home even
    though it allows writes itself; raising the Home ceiling lets the write run;
@@ -24,7 +23,6 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import threading
 import time
 
@@ -36,11 +34,9 @@ _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 OWNER = '1'
 
 
-@pytest.fixture(params=['python', 'rust'])
-def node_program(request):
-    """The one node program, in either implementation: the Python node or ``tofu node``."""
-    if request.param == 'python':
-        return [sys.executable, '-m', 'lib.desktop_agent']
+@pytest.fixture
+def node_program():
+    """The compiled Rust ``tofu-node`` binary."""
     from tests.support.tofu_node import node_command
     return node_command()
 

@@ -1,4 +1,4 @@
-"""The client-diag inbox and the probe's transport alignment.
+"""The client-diag inbox.
 
 The controlled-end installer routes (agent-installer, agent-bundle,
 agent-attach-bundle) and the agent-side attach-bundle import are retired with
@@ -7,12 +7,10 @@ desktop install joins servers by pairing.
 
 Pinned:
 
-DIAG side (``/api/v1/desktop/client-diag`` + ``_probe.probe_server``):
+DIAG side (``/api/v4/desktop/client-diag``):
  16. a pasted diagnostics bundle lands as ONE JSONL line bound to the
      caller; empty / oversize pastes are 400; GET replays newest-first
-     with a truncated preview; no file ⇒ an empty list;
- 17. probe_server and the poll loop use the shared network policy so they
-     measure the same eligible routes.
+     with a truncated preview; no file ⇒ an empty list.
 
 Run:  pytest tests/desktop/test_desktop_agent_bundle.py -q -p no:napari -o addopts=
 """
@@ -129,28 +127,3 @@ class TestClientDiagInbox:
                              headers=_bearer())
         assert r.status_code == 500
         assert 'redirected' not in r.get_data(as_text=True)
-
-
-class TestProbeTransportAlignment:
-    def test_17_probe_uses_shared_network_policy_like_the_poll_loop(
-            self, monkeypatch):
-        """Probe and poll inherit the same policy without a pinned override."""
-        import lib.desktop_agent._probe as probe_mod
-        captured = {}
-
-        class _Resp:
-            status_code = 200
-            def json(self):
-                return {'bootId': 'x'}
-
-        def _get(url, **kw):
-            captured.update(kw)
-            return _Resp()
-
-        monkeypatch.setattr('lib.http_transport.client.http_get', _get)
-        ok, reason = probe_mod.probe_server('http://10.0.0.1:15000')
-        assert ok and reason == ''
-        # The common transport owns proxy/NO_PROXY configuration for both
-        # probe and poll; neither pins an explicit route in default mode.
-        assert 'proxies' not in captured, (
-            'the probe must measure the SAME transport the poll loop uses')

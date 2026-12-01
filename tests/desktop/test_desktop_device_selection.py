@@ -6,7 +6,6 @@ docs/modules/remote_execution.md, "Addressing one of several devices".
 from __future__ import annotations
 
 import asyncio
-import sys
 import threading
 import time
 
@@ -181,46 +180,6 @@ class TestSystemFacts:
         validator.validate(base)
         validator.validate(dict(base, system=WINDOWS))
         assert not validator.is_valid(dict(base, system={'os': 'beos'}))
-
-
-@pytest.mark.unit
-class TestAgentFrame:
-    @pytest.fixture
-    def run(self):
-        from lib.desktop_agent import _run
-        return _run
-
-    def _frame(self, run):
-        return run._build_agent_frame('agent', {})
-
-    def test_windows_frame_reports_powershell_default_and_detected_sh(self, run, monkeypatch):
-        from lib.desktop_agent import _exec
-        monkeypatch.setattr(sys, 'platform', 'win32')
-        monkeypatch.setattr(_exec, '_windows_posix_shell', lambda: 'C:/Git/bin/sh.exe')
-        system = self._frame(run)['system']
-        assert system['os'] == 'windows'
-        assert system['shells'] == {'available': ['sh', 'powershell', 'cmd'],
-                                    'default': 'powershell'}
-        monkeypatch.setattr(_exec, '_windows_posix_shell', lambda: None)
-        assert self._frame(run)['system']['shells']['available'] == ['powershell', 'cmd']
-
-    def test_posix_frame_reports_sh_default_and_pwsh_when_installed(self, run, monkeypatch):
-        import shutil
-        monkeypatch.setattr(sys, 'platform', 'linux')
-        monkeypatch.setattr(shutil, 'which', lambda name: '/usr/bin/pwsh' if name == 'pwsh' else None)
-        system = self._frame(run)['system']
-        assert system['os'] == 'linux'
-        assert system['shells'] == {'available': ['sh', 'powershell'], 'default': 'sh'}
-        monkeypatch.setattr(shutil, 'which', lambda name: None)
-        assert self._frame(run)['system']['shells']['available'] == ['sh']
-
-    def test_frame_system_facts_validate_and_register(self, run):
-        frame = self._frame(run)
-        schema = contract()
-        Draft202012Validator({'$defs': schema['$defs'], '$ref': '#/$defs/SystemFacts'}).validate(
-            frame['system'])
-        db.register_agent('agent', frame, user_id=OWNER)
-        assert db.list_agents(user_id=OWNER)[0]['system'] == frame['system']
 
 
 @pytest.mark.unit

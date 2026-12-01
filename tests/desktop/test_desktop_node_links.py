@@ -19,23 +19,17 @@ pytestmark = pytest.mark.unit
 
 
 def _make_stub_node(tmp_path: Path, record_file: Path) -> Path:
-    """An executable ``tofu-node`` test double that logs invocations and emits status lines."""
+    """An executable ``tofu-node`` test double delegating config/links/host-identity to Rust."""
+    from tests.support.tofu_node import node_binary as built_node_binary
+
+    real_node = str(built_node_binary())
     stub = tmp_path / 'tofu-node'
     stub.write_text(
         f"""#!{sys.executable}
 import hashlib, json, os, signal, sys, time
 
-if len(sys.argv) > 1 and sys.argv[1] == "host-identity":
-    key = "a" * 32
-    print(json.dumps({{
-        "host_key": key,
-        "phase0_host_key": key,
-        "host_facts": {{"machine": "m" * 32, "hostname": "h" * 32, "container": ""}},
-        "fingerprint": "AAAA-AAAA",
-        "hostname": "stub-host",
-        "platform": "linux",
-    }}))
-    sys.exit(0)
+if len(sys.argv) > 1 and sys.argv[1] in ("host-identity", "config", "links", "post-install"):
+    os.execv({real_node!r}, [{real_node!r}, *sys.argv[1:]])
 
 if len(sys.argv) > 1 and sys.argv[1] == "attach":
     spec = json.loads(sys.stdin.read() or "{{}}")
@@ -274,3 +268,56 @@ def test_route_association_uses_only_saved_routes_and_refuses_ambiguous_renewal(
     with pytest.raises(ValueError, match='multiple saved attachments'):
         config.save_attachment(dict(incoming, secret='renewed'), renew_route=True)
     assert config.attachments() == before
+
+
+def test_rust_node_links_and_post_install_cli_subcommands(tmp_path, monkeypatch):
+    from tests.support.tofu_node import node_command
+
+    # 1. links parse handles pairing link, 6-digit code, legacy token, and invalid input.
+    parsed = json.loads(subprocess.run(
+        node_command('links', 'parse', 'https://home.example/#tofu-pair=secret123', '--json'),
+        capture_output=True, text=True, check=True, timeout=15,
+    ).stdout)
+    assert parsed['kind'] == 'pairing'
+    assert parsed['server_url'] == 'https://home.example'
+    assert parsed['secret'] == 'secret123'
+
+    # 2. links parse-status parses Rust status log lines cleanly.
+    status_proc = subprocess.run(
+        node_command('links', 'parse-status', '--stdin', '--json'),
+        input='1.0 INFO [tofu-node] Link status (Home): Ok { via_browser: true }\n',
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert json.loads(status_proc.stdout)['statuses']['Home'] == {
+        'state': 'ok', 'transport': 'browser',
+    }
+
+    # 3. post-install status, mark-prompted, and check-chromium (shell-only cache).
+    data_dir = tmp_path / 'data'
+    cache_dir = tmp_path / 'ms-playwright'
+    shell_bin = (
+        cache_dir / 'chromium_headless_shell-1223'
+        / 'chrome-headless-shell-linux64' / 'chrome-headless-shell'
+    )
+    shell_bin.parent.mkdir(parents=True)
+    shell_bin.write_text('bin', encoding='utf-8')
+    env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(cache_dir))
+    env.pop('HYPERFRAMES_BROWSER_PATH', None)
+
+    st1 = json.loads(subprocess.run(
+        node_command('post-install', 'status', '--data-dir', str(data_dir), '--no-system', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    ).stdout)
+    assert st1['first_launch'] is True
+    assert st1['components'][0]['installed'] is True
+    assert st1['components'][0]['executable'] == str(shell_bin)
+
+    subprocess.run(
+        node_command('post-install', 'mark-prompted', '--data-dir', str(data_dir), '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    st2 = json.loads(subprocess.run(
+        node_command('post-install', 'status', '--data-dir', str(data_dir), '--no-system', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    ).stdout)
+    assert st2['first_launch'] is False

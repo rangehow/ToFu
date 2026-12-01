@@ -236,23 +236,17 @@ def test_launcher_prefers_rust_node_links_and_restarts_on_permission_sync(tmp_pa
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'desktop_agent.json'))
     monkeypatch.setattr(launcher, '_log', lambda _msg: None)
 
+    from tests.support.tofu_node import node_binary as built_node_binary
+    real_binary = str(built_node_binary())
+
     record_file = tmp_path / 'invocations.jsonl'
     stub = _make_executable(
         tmp_path / 'tofu-node',
         f"""#!{sys.executable}
 import json, os, signal, sys, time
 
-if len(sys.argv) > 1 and sys.argv[1] == "host-identity":
-    key = "b" * 32
-    print(json.dumps({{
-        "host_key": key,
-        "phase0_host_key": key,
-        "host_facts": {{"machine": "m" * 32, "hostname": "h" * 32, "container": ""}},
-        "fingerprint": "BBBB-BBBB",
-        "hostname": "stub-host",
-        "platform": "linux",
-    }}))
-    sys.exit(0)
+if len(sys.argv) > 1 and sys.argv[1] in ("host-identity", "config", "links", "post-install"):
+    os.execv({real_binary!r}, [{real_binary!r}, *sys.argv[1:]])
 
 record = {{
     "argv": sys.argv[1:],

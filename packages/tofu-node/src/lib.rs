@@ -17,6 +17,7 @@ pub mod log;
 pub mod pairing;
 pub mod permissions;
 pub mod poll;
+pub mod post_install;
 pub mod relay;
 pub mod runtime;
 pub mod tray;

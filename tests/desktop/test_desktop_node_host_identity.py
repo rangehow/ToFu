@@ -31,30 +31,14 @@ def shared_home(tmp_path, monkeypatch):
 
 
 def _on(monkeypatch, *, machine='image-mid', hostname='host', container=''):
-    binary = str(built_node_binary())
-    monkeypatch.setattr(
-        host_identity,
-        'identity',
-        lambda **_kw: host_identity._run_host_identity(
-            binary=binary,
-            simulate_host=(machine, hostname, container),
-            platform='linux',
-        ),
-    )
+    monkeypatch.setattr(host_identity, '_SIMULATE_HOST', (machine, hostname, container))
+    monkeypatch.setattr(host_identity, '_SIMULATE_PLATFORM', 'linux')
 
 
 def _on_platform(monkeypatch, platform, *, machine, hostname='fixture-host', container=''):
-    """Run as a fixture host of ``platform`` through Rust ``tofu-node host-identity``."""
-    binary = str(built_node_binary())
-    monkeypatch.setattr(
-        host_identity,
-        'identity',
-        lambda **_kw: host_identity._run_host_identity(
-            binary=binary,
-            simulate_host=(machine, hostname, container),
-            platform=platform,
-        ),
-    )
+    """Run as a fixture host of ``platform`` through Rust ``tofu-node``."""
+    monkeypatch.setattr(host_identity, '_SIMULATE_HOST', (machine, hostname, container))
+    monkeypatch.setattr(host_identity, '_SIMULATE_PLATFORM', platform)
 
 
 def _attach(url, secret):
@@ -223,21 +207,15 @@ def test_host_identity_delegates_to_rust_and_fails_closed_when_absent(shared_hom
 def test_concurrent_first_starts_on_one_file_get_distinct_ids(shared_home, monkeypatch):
     binary = str(built_node_binary())
     ids, errors = {}, []
-    local = threading.local()
-    monkeypatch.setattr(
-        host_identity,
-        'identity',
-        lambda **_kw: host_identity._run_host_identity(
-            binary=binary,
-            simulate_host=('m', 'host', getattr(local, 'c', '')),
-            platform='linux',
-        ),
-    )
 
     def start(index):
-        local.c = '%064x' % (index + 1)
+        c = '%064x' % (index + 1)
         try:
-            ids[index] = config.node_identity()['node_id']
+            ids[index] = host_identity._run_node_json(
+                'config', 'identity', '--json',
+                '--simulate-host', 'm', 'host', c, '--platform', 'linux',
+                binary=binary,
+            )['node_id']
         except Exception as exc:  # pragma: no cover - reported below
             errors.append(exc)
 

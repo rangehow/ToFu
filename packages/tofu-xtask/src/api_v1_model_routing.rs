@@ -113,9 +113,16 @@ const EXPECTED_OPERATIONS: [(&str, &str, &str); 20] = [
 ];
 
 pub struct LoadedContract {
+    document: Value,
     schemas: Value,
     external_defs: Value,
     operations: Value,
+}
+
+impl LoadedContract {
+    pub fn document(&self) -> &Value {
+        &self.document
+    }
 }
 
 fn load_entity_schema(text: &str) -> Result<Value, String> {
@@ -485,6 +492,7 @@ pub fn load(
     external_defs.insert("__document".into(), entity_schema);
 
     Ok(LoadedContract {
+        document,
         schemas: rewritten_schemas,
         external_defs: Value::Object(external_defs),
         operations: Value::Object(operation_specs),

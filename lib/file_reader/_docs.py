@@ -23,6 +23,24 @@ from ._router import (
 
 logger = get_logger(__name__)
 
+# A BOM states the encoding; it must be honored before the binary guard sees
+# the NUL bytes that UTF-16/32 text naturally contains. UTF-32LE precedes
+# UTF-16LE because its BOM starts with the shorter one.
+_BOM_ENCODINGS = (
+    (b'\x00\x00\xfe\xff', 'utf-32'),
+    (b'\xff\xfe\x00\x00', 'utf-32'),
+    (b'\xef\xbb\xbf', 'utf-8-sig'),
+    (b'\xfe\xff', 'utf-16'),
+    (b'\xff\xfe', 'utf-16'),
+)
+
+
+def _bom_encoding(data: bytes) -> str:
+    for bom, encoding in _BOM_ENCODINGS:
+        if data.startswith(bom):
+            return encoding
+    return ''
+
 
 def _read_pdf(path: str, file_size: int) -> str:
     """Read a PDF file and extract text."""
@@ -102,6 +120,8 @@ def _binary_refusal(head: bytes, filename: str, file_size: int) -> str:
     Compressed media and archives spread their bytes over the whole range,
     so only the NUL test recognizes them.
     """
+    if _bom_encoding(head):
+        return ''
     if head:
         non_text = sum(1 for b in head if b < 8 or (b > 13 and b < 32 and b != 27))
         if b'\x00' in head or non_text > len(head) * 0.3:
@@ -141,9 +161,13 @@ def render_text_bytes(data: bytes, filename: str, file_size: int) -> str:
 
     # Read as text with encoding detection
     text = None
+    candidates = ('utf-8', 'utf-8-sig', 'gbk', 'gb18030', 'latin-1')
+    bom_encoding = _bom_encoding(data)
+    if bom_encoding:
+        candidates = (bom_encoding,) + candidates
     # TextIOWrapper keeps open(path, encoding=...) semantics, including
     # universal-newline translation.
-    for encoding in ('utf-8', 'utf-8-sig', 'gbk', 'gb18030', 'latin-1'):
+    for encoding in candidates:
         try:
             text = io.TextIOWrapper(io.BytesIO(data), encoding=encoding).read()
             break

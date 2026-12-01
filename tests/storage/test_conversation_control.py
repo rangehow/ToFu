@@ -31,6 +31,7 @@ def test_turn_birth_fences_settlement_without_changing_command_replay(semantic_a
     with pytest.raises(turns.LifecycleConflict) as stale:
         turns.create_turn_pair(conversation, expected_conversation_revision=before, **kwargs)
     assert stale.value.code == 'lane_advanced'
+    assert stale.value.turn['turnId'] == parent['turn']['turnId']
     assert len(turns.list_turns(conversation, user_id=owner)['turns']) == 2
     current = turns.get_conversation_revision(conversation, user_id=owner)
     born = turns.create_turn_pair(conversation, expected_conversation_revision=current, **kwargs)

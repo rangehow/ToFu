@@ -470,15 +470,16 @@ class ProjectDispatchService:
             }, request_started_at=time.time(), principal=trusted.principal, trusted_dispatch=trusted)
         except Exception as error:
             from lib.turn_lifecycle import LifecycleConflict
-            if (coordinator and isinstance(error, LifecycleConflict) and error.code == 'lane_advanced'):
-                from .continuation import WakeEvidenceChanged
-                raise WakeEvidenceChanged('Coordinator Turn changed before wake birth') from error
             if isinstance(error, LifecycleConflict) and error.code in (
-                    'lane_busy', 'superseded_by_human', 'coordinator_results_observed'):
+                    'lane_busy', 'lane_advanced', 'superseded_by_human',
+                    'coordinator_results_observed'):
                 # The authorized row stays; the lane's own settlement births it.
+                # ``lane_advanced`` is another Turn winning the lane between this
+                # wake's proposal read and its birth, not changed evidence.
                 logger.info('[ProjectDispatch] assignment=%s birth deferred in conversation=%s: %s',
                             assignment_id, request['recipientId'], error.code)
-                if error.code == 'lane_busy' and request.get('profile', {}).get('mode') == 'coordinator':
+                if (error.code in ('lane_busy', 'lane_advanced')
+                        and request.get('profile', {}).get('mode') == 'coordinator'):
                     from .continuation import hold_lane
                     hold_lane(binding['owner'], request['recipientId'], error.turn)
                 return {**self._view(self.repository.validate_own(binding)), 'dispatch': 'deferred'}

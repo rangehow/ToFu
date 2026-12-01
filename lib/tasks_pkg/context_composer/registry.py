@@ -113,6 +113,13 @@ _SPECS = (
                   presentation=NotePresentation('systemNote.reasonSkillsIndex', 'info', 'Skills', 'puzzle'),
                   stability='conversation', lifecycle='conversation', priority=40,
                   max_tokens=1400, layer='cold_history'),
+    InjectionSpec('deferred_capabilities', 'tools.capabilities', 'capability_discovery',
+                  'Authorized first-party deferred tools omitted from the direct wire; '
+                  'names grouped by domain, never schemas and never MCP tools',
+                  presentation=NotePresentation('systemNote.reasonDisclosedTools', 'info', 'Disclosed tools', 'wrench'),
+                  authority='ambient', stability='conversation', lifecycle='conversation',
+                  priority=42, max_tokens=512, layer='cold_history',
+                  silent_absence_reasons=('no_deferred_capabilities', 'discovery_unavailable', 'disabled')),
     InjectionSpec('ui_nav_directory', 'ui.nav_targets', 'capability_discovery',
                   'Browser-frontend conversation turn; static contract-generated '
                   'directory of setting/page jump keys',

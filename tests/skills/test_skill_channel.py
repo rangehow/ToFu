@@ -255,6 +255,31 @@ def test_load_skill_reports_declared_tool_requirements(isolated):
 
 
 @pytest.mark.unit
+def test_load_skill_appends_argument_signatures_for_authorized_catalog_tools(isolated):
+    from lib.skills import load_skill
+    proj = _proj(isolated)
+    root = os.path.join(proj, '.tofu', 'skills')
+    _write_pkg(root, 'sig-guide',
+               requires_tools=['read_files', 'run_command', 'no-such-tool-xyz123'])
+    catalog = [
+        {'type': 'function', 'function': {
+            'name': 'read_files',
+            'parameters': {
+                'type': 'object',
+                'properties': {'paths': {'type': 'array'}, 'start_line': {'type': 'integer'}},
+                'required': ['paths'],
+            },
+        }},
+    ]
+    out = load_skill('sig-guide', project_path=proj, executable_catalog=catalog)
+    assert '- read_files: available (required: paths; optional: start_line)' in out
+    # Authorized-only: tools registered globally but absent from the session catalog
+    # keep their plain status without leaking undeclared signatures.
+    assert '- run_command: available\n' in out
+    assert '- no-such-tool-xyz123: unavailable' in out
+
+
+@pytest.mark.unit
 def test_load_requires_exact_id(isolated):
     from lib.skills import load_skill
     proj = _proj(isolated)

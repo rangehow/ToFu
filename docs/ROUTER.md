@@ -2718,8 +2718,11 @@ project.
 The writes need the owner's grant (R9, one switch now covering this scope too),
 the owner's trigger and a `reason`; each takes an `idempotency_key` and one key
 applies once (a retry reads the state back instead of acting again, and an
-interrupted action is named as such). `configure_router` ensures the Router and
-then writes its conversation's settings through the composer's resolver over
+interrupted action is named as such). The key is bound to its target: a retry
+repeats the original target, and the same key naming a different target is
+refused (`owner_delegation_idempotency_conflict`) before any effect.
+`configure_router` ensures the Router and then writes its conversation's settings
+through the composer's resolver over
 every current choice plus the change — so an unnamed setting keeps its value —
 and its Worker model through `set_worker_model`, the backend of
 `/api/v4/router/worker-model`. Both are the exact UI write paths; only

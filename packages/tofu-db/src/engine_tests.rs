@@ -4038,7 +4038,17 @@
         vfs.crash().unwrap();
         vfs.arm_fault(None).unwrap();
         let mut reopened = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        assert!(!vfs.trace().unwrap().contains(&Operation::ReadDirectory));
+        // The open-time block-format guard lists `blocks/` and its shards; WAL
+        // retirement must still resolve its exact predecessor without scanning
+        // the data root for generations.
+        assert!(
+            !vfs
+                .directory_reads()
+                .unwrap()
+                .iter()
+                .any(|path| path == Path::new("/data")),
+            "reopen scanned the data root instead of resolving the exact predecessor"
+        );
         assert_eq!(reopened.state.durable_sequence, 2);
         assert_eq!(reopened.read_block(id).unwrap(), b"retained-payload");
         // Reopen reconstructs exactly the last predecessor without scanning.

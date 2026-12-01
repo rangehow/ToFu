@@ -1015,6 +1015,80 @@ def test_disclosed_tools_block_reports_empty_reasons():
     assert disabled.suppressed_reason == 'disabled'
 
 
+def test_deferred_capabilities_block_indexes_first_party_deferred_tools_only():
+    """Authorized first-party deferred tools get a compact name-only map;
+    wire-visible tools, gateway tools and every MCP tool are excluded."""
+    catalog = [
+        {'type': 'function', 'function': {'name': 'read_files', 'parameters': {'type': 'object'}}},
+        {'type': 'function', 'function': {'name': 'search_tools', 'parameters': {'type': 'object'}}},
+        {'type': 'function', 'function': {'name': 'execute_tools', 'parameters': {'type': 'object'}}},
+        {'type': 'function', 'function': {'name': 'produce_research', 'parameters': {'type': 'object'}}},
+        {'type': 'function', 'function': {'name': 'produce_slides', 'parameters': {'type': 'object'}}},
+        {'type': 'function', 'function': {'name': 'paper_search', 'parameters': {'type': 'object'}}},
+        {'type': 'function', 'function': {'name': 'mcp__hope__get_job_logs', 'parameters': {'type': 'object'}}},
+    ]
+    task = {
+        'id': 'task-deferred-caps',
+        '_executable_tool_catalog': catalog,
+        '_executableToolNamespaceByName': {'mcp__hope__get_job_logs': 'mcp:hope'},
+    }
+    req = ComposeRequest(
+        conv_id='conv-caps', user_id=7, task=task,
+        has_real_tools=True,
+        tool_names=frozenset({'read_files', 'search_tools', 'execute_tools'}),
+    )
+    blocks = providers.collect_context_blocks([{'role': 'user', 'content': 'write a paper'}], req)
+    block = next(row for row in blocks if row.id == 'deferred_capabilities')
+    assert block.placement == 'tail'
+    assert '<available_capabilities>' in block.content
+    assert 'produce_research' in block.content
+    assert 'produce_slides' in block.content
+    assert 'paper_search' in block.content
+    assert 'read_files' not in block.content
+    assert 'mcp' not in block.content.lower()
+    assert 'get_job_logs' not in block.content
+    assert block.provenance['count'] == 3
+    # Frozen snapshot repeats byte-identically on a second turn.
+    blocks2 = providers.collect_context_blocks([{'role': 'user', 'content': 'next turn'}], req)
+    block2 = next(row for row in blocks2 if row.id == 'deferred_capabilities')
+    assert block2.content == block.content
+
+    # Suppression reasons.
+    no_search = next(
+        row for row in providers.collect_context_blocks(
+            [{'role': 'user', 'content': 'hi'}],
+            ComposeRequest(conv_id='c', user_id=7, task={'_executable_tool_catalog': catalog},
+                           has_real_tools=True, tool_names=frozenset({'read_files'})),
+        ) if row.id == 'deferred_capabilities'
+    )
+    assert no_search.content == '' and no_search.suppressed_reason == 'discovery_unavailable'
+
+    mcp_only = next(
+        row for row in providers.collect_context_blocks(
+            [{'role': 'user', 'content': 'hi'}],
+            ComposeRequest(
+                conv_id='c', user_id=7,
+                task={'_executable_tool_catalog': [catalog[-1]]},
+                has_real_tools=True,
+                tool_names=frozenset({'search_tools', 'execute_tools'}),
+            ),
+        ) if row.id == 'deferred_capabilities'
+    )
+    assert mcp_only.content == '' and mcp_only.suppressed_reason == 'no_deferred_capabilities'
+
+    disabled = next(
+        row for row in providers.collect_context_blocks(
+            [{'role': 'user', 'content': 'hi'}],
+            ComposeRequest(
+                conv_id='c', user_id=7, task=task, has_real_tools=True,
+                tool_names=frozenset({'read_files', 'search_tools', 'execute_tools'}),
+                disabled_blocks=frozenset({'deferred_capabilities'}),
+            ),
+        ) if row.id == 'deferred_capabilities'
+    )
+    assert disabled.content == '' and disabled.suppressed_reason == 'disabled'
+
+
 @pytest.mark.parametrize('extras_include_primary', [True, False])
 def test_non_git_primary_keeps_identity_when_additional_repository_is_isolated(extras_include_primary):
     from lib.project_mod.config import build_root_policy

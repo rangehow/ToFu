@@ -9000,6 +9000,7 @@ const _SEG_NOTE_REASON_CHIP = {
   branch_context: { labelKey: 'systemNote.reasonBranch', tone: 'info' },
   credential_vault: { labelKey: 'systemNote.reasonCredentialVault', tone: 'info' },
   current_date: { labelKey: 'systemNote.reasonCurrentDate', tone: 'info' },
+  deferred_capabilities: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
   delegate_mode: { labelKey: 'systemNote.reasonDelegateMode', tone: 'info' },
   disclosed_tools: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
   environment: { labelKey: 'systemNote.reasonEnvironment', tone: 'info' },

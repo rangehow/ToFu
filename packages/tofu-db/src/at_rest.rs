@@ -954,19 +954,23 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
         let payload = b"payload protected by the at-rest key";
-        let id;
         {
             let store =
                 BlockStore::initialize_with_vfs(data_dir, encrypting(data_dir, test_key(1)))
                     .unwrap();
-            id = store.put(payload).unwrap();
+            store.put(payload).unwrap();
         }
         // Reopening the block bytes with a different key must fail GCM
-        // authentication rather than return plaintext.
-        let wrong = BlockStore::open_with_vfs(data_dir, encrypting(data_dir, test_key(2))).unwrap();
-        assert_eq!(
-            wrong.get(id).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+        // authentication rather than return plaintext. The open-time
+        // block-format guard reads each loose block's header, so the wrong key
+        // is refused by the open itself instead of at the first payload read.
+        let error = BlockStore::open_with_vfs(data_dir, encrypting(data_dir, test_key(2)))
+            .err()
+            .expect("a wrong key must fail the open");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("region authentication failed"),
+            "{error}"
         );
     }
 

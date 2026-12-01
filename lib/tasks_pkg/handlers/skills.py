@@ -114,6 +114,7 @@ def _handle_skill_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
                 project_path=primary,
                 extra_paths=extras,
                 owner_user_id=owner_user_id,
+                executable_catalog=task.get('_executable_tool_catalog'),
             )
             from lib.skills.activation import instruction_receipt
             usage_receipt = instruction_receipt(
@@ -187,7 +188,8 @@ def _handle_skill_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
                     try:
                         instructions = load_skill(
                             memory['id'], project_path=primary, extra_paths=extras,
-                            owner_user_id=owner_user_id)
+                            owner_user_id=owner_user_id,
+                            executable_catalog=task.get('_executable_tool_catalog'))
                     except Exception as exc:
                         logger.warning('skill instruction read failed for %s: %s',
                                        memory['id'], type(exc).__name__)

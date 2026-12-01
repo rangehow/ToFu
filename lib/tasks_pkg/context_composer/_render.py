@@ -62,6 +62,7 @@ _AUTHORITATIVE_RETRACTION_REASONS = frozenset({
     'memory_disabled',
     'multi_agent_disabled',
     'no_delta',
+    'no_deferred_capabilities',
     'no_disclosed_tools',
     'no_deferred_tools',
     # NOTE: 'discovery_unavailable' and 'capability_unavailable' are computed

@@ -225,9 +225,28 @@ def _tool_requirement_rows(requires_tools: list,
     return rows
 
 
+def _format_tool_signature(schema: object, max_args: int = 8) -> str:
+    """Compact required/optional parameter names for an authorized tool."""
+    try:
+        from lib.tools.disclosure_state import _argument_signature
+        sig = _argument_signature(schema)
+    except Exception:
+        return ''
+    parts: list[str] = []
+    req = sig.get('required') or []
+    opt = sig.get('optional') or []
+    if req:
+        parts.append('required: ' + ', '.join(req[:max_args]))
+    if opt:
+        parts.append('optional: ' + ', '.join(opt[:max_args]))
+    return '; '.join(parts)
+
+
 def load_skill(skill_id: str, project_path: str | None = None,
                extra_paths: list[str] | None = None,
-               owner_user_id: int | None = None) -> str:
+               owner_user_id: int | None = None,
+               *,
+               executable_catalog: list[dict] | None = None) -> str:
     """Load one exact skill ID into the current task."""
     from lib.skills.registry import get_skill, list_skills
 
@@ -301,6 +320,14 @@ def load_skill(skill_id: str, project_path: str | None = None,
     tool_rows = _tool_requirement_rows(
         skill.get('requires_tools'), owner_user_id)
     if tool_rows:
+        catalog_schemas: dict[str, object] = {}
+        for entry in executable_catalog or ():
+            if not isinstance(entry, dict):
+                continue
+            fn = entry.get('function') if isinstance(entry.get('function'), dict) else entry
+            tname = str(fn.get('name') or '').strip()
+            if tname:
+                catalog_schemas[tname] = fn.get('parameters')
         lines.append('')
         lines.append('Declared tool requirements (advisory):')
         for tool_name, status in tool_rows:
@@ -311,6 +338,10 @@ def load_skill(skill_id: str, project_path: str | None = None,
                         'tell the user')
             elif status == 'unknown':
                 note = ' — availability could not be verified'
+            elif status == 'available' and tool_name in catalog_schemas:
+                sig = _format_tool_signature(catalog_schemas[tool_name])
+                if sig:
+                    note = f' ({sig})'
             lines.append(f'- {tool_name}: {status}{note}')
     lines.append('')
     lines.extend(_manifest_lines(sid, supporting))

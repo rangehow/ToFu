@@ -50,7 +50,12 @@ _QUESTIONS_HEADING = 'Your questions the owner has not answered:'
 _WORKERS_HEADING = 'Worker states that need you (settled, cancelled and delivered ones are omitted):'
 _UNKNOWN_HEADING = 'Open board outcomes with unknown ownership (no verified active link; do not assume unowned):'
 _ACTIVE_HEADING = 'Verified running or queued Worker links (board task key: assignment IDs; not completion):'
+_STALE_IN_PROGRESS_HEADING = (
+    'Stale in_progress board tasks whose linked Worker already ended '
+    '(re-dispatch with board_task_keys, complete, or cancel):'
+)
 _DROPPED_HEADING = 'Open outcomes dropped from the board or known only from earlier requests; ownership unknown:'
+_DEAD_WORKER_PHASES = frozenset({'ended', 'interrupted', 'settled', 'cancelled'})
 # Older retained wakes still feed the same memory subject parser.
 _LEGACY_HEADINGS = (
     'Open outcomes with no running or queued Worker naming them (unowned; assign an owner now):',
@@ -211,30 +216,48 @@ def _outcome_ownership(tasks, active, dropped, routed):
     }
 
 
-def _task_links(repository, rows):
-    """``(active, dispatched, active_ids, assignment_ids, phases, revisions)`` of this binding's Workers.
+def _task_links(repository, rows, *, tracked_ids=None):
+    """``(active, dispatched, active_ids, assignment_ids, phases, revisions, ended_at)`` of this binding's Workers.
 
     ``active`` keeps the existing running/queued ownership meaning. ``dispatched``
     is the computed fact the brief reports: an assignment existed for the row,
     whatever its phase now is. ``active_ids`` and ``assignment_ids`` let the
     brief verify a typed ``active_dispatch`` without trusting the row's prose;
-    ``phases`` and ``revisions`` verify a ``blocked_by_dependency`` against the
-    live assignment it pins instead of its claim.
+    ``phases`` and ``revisions`` verify a ``blocked_by_dependency`` or dead
+    ``active_dispatch`` against the live assignment instead of its claim;
+    ``ended_at`` records settlement timestamps (ms) for ended board-linked
+    assignments so continuation turn counts reflect idleness since the Worker
+    stopped rather than claiming 0 turns forever.
     """
     from lib.project_dispatch.continuation import ACTIVE_ASSIGNMENT_STATUSES, worker_phase, worker_summaries
 
-    active, dispatched, active_ids, assignment_ids, phases, revisions = {}, {}, set(), set(), {}, {}
+    tracked = set(tracked_ids or ())
+    active, dispatched, active_ids, assignment_ids, phases, revisions, ended_at = (
+        {}, {}, set(), set(), {}, {}, {})
     for row, summary in zip(rows, worker_summaries(repository, rows)):
         assignment_ids.add(row['id'])
         phases[row['id']] = worker_phase(summary)
         revisions[row['id']] = row['grant'].get('revision')
+        keys = row['request'].get('boardTaskKeys') or ()
         if summary['status'] in ACTIVE_ASSIGNMENT_STATUSES:
             active_ids.add(row['id'])
-        for key in row['request'].get('boardTaskKeys') or ():
+        elif keys or row['id'] in tracked:
+            stamp = None
+            if summary.get('attempt_id'):
+                attempt = repository.get_attempt(summary['attempt_id'])
+                if isinstance(attempt, dict):
+                    stamp = attempt.get('settledAt') or attempt.get('updatedAt') or attempt.get('createdAt')
+            if stamp is None:
+                created = row['grant'].get('createdAt')
+                if isinstance(created, (int, float)) and not isinstance(created, bool) and created > 0:
+                    stamp = int(created * 1000)
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp > 0:
+                ended_at[row['id']] = int(stamp)
+        for key in keys:
             dispatched.setdefault(key, []).append((row['id'], phases[row['id']]))
             if summary['status'] in ACTIVE_ASSIGNMENT_STATUSES:
                 active.setdefault(key, []).append(row['id'])
-    return active, dispatched, active_ids, assignment_ids, phases, revisions
+    return active, dispatched, active_ids, assignment_ids, phases, revisions, ended_at
 
 
 def _lead_live_sources(owner, tenant, client):
@@ -366,7 +389,14 @@ def _ownership(repository, assignment, tasks, binding_rows):
             requests.append(row)
         else:
             rows.append(row)
-    active, dispatched, active_ids, assignment_ids, phases, revisions = _task_links(repository, rows)
+    tracked_ids = {
+        task['blocker']['assignmentId'] for task in tasks
+        if isinstance(task.get('blocker'), dict)
+        and task['blocker'].get('kind') == 'active_dispatch'
+        and isinstance(task['blocker'].get('assignmentId'), str)
+    }
+    active, dispatched, active_ids, assignment_ids, phases, revisions, ended_at = _task_links(
+        repository, rows, tracked_ids=tracked_ids)
     history = CoordinatorTaskHistory(repository.owner, repository.project, client=repository.client,
                                      clock=repository.clock, bindings=repository.binding_repository)
     page = history.read(group='dropped')
@@ -409,6 +439,7 @@ def _ownership(repository, assignment, tasks, binding_rows):
     ownership['assignmentIds'] = assignment_ids
     ownership['phases'] = phases
     ownership['revisions'] = revisions
+    ownership['endedAt'] = ended_at
     return ownership
 
 
@@ -606,14 +637,83 @@ def _dead_dependency_note(blocker, assignment_ids, phases, revisions):
             + _PHASE_LINES.get(phase, str(phase or 'unknown')))
 
 
-def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times, phases=None, revisions=None):
+def _dead_dispatch_note(blocker, assignment_ids, active_ids, phases):
+    """Why an ``active_dispatch`` claim's Worker is no longer running, or None while live."""
+    assignment_id = blocker.get('assignmentId')
+    if not isinstance(assignment_id, str) or not assignment_id:
+        return None
+    if assignment_id in (active_ids or ()):
+        return None
+    if assignment_ids is not None and assignment_id not in assignment_ids:
+        return 'Worker ' + assignment_id + ' is not in this Coordinator binding'
+    phase = (phases or {}).get(assignment_id)
+    if phase:
+        return 'Worker ' + assignment_id + ' is ' + _PHASE_LINES.get(phase, str(phase)) + ', not running'
+    return 'Worker ' + assignment_id + ' is no longer running'
+
+
+def _idle_turns_since_end(task, linked_ids, wake_times, ended_at):
+    """Count continuation turns since the latest linked Worker ended, or None when unreadable."""
+    if wake_times is None:
+        return None
+    stamps = [ended_at[aid] for aid in linked_ids if ended_at and aid in ended_at]
+    since = max(stamps) if stamps else task.get('firstSeenAt')
+    return sum(1 for at in wake_times if since is None or at >= since)
+
+
+def _stale_in_progress_lines(tasks, ownership, wake_times):
+    """Positive-fact list of ``in_progress`` rows whose linked Worker already ended."""
+    dispatched = ownership.get('dispatched') if ownership else None
+    if dispatched is None or not tasks:
+        return []
+    active = ownership.get('active') or {}
+    active_ids = ownership.get('activeIds') or ()
+    assignment_ids = ownership.get('assignmentIds')
+    phases = ownership.get('phases') or {}
+    ended_at = ownership.get('endedAt') or {}
+    stale = []
+    for task in tasks:
+        if task.get('status') != 'in_progress' or task.get('key') in active:
+            continue
+        blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
+        blocker_id = blocker.get('assignmentId') if blocker.get('kind') == 'active_dispatch' else None
+        if isinstance(blocker_id, str) and blocker_id in active_ids:
+            continue
+        links = dispatched.get(task.get('key')) or ()
+        dead_blocker = None
+        if isinstance(blocker_id, str) and blocker_id:
+            if assignment_ids is not None and blocker_id not in assignment_ids:
+                dead_blocker = (blocker_id, 'not in this Coordinator binding')
+            elif phases.get(blocker_id) in _DEAD_WORKER_PHASES:
+                dead_blocker = (blocker_id, phases[blocker_id])
+        dead_links = [(aid, phase) for aid, phase in links if phase in _DEAD_WORKER_PHASES]
+        if dead_blocker is not None:
+            last_id, last_phase = dead_blocker
+            linked_ids = [blocker_id, *(aid for aid, _ in links)]
+        elif links and len(dead_links) == len(links):
+            last_id, last_phase = dead_links[0]
+            linked_ids = [aid for aid, _ in links]
+        else:
+            continue
+        count = _idle_turns_since_end(task, linked_ids, wake_times, ended_at)
+        detail = (last_phase if count is None else
+                  f'{last_phase}; idle {count} continuation turn' + ('' if count == 1 else 's') + ' since ending')
+        stale.append(f'- [stale_in_progress] {task["title"]}: last Worker {last_id} ({detail})'
+                     + _task_key_suffix(task))
+    return stale
+
+
+def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times, phases=None, revisions=None,
+                     ended_at=None):
     """One open row: its typed blocker or idle instruction, and computed dispatch facts.
 
     ``dispatched`` maps a board key to its ``(assignment id, phase)`` links; a
     typed ``active_dispatch`` naming a known assignment also counts. A typed
-    dependency is rendered as a wait only while its assignment is running at the
-    pinned revision; otherwise the line states the dispatch fact and flags it
-    idle. The row's free-text ``reason`` and ``progress`` prose is never copied.
+    ``active_dispatch`` is rendered as running only while its assignment is in
+    ``active_ids``; a typed dependency is rendered as a wait only while its
+    assignment is running at the pinned revision. Otherwise the line states the
+    dispatch fact and flags it idle. Free-text ``reason`` and ``progress`` prose
+    is never copied.
     """
     limit = _task_is_limit(task)
     line = '- [' + task['status'] + (', limit' if limit else '') + '] ' + task['title']
@@ -623,9 +723,14 @@ def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times, p
     links = dispatched.get(task.get('key')) if known and task.get('key') else None
     blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
     wait = _blocker_wait(blocker)
+    dead_dispatch = (_dead_dispatch_note(blocker, assignment_ids, active_ids, phases)
+                     if (known and blocker.get('kind') == 'active_dispatch') else None)
     dead_dependency = (_dead_dependency_note(blocker, assignment_ids or (), phases, revisions or {})
                        if (known and phases is not None
                            and blocker.get('kind') == 'blocked_by_dependency') else None)
+    has_live = False if not known else (
+        any(aid in (active_ids or ()) for aid, _ in links or ())
+        or (blocker.get('kind') == 'active_dispatch' and blocker.get('assignmentId') in (active_ids or ())))
     assigned = None if not known else (
         bool(links) or (blocker.get('kind') == 'active_dispatch'
                         and blocker.get('assignmentId') in (assignment_ids or ())))
@@ -633,6 +738,8 @@ def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times, p
     if limit:
         notes.append('Limit: ' + str(blocker.get('resource')) + ' cannot be obtained now; stays unverified: '
                      + str(blocker.get('limit')))
+    elif dead_dispatch:
+        notes.append(dead_dispatch)
     elif dead_dependency:
         notes.append(dead_dependency + '; its wait ended')
     elif wait:
@@ -646,11 +753,22 @@ def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times, p
         line += ': ' + '; '.join(notes)
     if not known:
         facts = 'dispatch facts unreadable'
+    elif has_live:
+        facts = 'dispatched: yes; open 0 continuation turns without a dispatch'
+    elif assigned:
+        linked_ids = [aid for aid, _ in links or ()]
+        if blocker.get('kind') == 'active_dispatch' and isinstance(blocker.get('assignmentId'), str):
+            linked_ids.append(blocker['assignmentId'])
+        count = _idle_turns_since_end(task, linked_ids, wake_times, ended_at)
+        facts = ('dispatched: ended; '
+                 + ('continuation turns unreadable' if count is None else
+                    'idle ' + str(count) + ' continuation turn' + ('' if count == 1 else 's')
+                    + ' since last Worker ended'))
     else:
         first = task.get('firstSeenAt')
-        count = 0 if assigned else (None if wake_times is None else sum(
+        count = (None if wake_times is None else sum(
             1 for at in wake_times if first is None or at >= first))
-        facts = ('dispatched: ' + ('yes' if assigned else 'no') + '; '
+        facts = ('dispatched: no; '
                  + ('continuation turns unreadable' if count is None else
                     'open ' + str(count) + ' continuation turn' + ('' if count == 1 else 's')
                     + ' without a dispatch'))
@@ -670,6 +788,7 @@ def continuation_context(repository, assignment) -> str:
     ownership = (_read('Outcome ownership',
                        lambda: _ownership(repository, assignment, tasks, binding_rows), lines)
                  if tasks is not None and binding_rows is not None else None)
+    wake_times = None
     if tasks:
         try:
             wake_times = (_continuation_wake_times(repository, binding_rows)
@@ -683,11 +802,12 @@ def continuation_context(repository, assignment) -> str:
         assignment_ids = ownership.get('assignmentIds') if ownership is not None else None
         phases = ownership.get('phases') if ownership is not None else None
         revisions = ownership.get('revisions') if ownership is not None else None
+        ended_at = ownership.get('endedAt') if ownership is not None else None
         lines.append(_BOARD_HEADING)
         limit = False
         for task in tasks:
             lines.append(_board_task_line(task, dispatched, assignment_ids, active_ids, wake_times,
-                                          phases, revisions))
+                                          phases, revisions, ended_at))
             limit = limit or _task_is_limit(task)
         if limit:
             lines.append(_LIMIT_NOTE)
@@ -710,6 +830,10 @@ def continuation_context(repository, assignment) -> str:
         if ownership['active']:
             lines.append(_ACTIVE_HEADING)
             lines.extend(f"- [active_owner] {key}: {', '.join(ids)}" for key, ids in ownership['active'].items())
+        stale_in_progress = _stale_in_progress_lines(tasks, ownership, wake_times)
+        if stale_in_progress:
+            lines.append(_STALE_IN_PROGRESS_HEADING)
+            lines.extend(stale_in_progress)
         if ownership['unknown']:
             lines.append(_UNKNOWN_HEADING)
             lines.extend('- [ownership_unknown] ' + task['title'] + _task_key_suffix(task)
@@ -741,8 +865,9 @@ def continuation_context_subject(text: str) -> str | None:
     subject = []
     for line in text[start + len(HEADER):].split('\n'):
         if (line in (_BOARD_HEADING, _QUESTIONS_HEADING, _WORKERS_HEADING, _NO_WORKER, _IDLE_NOTE,
-                     _LIMIT_NOTE, _UNKNOWN_HEADING, _ACTIVE_HEADING, _DROPPED_HEADING, *_LEGACY_HEADINGS)
-                or line.startswith((_EMPTY_BOARD, '- [active_owner] '))
+                     _LIMIT_NOTE, _UNKNOWN_HEADING, _ACTIVE_HEADING, _STALE_IN_PROGRESS_HEADING,
+                     _DROPPED_HEADING, *_LEGACY_HEADINGS)
+                or line.startswith((_EMPTY_BOARD, '- [active_owner] ', '- [stale_in_progress] '))
                 or (line.startswith('(') and _UNREADABLE in line)):
             continue
         line = _TASK_KEY_SUFFIX.sub('', line)

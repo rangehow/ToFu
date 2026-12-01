@@ -1084,6 +1084,41 @@ def test_api_server_error_is_not_reported_as_an_authorization_refusal():
     assert 'authorization' not in message
 
 
+def test_api_storage_unavailable_422_is_not_reported_as_authorization_refusal():
+    def serve_unsupported(request):
+        return 422, {'status': 422, 'code': 'storage_unavailable', 'detail': 'database_unsupported',
+                     'extra': 'secret-body-must-not-leak'}
+    with api_server(serve_unsupported) as url:
+        with pytest.raises(inspector.DiagnosticAPIError) as error:
+            inspector._DiagnosticAPI(url, None).get(
+                '/api/v4/conversations/x/diagnostic?kind=header')
+    message = str(error.value)
+    assert 'HTTP 422' in message and 'database_unsupported' in message and 'storage engine' in message
+    assert 'authorization' not in message
+    assert 'secret-body-must-not-leak' not in message
+
+    def serve_unavailable(request):
+        return 422, {'status': 422, 'code': 'storage_unavailable', 'detail': 'sidecar_down',
+                     'extra': 'secret-body-must-not-leak'}
+    with api_server(serve_unavailable) as url:
+        with pytest.raises(inspector.DiagnosticAPIError) as error:
+            inspector._DiagnosticAPI(url, None).get(
+                '/api/v4/conversations/x/diagnostic?kind=header')
+    message = str(error.value)
+    assert 'HTTP 422' in message and 'storage_unavailable' in message
+    assert 'authorization' not in message
+    assert 'secret-body-must-not-leak' not in message
+
+    def serve_unrecognized(request):
+        return 422, {'status': 422, 'code': 'validation_error', 'detail': 'secret-body-must-not-leak'}
+    with api_server(serve_unrecognized) as url:
+        with pytest.raises(inspector.DiagnosticAPIError) as error:
+            inspector._DiagnosticAPI(url, None).get(
+                '/api/v4/conversations/x/diagnostic?kind=header')
+    message = str(error.value)
+    assert 'HTTP 422' in message and 'secret-body-must-not-leak' not in message
+
+
 @pytest.mark.parametrize('bound', ['bytes', 'requests', 'deadline'])
 def test_diagnostic_retry_keeps_cumulative_budgets(bound):
     seen = []

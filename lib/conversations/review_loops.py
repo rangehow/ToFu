@@ -453,7 +453,8 @@ class _Ports:
         from . import coordinator_births
         from .coordinator_workers import delegate
         try:
-            return delegate(self.task, self.scope, {'title': title, 'brief': brief, 'idempotency_key': key},
+            return delegate(self.task, self.scope,
+                            {'title': title, 'brief': brief, 'idempotency_key': key, 'board_task_keys': []},
                             repository=self.repository, _worker_role='reviewer')['assignment_id']
         except coordinator_births.BirthFailed as failure:
             raise ValueError(f'review loop reviewer could not start: {failure.payload}') from failure

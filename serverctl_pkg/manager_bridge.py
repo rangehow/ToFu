@@ -1,14 +1,15 @@
 """Policy port of the Rust lifecycle manager (``packages/tofu-manager``).
 
 The Rust manager owns lifecycle decisions, process identity, the restart
-commit point and ``logs/server-manager.log``. Launch-environment composition,
-storage-engine retention, known-good rollback, lead audit and log retention are
-still owned by Python modules that other phases port (resource policy:
-``runtime_guards``; engine identity: ``native_engine``; logging:
-``lib.logging_pkg``). This
-module answers those questions for one request, so both managers derive them
-from the same code instead of a second copy. Exit criterion: each operation is
-deleted when its owner moves to Rust.
+commit point, ``logs/server-manager.log``, manager log retention, lead-audit
+telemetry, process-owner exit records, and execution-plan source-drift checks.
+Launch-environment composition, storage-engine retention, known-good rollback,
+engine precertification, and worker runtime/bytecode selection are still owned
+by Python modules that other phases port (resource policy: ``runtime_guards``;
+engine identity: ``native_engine``; runtime replicas: ``runtime_replica``).
+This module answers those questions for one request, so both managers derive
+them from the same code instead of a second copy. Exit criterion: each
+operation is deleted when its owner moves to Rust.
 
 Protocol: one JSON object on stdin ``{"operation": ..., ...}``; one JSON object
 on stdout. Standard library only at import time (``python3 -I`` safe apart from
@@ -56,14 +57,6 @@ def _retention_refusal(request: dict) -> dict:
     return {'refusal': retention_refusal(Path(str(request['project'])), dict(request['plan']))}
 
 
-def _record_exit(request: dict) -> dict:
-    from lib.process_owner import record_exit
-    try:
-        return {'path': record_exit(request['owner'], str(request['directory']))}
-    except ValueError as exc:
-        return {'notProved': str(exc)}
-
-
 def _storage(request: dict):
     from serverctl_pkg.native_storage_service import NativeStorageService
     return NativeStorageService(os.path.realpath(str(request['project'])), sys.executable)
@@ -75,37 +68,6 @@ def _retain_known_good(request: dict) -> dict:
 
 def _restore_known_good(request: dict) -> dict:
     return {'action': _storage(request).restore_known_good(dict(request.get('knownGood') or {}))}
-
-
-def _source_only_change(request: dict) -> dict:
-    from serverctl_pkg.execution_plan import source_only_change
-    return {'sourceOnly': source_only_change(dict(request['expected']), dict(request['actual']))}
-
-
-def _lead_audit(request: dict) -> dict:
-    from lib.logging_pkg.lead_audit import record
-    return {'recorded': record(str(request['kind']), dict(request.get('fields') or {}),
-                               logs_dir=str(request['logsDir']))}
-
-
-def _maintain_logs(request: dict) -> dict:
-    """``LifecycleManager._maintain_process_logs`` on the manager's two streams."""
-    from lib.logging_pkg.log_policy import stream_backup_count, stream_max_bytes
-    from lib.logging_pkg.log_retention import (
-        copytruncate_if_oversize, ensure_private_log_directory, ensure_private_log_file,
-    )
-    logs_dir = Path(str(request['logsDir']))
-    ensure_private_log_directory(logs_dir)
-    failures = []
-    for name, path in (('server_console', logs_dir / 'server-console.log'),
-                       ('server_manager', logs_dir / 'server-manager.log')):
-        try:
-            ensure_private_log_file(path, create=True)
-            copytruncate_if_oversize(path, max_bytes=stream_max_bytes(name),
-                                     backup_count=stream_backup_count(name))
-        except Exception as exc:
-            failures.append(f'lifecycle log maintenance failed for stream={name} path={path}: {exc}')
-    return {'failures': failures}
 
 
 def _prepare_worker_runtime(request: dict) -> dict:
@@ -183,9 +145,6 @@ _OPERATIONS = {
     'describe': _describe,
     'retain-known-good': _retain_known_good,
     'restore-known-good': _restore_known_good,
-    'source-only-change': _source_only_change,
-    'lead-audit': _lead_audit,
-    'maintain-logs': _maintain_logs,
     'precertify': _precertify,
     'prepare-worker-runtime': _prepare_worker_runtime,
     'validate-bytecode-namespace': _validate_bytecode_namespace,
@@ -194,7 +153,6 @@ _OPERATIONS = {
     'reject-runtime-generation': _reject_runtime_generation,
     'compose': _compose,
     'retention-refusal': _retention_refusal,
-    'record-exit': _record_exit,
 }
 
 

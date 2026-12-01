@@ -661,3 +661,94 @@ def test_resume_needs_a_current_lead_under_the_standing_delegation(stall):
     assert stall.woken == []
     outcomes = [(fields['outcome'], fields['evidence'].get('code')) for _, fields in stall.audits]
     assert outcomes == [('refused', 'not_a_lead')] * 3
+
+
+def test_stranded_board_backlog_marks_idle_lead_stalled_and_never_storms_after_watchdog_notice(
+        world, monkeypatch, tmp_path):
+    from lib import lifecycle_approval as gate
+    from lib.conversations.coordinator_progress import CoordinatorTaskProgress
+    from lib.router.watchdog.snapshot import health_snapshot, needs_review
+    from lib.turn_initiation import INITIATOR_PEER, stamp_initiator
+    from lib.turn_lifecycle import create_turn_pair
+
+    monkeypatch.setattr(gate, '_APPROVALS_FILE', str(tmp_path / 'lifecycle_approvals.json'))
+    monkeypatch.setattr(gate, '_STATE_FILE', str(tmp_path / 'lifecycle_state.json'))
+    gate.set_delegation(world.owner, True, grantee={
+        'kind': 'global_router', 'conversationId': world.router['conversationId'],
+        'bindingRevision': world.router['revision'], 'tenant': None}, provenance={
+        'kind': 'human-ui', 'ownerUserId': world.owner, 'subject': 'session-key', 'credential': 'session',
+        'browser': 'fetch-metadata', 'userAgent': 'Mozilla/5.0', 'remoteAddr': '127.0.0.1'})
+
+    lead = world.coordinator['conversationId']
+    world.lead = lead
+    world.audits = []
+    monkeypatch.setattr('lib.router.watchdog.tools.audit_log',
+                        lambda event, **fields: world.audits.append((event, fields)))
+
+    progress = CoordinatorTaskProgress(world.owner, world.project, notify=lambda: None, arm=lambda *a: None)
+    scope = {'owner': world.owner, 'projectPath': world.project,
+             'coordinatorId': lead, 'bindingRevision': world.coordinator['revision']}
+    # Publish a board with 1 stalled in_progress (ready_to_dispatch), 1 ready pending, and 1 owner wait.
+    published = progress.publish(scope, {'summary': 'Backlog awaiting parallel dispatch', 'tasks': [
+        {'title': 'Build storage adapter', 'status': 'in_progress',
+         'blocker': {'kind': 'next_action', 'action': 'Dispatch Worker for storage adapter'}},
+        {'title': 'Audit benchmark matrix', 'status': 'pending',
+         'blocker': {'kind': 'next_action', 'action': 'Dispatch Worker for benchmark matrix'}},
+        {'title': 'Wait for owner choice', 'status': 'pending',
+         'blocker': {'kind': 'needs_owner_decision', 'questionId': 'q-1', 'question': 'Ship now?'}},
+    ]})
+    key_stalled, key_ready, _ = published['taskKeys']
+    _lead_turn(world, lead, 'lead-idle-human', 'completed')
+
+    snap = health_snapshot(world.owner)
+    [project] = snap['projects']
+    bp = project['board_progress']
+    assert bp['in_progress_total'] == 1 and bp['in_progress_active'] == 0
+    assert bp['stalled_in_progress'] == 1 and bp['ready_to_dispatch_pending'] == 1
+    assert [row['task_key'] for row in bp['actionable_tasks']] == [key_stalled, key_ready]
+    assert project['stalled'] is True
+    assert 'task board' in project['stall_reason']
+    assert needs_review(snap)['stalled_leads'] == 1
+
+    # Resume sends one audited notice naming both stranded board tasks.
+    result = _resume(world, key='board-backlog-1')
+    assert result['outcome'] == 'notice_started'
+    [(conversation, message, _)] = world.woken
+    assert conversation == lead
+    assert 'Build storage adapter' in message['content'] and key_stalled in message['content']
+    assert 'Audit benchmark matrix' in message['content'] and key_ready in message['content']
+    assert 'board_task_keys' in message['content']
+
+    # Once the lead runs and completes a Turn triggered by the Watchdog notice without starting
+    # Workers, the next snapshot does NOT mark it stalled again (zero wake storms).
+    pair = create_turn_pair(
+        lead, user_id=world.owner, command_id='lead-watchdog-reply',
+        input_projection=stamp_initiator({
+            'content': message['content'],
+            'origin': {'initiator': INITIATOR_PEER,
+                       'sourceConversationId': world.watchdog['conversationId']},
+        }, INITIATOR_PEER), config={})
+    world.client(write=True).command('turn.event.record', {
+        'attempt_id': pair['attempt']['attemptId'], 'user_id': world.owner, 'terminal': True,
+        'status': 'completed', 'projection': {'content': 'Reviewed backlog.'},
+        'settlement': {'outcome': 'completed', 'cause': 'test'}}, 'settle-lead-watchdog-reply')
+
+    after = health_snapshot(world.owner)
+    [project_after] = after['projects']
+    assert 'stalled' not in project_after
+    assert needs_review(after)['stalled_leads'] == 0
+
+    # A board with only owner/external waits or unverified rows never triggers board stall.
+    progress.publish(scope, {'summary': 'Only owner wait and unverified', 'tasks': [
+        {'title': 'Wait for owner choice', 'status': 'pending',
+         'blocker': {'kind': 'needs_owner_decision', 'questionId': 'q-1', 'question': 'Ship now?'}},
+        {'title': 'Legacy unlinked row', 'status': 'in_progress'},
+    ]})
+    _lead_turn(world, lead, 'lead-idle-human-2', 'completed')
+    quiet = health_snapshot(world.owner)
+    [project_quiet] = quiet['projects']
+    assert project_quiet['board_progress']['stalled_in_progress'] == 0
+    assert project_quiet['board_progress']['ready_to_dispatch_pending'] == 0
+    assert project_quiet['board_progress']['unverified_in_progress'] == 1
+    assert 'stalled' not in project_quiet
+    assert needs_review(quiet)['stalled_leads'] == 0

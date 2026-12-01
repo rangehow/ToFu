@@ -261,16 +261,29 @@ def _members(definition):
 def _member_digests(row, *, decoded):
     """Canonical digest per member, or None when the row is not exact JSON."""
     digests = {}
+    if decoded:
+        try:
+            import orjson as _orjson
+        except ImportError:
+            _orjson = None
+    else:
+        _orjson = None
     try:
         for name, member in row.items():
-            canonical = json.dumps(member, ensure_ascii=False, sort_keys=True,
-                                   separators=(',', ':'), allow_nan=False)
-            # Tuples and non-string keys encode like lists and string keys but
-            # validate differently; only a value equal to its decoded JSON is
-            # keyed. A row decoded from stored JSON is that value by construction.
-            if not isinstance(name, str) or not decoded and json.loads(canonical) != member:
+            if not isinstance(name, str):
                 return None
-            digests[name] = sha256_holding_gil(canonical.encode('utf-8')).digest()
+            if _orjson is not None:
+                canonical_bytes = _orjson.dumps(member, option=_orjson.OPT_SORT_KEYS)
+            else:
+                canonical = json.dumps(member, ensure_ascii=False, sort_keys=True,
+                                       separators=(',', ':'), allow_nan=False)
+                # Tuples and non-string keys encode like lists and string keys but
+                # validate differently; only a value equal to its decoded JSON is
+                # keyed. A row decoded from stored JSON is that value by construction.
+                if not decoded and json.loads(canonical) != member:
+                    return None
+                canonical_bytes = canonical.encode('utf-8')
+            digests[name] = sha256_holding_gil(canonical_bytes).digest()
     except (TypeError, ValueError, RecursionError):
         return None
     return digests

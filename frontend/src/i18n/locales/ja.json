@@ -7174,5 +7174,8 @@
   "devicesPage.fabric.sshRootPath": "認可済みワークスペースルート",
   "devicesPage.fabric.sshSave": "SSHホストを保存",
   "devicesPage.fabric.sshMissingFields": "ノードID、ホスト、ユーザー、known_hosts、ホストキーフィンガープリント、ルートパスを入力してください。",
-  "devicesPage.fabric.sshSaved": "SSHホスト{name}を保存しました。"
+  "devicesPage.fabric.sshSaved": "SSHホスト{name}を保存しました。",
+  "coordinatorProgress.sidebar.stalled": "{count}件停滞中",
+  "coordinatorProgress.status.stalled": "停滞中",
+  "projectCoordination.graph.status.ended": "終了"
 }

@@ -507,6 +507,7 @@ def test_committed_history_and_visible_continuation_agree_after_head_race(wake_i
     linked = _delegate_link(r, key)
     r.publish([anchor, {'title': 'Renamed', 'status': 'in_progress'}])
     r.publish([anchor])
+    before_race = progress.read()['board']['revision']
     command = r.c.client.command
     competed = False
 
@@ -531,7 +532,7 @@ def test_committed_history_and_visible_continuation_agree_after_head_race(wake_i
         # Reconcile against the winner instead of replaying the old full board.
         current = progress.read()['board']['tasks'][0]
         result = r.publish([current, {'title': 'Renamed', 'status': 'in_progress'}])
-        assert competed and result['board']['revision'] == 5
+        assert competed and result['board']['revision'] == before_race + 2
         assert progress.read()['taskKeys'][1] == key
     monkeypatch.setattr(r.c.client, 'command', command)
     entries = CoordinatorTaskHistory(repo.owner, repo.project, client=repo.client,
@@ -1051,4 +1052,66 @@ def test_the_memory_subject_keeps_the_typed_wait_but_drops_computed_facts():
     subject = continuation_context_subject(HEADER + _BOARD_HEADING + '\n' + line)
     assert 'Verify the snapshot' in subject
     assert 'Waiting for: Worker assignment-7 is running' in subject
+    assert 'dispatched:' not in subject and 'continuation turn' not in subject
+
+
+def test_dead_active_dispatch_never_claims_worker_is_running_and_counts_idle_turns_since_end():
+    from lib.conversations.coordinator_continuation import _board_task_line
+
+    task = {'title': 'Land the cutover', 'status': 'in_progress', 'key': 'm' * 32,
+            'firstSeenAt': 1000, 'blocker': {'kind': 'active_dispatch', 'assignmentId': 'assignment-dead'}}
+    line = _board_task_line(
+        task,
+        dispatched={'m' * 32: [('assignment-dead', 'ended')]},
+        assignment_ids={'assignment-dead'},
+        active_ids=set(),
+        wake_times=[1500, 2000, 3000, 4000],
+        phases={'assignment-dead': 'ended'},
+        revisions={'assignment-dead': 1},
+        ended_at={'assignment-dead': 2500},
+    )
+    assert 'Waiting for: Worker assignment-dead is running' not in line
+    assert 'Worker assignment-dead is ended, not running' in line
+    assert 'idle: dispatch or cancel' in line
+    assert 'dispatched: ended' in line
+    assert 'open 0 continuation turns' not in line
+    assert 'idle 2 continuation turns since last Worker ended' in line
+
+
+def test_stale_in_progress_tasks_with_dead_workers_are_surfaced_positively_and_dropped_from_subject(wake_inputs):
+    from lib.conversations.coordinator_continuation import (
+        continuation_context, continuation_context_subject)
+    from lib.conversations.coordinator_progress import CoordinatorTaskProgress
+
+    r = wake_inputs
+    r.publish([
+        {'title': 'Failed backend migration', 'status': 'in_progress'},
+        {'title': 'Live frontend audit', 'status': 'in_progress'},
+    ])
+    progress = CoordinatorTaskProgress(r.c.repo.owner, r.c.repo.project, client=r.c.repo.client,
+                                       bindings=r.c.repo.binding_repository)
+    key_dead, key_live = progress.read()['taskKeys']
+    dead_worker = _delegate_link(r, key_dead, idempotency_key='dead-worker')
+    live_worker = _delegate_link(r, key_live, idempotency_key='live-worker')
+    end(r, dead_worker, status='failed', delivered=False)
+    r.attempts[dead_worker['execution']['attemptId']]['settledAt'] = int(r.c.now[0] * 1000)
+    r.c.now[0] += 10
+    _settle_request_turn(r)
+    assert r.wake() == ['accepted']
+    wake = controls(r)[-1]
+    r.attempts[wake['execution']['attemptId']]['createdAt'] = int(r.c.now[0] * 1000)
+    content = continuation_context(r.c.repo, wake)
+
+    assert f'Waiting for: Worker {dead_worker["id"]} is running' not in content
+    assert f'Worker {dead_worker["id"]} is ended, not running' in content
+    assert f'Waiting for: Worker {live_worker["id"]} is running' in content
+    assert 'Stale in_progress board tasks whose linked Worker already ended' in content
+    assert f'- [stale_in_progress] Failed backend migration' in content
+    assert f'(task key {key_dead})' in content
+    assert f'- [stale_in_progress] Live frontend audit' not in content
+
+    subject = continuation_context_subject(content)
+    assert 'Failed backend migration' in subject
+    assert 'stale_in_progress' not in subject
+    assert 'Stale in_progress board tasks' not in subject
     assert 'dispatched:' not in subject and 'continuation turn' not in subject

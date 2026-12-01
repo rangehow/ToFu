@@ -422,7 +422,7 @@ export async function refreshPreferences(): Promise<void> {
   const status = document.getElementById('prefsStatus');
   const list = document.getElementById('prefsList');
   list?.setAttribute('aria-busy', 'true');
-  if (status) {
+  if (status && !items.length) {
     status.textContent = translate('context.loading', '正在加载你的上下文…');
     status.className = 'ctx-status';
   }

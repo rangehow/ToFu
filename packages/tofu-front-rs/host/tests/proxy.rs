@@ -417,7 +417,7 @@ async fn auth_gate_decides_before_proxy() {
         tofu_front_host::auth_mode::AuthMode::Private,
         false,
     ));
-    let address = host_with_auth(upstream, root, gate).await;
+    let address = host_with_auth(upstream, root.clone(), gate).await;
 
     let unauthorized = request(
         address,
@@ -476,5 +476,350 @@ async fn auth_gate_decides_before_proxy() {
         upgrade_not_a_bypass.starts_with("HTTP/1.1 401"),
         "{upgrade_not_a_bypass}"
     );
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+async fn echo_headers_upstream() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = std::sync::Arc::clone(&hits);
+    let handle = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            let hits = std::sync::Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if find(&buffer, b"\r\n\r\n").is_some() {
+                        break;
+                    }
+                }
+                let body = String::from_utf8_lossy(&buffer).into_owned();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (address, hits, handle)
+}
+
+async fn host_with_auth_and_secret(
+    upstream: std::net::SocketAddr,
+    static_root: PathBuf,
+    gate: std::sync::Arc<tofu_front_host::storage_auth::AuthGate>,
+    proxy_secret: Option<String>,
+) -> std::net::SocketAddr {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: format!("http://{upstream}").parse().unwrap(),
+        static_root: static_root.clone(),
+        index_file: static_root.join("index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret,
+    };
+    let host = FrontHost::new(config).unwrap().with_auth(gate);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve(listener, host, receiver).await;
+        drop(shutdown);
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    address
+}
+
+fn header_values(raw_request: &str, header_name: &str) -> Vec<String> {
+    let prefix = format!("{}: ", header_name.to_ascii_lowercase());
+    raw_request
+        .lines()
+        .filter_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower
+                .starts_with(&prefix)
+                .then(|| line[prefix.len()..].trim().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn strips_forged_principal_headers_and_signs_validated_principal_on_allow() {
+    let (upstream, hits, server) = echo_headers_upstream().await;
+    let root = std::env::temp_dir().join(format!("tofu-front-principal-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let expected_context = tofu_front_host::auth::AuthContext {
+        key_id: "key-1".to_string(),
+        name: "Owner Key".to_string(),
+        scopes: ["usage", "chat"].into_iter().map(str::to_string).collect(),
+        rate_limit_rpm: 60,
+        rate_limit_tpd: 10_000,
+        via_open_mode: false,
+        owner_user_id: Some(7),
+        account_user_id: "acct-7".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+    }
+    .validate()
+    .unwrap();
+    let gate = std::sync::Arc::new(tofu_front_host::storage_auth::AuthGate::with_policy(
+        std::sync::Arc::new(FakeValidator {
+            token: "tofu_live_valid",
+            context: expected_context.clone(),
+        }),
+        tofu_front_host::auth_mode::AuthMode::Private,
+        false,
+    ));
+    let address = host_with_auth_and_secret(
+        upstream,
+        root.clone(),
+        gate,
+        Some("front-door-secret".into()),
+    )
+    .await;
+
+    let response = request(
+        address,
+        "GET /api/v4/usage HTTP/1.1\r\n\
+         Host: front\r\n\
+         Authorization: Bearer tofu_live_valid\r\n\
+         X-Tofu-Proxy-Peer: 6.6.6.6\r\n\
+         X-Tofu-Proxy-Principal: forged-principal\r\n\
+         X-Tofu-Proxy-Principal-Ts: 1\r\n\
+         X-Tofu-Proxy-Principal-Proof: 0000000000000000000000000000000000000000000000000000000000000000\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let forwarded = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(!forwarded.contains("forged-principal"), "{forwarded}");
+    assert!(!forwarded.contains("6.6.6.6"), "{forwarded}");
+
+    let principals = header_values(forwarded, "x-tofu-proxy-principal");
+    let timestamps = header_values(forwarded, "x-tofu-proxy-principal-ts");
+    let proofs = header_values(forwarded, "x-tofu-proxy-principal-proof");
+    assert_eq!(principals.len(), 1, "{forwarded}");
+    assert_eq!(timestamps.len(), 1, "{forwarded}");
+    assert_eq!(proofs.len(), 1, "{forwarded}");
+
+    let expected_encoded = tofu_front_host::proxy_identity::encode_principal(&expected_context);
+    assert_eq!(principals[0], expected_encoded);
+    let ts: i64 = timestamps[0].parse().expect("integer timestamp");
+    let expected_proof = tofu_front_host::proxy_identity::principal_proof(
+        "front-door-secret",
+        &expected_encoded,
+        ts,
+    );
+    assert_eq!(proofs[0], expected_proof);
+
+    // Public route with a valid credential also forwards the signed principal.
+    let whoami = request(
+        address,
+        "GET /api/v4/keys/whoami HTTP/1.1\r\n\
+         Host: front\r\n\
+         Authorization: Bearer tofu_live_valid\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert!(whoami.starts_with("HTTP/1.1 200"), "{whoami}");
+    let whoami_forwarded = whoami.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert_eq!(
+        header_values(whoami_forwarded, "x-tofu-proxy-principal"),
+        vec![expected_encoded]
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn strips_client_principal_headers_without_secret_or_auth_gate() {
+    let (upstream, hits, server) = echo_headers_upstream().await;
+    let root = std::env::temp_dir().join(format!("tofu-front-strip-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let address = host(upstream, root.clone()).await;
+
+    let response = request(
+        address,
+        "GET /api/v4/usage HTTP/1.1\r\n\
+         Host: front\r\n\
+         X-Tofu-Proxy-Peer: 127.0.0.1\r\n\
+         X-Tofu-Proxy-Peer-Ts: 1\r\n\
+         X-Tofu-Proxy-Peer-Proof: forged\r\n\
+         X-Tofu-Proxy-Principal: forged\r\n\
+         X-Tofu-Proxy-Principal-Ts: 1\r\n\
+         X-Tofu-Proxy-Principal-Proof: forged\r\n\
+         X-Keep-Me: yes\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let forwarded = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(forwarded.to_ascii_lowercase().contains("x-keep-me: yes"));
+    assert!(
+        !forwarded.to_ascii_lowercase().contains("x-tofu-proxy-"),
+        "all client-supplied proxy claim headers must be stripped: {forwarded}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn does_not_forward_principal_on_reject_public_without_token_or_open_mode_grant() {
+    let (upstream, hits, server) = echo_headers_upstream().await;
+    let root = std::env::temp_dir().join(format!("tofu-front-nonfwd-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    // 1. Private mode: reject never reaches upstream; public without token strips & omits principal.
+    let private_gate = std::sync::Arc::new(tofu_front_host::storage_auth::AuthGate::with_policy(
+        std::sync::Arc::new(FakeValidator {
+            token: "tofu_live_valid",
+            context: auth_context(&["usage"]),
+        }),
+        tofu_front_host::auth_mode::AuthMode::Private,
+        false,
+    ));
+    let private_addr = host_with_auth_and_secret(
+        upstream,
+        root.clone(),
+        private_gate,
+        Some("front-door-secret".into()),
+    )
+    .await;
+
+    let rejected_401 = request(
+        private_addr,
+        "GET /api/v4/usage HTTP/1.1\r\nHost: front\r\nX-Tofu-Proxy-Principal: evil\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(rejected_401.starts_with("HTTP/1.1 401"), "{rejected_401}");
+    assert!(
+        rejected_401
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{rejected_401}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let rejected_403 = request(
+        private_addr,
+        "GET /api/v4/oauth/subscriptions HTTP/1.1\r\nHost: front\r\nAuthorization: Bearer tofu_live_valid\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(rejected_403.starts_with("HTTP/1.1 403"), "{rejected_403}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let public_no_token = request(
+        private_addr,
+        "GET /api/health HTTP/1.1\r\n\
+         Host: front\r\n\
+         X-Tofu-Proxy-Principal: evil\r\n\
+         X-Tofu-Proxy-Principal-Ts: 1\r\n\
+         X-Tofu-Proxy-Principal-Proof: evil\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        public_no_token.starts_with("HTTP/1.1 200"),
+        "{public_no_token}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let public_forwarded = public_no_token.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(
+        public_forwarded
+            .to_ascii_lowercase()
+            .contains("x-tofu-proxy-peer: 127.0.0.1"),
+        "{public_forwarded}"
+    );
+    assert!(
+        !public_forwarded
+            .to_ascii_lowercase()
+            .contains("x-tofu-proxy-principal"),
+        "public route without token must not forward principal headers: {public_forwarded}"
+    );
+
+    // 2. Open mode: synthetic loopback grant forwards peer claim only, never principal claim.
+    let open_gate = std::sync::Arc::new(tofu_front_host::storage_auth::AuthGate::with_policy(
+        std::sync::Arc::new(FakeValidator {
+            token: "tofu_live_bridge",
+            context: auth_context(&["agents:bridge"]),
+        }),
+        tofu_front_host::auth_mode::AuthMode::Open,
+        false,
+    ));
+    let open_addr = host_with_auth_and_secret(
+        upstream,
+        root.clone(),
+        open_gate,
+        Some("front-door-secret".into()),
+    )
+    .await;
+
+    let open_no_token = request(
+        open_addr,
+        "GET /api/v4/usage HTTP/1.1\r\n\
+         Host: front\r\n\
+         X-Tofu-Proxy-Principal: evil\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert!(open_no_token.starts_with("HTTP/1.1 200"), "{open_no_token}");
+    let open_forwarded = open_no_token.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(
+        open_forwarded
+            .to_ascii_lowercase()
+            .contains("x-tofu-proxy-peer: 127.0.0.1"),
+        "{open_forwarded}"
+    );
+    assert!(
+        !open_forwarded
+            .to_ascii_lowercase()
+            .contains("x-tofu-proxy-principal"),
+        "open-mode synthetic grant must not forward principal headers: {open_forwarded}"
+    );
+
+    // Bridge route with valid credential DOES forward the signed principal claim.
+    let bridge_ok = request(
+        open_addr,
+        "POST /api/browser/poll HTTP/1.1\r\n\
+         Host: front\r\n\
+         X-Bridge-Secret: tofu_live_bridge\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert!(bridge_ok.starts_with("HTTP/1.1 200"), "{bridge_ok}");
+    let bridge_forwarded = bridge_ok.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert_eq!(
+        header_values(bridge_forwarded, "x-tofu-proxy-principal").len(),
+        1,
+        "{bridge_forwarded}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
     server.abort();
 }

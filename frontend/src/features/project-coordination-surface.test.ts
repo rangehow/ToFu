@@ -1015,3 +1015,28 @@ it('publishes the authorized Coordinator identity while report metadata is still
     expect(f.surface.coordinatorId()).toBe('leader');
   } finally { f.surface.destroy(); finishReport?.(reportState()); }
 });
+
+it('surfaces stalled in_progress counts in the sidebar headline when progressEvidence proves tasks stalled', async () => {
+  const f = fixture('sidebar');
+  const KEY_1 = '1'.repeat(32), KEY_2 = '2'.repeat(32);
+  const stalledBoard: CoordinatorProgressBoard = {
+    revision: 5, updatedAt: Date.UTC(2026, 10, 2, 9, 0), summary: 'One running, one stalled.',
+    tasks: [
+      { title: 'Running work', status: 'in_progress' },
+      { title: 'Dead worker row', status: 'in_progress' },
+    ],
+  };
+  vi.mocked(f.ports.progress!.read).mockResolvedValue({
+    projectPath: '/project', conversationId: 'leader', bindingRevision: 4, board: stalledBoard,
+    taskKeys: [KEY_1, KEY_2],
+    progressEvidence: [
+      { taskKey: KEY_1, status: 'in_progress', phase: 'active', assignmentId: 'a1', conversationId: 'w1' },
+      { taskKey: KEY_2, status: 'in_progress', phase: 'ended', assignmentId: 'a2', conversationId: 'w2' },
+    ],
+  });
+  try {
+    await f.surface.refresh();
+    expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent)
+      .toBe('coordinatorProgress.sidebar.active · coordinatorProgress.sidebar.stalled');
+  } finally { f.surface.destroy(); }
+});

@@ -317,6 +317,7 @@ __pycache__/
 !/scripts/resource_inventory.py
 !/scripts/cargo_footprint.py
 !/scripts/remote_cargo.py
+!/scripts/local_rust_parity.py
 !/scripts/generate_research_progress.py
 !/scripts/gen_tofudb_cert_binding.py
 !/scripts/audit_model_configuration.py
@@ -495,6 +496,7 @@ __pycache__/
 !/scripts/release_assets.py
 !/scripts/verify_macos_dmg.sh
 !/scripts/build_native_runtime.py
+!/scripts/build_native_extensions.py
 !/scripts/build_python_wheels.py
 # Shared "is this VERSION documented?" predicate. The version gate in
 # build-desktop.yml calls it BEFORE any build, so a clean clone without it
@@ -1006,6 +1008,7 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/browser_crash_repro/readonly_proxy.mjs
 !/scripts/browser_crash_repro/soak.py
 !/scripts/build_frontend.mjs
+!/scripts/build_native_extensions.py
 !/scripts/build_native_runtime.py
 !/scripts/build_python_wheels.py
 !/scripts/build_tofudb_prebuilt.py

@@ -58,6 +58,18 @@ def test_build_script_dependencies_are_part_of_clean_checkout_contract(tmp_path)
     assert check_declared_scripts(tmp_path, tracked | {'scripts/retention.mjs'}) == []
 
 
+def test_build_script_js_comments_are_not_treated_as_local_imports(tmp_path):
+    from scripts.check_monorepo import check_declared_scripts
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'package.json').write_text('{"scripts":{"build":"node scripts/build.mjs"}}')
+    (tmp_path / 'scripts/build.mjs').write_text(
+        '// example: from"./chunk.js" and import("./other.js")\n'
+        '/* also import("./block.mjs") */\n'
+        "export const url = 'https://example.invalid/a.js';\n"
+    )
+    assert check_declared_scripts(tmp_path, {'scripts/build.mjs'}) == []
+
+
 def test_tracked_python_script_requires_its_generated_import(tmp_path):
     from scripts.check_monorepo import check_declared_scripts
     (tmp_path / 'scripts').mkdir()

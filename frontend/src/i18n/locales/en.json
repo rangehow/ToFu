@@ -7174,5 +7174,8 @@
   "devicesPage.fabric.sshRootPath": "Authorized workspace root",
   "devicesPage.fabric.sshSave": "Save SSH host",
   "devicesPage.fabric.sshMissingFields": "Fill in node ID, host, user, known_hosts, host key fingerprint, and root path.",
-  "devicesPage.fabric.sshSaved": "Saved SSH host {name}."
+  "devicesPage.fabric.sshSaved": "Saved SSH host {name}.",
+  "coordinatorProgress.sidebar.stalled": "{count} stalled",
+  "coordinatorProgress.status.stalled": "Stalled",
+  "projectCoordination.graph.status.ended": "Ended"
 }

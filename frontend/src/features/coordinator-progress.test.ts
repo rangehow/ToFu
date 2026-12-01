@@ -5,7 +5,9 @@ import {
   type CoordinatorProgressActions, type CoordinatorProgressPorts,
 } from './coordinator-progress';
 import { coordinatorProgressHeadline, coordinatorProgressTally, coordinatorProgressText } from './coordinator-progress-summary';
-import type { CoordinatorProgressBoard, CoordinatorProgressTranslation } from '../api/project-coordination.generated';
+import type {
+  CoordinatorProgressBoard, CoordinatorProgressState, CoordinatorProgressTranslation,
+} from '../api/project-coordination.generated';
 vi.mock('../i18n', () => ({ t: (key: string, args?: Record<string, unknown>) => (args ? `${key}:${JSON.stringify(args)}` : key) }));
 const { readFileSync } = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs');
 
@@ -264,7 +266,7 @@ it('distinguishes exact positive receipts from authored progress without claimin
     awaiting_review: 'projectCoordination.graph.dependency.waiting_review',
     awaiting_delivery: 'projectCoordination.graph.dependency.waiting_delivery',
     delivered: 'projectCoordination.graph.deliveryConfirmed', held: 'projectCoordination.graph.status.blocked',
-    ended: 'projectCoordination.graph.status.unknown', unknown: 'projectCoordination.graph.status.unknown',
+    ended: 'projectCoordination.graph.status.ended', unknown: 'projectCoordination.graph.status.unknown',
   } as const;
   for (const phase of ['queued', 'active', 'awaiting_review', 'awaiting_delivery', 'delivered', 'held', 'ended', 'unknown'] as const) {
     card.render({ kind: 'board', board: current, taskKeys: [KEY_A, KEY_B], workEvidence: {
@@ -449,4 +451,57 @@ it('never links either request by task title or by a missing task key', () => {
     expect(card.el.querySelectorAll('.coordinator-progress-workers')).toHaveLength(0);
     expect(card.el.textContent).not.toContain('projectCoordination.graph.missingConversation');
   }
+});
+
+it('separates positively stalled in_progress rows in summary and floats live Workers above stalled rows', () => {
+  const card = createCoordinatorProgress(ports());
+  const KEY_C = 'c'.repeat(32), KEY_D = 'd'.repeat(32);
+  const current: CoordinatorProgressBoard = {
+    ...board,
+    tasks: [
+      { title: 'Stalled ended task', status: 'in_progress' },
+      { title: 'Unverified task', status: 'in_progress' },
+      { title: 'Live running task', status: 'in_progress' },
+      { title: 'Stalled ready task', status: 'in_progress',
+        blocker: { kind: 'next_action', action: 'Dispatch worker' } },
+    ],
+  };
+  const progressEvidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: KEY_A, status: 'in_progress', phase: 'ended', assignmentId: 'a-dead', conversationId: 'w-dead' },
+    { taskKey: KEY_B, status: 'in_progress', phase: 'unverified' },
+    { taskKey: KEY_C, status: 'in_progress', phase: 'active', assignmentId: 'a-live', conversationId: 'w-live' },
+    { taskKey: KEY_D, status: 'in_progress', phase: 'ready_to_dispatch' },
+  ];
+
+  // Unverified stays in active (never mislabeled stalled); only positively stalled phases split out.
+  expect(coordinatorProgressTally(current, progressEvidence)).toEqual({
+    active: 2, stalled: 2, pending: 0, waiting: 0, finished: 0, total: 4,
+  });
+  expect(coordinatorProgressHeadline(current, progressEvidence)).toBe(
+    'coordinatorProgress.sidebar.active:{"count":2} · coordinatorProgress.sidebar.stalled:{"count":2}',
+  );
+
+  card.render({ kind: 'board', board: current, taskKeys: [KEY_A, KEY_B, KEY_C, KEY_D], progressEvidence }, actions());
+  expect(card.el.querySelector('.coordinator-progress-tally')?.textContent).toBe(
+    'coordinatorProgress.sidebar.active:{"count":2} · coordinatorProgress.sidebar.stalled:{"count":2}',
+  );
+  const rows = [...card.el.querySelectorAll<HTMLLIElement>('.coordinator-progress-task')];
+  // Live running task floats first, unverified stays neutral next, positively stalled tasks sink below.
+  expect(rows.map(row => row.querySelector('.coordinator-progress-task-title')?.textContent)).toEqual([
+    'Live running task', 'Unverified task', 'Stalled ended task', 'Stalled ready task',
+  ]);
+  expect(rows.map(row => row.dataset.status)).toEqual(['in_progress', 'in_progress', 'in_progress', 'in_progress']);
+  expect(rows.map(row => row.dataset.stalled ?? null)).toEqual([null, null, 'true', 'true']);
+  expect(rows[0].querySelector('.coordinator-progress-task-stalled')).toBeNull();
+  expect(rows[1].querySelector('.coordinator-progress-task-stalled')).toBeNull();
+  expect(rows[2].querySelector('.coordinator-progress-task-stalled')?.textContent).toBe('coordinatorProgress.status.stalled');
+  expect(rows[3].querySelector('.coordinator-progress-task-stalled')?.textContent).toBe('coordinatorProgress.status.stalled');
+  expect(rows[2].querySelector('.coordinator-progress-workers > summary')?.textContent)
+    .toBe('projectCoordination.graph.status.ended');
+  expect(card.el.textContent).not.toMatch(/no owner|unowned/i);
+
+  // Invalidating evidence removes stalled cues as well as Worker disclosures.
+  expect(card.invalidateEvidence()).toBe(true);
+  expect(card.el.querySelectorAll('.coordinator-progress-task-stalled')).toHaveLength(0);
+  expect(card.el.querySelectorAll('[data-stalled]')).toHaveLength(0);
 });

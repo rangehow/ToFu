@@ -156,6 +156,7 @@ def read_opencode_go_usage(repository, boundary) -> dict:
         for row in authority.document.get('subscription_accounts') or ()
         if row.get('provider') == PLAN_KEY and row.get('credential_id')
     }
+    resolvable: list[tuple[str, str]] = []
     for credential in credentials:
         credential_id = str(credential.get('credential_id') or '')
         if not credential_id:
@@ -178,7 +179,18 @@ def read_opencode_go_usage(repository, boundary) -> dict:
         if not api_key:
             accounts[account_id] = _unavailable('credential_unavailable')
             continue
-        reading = _read_one(api_key)
+        accounts[account_id] = {}
+        resolvable.append((account_id, api_key))
+    if len(resolvable) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=len(resolvable)) as pool:
+            futures = [(account_id, pool.submit(_read_one, api_key))
+                       for account_id, api_key in resolvable]
+            readings = [(account_id, future.result()) for account_id, future in futures]
+    else:
+        readings = [(account_id, _read_one(api_key)) for account_id, api_key in resolvable]
+    for account_id, reading in readings:
         accounts[account_id] = reading
         if reading.get('status') == 'ok':
             record_subscription_quota(

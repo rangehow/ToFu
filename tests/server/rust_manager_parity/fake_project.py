@@ -286,8 +286,8 @@ def serve(args):
     failing = KIND == 'storage' and bool(engine) and bad.exists() and engine in bad.read_text().split()
     record['state'] = 'failed' if failing else 'ready'
     record['error'] = FAILED_START if failing else ''
-    write_record(state, record)
     event(f'{{EVENT}}-{{"failed" if failing else "ready"}} {{args.service_id}}')
+    write_record(state, record)
     while not stopped.wait(0.05):
         if owner_gone():
             event(f'{{EVENT}}-owner-gone {{args.service_id}}')

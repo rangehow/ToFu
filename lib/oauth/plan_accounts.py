@@ -306,7 +306,7 @@ def _plan_api_key(document: dict, provider: str, repository, boundary) -> str:
 
 
 def refresh_plan_supply(boundary, provider: str, *, repository=None,
-                        probe=None) -> dict:
+                        probe=None, _authority=None) -> dict:
     """Re-settle one connected plan's members from its own listing.
 
     Probe first: a successful listing is the member set and the durable
@@ -321,7 +321,7 @@ def refresh_plan_supply(boundary, provider: str, *, repository=None,
     from lib.model_routing.registration import prepare_registration_document
 
     repo = repository or ModelRoutingRepository()
-    current = repo.get(boundary)
+    current = _authority if _authority is not None else repo.get(boundary)
     if plan_access(current.document, provider) is None:
         return {'ok': False, 'skipped': 'not_connected', 'catalog_source': 'template'}
     source = 'template'
@@ -377,12 +377,14 @@ def refresh_plan_supplies(boundary, *, repository=None, probe=None) -> dict:
     authority or one unreachable endpoint never fails the caller. Each
     provider settles independently; a failure keeps its installed roster.
     """
+    from concurrent.futures import ThreadPoolExecutor
     from lib.model_routing import ModelRoutingRepository
     from lib.oauth.subscriptions import subscription_specs
 
     repo = repository or ModelRoutingRepository()
     try:
-        document = repo.get(boundary).document
+        current = repo.get(boundary)
+        document = current.document
     except Exception as exc:
         logger.warning('[PlanSupply] authority unavailable (%s); supply left '
                        'as installed', type(exc).__name__)
@@ -390,18 +392,59 @@ def refresh_plan_supplies(boundary, *, repository=None, probe=None) -> dict:
     connected = {row.get('provider_id')
                  for row in document.get('provider_accesses') or ()
                  if isinstance(row, dict)}
+    targets = [spec.provider_id for spec in subscription_specs()
+               if spec.is_plan_key and spec.provider_id in connected]
+    if not targets:
+        return {}
+
+    prefetched: dict[str, tuple[dict | None, Exception | None]] = {}
+    if len(targets) > 1:
+        probe_fn = probe or probe_plan_catalog
+        probe_inputs = []
+        for provider_id in targets:
+            api_key = _plan_api_key(document, provider_id, repo, boundary)
+            if api_key:
+                probe_inputs.append((provider_id, api_key))
+        if len(probe_inputs) > 1:
+            def _run_probe(pid: str, key: str):
+                try:
+                    return probe_fn(pid, key), None
+                except Exception as exc:
+                    return None, exc
+
+            with ThreadPoolExecutor(max_workers=len(probe_inputs)) as pool:
+                futures = {
+                    pid: pool.submit(_run_probe, pid, key)
+                    for pid, key in probe_inputs
+                }
+                for pid, future in futures.items():
+                    prefetched[pid] = future.result()
+
     results = {}
-    for spec in subscription_specs():
-        if not spec.is_plan_key or spec.provider_id not in connected:
-            continue
+    cached_authority = current
+    for provider_id in targets:
+        provider_probe = probe
+        if provider_id in prefetched:
+            listing, error = prefetched[provider_id]
+
+            def _prefetched_probe(_pid, _key, _listing=listing, _error=error):
+                if _error is not None:
+                    raise _error
+                return _listing
+
+            provider_probe = _prefetched_probe
         try:
-            results[spec.provider_id] = refresh_plan_supply(
-                boundary, spec.provider_id, repository=repo, probe=probe)
+            outcome = refresh_plan_supply(
+                boundary, provider_id, repository=repo, probe=provider_probe,
+                _authority=cached_authority)
+            results[provider_id] = outcome
+            if outcome.get('withdrawn'):
+                cached_authority = None
         except Exception as exc:
             logger.warning('[PlanSupply] %s settle failed (%s); keeping '
-                           'installed supply', spec.provider_id,
+                           'installed supply', provider_id,
                            type(exc).__name__)
-            results[spec.provider_id] = {'ok': False,
+            results[provider_id] = {'ok': False,
                                          'error': type(exc).__name__}
     return results
 

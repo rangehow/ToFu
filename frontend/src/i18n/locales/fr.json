@@ -7174,5 +7174,8 @@
   "devicesPage.fabric.sshRootPath": "Racine d’espace de travail autorisée",
   "devicesPage.fabric.sshSave": "Enregistrer l’hôte SSH",
   "devicesPage.fabric.sshMissingFields": "Veuillez renseigner l’ID du nœud, l’hôte, l’utilisateur, known_hosts, l’empreinte de clé et le chemin racine.",
-  "devicesPage.fabric.sshSaved": "Hôte SSH {name} enregistré."
+  "devicesPage.fabric.sshSaved": "Hôte SSH {name} enregistré.",
+  "coordinatorProgress.sidebar.stalled": "{count} à l’arrêt",
+  "coordinatorProgress.status.stalled": "À l’arrêt",
+  "projectCoordination.graph.status.ended": "Terminé"
 }

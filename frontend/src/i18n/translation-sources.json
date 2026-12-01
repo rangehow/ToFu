@@ -7171,6 +7171,9 @@
     "devicesPage.fabric.sshRootPath": "c391d8b73c3755bc",
     "devicesPage.fabric.sshSave": "58ec4cabc6309caa",
     "devicesPage.fabric.sshMissingFields": "53731d8436b6bb00",
-    "devicesPage.fabric.sshSaved": "7ad46d7e509e2ff8"
+    "devicesPage.fabric.sshSaved": "7ad46d7e509e2ff8",
+    "coordinatorProgress.sidebar.stalled": "79cb8492ebc8fa29",
+    "coordinatorProgress.status.stalled": "179f3597e809534c",
+    "projectCoordination.graph.status.ended": "8bcaf5d9c9d1892b"
   }
 }

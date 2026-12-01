@@ -7174,5 +7174,8 @@
   "devicesPage.fabric.sshRootPath": "Авторизованный корень рабочего пространства",
   "devicesPage.fabric.sshSave": "Сохранить SSH-хост",
   "devicesPage.fabric.sshMissingFields": "Заполните ID узла, хост, пользователя, known_hosts, отпечаток ключа хоста и корневой путь.",
-  "devicesPage.fabric.sshSaved": "SSH-хост {name} сохранен."
+  "devicesPage.fabric.sshSaved": "SSH-хост {name} сохранен.",
+  "coordinatorProgress.sidebar.stalled": "Приостановлено: {count}",
+  "coordinatorProgress.status.stalled": "Приостановлено",
+  "projectCoordination.graph.status.ended": "Завершено"
 }

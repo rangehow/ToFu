@@ -415,7 +415,8 @@ def _born(task, scope, arguments, repository, service, create, command, *,
                                              'status': assignment_execution_status(repository, row)}}
 
             assign_delegation_task(task, _progress_scope(repository, scope), arguments['title'],
-                                   assignment['id'], client=repository.client,
+                                   assignment['id'], task_keys=request['boardTaskKeys'],
+                                   client=repository.client,
                                    bindings=repository.binding_repository, dispatch=live_assignment)
     execution = outcome.get('execution') or {}
     result = {'assignment_id': assignment['id'], 'conversation_id': request['recipientId'],

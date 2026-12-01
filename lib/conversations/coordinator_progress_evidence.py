@@ -28,6 +28,7 @@ from lib.log import get_logger
 logger = get_logger(__name__)
 
 _OPEN = frozenset({'pending', 'in_progress'})
+_STALLED_IN_PROGRESS_PHASES = frozenset({'ready_to_dispatch', 'ended', 'delivered'})
 
 
 def _phase_for_unlinked(task):
@@ -304,11 +305,6 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
                 # or the caller may not read dispatch evidence: keep the link
                 # visible but never report it as running.
                 evidence['phase'] = 'unknown'
-        if task['status'] == 'in_progress':
-            if evidence['phase'] == 'ready_to_dispatch':
-                stalled.append(task_key)
-            elif evidence['phase'] == 'unverified':
-                unverified.append(task_key)
         rows.append(evidence)
     currents, recheck = {}, None
     for assignment_id in reused:
@@ -337,4 +333,8 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
                     evidence['phase'] = 'unknown'
                     evidence.pop('conversationId', None)
                     evidence.pop('lastEvidenceAt', None)
+    stalled = [evidence['taskKey'] for evidence in rows
+               if evidence['status'] == 'in_progress' and evidence['phase'] in _STALLED_IN_PROGRESS_PHASES]
+    unverified = [evidence['taskKey'] for evidence in rows
+                  if evidence['status'] == 'in_progress' and evidence['phase'] == 'unverified']
     return rows, stalled, unverified

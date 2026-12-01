@@ -7174,5 +7174,8 @@
   "devicesPage.fabric.sshRootPath": "승인된 작업 공간 루트",
   "devicesPage.fabric.sshSave": "SSH 호스트 저장",
   "devicesPage.fabric.sshMissingFields": "노드 ID, 호스트, 사용자, known_hosts, 호스트 키 지문 및 루트 경로를 모두 입력하세요.",
-  "devicesPage.fabric.sshSaved": "SSH 호스트 {name}을(를) 저장했습니다."
+  "devicesPage.fabric.sshSaved": "SSH 호스트 {name}을(를) 저장했습니다.",
+  "coordinatorProgress.sidebar.stalled": "{count}건 정체됨",
+  "coordinatorProgress.status.stalled": "정체됨",
+  "projectCoordination.graph.status.ended": "종료됨"
 }

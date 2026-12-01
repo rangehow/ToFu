@@ -34,7 +34,9 @@ import type {
 } from '../api/project-coordination.generated';
 import type { TaskDeliverables, TaskDeliverableSummary } from './coordinator-task-deliverables';
 import { folderIcon } from './project/folder-icons';
-import { coordinatorProgressHeadline, coordinatorProgressTally } from './coordinator-progress-summary';
+import {
+  STALLED_IN_PROGRESS_PHASES, coordinatorProgressHeadline, coordinatorProgressTally,
+} from './coordinator-progress-summary';
 import { deliverableAge } from './lead-deliverables/model';
 
 /** The helper's key of the other group (coordinator-task-deliverables.ts OTHER_TASKS), kept here so the
@@ -82,9 +84,13 @@ const WORKER_LABEL = {
   awaiting_delivery: 'projectCoordination.graph.dependency.waiting_delivery',
   delivered: 'projectCoordination.graph.deliveryConfirmed',
   held: 'projectCoordination.graph.status.blocked',
-  ended: 'projectCoordination.graph.status.unknown',
+  ended: 'projectCoordination.graph.status.ended',
   unknown: 'projectCoordination.graph.status.unknown',
 } as const satisfies Record<WorkerPhase, string>;
+
+const LIVE_IN_PROGRESS_PHASES: ReadonlySet<string> = new Set([
+  'active', 'queued', 'awaiting_review', 'awaiting_delivery', 'held',
+]);
 
 const WORKER_PHASES: ReadonlySet<string> = new Set(Object.keys(WORKER_LABEL));
 const WORKER_ORDER: Readonly<Record<WorkerPhase, number>> = {
@@ -314,14 +320,15 @@ export function coordinatorTaskExplanation(status: RowStatus, reason?: string, p
 }
 
 function taskRow(title: string, status: RowStatus | undefined, deliverables: TaskDeliverables | null,
-  { key, progress, reason, blocker, written, hasDeliveryReport, workers }: {
+  { key, progress, reason, blocker, written, hasDeliveryReport, stalled, workers }: {
     key?: string; progress?: string; reason?: string; blocker?: Blocker; written?: string; hasDeliveryReport?: boolean;
-    workers?: HTMLElement;
+    stalled?: boolean; workers?: HTMLElement;
   } = {},
 ): HTMLLIElement {
   const row = document.createElement('li');
   row.className = 'coordinator-progress-task';
   row.dataset.status = status ?? 'other';
+  if (stalled) row.dataset.stalled = 'true';
   if (key) row.dataset.taskKey = key;
   const text = document.createElement('span');
   text.className = 'coordinator-progress-text';
@@ -339,6 +346,13 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
     badge.textContent = t(STATUS_LABEL[status]);
     qualifiers.push(badge.textContent);
     heading.append(badge);
+    if (stalled) {
+      const stalledBadge = document.createElement('span');
+      stalledBadge.className = 'coordinator-progress-task-stalled';
+      stalledBadge.textContent = t('coordinatorProgress.status.stalled');
+      qualifiers.push(stalledBadge.textContent);
+      heading.append(stalledBadge);
+    }
     if (status === 'completed' && hasDeliveryReport !== undefined) {
       const evidence = document.createElement('span');
       evidence.className = 'coordinator-progress-task-evidence';
@@ -472,23 +486,37 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
   }
 
   function taskGroups(tasks: readonly CoordinatorProgressTask[], keys: readonly string[], say: (text: string) => string,
-    workersByKey: Map<string, WorkerLink[]>, openWorker?: (conversationId: string) => void) {
+    workersByKey: Map<string, WorkerLink[]>, openWorker?: (conversationId: string) => void,
+    evidenceByKey?: Map<string, ProgressEvidenceRow>) {
     const current = new Set(keys);
     const earlier = deliverables?.tasks().filter(task => !current.has(task.key)) ?? [];
     const rows: Record<RowStatus, HTMLLIElement[]> = {
       in_progress: [], pending: [], waiting: [], limited: [], completed: [], cancelled: [], dropped: [], unknown: [],
     };
+    const inProgressLive: HTMLLIElement[] = [];
+    const inProgressNeutral: HTMLLIElement[] = [];
+    const inProgressStalled: HTMLLIElement[] = [];
     const reportByKey = new Map(deliverables?.tasks().map(task => [task.key, task.hasDeliveryReport]));
     tasks.forEach((task, index) => {
       const key = keys[index];
       const status = coordinatorTaskStatus(task.status, task.reason, task.blocker);
       const linked = key ? workersByKey.get(key) ?? [] : [];
-      rows[status].push(taskRow(say(task.title), status, deliverables, {
+      const evidence = key ? evidenceByKey?.get(key) : undefined;
+      const stalled = status === 'in_progress' && !!evidence && STALLED_IN_PROGRESS_PHASES.has(evidence.phase);
+      const item = taskRow(say(task.title), status, deliverables, {
         key, progress: task.progress ? say(task.progress) : undefined, reason: task.reason ? say(task.reason) : undefined,
-        blocker: task.blocker, hasDeliveryReport: reportByKey.get(key),
+        blocker: task.blocker, hasDeliveryReport: reportByKey.get(key), stalled,
         workers: key && linked.length ? workerDetails(key, linked, openWorker) : undefined,
-      }));
+      });
+      if (status === 'in_progress') {
+        if (stalled) inProgressStalled.push(item);
+        else if (evidence && LIVE_IN_PROGRESS_PHASES.has(evidence.phase)) inProgressLive.push(item);
+        else inProgressNeutral.push(item);
+      } else {
+        rows[status].push(item);
+      }
     });
+    rows.in_progress = [...inProgressLive, ...inProgressNeutral, ...inProgressStalled];
     const archived = (task: TaskDeliverableSummary) => {
       const status = task.archivedGroup ?? 'unknown';
       rows[status].push(taskRow(original ? task.title : task.translation?.title ?? task.title, status, deliverables, {
@@ -547,14 +575,15 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       const shown = translated && !original && translation
         ? new Map(translation.texts.map(entry => [entry.source, entry.text])) : null;
       const say = (text: string) => shown?.get(text) ?? text;
-      const state = coordinatorProgressHeadline(board);
+      const state = coordinatorProgressHeadline(board, view.progressEvidence);
       if (state) {
         const tally = document.createElement('span');
         tally.className = 'coordinator-progress-tally';
-        const { active, pending, waiting } = coordinatorProgressTally(board);
+        const { active, stalled = 0, pending, waiting } = coordinatorProgressTally(board, view.progressEvidence);
+        const openHead = active + stalled;
         tally.textContent = [state,
-          ...(active && waiting ? [t('coordinatorProgress.sidebar.waiting', { count: waiting })] : []),
-          ...((active || waiting) && pending ? [t('coordinatorProgress.sidebar.pending', { count: pending })] : []),
+          ...(openHead && waiting ? [t('coordinatorProgress.sidebar.waiting', { count: waiting })] : []),
+          ...((openHead || waiting) && pending ? [t('coordinatorProgress.sidebar.pending', { count: pending })] : []),
         ].join(' · ');
         headNodes.push(tally);
       }
@@ -566,7 +595,9 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       headNodes.push(updated);
 
       const keys = view.taskKeys?.length === board.tasks.length ? view.taskKeys : [];
-      const groups = taskGroups(board.tasks, keys, say, collectTaskWorkers(view), actionPorts.openWorker);
+      const evidenceByKey = view.progressEvidence
+        ? new Map(view.progressEvidence.map(row => [row.taskKey, row])) : undefined;
+      const groups = taskGroups(board.tasks, keys, say, collectTaskWorkers(view), actionPorts.openWorker, evidenceByKey);
       const seenAssignments = new Set<string>();
       const receipts = view.workEvidence ? [view.workEvidence, ...(view.workEvidence.additionalRequests ?? [])]
         .flatMap(request => request.rows.filter(receipt => {
@@ -626,6 +657,10 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       if (!view.workEvidence && !view.progressEvidence) return false;
       last = [{ ...view, workEvidence: undefined, progressEvidence: undefined }, last[1]];
       for (const workers of content.querySelectorAll('.coordinator-progress-workers')) workers.remove();
+      for (const badge of content.querySelectorAll('.coordinator-progress-task-stalled')) badge.remove();
+      for (const row of content.querySelectorAll<HTMLElement>('.coordinator-progress-task[data-stalled]')) {
+        delete row.dataset.stalled;
+      }
       const coverage = content.querySelector('.coordinator-progress-evidence-scope');
       if (coverage) coverage.textContent = t('projectCoordination.graph.assignmentsUnavailable');
       return true;

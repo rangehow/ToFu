@@ -674,3 +674,35 @@ def test_review_loop_reviewer_uses_configured_reviewer_model_apart_from_author(r
     status = r.call('poll', ids=[loop_id])['review_loops'][0]
     reviewer = r.c.repo.read(status['rounds'][0]['reviewers']['correctness'])
     assert reviewer['request']['model'] == 'independent-reviewer-model'
+
+
+def test_review_loop_reviewers_do_not_pollute_the_coordinator_task_board(run, monkeypatch):
+    from lib.conversations.coordinator_progress import CoordinatorTaskProgress
+    from tests.project_mod.test_coordinator_task_history import Store
+
+    r = run
+    r.c.repo.client = Store()
+    monkeypatch.setattr(review_loops, '_client', Records())
+    progress = CoordinatorTaskProgress(7, '/project', client=r.c.repo.client,
+                                       bindings=r.c.binding, notify=lambda: None, arm=lambda *args: None)
+    scope = {'owner': 7, 'projectPath': '/project', 'coordinatorId': 'coordinator', 'bindingRevision': 1}
+    progress.publish(scope, {'summary': 'Draft paper', 'tasks': [
+        {'title': 'Write the paper draft', 'status': 'in_progress'}]})
+    board_before = progress.read_for_coordinator(scope)
+    key = board_before['taskKeys'][0]
+
+    result = r.call('delegate_project_work', **{
+        **r.args, 'title': 'Write the paper draft', 'idempotency_key': 'paper-no-board-leak',
+        'board_task_keys': [key],
+        'review': {'reviewers': [{'role': 'correctness'}, {'role': 'overclaim'}], 'subject': 'paper/main.tex'}})
+    loop_id = result['review_loop_id']
+    author = r.c.repo.read(result['assignment_id'])
+    end(r, author)
+    status = r.call('poll', ids=[loop_id])['review_loops'][0]
+    reviewer_ids = list(status['rounds'][0]['reviewers'].values())
+    assert len(reviewer_ids) == 2
+    for reviewer_id in reviewer_ids:
+        assert r.c.repo.read(reviewer_id)['request']['boardTaskKeys'] == []
+    board_after = progress.read_for_coordinator(scope)
+    assert [task['title'] for task in board_after['tasks']] == ['Write the paper draft']
+    assert board_after['taskKeys'] == [key]

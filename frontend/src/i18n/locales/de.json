@@ -7174,5 +7174,8 @@
   "devicesPage.fabric.sshRootPath": "Autorisiertes Arbeitsbereichsverzeichnis",
   "devicesPage.fabric.sshSave": "SSH-Host speichern",
   "devicesPage.fabric.sshMissingFields": "Bitte geben Sie Knoten-ID, Host, Benutzer, known_hosts, Hostschlüssel-Fingerabdruck und Wurzelpfad an.",
-  "devicesPage.fabric.sshSaved": "SSH-Host {name} wurde gespeichert."
+  "devicesPage.fabric.sshSaved": "SSH-Host {name} wurde gespeichert.",
+  "coordinatorProgress.sidebar.stalled": "{count} angehalten",
+  "coordinatorProgress.status.stalled": "Angehalten",
+  "projectCoordination.graph.status.ended": "Beendet"
 }

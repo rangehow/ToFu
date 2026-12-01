@@ -1,14 +1,4 @@
-"""Node-side joining delegated to Rust ``tofu-node attach --stdin --json``.
-
-Responsibility: turn one join-dialog input (a pairing link, ``<url> <6-digit code>``,
-or legacy ``<url> <token>`` connect line) into a persisted ``Attachment``
-(``contracts/desktop_node_v1.schema.json``) by invoking the compiled Rust
-``tofu-node`` binary. Pairing secrets travel strictly over stdin (never argv/env),
-and live progress lines (including loopback browser-relay ports) stream from
-stderr to ``log``.
-
-Entry points: :func:`join`, :class:`JoinError`.
-"""
+"""Node-side joining delegated to Rust ``tofu-node attach --stdin --json``."""
 from __future__ import annotations
 
 import json
@@ -18,11 +8,7 @@ import sys
 import threading
 import time
 
-from lib.desktop_wire.node_protocol import (
-    RustNodeBinaryError,
-    node_command,
-    node_contract,
-)
+from lib.desktop_wire.node_protocol import RustNodeBinaryError, node_command, node_contract
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -41,12 +27,7 @@ def join(text: str, *, node_id: str, name: str = '', timeout: float = 8.0,
          log=lambda _msg: None, via_browser: bool = True, stop=None,
          kind: str = 'computer', publish=None, binary=None,
          relay_ports=None) -> dict:
-    """Redeem one pairing input via Rust ``tofu-node attach`` and return the attachment.
-
-    When ``publish`` is provided, Rust skips writing ``desktop_agent.json`` so
-    the caller (e.g. :class:`lib.desktop_agent.links.RustNodeLinks`) can
-    serialize saving the attachment and reloading its link process under one lock.
-    """
+    """Redeem one pairing input via Rust ``tofu-node attach --stdin --json``."""
     cmd = node_command('attach', '--stdin', '--json', binary=binary)
     if cmd is None:
         raise RustNodeBinaryError(
@@ -54,11 +35,10 @@ def join(text: str, *, node_id: str, name: str = '', timeout: float = 8.0,
             'or place tofu-node on PATH.'
         )
 
-    resolved_name = (name or socket.gethostname() or 'desktop').strip()
     spec: dict = {
         'input': text,
         'node_id': node_id,
-        'name': resolved_name,
+        'name': (name or socket.gethostname() or 'desktop').strip(),
         'kind': kind,
         'via_browser': bool(via_browser),
         'timeout': float(timeout),
@@ -68,13 +48,9 @@ def join(text: str, *, node_id: str, name: str = '', timeout: float = 8.0,
     if relay_ports is not None:
         spec['port_start'], spec['port_end'] = int(relay_ports[0]), int(relay_ports[1])
 
-    kwargs = dict(
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
+    kwargs: dict = dict(
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding='utf-8', errors='replace',
     )
     if sys.platform.startswith('win'):
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -141,8 +117,7 @@ def join(text: str, *, node_id: str, name: str = '', timeout: float = 8.0,
     except ValueError:
         payload = {}
     if proc.returncode != 0 or not isinstance(payload, dict) or 'url' not in payload:
-        code = str(payload.get('error') or 'unreachable') if isinstance(payload, dict) else 'unreachable'
-        raise JoinError(code)
+        raise JoinError(str(payload.get('error') or 'unreachable') if isinstance(payload, dict) else 'unreachable')
 
     record = payload
     if publish is not None:

@@ -9,14 +9,19 @@ for the desktop launcher (`desktop/launcher.py`, `desktop/role_window.py`,
 
 - `__main__.py`: execs `tofu-node` and fails closed with `RustNodeBinaryError`
   when the Rust binary is absent.
-- `links.py`: `RustNodeLinks` supervises one `tofu-node` child process.
-- `host_identity.py`: thin wrapper delegating to `tofu-node host-identity --json`.
+- `links.py`: `RustNodeLinks` supervises one `tofu-node` child process and
+  delegates pairing-link parsing and status-row assembly to `tofu-node links`.
+- `host_identity.py`: thin wrapper delegating to `tofu-node host-identity --json`
+  plus the shared JSON CLI invocation helper.
 - `attachments.py`: thin wrapper delegating pairing/redeem/relay to
   `tofu-node attach --stdin --json`.
 - `_permissions.py`: reads canonical permission keys and deny-by-default
   baseline directly from `contracts/desktop_node_v1.schema.json`.
-- `config.py`: shared local `desktop_agent.json` store compatible with
-  `tofu-node config` (`show`, `set-permissions`, `list-services`, `remove-service`).
+- `config.py`: thin shim delegating identity resolution, attachment management,
+  root merging, and computer-control reads to `tofu-node config` (`show`,
+  `identity`, `attachments`, `save-attachment`, `update-attachment`,
+  `set-permissions`, `computer-control`, `merge-roots`, `save`,
+  `list-services`, `remove-service`).
 
 ## Editing rules
 

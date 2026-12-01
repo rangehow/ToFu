@@ -816,7 +816,9 @@ def _coordinator_working_set(task: dict | None) -> int:
     return _COORDINATOR_WORKING_SET_TOKENS if is_dispatch_only_coordinator(task) else 0
 
 
-def _pricing_tier_compaction_ceiling(task: dict | None) -> int:
+def _pricing_tier_compaction_ceiling(task: dict | None, *,
+                                     model: str | None = None,
+                                     provider_id: str | None = None) -> int:
     """Return the active route's external provider pricing-tier cliff, or 0.
 
     When the serving model/provider rate card declares a higher-priced prompt
@@ -825,16 +827,20 @@ def _pricing_tier_compaction_ceiling(task: dict | None) -> int:
     (owner decision 2026-11-30; docs/CONTEXT_BUDGET_POLICY.md). Tiers at or
     below ``MICRO_HOT_TAIL_TOKENS`` (smaller than the uncompressed L1 tool hot
     tail) are ignored so compaction cannot thrash below the active tool tail.
+
+    ``model``/``provider_id`` let the final dispatch admission use the exact
+    serving route it resolved, instead of task metadata that may still name
+    the configured selection.
     """
-    if not isinstance(task, dict):
-        return 0
+    task = task if isinstance(task, dict) else {}
     config = task.get('config')
     config = config if isinstance(config, dict) else {}
-    model = str(task.get('model') or config.get('model') or '').strip()
+    model = str(model or task.get('model') or config.get('model') or '').strip()
     if not model:
         return 0
     provider_id = (
-        task.get('provider_id')
+        provider_id
+        or task.get('provider_id')
         or config.get('provider_id')
         or config.get('providerId')
         or None

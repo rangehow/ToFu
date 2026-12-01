@@ -249,6 +249,7 @@ def _archive_transcript(conv_id: str, messages: list, summary: str = '',
         trigger: What fired this archival — one of
             ``'working_set'`` (automatic economic threshold),
             ``'window'`` (automatic model-window safety threshold),
+            ``'pricing_tier'`` (external provider price cliff),
             ``'force'`` (explicit forced compaction),
             ``'reactive'`` (emergency after API 400/413), or
             ``'manual'`` (caller-injected).

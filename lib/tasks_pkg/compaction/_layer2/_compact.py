@@ -1409,7 +1409,8 @@ def force_compact_if_needed(messages: list, task: dict | None = None,
             # and deterministic-recovery paths keep their own terminal
             # accounting and are untouched.  `_meta` carries `archive_id`
             # only when this attempt archived; helper is best-effort.
-            if _trigger in {'working_set', 'window', 'dispatch_guard'}:
+            if _trigger in {'working_set', 'window', 'dispatch_guard',
+                            'pricing_tier'}:
                 _settlement = ('failed', str(
                     _meta.get('summaryFailureReason')
                     or _meta.get('summaryRejectionReason')

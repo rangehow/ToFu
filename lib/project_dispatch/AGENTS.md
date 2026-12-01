@@ -119,8 +119,10 @@ from the original policy, with no spend ceiling or deadline. Stalled turns retry
 with backoff before a blocked report; `request_decision` keeps a request open and
 applies the recommendation when the human stays silent. Timed wakes are a
 process-local reminder over durable due times; startup/settlement recovery is the
-authority. A wake refused `lane_busy` waits for the refusing Turn's settlement
-drain (`hold_lane`), a final authority verdict settles the request once
+authority. A wake refused `lane_busy` (or `lane_advanced`: another Turn won the
+lane before its birth) waits for that Turn's settlement drain (`hold_lane`); it
+is concurrency, never changed evidence, so it records no `WakeEvidenceChanged`.
+A final authority verdict settles the request once
 (`authority_ended`), and a results wake the lane's last completed Turn was
 already told about waits for its request's next settlement (`observe_turn_end`).
 The process-local hint is an accelerator: the completed attempt's durable Turn

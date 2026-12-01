@@ -3763,8 +3763,12 @@ Decision:
   none, and completion resolves it. A failed drain keeps its single report call
   site in `turn_lifecycle._drain_queue_after_settlement`, one occurrence per
   failed drain; its `recipient:` entry adds no second report. A refused birth
-  (lane busy, human queued, prerequisites not ready) is logged with its reason;
-  the authorized row stays and the lane's own settlement starts it.
+  (lane busy, lane advanced, human queued, prerequisites not ready) is logged
+  with its reason; the authorized row stays and the lane's own settlement
+  starts it. A lane that advanced between the wake's proposal read and its
+  birth is that same race, not changed evidence: it holds the wake like
+  `lane_busy` and never raises `WakeEvidenceChanged`, which stays reserved for
+  a CAS snapshot that derives another wake.
 
 No retry count, interval or timeout was added: a commit, the existing
 maintenance tick and startup are the events, and `limits.casAttempts` still

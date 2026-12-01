@@ -198,7 +198,7 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
       if (action === 'login' && state === 'ready') next = 'verify';
       if (action === 'logout' && state === 'login_required') models = [];
       if (action === 'verify' || action === 'logout' || (action === 'status' && state === 'ready' && models.length > 0)) {
-        window.dispatchEvent(new CustomEvent('tofu:external-runtime-models-changed', {
+        window.dispatchEvent(new CustomEvent('tofu:ext-models', {
           detail: {
             runtime: 'acp',
             subscription: 'antigravity',

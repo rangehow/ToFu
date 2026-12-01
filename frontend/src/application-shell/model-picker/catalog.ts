@@ -8,29 +8,20 @@ export function projectExternalRuntimeCatalog(
 ): PickerModel[] {
   if (!Array.isArray(runtimes) || !runtimes.length) return [];
   const rows: PickerModel[] = [];
-  for (const entry of runtimes) {
-    if (!entry || entry.connected === false || !entry.runtime || !entry.subscription) continue;
-    const label = (entry.label || '').trim() || `${entry.subscription} (CLI)`;
-    const brand = (entry.brand || entry.subscription).trim();
+  for (const e of runtimes) {
+    if (!e || e.connected === false || !e.runtime || !e.subscription) continue;
+    const provider_name = e.label?.trim() || `${e.subscription} (CLI)`;
+    const brand = (e.brand || e.subscription).trim();
+    const external_runtime = { runtime: e.runtime, subscription: e.subscription };
     const seen = new Set<string>();
-    for (const model of entry.models || []) {
-      const id = (model?.id || '').trim();
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
+    for (const m of e.models || []) {
+      const model_id = m?.id?.trim() || '';
+      if (!model_id || seen.has(model_id)) continue;
+      seen.add(model_id);
       rows.push({
-        model_id: id,
-        display_name: (model.name || '').trim() || id,
-        creator_id: '',
-        creator_name: label,
-        offering_id: '',
-        provider_id: `local_cli:${entry.subscription}`,
-        provider_name: label,
-        brand,
-        routing_v2: false,
-        pending_identity: false,
-        external_runtime: { runtime: entry.runtime, subscription: entry.subscription },
-        capabilities: ['text', 'thinking'],
-        thinking_default: false,
+        model_id, display_name: m.name?.trim() || model_id,
+        provider_id: `local_cli:${e.subscription}`, provider_name, brand,
+        external_runtime, capabilities: ['text', 'thinking'],
       });
     }
   }

@@ -108,8 +108,6 @@ var _hiddenIgModels = new Set();  // shared with image-gen.js
 /* Track what _applyModelUI last applied so we can skip redundant work */
 let _lastAppliedModelId = null;
 let _lastAppliedIsThinking = null;
-let _lastAppliedExternalRuntimeKey = '';
-let _lastAppliedShortName = '';
 
 const _conversationModelController = createConversationModelController({
   hasDraft: () => _hasProjectComposerDraft(),
@@ -145,7 +143,6 @@ function _applyModelUI(modelId) {
   config._modelIsProvisional = _provisional;
   const _extRuntime = !_provisional && config.externalRuntime && typeof config.externalRuntime === 'object'
     ? config.externalRuntime : null;
-  const _extRuntimeKey = _extRuntime ? `${_extRuntime.runtime || ''}:${_extRuntime.subscription || ''}` : '';
   const _matchedRow = _registeredModels.find(m => m.model_id === modelId
     && Boolean(m.external_runtime) === Boolean(_extRuntime));
   const brand = _extRuntime
@@ -157,52 +154,24 @@ function _applyModelUI(modelId) {
     ? _matchedRow.display_name
     : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
-  /* Ensure thinkingDepth is always set for thinking models, null for non-thinking.
-   * This prevents the || "medium" fallback from leaking depth to non-thinking models. */
-  // Rendering never rewrites saved depth, including before authority arrives.
   const depth = _composerDepthIntent(config.thinkingDepth);
-  /* Metadata controls available choices; it never rewrites saved intent.
-   * During loading/unknown capability, max must not become an explicit off.
-   * The compatibility toggle is server-derived from thinkingDepth. */
-
-  /* PERF: Skip all DOM work + reflow if model hasn't actually changed.
-   * This is the common case when switching between conversations that use
-   * the same model (e.g. the default model). Saves:
-   *   - querySelectorAll(".preset-dropdown-item").forEach (N items)
-   *   - _scheduleReflow → _reflowToolbar (toolbar width recalc)
-   *   - depth bar show/hide DOM manipulation
-   * Still update config.model / config.thinkingDepth above so state is correct. */
-  const thinkingChanged = _lastAppliedIsThinking !== isThinking;
-  const runtimeChanged = _lastAppliedExternalRuntimeKey !== _extRuntimeKey;
-  const labelChanged = _lastAppliedShortName !== shortName;
-  if (_lastAppliedModelId === modelId && !thinkingChanged && !runtimeChanged && !labelChanged) {
-    /* Model unchanged, but depth might have changed — just update badges */
-    _updateDepthButtons(depth);
+  const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
+  const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
-    if (modelBadge) {
-      if (isThinking && depth !== 'off') {
-        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-      } else {
-        modelBadge.textContent = shortName;
-      }
-    }
+    if (!modelBadge) return;
+    if (isThinking && depth !== 'off') {
+      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+    } else modelBadge.textContent = shortName;
+  };
+  if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
+    _updateDepthButtons(depth);
+    paintBadge();
     if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
     return;
   }
-  _lastAppliedModelId = modelId;
+  _lastAppliedModelId = _modelPaintKey;
   _lastAppliedIsThinking = isThinking;
-  _lastAppliedExternalRuntimeKey = _extRuntimeKey;
-  _lastAppliedShortName = shortName;
-
-  // Update model badge
-  const modelBadge = document.getElementById("modelBadge");
-  if (modelBadge) {
-    if (isThinking && depth !== 'off') {
-      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-    } else {
-      modelBadge.textContent = shortName;
-    }
-  }
+  paintBadge();
 
   // Update toggle button
   const toggle = document.getElementById("presetToggle");

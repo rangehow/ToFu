@@ -7,10 +7,8 @@
 //! contracts; the Python owners that still implement a contract (route
 //! assembly, the event registry, the sidecar operation registry) are checked
 //! against it by the matching `scripts/gen_*` checker, which renders nothing.
-//! Focused subcommands (`storage-v2`, `api-v4`, `api-v1-model-routing`,
-//! `conversation-sync`, `tofudb-ir`) render a single contract family so callers
-//! holding just that contract can delegate rendering without reading unrelated
-//! contracts.
+//! Focused subcommands render a single contract family so callers holding just
+//! that contract can delegate rendering without reading unrelated contracts.
 //!
 //! | Contract | Outputs |
 //! |---|---|
@@ -22,19 +20,50 @@
 //! | `contracts/api_v1_model_routing.yaml` | `lib/generated_api_v1_model_routing.py`, `frontend/src/api/api-v1-model-routing.generated.ts`, `lib/model_routing/generated_inference_defaults.py` |
 //! | `contracts/conversation_sync_v3.yaml` | `lib/conversation_sync/generated_contract.py`, `packages/tofu-db/src/generated_system_note_vocabulary.rs`, `packages/tofu-db/src/generated_conversation_change_page.rs`, `frontend/src/api/conversation-sync.generated.ts` |
 //! | `contracts/tofudb_ir_v1.json` | `lib/storage_authority_sql/generated_storage_receipts.py`, `packages/tofu-db/src/generated_paper_build.rs`, `packages/tofu-db/src/generated_tofudb_ir.rs`, `lib/storage_authority_sql/migration/generated_tofudb_migration.py`, `packages/tofu-db/src/generated_conversation_search.rs`, `lib/storage/generated_worker_job_contract.py`, `lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h`, `lib/storage_authority_sql/generated_billing_contract.py` |
+//! | `contracts/tofusql_catalog_v1.json` | `packages/tofu-db/src/generated_tofusql_catalog.rs` |
+//! | `contracts/automation_v1.schema.json` (+ actions, management) | `frontend/src/api/automation.generated.ts` |
+//! | `contracts/oauth_accounts_v1.schema.json` | `frontend/src/api/oauth-accounts.generated.ts`, `lib/oauth/generated_accounts_http.py` |
+//! | `contracts/oauth_usage_v1.schema.json` | `frontend/src/api/oauth-usage.generated.ts` |
+//! | `contracts/project_dispatch_v1.schema.json` | `frontend/src/api/project-dispatch.generated.ts` |
+//! | `contracts/project_scope_change_v1.schema.json` (+ responsibility, shared_files) | `frontend/src/api/project-continuity.generated.ts` |
+//! | `contracts/project_dispatch_storage_v2.json` | `lib/storage/generated_project_dispatch_contract.py`, `packages/tofu-db/src/generated_project_dispatch_storage.rs` |
+//! | `contracts/channels_v1.schema.json` | `frontend/src/api/channels.generated.ts` |
+//! | `contracts/artifact_review_v1.schema.json` | `frontend/src/api/artifact-review.generated.ts` |
+//! | `contracts/working_facts_v1.schema.json` | `frontend/src/api/working-facts.generated.ts` |
+//! | `contracts/paper_build_v1.schema.json` (+ file_receipts) | `frontend/src/api/paper-build.generated.ts`, `packages/tofu-overleaf-mcp/tofu_overleaf_mcp/paper_build.generated.json`, `packages/tofu-overleaf-mcp/tofu_overleaf_mcp/file_receipts.generated.json` |
+//! | `contracts/model_context_v1.schema.json` | `lib/storage/generated_model_context_projection.py`, `packages/tofu-db/src/generated_model_context_projection.rs` |
+//! | `contracts/task_event_delivery_v1.json` | `lib/storage/generated_task_event_delivery_profile.py`, `lib/storage/generated_task_event_delivery_contract.py`, `lib/agent_core/generated_task_event_delivery_profile.py`, `lib/agent_core/generated_task_event_delivery_contract.py`, `packages/tofu-db/src/generated_task_event_delivery.rs` |
+//! | `contracts/worker_control_v1.json` (+ conversation_control) | `lib/storage/generated_worker_control.py`, `packages/tofu-db/src/generated_worker_control.rs`, `tofu_db/generated_commit_watch.py`, `contracts/native_commit_watch_abi_v1.h` |
+//! | `contracts/request_inspector_projection_v1.json` | `lib/task_replay/generated_request_inspector_projection.py`, `packages/tofu-db/src/generated_request_inspector_projection.rs` |
+//! | `contracts/native_checkpoint_control_v1.schema.json` (+ IR, goal claim, cost, handoff) | `tofu_db/generated_checkpoint_control.py`, `packages/tofu-db/src/generated_checkpoint_transport.rs`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json` |
+//! | `contracts/resource_policy_v1.json` | `bootstrap_pkg/resource_policy_generated.py` |
+//! | `contracts/tool_result_surfaces_v1.json` | `lib/tools/result_surfaces_generated.py`, `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts` |
+//! | `contracts/command_control_v1.json` | `lib/tasks_pkg/generated_command_control.py` |
+//! | `contracts/native_token_count_abi_v1.json` | `packages/tofu-runtime/src/generated_token_count_abi.rs`, `lib/agent_core/native_token_count_contract.py` |
+//! | `contracts/tool_result_query_v1.json` | `lib/tool_results/tool_result_query_generated.py` |
+//! | `contracts/native_flow_abi_v1.json` | `packages/tofu-runtime/src/generated_flow_abi.rs`, `lib/orchestration/native_flow_contract.py` |
+//! | `contracts/execution_account_frontier_v1.schema.json` | `lib/agent_core/account_frontier_contract.py` |
 
 mod api_v1;
 mod api_v1_model_routing;
 mod api_v4;
+mod automation;
 mod conversation_sync;
 mod events;
 mod json;
+mod json_schema_ts;
 mod names;
+mod oauth;
 mod output;
+mod policy_and_abi;
+mod project_contracts;
 mod python;
+mod schema_ts;
+mod storage_and_replay;
 mod storage_operations;
 mod storage_v2;
 mod tofudb_ir;
+mod tofusql_catalog;
 
 use std::fs;
 use std::io::{self, Read};
@@ -45,7 +74,7 @@ use serde_json::{Map, Value};
 
 use output::Output;
 
-const USAGE: &str = "usage: tofu-xtask contracts|storage-v2|api-v4|api-v1-model-routing|conversation-sync|tofudb-ir [--check] [--root DIR]";
+const USAGE: &str = "usage: tofu-xtask contracts|<subcommand> [--check] [--root DIR]";
 
 #[derive(Default)]
 struct ModelRoutingOptions {
@@ -65,6 +94,13 @@ struct ConversationSyncOptions {
 #[derive(Default)]
 struct TofudbIrOptions {
     bundle_stdin: bool,
+    emit_json: bool,
+}
+
+#[derive(Default)]
+struct EmitOptions {
+    document_stdin: bool,
+    emit_stdout: bool,
     emit_json: bool,
 }
 
@@ -219,6 +255,269 @@ fn tofudb_ir_outputs(root: &Path) -> Result<Vec<Output>, String> {
     tofudb_ir::render_all(&loaded, root)
 }
 
+fn tofusql_catalog_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let doc = tofusql_catalog::load(
+        &read(root, tofusql_catalog::CONTRACT)?,
+        &read(root, tofusql_catalog::IR_CONTRACT)?,
+    )?;
+    Ok(vec![Output::borrowed(
+        tofusql_catalog::RUST_OUTPUT,
+        tofusql_catalog::render_rust(&doc)?,
+    )])
+}
+
+fn automation_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        automation::TYPESCRIPT_OUTPUT,
+        automation::render_typescript(
+            &read(root, automation::CONTRACT)?,
+            &read(root, automation::ACTIONS_CONTRACT)?,
+            &read(root, automation::MANAGEMENT_CONTRACT)?,
+        )?,
+    )])
+}
+
+fn oauth_accounts_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let src = read(root, oauth::ACCOUNTS_CONTRACT)?;
+    Ok(vec![
+        Output::borrowed(oauth::ACCOUNTS_TS_OUTPUT, oauth::render_accounts_ts(&src)?),
+        Output::borrowed(oauth::ACCOUNTS_PY_OUTPUT, oauth::render_accounts_py(&src)?),
+    ])
+}
+
+fn oauth_usage_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let src = read(root, oauth::USAGE_CONTRACT)?;
+    Ok(vec![Output::borrowed(
+        oauth::USAGE_TS_OUTPUT,
+        oauth::render_usage_ts(&src)?,
+    )])
+}
+
+fn project_dispatch_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let src = read(root, project_contracts::DISPATCH_CONTRACT)?;
+    Ok(vec![Output::borrowed(
+        project_contracts::DISPATCH_TS_OUTPUT,
+        project_contracts::render_dispatch_ts(&src)?,
+    )])
+}
+
+fn project_continuity_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        project_contracts::CONTINUITY_TS_OUTPUT,
+        project_contracts::render_continuity_ts(root)?,
+    )])
+}
+
+fn project_dispatch_storage_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let spec = project_contracts::load_dispatch_storage(&read(
+        root,
+        project_contracts::DISPATCH_STORAGE_CONTRACT,
+    )?)?;
+    Ok(vec![
+        Output::borrowed(
+            project_contracts::DISPATCH_STORAGE_PY_OUTPUT,
+            project_contracts::render_dispatch_storage_py(&spec),
+        ),
+        Output::borrowed(
+            project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
+            output::rustfmt(
+                root,
+                project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
+                project_contracts::render_dispatch_storage_rs(&spec)?,
+            )?,
+        ),
+    ])
+}
+
+fn channels_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        schema_ts::CHANNELS_TS_OUTPUT,
+        schema_ts::render_channels_ts(&read(root, schema_ts::CHANNELS_CONTRACT)?)?,
+    )])
+}
+
+fn artifact_review_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        schema_ts::ARTIFACT_REVIEW_TS_OUTPUT,
+        schema_ts::render_artifact_review_ts(&read(root, schema_ts::ARTIFACT_REVIEW_CONTRACT)?)?,
+    )])
+}
+
+fn working_facts_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        schema_ts::WORKING_FACTS_TS_OUTPUT,
+        schema_ts::render_working_facts_ts(&read(root, schema_ts::WORKING_FACTS_CONTRACT)?)?,
+    )])
+}
+
+fn paper_build_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let (ts, mcp_paper, mcp_receipts) = schema_ts::render_paper_build(
+        &read(root, schema_ts::PAPER_BUILD_CONTRACT)?,
+        &read(root, schema_ts::FILE_RECEIPTS_CONTRACT)?,
+    )?;
+    Ok(vec![
+        Output::borrowed(schema_ts::PAPER_BUILD_TS_OUTPUT, ts),
+        Output::borrowed(schema_ts::PAPER_BUILD_MCP_OUTPUT, mcp_paper),
+        Output::borrowed(schema_ts::FILE_RECEIPTS_MCP_OUTPUT, mcp_receipts),
+    ])
+}
+
+fn model_context_projection_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let (py, rs_raw) = storage_and_replay::render_model_context_projection(&read(
+        root,
+        storage_and_replay::MODEL_CONTEXT_CONTRACT,
+    )?)?;
+    Ok(vec![
+        Output::borrowed(storage_and_replay::MODEL_CONTEXT_PY_OUTPUT, py),
+        Output::borrowed(
+            storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
+            output::rustfmt(root, storage_and_replay::MODEL_CONTEXT_RS_OUTPUT, rs_raw)?,
+        ),
+    ])
+}
+
+fn task_event_delivery_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let del = storage_and_replay::render_task_event_delivery(&read(
+        root,
+        storage_and_replay::DELIVERY_CONTRACT,
+    )?)?;
+    Ok(vec![
+        Output::borrowed(
+            storage_and_replay::DELIVERY_STORAGE_PROFILE_OUTPUT,
+            del.storage_profile,
+        ),
+        Output::borrowed(
+            storage_and_replay::DELIVERY_STORAGE_CONTRACT_OUTPUT,
+            del.storage_contract,
+        ),
+        Output::borrowed(
+            storage_and_replay::DELIVERY_CORE_PROFILE_OUTPUT,
+            del.core_profile,
+        ),
+        Output::borrowed(
+            storage_and_replay::DELIVERY_CORE_CONTRACT_OUTPUT,
+            del.core_contract,
+        ),
+        Output::borrowed(storage_and_replay::DELIVERY_RS_OUTPUT, del.rust),
+    ])
+}
+
+fn worker_control_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let wc = storage_and_replay::render_worker_control(
+        &read(root, storage_and_replay::WORKER_CONTROL_CONTRACT)?,
+        &read(root, storage_and_replay::CONVERSATION_CONTROL_CONTRACT)?,
+    )?;
+    Ok(vec![
+        Output::borrowed(storage_and_replay::WORKER_CONTROL_PY_OUTPUT, wc.python),
+        Output::borrowed(storage_and_replay::WORKER_CONTROL_RS_OUTPUT, wc.rust),
+        Output::borrowed(storage_and_replay::COMMIT_WATCH_PY_OUTPUT, wc.abi_python),
+        Output::borrowed(storage_and_replay::COMMIT_WATCH_H_OUTPUT, wc.abi_header),
+    ])
+}
+
+fn request_inspector_projection_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let (py, rs) = storage_and_replay::render_request_inspector_projection(&read(
+        root,
+        storage_and_replay::INSPECTOR_CONTRACT,
+    )?)?;
+    Ok(vec![
+        Output::borrowed(storage_and_replay::INSPECTOR_PY_OUTPUT, py),
+        Output::borrowed(storage_and_replay::INSPECTOR_RS_OUTPUT, rs),
+    ])
+}
+
+fn native_checkpoint_control_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let (py, rs, schema_copy) = storage_and_replay::render_native_checkpoint_control(
+        &read(root, storage_and_replay::CHECKPOINT_CONTROL_CONTRACT)?,
+        &read(root, storage_and_replay::CHECKPOINT_IR_CONTRACT)?,
+        &read(root, storage_and_replay::CHECKPOINT_GOAL_CLAIM_CONTRACT)?,
+        &read(root, storage_and_replay::CHECKPOINT_COST_CONTRACT)?,
+        &read(root, storage_and_replay::CHECKPOINT_HANDOFF_CONTRACT)?,
+    )?;
+    Ok(vec![
+        Output::borrowed(storage_and_replay::CHECKPOINT_CONTROL_PY_OUTPUT, py),
+        Output::borrowed(storage_and_replay::CHECKPOINT_TRANSPORT_RS_OUTPUT, rs),
+        Output::borrowed(
+            storage_and_replay::CHECKPOINT_SCHEMA_COPY_OUTPUT,
+            schema_copy,
+        ),
+    ])
+}
+
+fn resource_policy_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        policy_and_abi::RESOURCE_POLICY_PY_OUTPUT,
+        policy_and_abi::render_resource_policy(&read(
+            root,
+            policy_and_abi::RESOURCE_POLICY_CONTRACT,
+        )?)?,
+    )])
+}
+
+fn tool_result_surfaces_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let (py, ts) = policy_and_abi::render_tool_result_surfaces(&read(
+        root,
+        policy_and_abi::TOOL_SURFACES_CONTRACT,
+    )?)?;
+    Ok(vec![
+        Output::borrowed(policy_and_abi::TOOL_SURFACES_PY_OUTPUT, py),
+        Output::borrowed(policy_and_abi::TOOL_SURFACES_TS_OUTPUT, ts),
+    ])
+}
+
+fn command_control_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        policy_and_abi::COMMAND_CONTROL_PY_OUTPUT,
+        policy_and_abi::render_command_control(&read(
+            root,
+            policy_and_abi::COMMAND_CONTROL_CONTRACT,
+        )?)?,
+    )])
+}
+
+fn native_token_count_abi_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let (rs, py) = policy_and_abi::render_native_token_count_abi(&read(
+        root,
+        policy_and_abi::TOKEN_COUNT_ABI_CONTRACT,
+    )?)?;
+    Ok(vec![
+        Output::borrowed(policy_and_abi::TOKEN_COUNT_ABI_RS_OUTPUT, rs),
+        Output::borrowed(policy_and_abi::TOKEN_COUNT_ABI_PY_OUTPUT, py),
+    ])
+}
+
+fn tool_result_query_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        policy_and_abi::TOOL_QUERY_PY_OUTPUT,
+        policy_and_abi::render_tool_result_query(&read(
+            root,
+            policy_and_abi::TOOL_QUERY_CONTRACT,
+        )?)?,
+    )])
+}
+
+fn native_flow_abi_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let (rs_raw, py) =
+        policy_and_abi::render_native_flow_abi(&read(root, policy_and_abi::FLOW_ABI_CONTRACT)?)?;
+    Ok(vec![
+        Output::borrowed(
+            policy_and_abi::FLOW_ABI_RS_OUTPUT,
+            output::rustfmt(root, policy_and_abi::FLOW_ABI_RS_OUTPUT, rs_raw)?,
+        ),
+        Output::borrowed(policy_and_abi::FLOW_ABI_PY_OUTPUT, py),
+    ])
+}
+
+fn execution_account_frontier_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        policy_and_abi::ACCOUNT_FRONTIER_PY_OUTPUT,
+        policy_and_abi::render_execution_account_frontier(&read(
+            root,
+            policy_and_abi::ACCOUNT_FRONTIER_CONTRACT,
+        )?)?,
+    )])
+}
+
 fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     let api = api_v1::load(&read(root, api_v1::CONTRACT)?)?;
     let events = events::load(&read(root, events::CONTRACT)?)?;
@@ -250,7 +549,41 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     )?);
     outputs.extend(conversation_sync_outputs(root)?);
     outputs.extend(tofudb_ir_outputs(root)?);
+    outputs.extend(tofusql_catalog_outputs(root)?);
+    outputs.extend(automation_outputs(root)?);
+    outputs.extend(oauth_accounts_outputs(root)?);
+    outputs.extend(oauth_usage_outputs(root)?);
+    outputs.extend(project_dispatch_outputs(root)?);
+    outputs.extend(project_continuity_outputs(root)?);
+    outputs.extend(project_dispatch_storage_outputs(root)?);
+    outputs.extend(channels_outputs(root)?);
+    outputs.extend(artifact_review_outputs(root)?);
+    outputs.extend(working_facts_outputs(root)?);
+    outputs.extend(paper_build_outputs(root)?);
+    outputs.extend(model_context_projection_outputs(root)?);
+    outputs.extend(task_event_delivery_outputs(root)?);
+    outputs.extend(worker_control_outputs(root)?);
+    outputs.extend(request_inspector_projection_outputs(root)?);
+    outputs.extend(native_checkpoint_control_outputs(root)?);
+    outputs.extend(resource_policy_outputs(root)?);
+    outputs.extend(tool_result_surfaces_outputs(root)?);
+    outputs.extend(command_control_outputs(root)?);
+    outputs.extend(native_token_count_abi_outputs(root)?);
+    outputs.extend(tool_result_query_outputs(root)?);
+    outputs.extend(native_flow_abi_outputs(root)?);
+    outputs.extend(execution_account_frontier_outputs(root)?);
     Ok(outputs)
+}
+
+fn emit_outputs_json(outputs: Vec<Output>) -> Result<(), String> {
+    let mut map = Map::with_capacity(outputs.len());
+    for item in outputs {
+        map.insert(item.path.into_owned(), Value::String(item.text));
+    }
+    let encoded = serde_json::to_string(&Value::Object(map))
+        .map_err(|error| format!("encode outputs JSON: {error}"))?;
+    print!("{encoded}");
+    Ok(())
 }
 
 /// The nearest directory at or above the working directory holding `marker`.
@@ -263,71 +596,135 @@ fn repository_root(marker: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no {marker} at or above {}", start.display()))
 }
 
+fn is_valid_command(command: &str) -> bool {
+    matches!(
+        command,
+        "contracts"
+            | "storage-v2"
+            | "api-v4"
+            | "api-v1-model-routing"
+            | "conversation-sync"
+            | "tofudb-ir"
+            | "tofusql-catalog"
+            | "automation"
+            | "oauth-accounts"
+            | "oauth-usage"
+            | "project-dispatch"
+            | "project-continuity"
+            | "project-dispatch-storage"
+            | "channels"
+            | "artifact-review"
+            | "working-facts"
+            | "paper-build"
+            | "model-context-projection"
+            | "task-event-delivery"
+            | "worker-control"
+            | "request-inspector-projection"
+            | "native-checkpoint-control"
+            | "resource-policy"
+            | "tool-result-surfaces"
+            | "command-control"
+            | "native-token-count-abi"
+            | "tool-result-query"
+            | "native-flow-abi"
+            | "execution-account-frontier"
+    )
+}
+
+fn marker_for(command: &str) -> &'static str {
+    match command {
+        "storage-v2" => storage_v2::CONTRACT,
+        "api-v4" => api_v4::CONTRACT,
+        "api-v1-model-routing" => api_v1_model_routing::CONTRACT,
+        "conversation-sync" => conversation_sync::CONTRACT,
+        "tofudb-ir" => tofudb_ir::CONTRACT,
+        "tofusql-catalog" => tofusql_catalog::CONTRACT,
+        "automation" => automation::CONTRACT,
+        "oauth-accounts" => oauth::ACCOUNTS_CONTRACT,
+        "oauth-usage" => oauth::USAGE_CONTRACT,
+        "project-dispatch" => project_contracts::DISPATCH_CONTRACT,
+        "project-continuity" => "contracts/project_scope_change_v1.schema.json",
+        "project-dispatch-storage" => project_contracts::DISPATCH_STORAGE_CONTRACT,
+        "channels" => schema_ts::CHANNELS_CONTRACT,
+        "artifact-review" => schema_ts::ARTIFACT_REVIEW_CONTRACT,
+        "working-facts" => schema_ts::WORKING_FACTS_CONTRACT,
+        "paper-build" => schema_ts::PAPER_BUILD_CONTRACT,
+        "model-context-projection" => storage_and_replay::MODEL_CONTEXT_CONTRACT,
+        "task-event-delivery" => storage_and_replay::DELIVERY_CONTRACT,
+        "worker-control" => storage_and_replay::WORKER_CONTROL_CONTRACT,
+        "request-inspector-projection" => storage_and_replay::INSPECTOR_CONTRACT,
+        "native-checkpoint-control" => storage_and_replay::CHECKPOINT_CONTROL_CONTRACT,
+        "resource-policy" => policy_and_abi::RESOURCE_POLICY_CONTRACT,
+        "tool-result-surfaces" => policy_and_abi::TOOL_SURFACES_CONTRACT,
+        "command-control" => policy_and_abi::COMMAND_CONTROL_CONTRACT,
+        "native-token-count-abi" => policy_and_abi::TOKEN_COUNT_ABI_CONTRACT,
+        "tool-result-query" => policy_and_abi::TOOL_QUERY_CONTRACT,
+        "native-flow-abi" => policy_and_abi::FLOW_ABI_CONTRACT,
+        "execution-account-frontier" => policy_and_abi::ACCOUNT_FRONTIER_CONTRACT,
+        _ => api_v1::CONTRACT,
+    }
+}
+
 fn run(arguments: &[String]) -> Result<ExitCode, String> {
     let mut check = false;
     let mut root = None;
     let mut model_routing = ModelRoutingOptions::default();
     let mut conv_sync = ConversationSyncOptions::default();
     let mut ir_opts = TofudbIrOptions::default();
+    let mut emit_opts = EmitOptions::default();
     let mut rest = arguments.iter();
     let command = rest.next().map(String::as_str);
-    match command {
-        Some(
-            "contracts"
-            | "storage-v2"
-            | "api-v4"
-            | "api-v1-model-routing"
-            | "conversation-sync"
-            | "tofudb-ir",
-        ) => {}
-        _ => return Err(USAGE.into()),
-    }
+    let Some(cmd) = command.filter(|c| is_valid_command(c)) else {
+        return Err(USAGE.into());
+    };
     while let Some(argument) = rest.next() {
         match argument.as_str() {
             "--check" => check = true,
             "--root" => root = Some(PathBuf::from(rest.next().ok_or(USAGE)?)),
-            "--inference-defaults-source" if command == Some("api-v1-model-routing") => {
+            "--inference-defaults-source" if cmd == "api-v1-model-routing" => {
                 model_routing.inference_defaults_source = Some(rest.next().ok_or(USAGE)?.clone());
             }
-            "--python-output" if command == Some("api-v1-model-routing") => {
+            "--python-output" if cmd == "api-v1-model-routing" => {
                 model_routing.python_output = Some(rest.next().ok_or(USAGE)?.clone());
             }
-            "--typescript-output" if command == Some("api-v1-model-routing") => {
+            "--typescript-output" if cmd == "api-v1-model-routing" => {
                 model_routing.typescript_output = Some(rest.next().ok_or(USAGE)?.clone());
             }
-            "--inference-defaults-output" if command == Some("api-v1-model-routing") => {
+            "--inference-defaults-output" if cmd == "api-v1-model-routing" => {
                 model_routing.inference_defaults_output = Some(rest.next().ok_or(USAGE)?.clone());
             }
-            "--print-inference-defaults" if command == Some("api-v1-model-routing") => {
+            "--print-inference-defaults" if cmd == "api-v1-model-routing" => {
                 model_routing.print_inference_defaults = true;
             }
-            "--print-typescript" if command == Some("conversation-sync") => {
+            "--print-typescript" if cmd == "conversation-sync" => {
                 conv_sync.print_typescript = true;
             }
-            "--document-stdin" if command == Some("conversation-sync") => {
+            "--document-stdin" if cmd == "conversation-sync" => {
                 conv_sync.document_stdin = true;
             }
-            "--bundle-stdin" if command == Some("tofudb-ir") => {
+            "--document-stdin" if matches!(cmd, "tofusql-catalog" | "resource-policy") => {
+                emit_opts.document_stdin = true;
+            }
+            "--emit-stdout" if matches!(cmd, "tofusql-catalog" | "resource-policy") => {
+                emit_opts.emit_stdout = true;
+            }
+            "--bundle-stdin" if cmd == "tofudb-ir" => {
                 ir_opts.bundle_stdin = true;
             }
-            "--emit-json" if command == Some("tofudb-ir") => {
+            "--emit-json" if cmd == "tofudb-ir" => {
                 ir_opts.emit_json = true;
+            }
+            "--emit-json" if cmd == "task-event-delivery" => {
+                emit_opts.emit_json = true;
             }
             _ => return Err(USAGE.into()),
         }
     }
     let root = match root {
         Some(root) => root,
-        None => repository_root(match command {
-            Some("storage-v2") => storage_v2::CONTRACT,
-            Some("api-v4") => api_v4::CONTRACT,
-            Some("api-v1-model-routing") => api_v1_model_routing::CONTRACT,
-            Some("conversation-sync") => conversation_sync::CONTRACT,
-            Some("tofudb-ir") => tofudb_ir::CONTRACT,
-            _ => api_v1::CONTRACT,
-        })?,
+        None => repository_root(marker_for(cmd))?,
     };
-    if command == Some("api-v1-model-routing") && model_routing.print_inference_defaults {
+    if cmd == "api-v1-model-routing" && model_routing.print_inference_defaults {
         let source = model_routing
             .inference_defaults_source
             .as_deref()
@@ -336,7 +733,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         print!("{rendered}");
         return Ok(ExitCode::SUCCESS);
     }
-    if command == Some("conversation-sync") && conv_sync.print_typescript {
+    if cmd == "conversation-sync" && conv_sync.print_typescript {
         let release_yaml = read(&root, conversation_sync::API_RELEASE_CONTRACT)?;
         let rendered = if conv_sync.document_stdin {
             let document_json = read_stdin()?;
@@ -349,29 +746,46 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         print!("{rendered}");
         return Ok(ExitCode::SUCCESS);
     }
-    if command == Some("tofudb-ir") && ir_opts.emit_json {
+    if cmd == "tofudb-ir" && ir_opts.emit_json {
         let loaded = if ir_opts.bundle_stdin {
-            let bundle_json = read_stdin()?;
-            tofudb_ir::load_from_bundle_json(&bundle_json)?
+            tofudb_ir::load_from_bundle_json(&read_stdin()?)?
         } else {
             tofudb_ir::load_from_dir(&root)?
         };
         let outputs = tofudb_ir::render_all(&loaded, &root)?;
-        let mut map = Map::with_capacity(outputs.len());
-        for item in outputs {
-            map.insert(item.path.into_owned(), Value::String(item.text));
-        }
-        let encoded = serde_json::to_string(&Value::Object(map))
-            .map_err(|error| format!("encode outputs JSON: {error}"))?;
-        print!("{encoded}");
+        emit_outputs_json(outputs)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let outputs = match command {
-        Some("storage-v2") => storage_v2_outputs(&root)?,
-        Some("api-v4") => api_v4_outputs(&root)?,
-        Some("api-v1-model-routing") => api_v1_model_routing_outputs(&root, &model_routing)?,
-        Some("conversation-sync") => conversation_sync_outputs(&root)?,
-        Some("tofudb-ir") => {
+    if cmd == "tofusql-catalog" && emit_opts.emit_stdout {
+        let catalog_text = if emit_opts.document_stdin {
+            read_stdin()?
+        } else {
+            read(&root, tofusql_catalog::CONTRACT)?
+        };
+        let ir_text = read(&root, tofusql_catalog::IR_CONTRACT)?;
+        let doc = tofusql_catalog::load(&catalog_text, &ir_text)?;
+        print!("{}", tofusql_catalog::render_rust(&doc)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "resource-policy" && emit_opts.emit_stdout {
+        let text = if emit_opts.document_stdin {
+            read_stdin()?
+        } else {
+            read(&root, policy_and_abi::RESOURCE_POLICY_CONTRACT)?
+        };
+        print!("{}", policy_and_abi::render_resource_policy(&text)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "task-event-delivery" && emit_opts.emit_json {
+        emit_outputs_json(task_event_delivery_outputs(&root)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let outputs = match cmd {
+        "storage-v2" => storage_v2_outputs(&root)?,
+        "api-v4" => api_v4_outputs(&root)?,
+        "api-v1-model-routing" => api_v1_model_routing_outputs(&root, &model_routing)?,
+        "conversation-sync" => conversation_sync_outputs(&root)?,
+        "tofudb-ir" => {
             if ir_opts.bundle_stdin {
                 let loaded = tofudb_ir::load_from_bundle_json(&read_stdin()?)?;
                 tofudb_ir::render_all(&loaded, &root)?
@@ -379,6 +793,29 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
                 tofudb_ir_outputs(&root)?
             }
         }
+        "tofusql-catalog" => tofusql_catalog_outputs(&root)?,
+        "automation" => automation_outputs(&root)?,
+        "oauth-accounts" => oauth_accounts_outputs(&root)?,
+        "oauth-usage" => oauth_usage_outputs(&root)?,
+        "project-dispatch" => project_dispatch_outputs(&root)?,
+        "project-continuity" => project_continuity_outputs(&root)?,
+        "project-dispatch-storage" => project_dispatch_storage_outputs(&root)?,
+        "channels" => channels_outputs(&root)?,
+        "artifact-review" => artifact_review_outputs(&root)?,
+        "working-facts" => working_facts_outputs(&root)?,
+        "paper-build" => paper_build_outputs(&root)?,
+        "model-context-projection" => model_context_projection_outputs(&root)?,
+        "task-event-delivery" => task_event_delivery_outputs(&root)?,
+        "worker-control" => worker_control_outputs(&root)?,
+        "request-inspector-projection" => request_inspector_projection_outputs(&root)?,
+        "native-checkpoint-control" => native_checkpoint_control_outputs(&root)?,
+        "resource-policy" => resource_policy_outputs(&root)?,
+        "tool-result-surfaces" => tool_result_surfaces_outputs(&root)?,
+        "command-control" => command_control_outputs(&root)?,
+        "native-token-count-abi" => native_token_count_abi_outputs(&root)?,
+        "tool-result-query" => tool_result_query_outputs(&root)?,
+        "native-flow-abi" => native_flow_abi_outputs(&root)?,
+        "execution-account-frontier" => execution_account_frontier_outputs(&root)?,
         _ => contract_outputs(&root)?,
     };
     let changed = output::publish(&root, &outputs, check)?;
@@ -442,15 +879,16 @@ mod tests {
         fs::copy(src_root.join(relative), dst).expect("copy fixture file");
     }
 
-    #[test]
-    fn api_v4_write_check_and_drift_detection() {
+    fn assert_write_check_and_drift(subcommand: &str, contracts: &[&str], mutated_output: &str) {
         let root = repo_root();
-        let scratch = temp_dir("api-v4");
-        copy_file(&root, &scratch, api_v4::CONTRACT);
+        let scratch = temp_dir(subcommand);
+        for contract in contracts {
+            copy_file(&root, &scratch, contract);
+        }
 
         let args = |extra: &[&str]| -> Vec<String> {
             let mut list = vec![
-                "api-v4".to_string(),
+                subcommand.to_string(),
                 "--root".to_string(),
                 scratch.to_string_lossy().into_owned(),
             ];
@@ -462,16 +900,19 @@ mod tests {
         assert_eq!(run(&args(&[])).unwrap(), ExitCode::SUCCESS);
         assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::SUCCESS);
 
-        // Mutating one rendered output causes --check to fail.
-        let mutated = scratch.join(api_v4::TYPESCRIPT_OUTPUT);
+        let mutated = scratch.join(mutated_output);
         fs::write(&mutated, "// drifted\n").expect("mutate output");
         assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::FAILURE);
 
-        // Regenerating repairs drift cleanly.
         assert_eq!(run(&args(&[])).unwrap(), ExitCode::SUCCESS);
         assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::SUCCESS);
 
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn api_v4_write_check_and_drift_detection() {
+        assert_write_check_and_drift("api-v4", &[api_v4::CONTRACT], api_v4::TYPESCRIPT_OUTPUT);
     }
 
     #[test]
@@ -508,7 +949,6 @@ mod tests {
         assert_eq!(run(&args(&[])).unwrap(), ExitCode::SUCCESS);
         assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::SUCCESS);
 
-        // Explicit path overrides (used by tests exercising drift on custom copies).
         let custom_dir = scratch.join("custom");
         let custom_defaults_src = scratch.join("alt-defaults.json");
         fs::copy(
@@ -550,77 +990,186 @@ mod tests {
 
     #[test]
     fn conversation_sync_write_check_and_drift_detection() {
-        let root = repo_root();
-        let scratch = temp_dir("conversation-sync");
-        copy_file(&root, &scratch, conversation_sync::CONTRACT);
-        copy_file(&root, &scratch, conversation_sync::API_RELEASE_CONTRACT);
-        copy_file(&root, &scratch, "packages/tofu-db/Cargo.toml");
-
-        let args = |extra: &[&str]| -> Vec<String> {
-            let mut list = vec![
-                "conversation-sync".to_string(),
-                "--root".to_string(),
-                scratch.to_string_lossy().into_owned(),
-            ];
-            list.extend(extra.iter().map(|s| (*s).to_string()));
-            list
-        };
-
-        assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::FAILURE);
-        assert_eq!(run(&args(&[])).unwrap(), ExitCode::SUCCESS);
-        assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::SUCCESS);
-
-        let mutated = scratch.join(conversation_sync::RUST_NOTE_VOCABULARY_OUTPUT);
-        fs::write(&mutated, "// drifted\n").expect("mutate rust output");
-        assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::FAILURE);
-
-        assert_eq!(run(&args(&[])).unwrap(), ExitCode::SUCCESS);
-        assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::SUCCESS);
-
-        let _ = fs::remove_dir_all(&scratch);
+        assert_write_check_and_drift(
+            "conversation-sync",
+            &[
+                conversation_sync::CONTRACT,
+                conversation_sync::API_RELEASE_CONTRACT,
+                "packages/tofu-db/Cargo.toml",
+            ],
+            conversation_sync::RUST_NOTE_VOCABULARY_OUTPUT,
+        );
     }
 
     #[test]
     fn tofudb_ir_write_check_and_drift_detection() {
-        let root = repo_root();
-        let scratch = temp_dir("tofudb-ir");
-        for contract in [
-            tofudb_ir::CONTRACT,
-            tofudb_ir::CATALOG_CONTRACT,
-            tofudb_ir::SEARCH_CONTRACT,
-            tofudb_ir::WORKER_CONTRACT,
-            tofudb_ir::PAPER_CONTRACT,
-            tofudb_ir::AUTOMATION_CONTRACT,
-            tofudb_ir::AUTOMATION_STORAGE_CONTRACT,
-            tofudb_ir::AUTOMATION_ACTIONS_CONTRACT,
-            tofudb_ir::AUTOMATION_SKILL_SOURCES_CONTRACT,
-            "packages/tofu-db/Cargo.toml",
-        ] {
-            copy_file(&root, &scratch, contract);
-        }
+        assert_write_check_and_drift(
+            "tofudb-ir",
+            &[
+                tofudb_ir::CONTRACT,
+                tofudb_ir::CATALOG_CONTRACT,
+                tofudb_ir::SEARCH_CONTRACT,
+                tofudb_ir::WORKER_CONTRACT,
+                tofudb_ir::PAPER_CONTRACT,
+                tofudb_ir::AUTOMATION_CONTRACT,
+                tofudb_ir::AUTOMATION_STORAGE_CONTRACT,
+                tofudb_ir::AUTOMATION_ACTIONS_CONTRACT,
+                tofudb_ir::AUTOMATION_SKILL_SOURCES_CONTRACT,
+                "packages/tofu-db/Cargo.toml",
+            ],
+            tofudb_ir::IR_OUTPUT,
+        );
+    }
 
-        let args = |extra: &[&str]| -> Vec<String> {
-            let mut list = vec![
-                "tofudb-ir".to_string(),
-                "--root".to_string(),
-                scratch.to_string_lossy().into_owned(),
-            ];
-            list.extend(extra.iter().map(|s| (*s).to_string()));
-            list
-        };
-
-        assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::FAILURE);
-        assert_eq!(run(&args(&[])).unwrap(), ExitCode::SUCCESS);
-        assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::SUCCESS);
-
-        let mutated = scratch.join(tofudb_ir::IR_OUTPUT);
-        fs::write(&mutated, "// drifted\n").expect("mutate ir output");
-        assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::FAILURE);
-
-        assert_eq!(run(&args(&[])).unwrap(), ExitCode::SUCCESS);
-        assert_eq!(run(&args(&["--check"])).unwrap(), ExitCode::SUCCESS);
-
-        let _ = fs::remove_dir_all(&scratch);
+    #[test]
+    fn batch3_subcommands_write_check_and_drift_detection() {
+        assert_write_check_and_drift(
+            "tofusql-catalog",
+            &[tofusql_catalog::CONTRACT, tofusql_catalog::IR_CONTRACT],
+            tofusql_catalog::RUST_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "automation",
+            &[
+                automation::CONTRACT,
+                automation::ACTIONS_CONTRACT,
+                automation::MANAGEMENT_CONTRACT,
+            ],
+            automation::TYPESCRIPT_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "oauth-accounts",
+            &[oauth::ACCOUNTS_CONTRACT],
+            oauth::ACCOUNTS_PY_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "oauth-usage",
+            &[oauth::USAGE_CONTRACT],
+            oauth::USAGE_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "project-dispatch",
+            &[project_contracts::DISPATCH_CONTRACT],
+            project_contracts::DISPATCH_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "project-continuity",
+            &[
+                "contracts/project_scope_change_v1.schema.json",
+                "contracts/project_responsibility_v1.schema.json",
+                "contracts/project_shared_files_v1.schema.json",
+                "contracts/project_dispatch_v1.schema.json",
+                "contracts/automation_v1.schema.json",
+            ],
+            project_contracts::CONTINUITY_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "project-dispatch-storage",
+            &[
+                project_contracts::DISPATCH_STORAGE_CONTRACT,
+                "packages/tofu-db/Cargo.toml",
+            ],
+            project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "channels",
+            &[schema_ts::CHANNELS_CONTRACT],
+            schema_ts::CHANNELS_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "artifact-review",
+            &[schema_ts::ARTIFACT_REVIEW_CONTRACT],
+            schema_ts::ARTIFACT_REVIEW_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "working-facts",
+            &[schema_ts::WORKING_FACTS_CONTRACT],
+            schema_ts::WORKING_FACTS_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "paper-build",
+            &[
+                schema_ts::PAPER_BUILD_CONTRACT,
+                schema_ts::FILE_RECEIPTS_CONTRACT,
+            ],
+            schema_ts::PAPER_BUILD_MCP_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "model-context-projection",
+            &[
+                storage_and_replay::MODEL_CONTEXT_CONTRACT,
+                "packages/tofu-db/Cargo.toml",
+            ],
+            storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "task-event-delivery",
+            &[storage_and_replay::DELIVERY_CONTRACT],
+            storage_and_replay::DELIVERY_RS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "worker-control",
+            &[
+                storage_and_replay::WORKER_CONTROL_CONTRACT,
+                storage_and_replay::CONVERSATION_CONTROL_CONTRACT,
+            ],
+            storage_and_replay::COMMIT_WATCH_H_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "request-inspector-projection",
+            &[storage_and_replay::INSPECTOR_CONTRACT],
+            storage_and_replay::INSPECTOR_RS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "native-checkpoint-control",
+            &[
+                storage_and_replay::CHECKPOINT_CONTROL_CONTRACT,
+                storage_and_replay::CHECKPOINT_IR_CONTRACT,
+                storage_and_replay::CHECKPOINT_GOAL_CLAIM_CONTRACT,
+                storage_and_replay::CHECKPOINT_COST_CONTRACT,
+                storage_and_replay::CHECKPOINT_HANDOFF_CONTRACT,
+            ],
+            storage_and_replay::CHECKPOINT_TRANSPORT_RS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "resource-policy",
+            &[policy_and_abi::RESOURCE_POLICY_CONTRACT],
+            policy_and_abi::RESOURCE_POLICY_PY_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "tool-result-surfaces",
+            &[policy_and_abi::TOOL_SURFACES_CONTRACT],
+            policy_and_abi::TOOL_SURFACES_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "command-control",
+            &[policy_and_abi::COMMAND_CONTROL_CONTRACT],
+            policy_and_abi::COMMAND_CONTROL_PY_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "native-token-count-abi",
+            &[policy_and_abi::TOKEN_COUNT_ABI_CONTRACT],
+            policy_and_abi::TOKEN_COUNT_ABI_RS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "tool-result-query",
+            &[policy_and_abi::TOOL_QUERY_CONTRACT],
+            policy_and_abi::TOOL_QUERY_PY_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "native-flow-abi",
+            &[
+                policy_and_abi::FLOW_ABI_CONTRACT,
+                "packages/tofu-runtime/Cargo.toml",
+                "Cargo.toml",
+            ],
+            policy_and_abi::FLOW_ABI_RS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "execution-account-frontier",
+            &[policy_and_abi::ACCOUNT_FRONTIER_CONTRACT],
+            policy_and_abi::ACCOUNT_FRONTIER_PY_OUTPUT,
+        );
     }
 
     #[test]

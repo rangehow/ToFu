@@ -87,6 +87,7 @@ fn crate_edition(manifest: &Path) -> Result<String, String> {
     let text =
         fs::read_to_string(manifest).map_err(|error| format!("{}: {error}", manifest.display()))?;
     let mut in_package = false;
+    let mut uses_workspace = false;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -94,13 +95,61 @@ fn crate_edition(manifest: &Path) -> Result<String, String> {
         } else if in_package {
             if let Some(value) = line.strip_prefix("edition") {
                 let value = value.trim_start();
-                if let Some(value) = value.strip_prefix('=') {
-                    return Ok(value.trim().trim_matches('"').to_string());
+                if let Some(rest) = value.strip_prefix('.') {
+                    let rest = rest.trim_start();
+                    if let Some(rest) = rest.strip_prefix("workspace") {
+                        if let Some(rest) = rest.trim_start().strip_prefix('=') {
+                            if rest.trim() == "true" {
+                                uses_workspace = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(value) = value.strip_prefix('=') {
+                    let trimmed = value.trim();
+                    if trimmed.starts_with('{') && trimmed.contains("workspace") {
+                        uses_workspace = true;
+                        break;
+                    }
+                    return Ok(trimmed.trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    if uses_workspace {
+        if let Some(parent) = manifest.parent() {
+            for ancestor in parent.ancestors().skip(1) {
+                let ws_manifest = ancestor.join("Cargo.toml");
+                if !ws_manifest.is_file() {
+                    continue;
+                }
+                if let Some(edition) = workspace_package_edition(&ws_manifest)? {
+                    return Ok(edition);
                 }
             }
         }
     }
     Err(format!("{}: no [package] edition", manifest.display()))
+}
+
+fn workspace_package_edition(manifest: &Path) -> Result<Option<String>, String> {
+    let text =
+        fs::read_to_string(manifest).map_err(|error| format!("{}: {error}", manifest.display()))?;
+    let mut in_ws_package = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_ws_package = line == "[workspace.package]";
+        } else if in_ws_package {
+            if let Some(value) = line.strip_prefix("edition") {
+                let value = value.trim_start();
+                if let Some(value) = value.strip_prefix('=') {
+                    return Ok(Some(value.trim().trim_matches('"').to_string()));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Stale repository-relative paths (`check`), or write every changed output

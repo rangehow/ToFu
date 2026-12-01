@@ -52,15 +52,14 @@ architecture-check: ## Reject retired surfaces and incident-only source notation
 	$(PYTHON) scripts/check_architecture.py
 
 # Contract generators ported to Rust (docs/RUST_REWRITE_EVIDENCE.md, Phase 7):
-# packages/tofu-xtask renders what contracts/api_v1.yaml, events_v1.json,
-# storage_operations_v1.json, storage_v2.json, api_v4.yaml,
-# api_v1_model_routing.yaml, conversation_sync_v3.yaml, and tofudb_ir_v1.json
-# derive. The gen_* scripts named after the first three only check the Python
-# owners that still implement those contracts; gen_storage_v2_contract.py,
-# gen_api_v4_contract.py, gen_api_v1_model_routing_contract.py,
-# gen_conversation_sync_contract.py, and gen_tofudb_ir_contract.py validate
-# their contracts and delegate rendering to `tofu-xtask` (`storage-v2`,
-# `api-v4`, `api-v1-model-routing`, `conversation-sync`, `tofudb-ir`).
+# packages/tofu-xtask renders all 73 artefacts derived from
+# contracts/api_v1.yaml, events_v1.json, storage_operations_v1.json,
+# storage_v2.json, api_v4.yaml, api_v1_model_routing.yaml,
+# conversation_sync_v3.yaml, tofudb_ir_v1.json, and the 23 standalone
+# JSON/JSON-Schema contract families (see packages/tofu-xtask/src/main.rs).
+# The gen_* scripts named after the first three only check the Python owners
+# that still implement those contracts; the remaining gen_*/generate_* scripts
+# delegate rendering to `tofu-xtask`.
 CARGO ?= cargo
 XTASK = $(CARGO) run --quiet --release --locked --manifest-path packages/tofu-xtask/Cargo.toml --
 

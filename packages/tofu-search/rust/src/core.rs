@@ -712,12 +712,8 @@ fn dispatch_quality(payload: &JsonValue) -> Result<JsonValue, String> {
                 source: row.get_str("source").unwrap_or(""),
             };
             let ev = classify_relevance(&rf, query);
-            let established = is_established_evidence(
-                &ev.status,
-                query,
-                !rf.full_content.is_empty(),
-                ev.cross_language,
-            );
+            let established =
+                is_established_evidence(&ev.status, query, rf.full_content, ev.cross_language);
             let mut obj = match relevance_evidence_to_json(&ev) {
                 JsonValue::Object(pairs) => pairs,
                 _ => Vec::new(),
@@ -859,12 +855,12 @@ fn dispatch_quality(payload: &JsonValue) -> Result<JsonValue, String> {
         "is_established_evidence" => {
             let status = payload.get_str("status").unwrap_or("");
             let query = payload.get_str("query").unwrap_or("");
-            let has_full_content = payload.get_bool("has_full_content").unwrap_or(false);
+            let full_content = payload.get_str("full_content").unwrap_or("");
             let cross_language = payload.get_bool("cross_language").unwrap_or(false);
             Ok(j_bool(is_established_evidence(
                 status,
                 query,
-                has_full_content,
+                full_content,
                 cross_language,
             )))
         }
@@ -1369,6 +1365,59 @@ fn dispatch_parse_provider(payload: &JsonValue) -> Result<JsonValue, String> {
     }
 }
 
+fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
 fn dispatch_extract_html(payload: &JsonValue) -> Result<JsonValue, String> {
     let action = payload.get_str("action").unwrap_or("extract_document");
     match action {
@@ -1494,6 +1543,16 @@ fn dispatch_extract_html(payload: &JsonValue) -> Result<JsonValue, String> {
             Ok(JsonValue::Object(vec![
                 ("html".into(), scoped.map_or(JsonValue::Null, JsonValue::Str)),
                 ("document_text".into(), j_str(doc_text)),
+            ]))
+        }
+        "decode_bytes" => {
+            let b64 = payload.get_str("raw_b64").unwrap_or("");
+            let raw = decode_base64_std(b64).ok_or_else(|| "invalid base64 payload".to_string())?;
+            let hint = payload.get_str("hint").filter(|s| !s.is_empty());
+            let (text, charset) = decode_html_bytes(&raw, hint);
+            Ok(JsonValue::Object(vec![
+                ("text".into(), j_str(text)),
+                ("charset".into(), j_str(charset)),
             ]))
         }
         "needs_rendering" => {

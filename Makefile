@@ -323,8 +323,10 @@ test-affected: test ## Alias of the default incremental verification entrypoint
 
 # ── Diagnostics ────────────────────────────────────────────────
 
+TOFU_CLI ?= $(shell if [ -x ./target/release/tofu ]; then echo ./target/release/tofu; elif [ -x ./target/debug/tofu ]; then echo ./target/debug/tofu; elif command -v tofu >/dev/null 2>&1; then command -v tofu; fi)
+
 healthcheck: ## Run project health diagnostics
-	python healthcheck.py
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) healthcheck; else python healthcheck.py; fi
 
 # ── CI Pipeline ────────────────────────────────────────────────
 
@@ -352,19 +354,19 @@ desktop: desktop-icons ## Build desktop installer (PyInstaller)
 .PHONY: start stop restart status logs doctor
 
 start: ## Start Tofu through the project-local manager
-	python serverctl.py start
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl start --ensure; else python serverctl.py start; fi
 
 stop: ## Stop Tofu and keep it stopped
-	python serverctl.py stop
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl stop --ensure --require-approval; else python serverctl.py stop; fi
 
 restart: ## Restart Tofu through the project-local manager
-	python serverctl.py restart
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl restart --ensure --require-approval; else python serverctl.py restart; fi
 
 status: ## Show manager + server ownership and health state
-	python serverctl.py status
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl status; else python serverctl.py status; fi
 
 logs: ## Follow the managed server console
-	python serverctl.py logs -f
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl logs -f; else python serverctl.py logs -f; fi
 
 doctor: ## Diagnose locks, ports, manager and legacy lifecycle owners
-	python serverctl.py doctor
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) doctor; else python serverctl.py doctor; fi

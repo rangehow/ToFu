@@ -4,6 +4,7 @@ Extracted from chatui lib/fetch.py to keep the main module focused on fetch logi
 All symbols are re-imported by tofu_search.fetch for backward compatibility.
 """
 
+import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 import ipaddress
@@ -300,28 +301,13 @@ def _is_bot_extracted_text(text):
 
 
 def _decode_bytes(raw, hint):
-    meta_enc = None
-    try:
-        m = re.search(rb'charset\s*=\s*["\']?\s*([A-Za-z0-9_-]+)', raw[:4096], re.I)
-        if m: meta_enc = m.group(1).decode('ascii', errors='ignore')
-    except Exception as e:
-        logger.debug('[Fetch] charset meta-tag extraction failed for encoding hint=%s: %s', hint, e, exc_info=True)
-    CATCHALL = frozenset({'iso-8859-1','latin-1','latin1','ascii','us-ascii'})
-    cands = []
-    if meta_enc: cands.append(meta_enc)
-    cands.append('utf-8')
-    if hint and hint.lower().replace('_','-') not in CATCHALL: cands.append(hint)
-    cands.extend(['gb18030','gbk','big5','latin-1'])
-    seen = set()
-    for enc in cands:
-        if not enc: continue
-        k = enc.lower().replace('_','-')
-        if k in seen: continue
-        seen.add(k)
-        try: return raw.decode(enc)
-        except Exception as e:
-            logger.debug('[Fetch] decode attempt failed for encoding=%s: %s', enc, e, exc_info=True)
-    return raw.decode('utf-8', errors='replace')
+    """Decode raw HTTP bytes via Rust HTML5 BOM/meta/hint/CJK charset decoder."""
+    if not raw:
+        return ''
+    payload = {'action': 'decode_bytes', 'raw_b64': base64.b64encode(bytes(raw)).decode('ascii')}
+    if hint:
+        payload['hint'] = str(hint)
+    return _rb.call('extract-html', payload)['text']
 
 
 SPA_DOMAINS = frozenset({

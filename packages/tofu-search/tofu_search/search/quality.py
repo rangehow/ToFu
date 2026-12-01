@@ -87,7 +87,7 @@ def is_established_evidence(result):
         'action': 'is_established_evidence',
         'status': str(status),
         'query': str(evidence.get('query') or ''),
-        'has_full_content': bool(result.get('full_content')),
+        'full_content': str(result.get('full_content') or ''),
         'cross_language': bool(evidence.get('cross_language')),
     }))
 

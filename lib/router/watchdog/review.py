@@ -14,8 +14,9 @@ builds the deterministic health snapshot and wakes the Watchdog with the
 ``proactive`` initiator and a command id per task and minute only on a fault: a
 periodic review whose snapshot holds no stalled lead, open signal, outbox item,
 unhealthy channel or unreadable router ends without a model turn (Workers making
-progress are not a fault), while a re-check always wakes (the Watchdog asked for
-it).
+progress are not a fault). A re-check wakes only when the review-relevant
+evidence changed since it was armed; an unchanged re-check ends without a model
+turn, and at most one re-check is pending per Watchdog conversation.
 
 Entry points: ensure_health_checks, review_state, configure_review,
 schedule_recheck, run_scheduled_review (the scheduler's task-type handler),
@@ -50,6 +51,7 @@ _RECHECK_NAME = 'Watchdog re-check'
 _OWNER_WIDE_COUNTS = frozenset({'open_signals', 'outbox_attention', 'unhealthy_channels'})
 _REVIEW_COMMAND = ('Periodic Router Watchdog review (docs/ROUTER.md R7). Informational: the handler '
                    'builds the health snapshot and wakes the Watchdog when something needs judgment.')
+_EVIDENCE_KEY = 'watchdogEvidence'
 
 
 def review_task_id(owner: int) -> str:
@@ -128,38 +130,160 @@ def watchdog_principal(owner: int, tenant_id: str | None = None) -> PrincipalCon
                                  tenant_id=tenant_id, scopes={'agents:scheduler'})
 
 
+def _task_evidence(task: dict) -> dict:
+    """The evidence stamp carried by a re-check task, or an empty dict."""
+    config = task.get('tools_config')
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(config, dict):
+        return {}
+    evidence = config.get(_EVIDENCE_KEY)
+    return evidence if isinstance(evidence, dict) else {}
+
+
+def _is_periodic(task: dict) -> bool:
+    return task.get('system_key') == REVIEW_SYSTEM_KEY
+
+
+def _current_fingerprint(owner: int) -> str:
+    """The review-relevant facts now, after the review's own settle steps."""
+    from .compute_patrol import ingest_compute_patrols
+    from .quota import settle_quota_alerts
+    from .snapshot import review_fingerprint
+    ingest_compute_patrols(owner)
+    settle_quota_alerts(owner)
+    return review_fingerprint(owner)
+
+
+def _recheck_has_new_evidence(task: dict) -> bool:
+    """False only for an armed re-check whose stamped evidence is still current.
+
+    A task without a stamp (armed before this change, or stamped when storage
+    could not be read) always wakes: the gate must never silence a fault it
+    cannot compare.
+    """
+    if _is_periodic(task):
+        return True
+    stamp = _task_evidence(task).get('fingerprint')
+    if not stamp:
+        return True
+    owner = require_user_id(task.get('user_id'), context='watchdog re-check')
+    return stamp != _current_fingerprint(owner)
+
+
+def _due_time(now: datetime, after_minutes: int) -> datetime:
+    try:
+        due = (now + timedelta(minutes=after_minutes)).replace(second=0, microsecond=0)
+    except OverflowError as error:
+        raise ValueError('after_minutes is beyond the scheduler calendar') from error
+    if due <= now:
+        due += timedelta(minutes=1)
+    return due
+
+
+def _once_due(schedule) -> datetime | None:
+    if not isinstance(schedule, str) or not schedule.startswith('once:'):
+        return None
+    try:
+        return datetime.strptime(schedule[5:], '%Y-%m-%d %H:%M')
+    except ValueError:
+        return None
+
+
+def _recheck_config(fingerprint: str | None, idempotency_key: str) -> dict:
+    evidence = {'idempotencyKey': idempotency_key}
+    if fingerprint:
+        evidence['fingerprint'] = fingerprint
+    return {_EVIDENCE_KEY: evidence}
+
+
+def _pending_recheck(manager, owner: int, watchdog_conversation_id: str) -> dict | None:
+    """The one armed re-check for this Watchdog, if any (one-shot rows only)."""
+    for task in manager.list_tasks(user_id=owner):
+        if (task.get('task_type') == REVIEW_TASK_TYPE
+                and task.get('target_conv_id') == watchdog_conversation_id
+                and str(task.get('schedule') or '').startswith('once:')):
+            return task
+    return None
+
+
+def _merge_recheck(manager, pending: dict, owner: int, due: datetime, arguments: dict,
+                   fingerprint: str | None) -> dict:
+    """Fold a new request into the pending row; an earlier due time wins."""
+    stamp = _task_evidence(pending)
+    if stamp.get('idempotencyKey') == arguments['idempotency_key']:
+        if pending.get('command') != arguments['reason']:
+            raise ValueError('idempotency_key was already used for a different re-check')
+        return pending
+    pending_due = _once_due(pending.get('schedule'))
+    if (pending.get('last_execution_status') != 'running'
+            and (pending_due is None or due < pending_due)):
+        manager.update_task(
+            pending['id'], user_id=owner, schedule='once:' + due.strftime('%Y-%m-%d %H:%M'),
+            command=arguments['reason'],
+            tools_config=_recheck_config(fingerprint, arguments['idempotency_key']))
+        refreshed = manager.get_task(pending['id'], user_id=owner)
+        if refreshed is not None:
+            return refreshed
+    return pending
+
+
+def _arm_recheck(manager, owner: int, watchdog_conversation_id: str, task_id: str, due: datetime,
+                 arguments: dict, principal: PrincipalContext) -> tuple[dict, bool]:
+    fingerprint = None
+    try:
+        fingerprint = _current_fingerprint(owner)
+    except Exception:
+        logger.warning('[Watchdog] re-check evidence not stamped for owner %s', owner, exc_info=True)
+    pending = _pending_recheck(manager, owner, watchdog_conversation_id)
+    if pending is not None:
+        return _merge_recheck(manager, pending, owner, due, arguments, fingerprint), True
+    task = manager.create_task(
+        _RECHECK_NAME, 'once:' + due.strftime('%Y-%m-%d %H:%M'), arguments['reason'],
+        principal=principal, task_type=REVIEW_TASK_TYPE, task_id=task_id,
+        description='One-shot re-check armed by the Router Watchdog.',
+        target_conv_id=watchdog_conversation_id,
+        tools_config=_recheck_config(fingerprint, arguments['idempotency_key']))
+    return task, False
+
+
 def schedule_recheck(owner: int, watchdog_conversation_id: str, arguments: dict, *,
                      principal: PrincipalContext, now: datetime | None = None) -> dict:
-    """Arm one ``once:`` re-check; the same idempotency key never arms twice."""
+    """Arm one re-check; repeated requests share one pending row per Watchdog.
+
+    The row carries a digest of the review-relevant snapshot. When it fires,
+    ``run_scheduled_review`` wakes the Watchdog only if that digest changed;
+    otherwise the row ends without a model turn. A later request with a
+    different idempotency key folds into the pending row (the earlier due time
+    wins) instead of creating a second timer, so re-check chains cannot fan out.
+    """
     arguments = validate(dict(arguments), 'watchdogScheduleRecheck')
     digest = hashlib.sha256(json.dumps([owner, watchdog_conversation_id, arguments['idempotency_key']],
                                        separators=(',', ':')).encode()).hexdigest()
     task_id = 'watchdog-recheck-' + digest[:24]
     manager = _scheduler()
     task = manager.get_task(task_id, user_id=owner)
+    coalesced = False
     if task is None:
         now = now or datetime.now()
+        due = _due_time(now, arguments['after_minutes'])
         try:
-            due = (now + timedelta(minutes=arguments['after_minutes'])).replace(second=0, microsecond=0)
-        except OverflowError as error:
-            raise ValueError('after_minutes is beyond the scheduler calendar') from error
-        if due <= now:
-            due += timedelta(minutes=1)
-        try:
-            task = manager.create_task(
-                _RECHECK_NAME, 'once:' + due.strftime('%Y-%m-%d %H:%M'), arguments['reason'],
-                principal=principal, task_type=REVIEW_TASK_TYPE, task_id=task_id,
-                description='One-shot re-check armed by the Router Watchdog.',
-                target_conv_id=watchdog_conversation_id)
+            task, coalesced = _arm_recheck(manager, owner, watchdog_conversation_id, task_id, due,
+                                           arguments, principal)
         except Exception:
             # A concurrent identical call may have won the create; its row is the answer.
             task = manager.get_task(task_id, user_id=owner)
             if task is None:
                 raise
-    if task.get('task_type') != REVIEW_TASK_TYPE or task.get('command') != arguments['reason']:
+    if task.get('task_type') != REVIEW_TASK_TYPE:
+        raise ValueError('idempotency_key was already used for a different re-check')
+    if not coalesced and task.get('command') != arguments['reason']:
         raise ValueError('idempotency_key was already used for a different re-check')
     return {'task_id': task['id'], 'schedule': task['schedule'], 'enabled': bool(task['enabled']),
-            'reason': task['command']}
+            'reason': task['command'], 'coalesced': coalesced}
 
 
 def _review_notice(kind: str, task: dict, counts: dict) -> str:
@@ -240,6 +364,16 @@ def _scheduled_review_dependencies(task):
 
 def run_scheduled_review(task: dict) -> tuple[bool, str]:
     """Scheduler handler for ``router_watchdog_review`` rows; returns (success, result)."""
+    if isinstance(task, dict):
+        try:
+            changed = _recheck_has_new_evidence(task)
+        except Exception:
+            # Fail open: an unreadable comparison must never silence a fault.
+            logger.warning('[Watchdog] re-check evidence read failed; waking', exc_info=True)
+            changed = True
+        if not changed:
+            return True, ('No change since this re-check was armed; no model turn. '
+                          'The periodic review or a new fault signal will wake the Watchdog.')
     if _native is not None and isinstance(task, dict):
         return _native.run_scheduled_review_task(
             task, _scheduled_review_dependencies(task))

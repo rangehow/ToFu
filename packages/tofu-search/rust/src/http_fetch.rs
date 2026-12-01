@@ -2095,12 +2095,7 @@ impl SearchRuntime {
                 .relevance_evidence
                 .as_ref()
                 .is_some_and(|e| e.cross_language);
-            if is_established_evidence(
-                &c.relevance,
-                &req.query,
-                !c.full_content.is_empty(),
-                cross_lang,
-            ) {
+            if is_established_evidence(&c.relevance, &req.query, &c.full_content, cross_lang) {
                 established.push(c);
             } else {
                 unverified.push(c);

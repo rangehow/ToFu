@@ -198,10 +198,40 @@ def test_docx_char_truncation_states_the_original_length():
     assert res['warnings'], 'char truncation must warn'
     warn = ' '.join(res['warnings'])
     nums = _digits(warn)
-    assert 200_000 in nums, f'must state what was kept; got {warn!r}'
+    marker = '\n[…truncated]'
+    assert res['text'].endswith(marker)
+    kept = len(res['text']) - len(marker)
+    assert kept in nums, f'must state actual kept source characters; got {warn!r}'
+    assert len(res['text']) <= 200_000
     assert any(n > 200_000 for n in nums), (
         f'must state the ORIGINAL length (denominator), not just the limit; '
         f'got {warn!r}')
+
+
+def test_docx_table_truncation_respects_the_explicit_budget():
+    """A table appended after short paragraphs must not ignore max_chars."""
+    docx = pytest.importorskip('docx')
+    doc = docx.Document()
+    doc.add_paragraph('intro paragraph')
+    table = doc.add_table(rows=40, cols=6)
+    for row in range(40):
+        for column in range(6):
+            table.cell(row, column).text = f'cell-{row}-{column}-' + 'x' * 20
+    buf = io.BytesIO()
+    doc.save(buf)
+
+    from lib.doc_parser._office import _extract_docx
+    full = _extract_docx(buf.getvalue(), PROD_CHAR_LIMIT)
+    limited = _extract_docx(buf.getvalue(), 200)
+
+    marker = '\n[…truncated]'
+    assert limited['text'].endswith(marker)
+    assert len(limited['text']) == 200
+    kept = len(limited['text']) - len(marker)
+    assert limited['text'] == full['text'][:kept] + marker
+    warn = ' '.join(limited['warnings'])
+    assert f'kept {kept}' in warn and len(full['text']) in _digits(warn)
+    assert 'NOT read' in warn
 
 
 def test_plaintext_truncation_states_the_original_length():

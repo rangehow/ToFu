@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Unified single `tofu` CLI binary (`packages/tofu-cli`).
 //!
 //! Responsibility: provide one canonical Rust entrypoint across Tofu's
@@ -5,18 +6,23 @@
 //! Rust subsystem binaries (`docs/RUST_REWRITE_EVIDENCE.md`):
 //!
 //! - `tofu manager ...` — in-process `tofu-manager` lifecycle supervisor (zero fork)
-//! - `tofu ctl <start|stop|restart|status|reload|logs|health|doctor> ...` — native Rust
-//!   replacement for `serverctl.py` over loopback HTTP
-//! - `tofu doctor ...` — native Rust replacement for `healthcheck.py` and `serverctl.py doctor`
+//! - `tofu ctl <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle> ...`
+//!   — native Rust replacement for `serverctl.py` over loopback HTTP
+//! - `tofu doctor ...` — native Rust replacement for `serverctl.py doctor`
+//! - `tofu healthcheck ...` — native Rust replacement for `healthcheck.py` (default & `--runtime`)
 //! - `tofu version [--json]` — root `VERSION` + Rust binary inventory
 //! - `tofu <serve|engine|db|sql-authority|node|mcp-host|channel-stdio-link|agent-runtime|fabric|xtask> ...`
 //!   — deterministic sibling -> repo target -> `PATH` discovery + Unix `exec`
 
+pub mod approval;
 pub mod ctl;
 pub mod dispatch;
 pub mod doctor;
+pub mod healthcheck;
 pub mod http_client;
+pub mod login_url;
 pub mod manager_cmd;
+pub mod support_bundle;
 
 use crate::ctl::CtlConfig;
 use crate::doctor::DoctorMode;
@@ -179,7 +185,6 @@ fn run_top_level_doctor(args: &[String]) -> i32 {
     let mut forwarded = Vec::with_capacity(args.len() + 1);
     forwarded.push("doctor".into());
     forwarded.extend(args.iter().cloned());
-    // Ensure a bare `--help` prints `tofu doctor` usage cleanly.
     if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
         let cfg = CtlConfig::from_environment();
         return ctl::cmd_doctor_like(&cfg, args, DoctorMode::Doctor);
@@ -196,8 +201,9 @@ Usage: tofu <COMMAND> [ARGS...]
 
 Core commands:
   manager              Run the Rust lifecycle manager in-process
-  ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor)
+  ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle)
   doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
+  healthcheck          Project checkout audit or live `--runtime` health probe
   version              Print Tofu version and compiled Rust binary inventory
 
 Dispatched Rust subsystem binaries:
@@ -231,6 +237,7 @@ pub fn run(args: &[String]) -> i32 {
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),
         "doctor" => run_top_level_doctor(rest),
+        "healthcheck" => healthcheck::run(rest),
         other => {
             if let Some(spec) = dispatch::find_dispatched_subcommand(other) {
                 let project = resolve_project_root(None);

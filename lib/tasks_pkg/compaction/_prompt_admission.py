@@ -10,6 +10,7 @@ with an oversized prompt or silently drops durable history.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -26,8 +27,10 @@ from lib.tasks_pkg.compaction._pipeline import recompose_context_after_compactio
 
 from lib.tasks_pkg.context_composer.checklist import restore_checklist_context
 from lib.tasks_pkg.context_composer.turn_requirements import refresh_turn_requirements
+from lib.tasks_pkg.compaction._constants import _PRESERVE_BUDGET_RATIO
 from lib.tasks_pkg.compaction._tokens import (
     _compaction_trigger_threshold, _count_tokens_authoritative,
+    _pricing_tier_compaction_ceiling,
 )
 from lib.token_counter.base import (
     REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_KEY,
@@ -38,6 +41,22 @@ logger = get_logger(__name__)
 _MIN_SUMMARY_PRESERVE_TOKENS = 8_000
 _MAX_SUMMARY_PRESERVE_TOKENS = 32_000
 _MEASUREMENT_VERSION = 'tofu.prompt-admission/v2'
+
+_PRICING_TIER_GUARD_ENV = 'TOFU_PRICING_TIER_DISPATCH_GUARD'
+_PRICING_TIER_GUARD_OFF = frozenset({'0', 'false', 'off', 'no'})
+
+
+def pricing_tier_dispatch_guard_enabled() -> bool:
+    """Whether the final-admission pricing-tier guard is active.
+
+    ``TOFU_PRICING_TIER_DISPATCH_GUARD=0`` is the rollback switch: it restores
+    the previous behavior, where the provider pricing cliff is enforced only by
+    the proactive per-round gate. Unset or any other value keeps the guard
+    enabled. Read at call time so a running process can be rolled back without
+    a restart; this is a kill switch, not a tunable target.
+    """
+    return ((os.environ.get(_PRICING_TIER_GUARD_ENV) or '').strip().lower()
+            not in _PRICING_TIER_GUARD_OFF)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -202,6 +221,7 @@ def _record(
     target: int,
     measurement: dict[str, Any],
     action: str,
+    **extra: Any,
 ) -> None:
     # Object identities authorize reuse only during the immediately following
     # body build. They are never task/audit evidence, even though their counts
@@ -219,6 +239,7 @@ def _record(
         'hardCeilingTokens': int(hard_ceiling),
         'targetTokens': int(target),
         **public_measurement,
+        **extra,
     }
     history = task.setdefault('_promptAdmissionHistory', [])
     if isinstance(history, list):
@@ -238,6 +259,54 @@ def _record(
         )
     except Exception as exc:
         logger.debug('[PromptAdmission] audit failed: %s', exc)
+
+
+def _compact_pricing_tier_before_dispatch(
+    messages: list[dict[str, Any]],
+    task: dict[str, Any],
+    *,
+    round_num: int,
+    measurement: dict[str, Any],
+    pricing_target: int,
+    measure,
+) -> bool:
+    """Run the ordinary semantic L2 because the final prompt crossed a tier.
+
+    The proactive per-round gate runs before inbox, attachment and final tool
+    surface injections, so only this final measurement sees the complete
+    request. The compaction itself is the unchanged L2 path: same source plan,
+    summary model, archive and receipt, with the same preservation ratio the
+    proactive pricing-tier trigger uses. A failed attempt changes nothing; the
+    caller keeps the physical admission ceiling and the next round retries.
+    """
+    preserve_budget = max(
+        8_000, int(pricing_target * _PRESERVE_BUDGET_RATIO))
+    reason = (
+        f'final rendered prompt {measurement["totalTokens"]:,} tokens exceeds '
+        f'{pricing_target:,}-token provider pricing tier '
+        f'(messages {measurement["messageTokens"]:,} + tool schemas '
+        f'{measurement["toolSchemaTokens"]:,}); compacting before dispatch')
+    compacted = force_compact_if_needed(
+        messages,
+        task=task,
+        preserve_budget_tokens=preserve_budget,
+        force=True,
+        _compaction_trigger='pricing_tier',
+        _compaction_reason=reason,
+        _compaction_round=round_num,
+        _measurement_out={
+            'gate_tokens': int(measurement['totalTokens']),
+            'message_tokens': int(measurement['messageTokens']),
+            'message_count': int(measurement['messageCount']),
+        },
+        _dispatch_prompt_target=pricing_target,
+        _dispatch_prompt_measure=measure,
+        _result_meta={},
+    )
+    if compacted:
+        recompose_context_after_compaction(messages, task=task)
+        task['_lastCompactionRound'] = int(round_num)
+    return bool(compacted)
 
 
 def enforce_dispatch_prompt_limit(
@@ -268,7 +337,14 @@ def enforce_dispatch_prompt_limit(
     )
     hard_ceiling, target = _resolved_ceiling(
         task, round_num=round_num, input_tokens=before['totalTokens'])
-    if before['totalTokens'] <= target:
+    pricing_target = (
+        _pricing_tier_compaction_ceiling(task, model=model)
+        if pricing_tier_dispatch_guard_enabled() else 0)
+    pricing_action = ''
+    if (0 < pricing_target < target
+            and pricing_target < before['totalTokens'] <= target
+            and task.get('_pricingTierDispatchGuardRound') != int(round_num)):
+        task['_pricingTierDispatchGuardRound'] = int(round_num)
         _record(
             task,
             round_num=round_num,
@@ -276,7 +352,61 @@ def enforce_dispatch_prompt_limit(
             hard_ceiling=hard_ceiling,
             target=target,
             measurement=before,
-            action='admit',
+            action='pricing_tier_compaction',
+            pricingTargetTokens=pricing_target,
+        )
+        # Mirror the proactive tier trigger: deterministic pressure L1 first,
+        # then the same semantic L2 only when the zero-LLM pass cannot reach
+        # the boundary. Both paths preserve the physical admission ceiling.
+        from lib.tasks_pkg.compaction._pressure import try_pressure_l1
+        if try_pressure_l1(
+                messages, task, target_tokens=pricing_target,
+                total_tokens=before['totalTokens'],
+                schema_tokens=int(before.get('toolSchemaTokens') or 0),
+                mandatory=False, round_num=round_num,
+                measure=lambda candidate: _measure(
+                    candidate, tools, task, model=model,
+                    precomputed_tool_schema_tokens=before.get(
+                        '_toolSchemaLocalTokens'))['totalTokens']):
+            pricing_action = 'pricing_tier_l1'
+        elif _compact_pricing_tier_before_dispatch(
+                messages, task, round_num=round_num, measurement=before,
+                pricing_target=pricing_target,
+                measure=lambda candidate: _measure(
+                    candidate, tools, task, model=model,
+                    precomputed_tool_schema_tokens=before.get(
+                        '_toolSchemaLocalTokens'))['totalTokens']):
+            pricing_action = 'pricing_tier_l2'
+        else:
+            pricing_action = 'pricing_tier_failed'
+        if task.get('aborted'):
+            from lib.tasks_pkg.compaction._summary_budget import cancel_summary_attempt
+            cancel_summary_attempt(task)
+            raise AbortedError(
+                'Owner stopped prompt admission after pricing-tier compaction')
+        refresh_turn_requirements(messages, task=task, model=model)
+        restore_checklist_context(messages, task=task, model=model)
+        before = _measure(
+            messages, tools, task, model=model,
+            precomputed_tool_schema_tokens=before.get(
+                '_toolSchemaLocalTokens'))
+        hard_ceiling, target = _resolved_ceiling(
+            task, round_num=round_num, input_tokens=before['totalTokens'])
+    if before['totalTokens'] <= target:
+        action = 'admit'
+        if pricing_action:
+            action = ('pricing_tier_insufficient_admit'
+                      if before['totalTokens'] > pricing_target
+                      else f'{pricing_action}_admit')
+        _record(
+            task,
+            round_num=round_num,
+            stage='initial',
+            hard_ceiling=hard_ceiling,
+            target=target,
+            measurement=before,
+            action=action,
+            **({'pricingTargetTokens': pricing_target} if pricing_action else {}),
         )
         return before
 
@@ -377,6 +507,10 @@ def enforce_dispatch_prompt_limit(
                    f'output/safety headroom {max(0, window - target):,}')
     reason += ('; local pre-dispatch safeguard. Row totals estimate the full '
                'request; the archived snapshot counts messages only.')
+    # A proven provider price boundary is tighter than the physical window;
+    # plan the safety rewrite to land below it in the same summary pass.
+    dispatch_target = (pricing_target
+                       if 0 < pricing_target < target else target)
     compacted = force_compact_if_needed(
         messages,
         task=task,
@@ -392,7 +526,7 @@ def enforce_dispatch_prompt_limit(
         # of surfacing a fatal ContextCompactionError.  Scoped to this pass —
         # proactive economic compaction keeps its summary-only discipline.
         _allow_head_truncate_fallback=True,
-        _dispatch_prompt_target=target,
+        _dispatch_prompt_target=dispatch_target,
         _dispatch_prompt_measure=lambda candidate: _measure(
             candidate, tools, task, model=model,
             precomputed_tool_schema_tokens=before.get('_toolSchemaLocalTokens'))['totalTokens'],
@@ -547,4 +681,5 @@ __all__ = [
     'PromptAdmissionPlanInput',
     'enforce_dispatch_prompt_limit',
     'plan_dispatch_prompt_limit',
+    'pricing_tier_dispatch_guard_enabled',
 ]

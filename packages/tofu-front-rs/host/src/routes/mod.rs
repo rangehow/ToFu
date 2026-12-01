@@ -22,13 +22,19 @@
 //! - Non-blocking async boundary: synchronous `StorageV2Client` RPCs run via
 //!   `tokio::task::spawn_blocking`.
 
+pub mod billing;
 pub mod conversations;
 pub mod credentials;
+pub mod devices;
 pub mod folders;
+pub mod knowledge;
 pub mod memory;
 pub mod meta;
 pub mod model_routing;
+pub mod projects;
 pub mod scheduler;
+pub mod swarm;
+pub mod tasks;
 pub mod users;
 
 use crate::auth::AuthContext;
@@ -45,6 +51,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_storage_client::{StorageError, StorageV2Client};
@@ -168,13 +175,17 @@ impl ApiStoragePort for StorageV2ApiPort {
     }
 }
 
+const DESKTOP_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
+
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
 pub struct NativeRoutes {
     store: Arc<dyn ApiStoragePort>,
     auth_mode_provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
     server_build: String,
     data_dir_override: Option<PathBuf>,
+    logs_dir_override: Option<PathBuf>,
     project_root_override: Option<PathBuf>,
+    last_desktop_poll_ms: AtomicU64,
 }
 
 impl NativeRoutes {
@@ -194,7 +205,9 @@ impl NativeRoutes {
             auth_mode_provider: Arc::new(AuthMode::current_state),
             server_build,
             data_dir_override: None,
+            logs_dir_override: None,
             project_root_override: None,
+            last_desktop_poll_ms: AtomicU64::new(0),
         })
     }
 
@@ -225,6 +238,14 @@ impl NativeRoutes {
         self
     }
 
+    /// Override the resolved `logs/` directory (used by deterministic tests).
+    pub fn with_logs_dir(mut self: Arc<Self>, logs_dir: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("logs dir attaches before NativeRoutes is shared")
+            .logs_dir_override = Some(logs_dir.into());
+        self
+    }
+
     /// Override the default project root for memory lookups (used by tests).
     pub fn with_project_root(mut self: Arc<Self>, root: impl Into<PathBuf>) -> Arc<Self> {
         Arc::get_mut(&mut self)
@@ -247,6 +268,13 @@ impl NativeRoutes {
             .unwrap_or_else(crate::auth_mode::data_dir)
     }
 
+    pub(crate) fn logs_dir(&self) -> PathBuf {
+        self.logs_dir_override.clone().unwrap_or_else(|| {
+            let data = self.data_dir();
+            data.parent().unwrap_or_else(|| Path::new(".")).join("logs")
+        })
+    }
+
     pub(crate) fn config_dir(&self) -> PathBuf {
         self.data_dir().join("config")
     }
@@ -255,6 +283,23 @@ impl NativeRoutes {
         self.project_root_override
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    /// Record that a desktop bridge long-poll (`POST /api/desktop/poll`) was
+    /// proxied to Python, activating the live-presence proxy window for
+    /// `/devices/permissions`, `/desktop/nodes`, and `/desktop/devices`.
+    pub fn note_desktop_poll(&self) {
+        self.last_desktop_poll_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_desktop_poll(&self) -> bool {
+        let last = self.last_desktop_poll_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= DESKTOP_POLL_LIVENESS_WINDOW_MS
     }
 
     pub(crate) async fn query(
@@ -362,6 +407,36 @@ impl NativeRoutes {
         }
         if let Some(response) =
             conversations::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            tasks::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            projects::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            swarm::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            knowledge::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            billing::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            devices::handle(self, method, path, query, headers, principal, request_id).await
         {
             return Some(response);
         }
@@ -509,11 +584,39 @@ pub(crate) fn v4_json_response(
     json_bytes_response(method, status, body, None, &[])
 }
 
+/// Escape every non-ASCII code point in a JSON string using lowercase `\uXXXX`
+/// (and UTF-16 surrogate pairs for code points above `U+FFFF`), matching
+/// Python's `json.dumps(..., ensure_ascii=True)` used by Quart's
+/// `DefaultJSONProvider` when hashing the pre-envelope `api_ok(...)` payload
+/// for weak ETag derivation.
+fn escape_json_ascii(json: &str) -> String {
+    if json.is_ascii() {
+        return json.to_owned();
+    }
+    let mut out = String::with_capacity(json.len() + 32);
+    for ch in json.chars() {
+        let cp = ch as u32;
+        if cp <= 0x7f {
+            out.push(ch);
+        } else if cp <= 0xffff {
+            use std::fmt::Write;
+            let _ = write!(out, "\\u{cp:04x}");
+        } else {
+            use std::fmt::Write;
+            let adjusted = cp - 0x1_0000;
+            let hi = 0xd800 + (adjusted >> 10);
+            let lo = 0xdc00 + (adjusted & 0x3ff);
+            let _ = write!(out, "\\u{hi:04x}\\u{lo:04x}");
+        }
+    }
+    out
+}
+
 /// Build a projected API v4 conditional GET/HEAD response matching
 /// `lib/api_v4.py:translate_v4_envelope`:
 /// - derives weak ETag `W/"<sha256[:32]>"` from the pre-envelope `api_ok(data)`
 ///   JSON representation (`{"ok":true,...}\n` in recursively sorted-key compact
-///   wire order, matching Quart `jsonify` before `success_envelope` strips `ok`);
+///   ASCII wire order, matching Quart `jsonify` before `success_envelope` strips `ok`);
 /// - sets `Cache-Control: private, no-cache`;
 /// - wraps `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`.
 pub(crate) fn v4_conditional_read_response(
@@ -534,8 +637,9 @@ pub(crate) fn v4_conditional_read_response(
     };
     let pre_envelope_json =
         serde_json::to_string(&pre_envelope).unwrap_or_else(|_| data_json.clone());
+    let pre_envelope_ascii = escape_json_ascii(&pre_envelope_json);
     let mut hasher = Sha256::new();
-    hasher.update(pre_envelope_json.as_bytes());
+    hasher.update(pre_envelope_ascii.as_bytes());
     hasher.update(b"\n");
     let digest = hex::encode(hasher.finalize());
     let tag = &digest[..32];

@@ -1,17 +1,28 @@
 //! Native Rust `tofu ctl` lifecycle controller replacing `serverctl.py`.
 //!
-//! Talks HTTP directly over loopback TCP to `tofu-manager` (`GET /status`,
-//! `POST /start`, `POST /stop`, `POST /restart`, `POST /restart-deferred`,
-//! `POST /reload`) with exact `supervisor_protocol` JSON payload parity,
-//! plus native log tailing (`logs`) and diagnostics (`health`, `doctor`).
+//! Talks HTTP directly over loopback TCP to `tofu-manager` (`GET /health`,
+//! `GET /status`, `POST /start`, `POST /stop`, `POST /restart`,
+//! `POST /restart-deferred`, `POST /reload`) with exact `supervisor_protocol`
+//! JSON payload parity, plus native human-approval gate (`stop`, `restart`),
+//! manager bootstrap/refresh (`ensure`), cron recovery (`install-recovery`),
+//! browser URL / first-run token recovery (`login-url`), redacted support
+//! bundles (`support-bundle`), log tailing (`logs`), and diagnostics
+//! (`health`, `doctor`).
 
-use crate::doctor::{run_doctor, DoctorMode, DoctorOptions, DEFAULT_PROBE_TIMEOUT_SECS};
+use crate::approval::{self, ApprovalAction, ApprovalDecision};
+use crate::doctor::{
+    self, run_doctor, DoctorMode, DoctorOptions, DEFAULT_PROBE_TIMEOUT_SECS, STARTUP_STUCK_SECONDS,
+};
+use crate::healthcheck;
 use crate::http_client::{self, percent_encode, HttpError};
+use crate::login_url;
+use crate::support_bundle;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
@@ -25,6 +36,7 @@ const DEFAULT_SUPERVISOR_PORT: u16 = 15001;
 const DEFAULT_STATUS_TIMEOUT_SECS: f64 = 12.0;
 const DEFAULT_LIFECYCLE_TIMEOUT_SECS: f64 = 180.0;
 const DEFAULT_RELOAD_TIMEOUT_SECS: f64 = 5.0;
+const DEFAULT_ENSURE_TIMEOUT_SECS: f64 = 15.0;
 const DEFAULT_LOG_LINES: usize = 100;
 const MAX_LOG_LINES: usize = 1000;
 
@@ -36,6 +48,7 @@ pub struct CtlConfig {
     pub json: bool,
     pub source: String,
     pub timeout_override: Option<f64>,
+    pub check_inherited_env: bool,
 }
 
 impl CtlConfig {
@@ -56,10 +69,11 @@ impl CtlConfig {
             json: false,
             source: "tofu-ctl".into(),
             timeout_override: None,
+            check_inherited_env: false,
         }
     }
 
-    fn canonical_project(&self) -> PathBuf {
+    pub fn canonical_project(&self) -> PathBuf {
         std::fs::canonicalize(&self.project).unwrap_or_else(|_| self.project.clone())
     }
 }
@@ -90,20 +104,36 @@ fn parse_log_lines(raw: &str) -> Result<usize, String> {
     Ok(val)
 }
 
+fn shell_quote(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
+    {
+        return text.to_owned();
+    }
+    format!("'{}'", text.replace('\'', "'\"'\"'"))
+}
+
 fn print_ctl_usage() {
     println!(
         "\
 Usage: tofu ctl [GLOBAL_OPTIONS] <ACTION> [ACTION_OPTIONS]
 
 Actions:
-  start      Start Tofu through the lifecycle manager (POST /start)
-  stop       Stop Tofu and keep it stopped (POST /stop)
-  restart    Restart Tofu through the lifecycle manager (POST /restart)
-  status     Show owner, desired and observed worker state (GET /status)
-  reload     Reload the lifecycle manager in place (POST /reload)
-  logs       Show worker, manager, or front-door logs
-  health     Live server health probe (/healthz, /api/health, lock & binaries)
-  doctor     Read-only lifecycle and binary diagnostics
+  start                Start Tofu through the lifecycle manager (POST /start)
+  stop                 Stop Tofu and keep it stopped (POST /stop)
+  restart              Restart Tofu through the lifecycle manager (POST /restart)
+  status               Show owner, desired and observed worker state (GET /status)
+  reload               Reload the lifecycle manager in place (POST /reload)
+  logs                 Show worker, manager, or front-door logs
+  health               Live server health probe (/healthz, /api/health, lock & binaries)
+  doctor               Read-only lifecycle, storage, lock, memory, and binary diagnostics
+  ensure               Ensure the lifecycle manager is running and current
+  install-recovery     Install manager boot recovery cron and retire legacy tofu_guard
+  login-url            Print the local UI URL or recover the first-run private login URL
+  support-bundle       Emit bounded diagnostics with common credentials redacted
+  inspect-conversation Read one conversation and its matching log evidence
 
 Global options (accepted before or after <ACTION>):
   --project PATH           Project checkout path (default: auto-detected)
@@ -112,6 +142,7 @@ Global options (accepted before or after <ACTION>):
   --source LABEL           Lifecycle control source label (default: tofu-ctl)
   --timeout SECONDS        HTTP request timeout override
   --json                   Emit machine-readable JSON output
+  -V, --version            Show Tofu version
   -h, --help               Show this help"
     );
 }
@@ -134,6 +165,32 @@ pub fn collect_forwarded_server_env(project: &Path) -> Env {
     forwarded
 }
 
+fn check_inherited_instance_env(config: &CtlConfig) -> Result<(), String> {
+    if !config.check_inherited_env {
+        return Ok(());
+    }
+    let Ok(inherited_raw) = std::env::var("TOFU_PROJECT_PATH") else {
+        return Ok(());
+    };
+    let trimmed = inherited_raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let inherited = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+    let project = config.canonical_project();
+    if inherited != project {
+        return Err(format!(
+            "this environment belongs to the Tofu instance of {} (TOFU_PROJECT_PATH), not {}. \
+             Its port, storage connection, heartbeat and process role would reach that instance. \
+             Nothing was changed. Start this checkout from a clean environment with its own PORT \
+             and TOFU_SUPERVISOR_PORT.",
+            inherited.display(),
+            project.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Entrypoint for `tofu ctl ...`.
 pub fn run(args: &[String]) -> i32 {
     if args.is_empty()
@@ -151,6 +208,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut action_args: Vec<String> = Vec::new();
     let mut passthrough_args: Vec<String> = Vec::new();
     let mut after_double_dash = false;
+    let mut version_requested = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -266,6 +324,14 @@ pub fn run(args: &[String]) -> i32 {
                 config.json = true;
                 i += 1;
             }
+            "--check-inherited-env" => {
+                config.check_inherited_env = true;
+                i += 1;
+            }
+            "-V" | "--version" if action.is_none() => {
+                version_requested = true;
+                i += 1;
+            }
             other if action.is_none() && !other.starts_with('-') => {
                 action = Some(other.to_owned());
                 i += 1;
@@ -277,14 +343,37 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    let Some(action) = action else {
+    if version_requested {
+        let project = config.canonical_project();
+        println!("Tofu {}", crate::resolve_version(Some(&project)));
+        return 0;
+    }
+
+    let Some(mut action) = action else {
         if action_args.iter().any(|a| a == "-h" || a == "--help") {
             print_ctl_usage();
             return 0;
         }
-        eprintln!("error: missing `tofu ctl` action (expected start|stop|restart|status|reload|logs|health|doctor)");
+        eprintln!(
+            "error: missing `tofu ctl` action (expected start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle)"
+        );
         return 2;
     };
+
+    if action == "install" {
+        eprintln!("'install' was renamed to 'install-recovery'; continuing for compatibility.");
+        action = "install-recovery".into();
+    }
+
+    if matches!(
+        action.as_str(),
+        "start" | "stop" | "restart" | "ensure" | "install-recovery"
+    ) {
+        if let Err(msg) = check_inherited_instance_env(&config) {
+            eprintln!("Refused: {msg}");
+            return 2;
+        }
+    }
 
     match action.as_str() {
         "status" => cmd_status(&config, &action_args),
@@ -295,9 +384,33 @@ pub fn run(args: &[String]) -> i32 {
         "logs" => cmd_logs(&config, &action_args),
         "health" => cmd_doctor_like(&config, &action_args, DoctorMode::Health),
         "doctor" => cmd_doctor_like(&config, &action_args, DoctorMode::Doctor),
+        "healthcheck" => {
+            let mut forwarded = vec![
+                "--project".into(),
+                config.canonical_project().to_string_lossy().into_owned(),
+                "--supervisor-host".into(),
+                config.supervisor_host.clone(),
+                "--supervisor-port".into(),
+                config.supervisor_port.to_string(),
+            ];
+            if config.json {
+                forwarded.push("--json".into());
+            }
+            if let Some(t) = config.timeout_override {
+                forwarded.push("--timeout".into());
+                forwarded.push(format!("{t}"));
+            }
+            forwarded.extend(action_args);
+            healthcheck::run(&forwarded)
+        }
+        "ensure" => cmd_ensure(&config, &action_args),
+        "install-recovery" => cmd_install_recovery(&config, &action_args),
+        "login-url" => login_url::cmd_login_url(&config, &action_args),
+        "support-bundle" => support_bundle::cmd_support_bundle(&config, &action_args),
+        "inspect-conversation" => cmd_inspect_conversation(&config, &action_args),
         other => {
             eprintln!(
-                "error: unknown `tofu ctl` action `{other}` (expected start|stop|restart|status|reload|logs|health|doctor)"
+                "error: unknown `tofu ctl` action `{other}` (expected start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle)"
             );
             2
         }
@@ -310,6 +423,36 @@ fn status_is_ready(status: &Value) -> bool {
         && (status.get("liveness") == Some(&Value::Bool(true))
             || status.get("health") == Some(&Value::Bool(true)))
         && status.get("ready") == Some(&Value::Bool(true))
+}
+
+fn startup_age_seconds(status: &Value) -> f64 {
+    let started = status
+        .get("processStartedAt")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if started <= 0.0 {
+        return 0.0;
+    }
+    (timing::now() - started).max(0.0)
+}
+
+fn startup_in_progress(status: &Value) -> bool {
+    let live = status.get("liveness") == Some(&Value::Bool(true))
+        || status.get("health") == Some(&Value::Bool(true));
+    let obs = status.get("observed").and_then(Value::as_str).unwrap_or("");
+    status.get("running") == Some(&Value::Bool(true))
+        && live
+        && matches!(obs, "starting" | "degraded")
+        && status.get("ready") != Some(&Value::Bool(true))
+        && status.get("readinessState").and_then(Value::as_str) == Some("starting")
+}
+
+fn startup_is_stuck(status: &Value) -> bool {
+    let obs = status.get("observed").and_then(Value::as_str).unwrap_or("");
+    matches!(obs, "starting" | "degraded")
+        && status.get("ready") != Some(&Value::Bool(true))
+        && !startup_in_progress(status)
+        && startup_age_seconds(status) >= STARTUP_STUCK_SECONDS
 }
 
 fn service_url(status: &Value) -> Option<String> {
@@ -342,6 +485,489 @@ fn emit_manager_unavailable(config: &CtlConfig, action: &str, err: &HttpError) -
         eprintln!("Diagnose: tofu doctor");
     }
     1
+}
+
+#[derive(Debug)]
+enum EnsureError {
+    ForeignProject(Vec<String>),
+    Unavailable(String),
+}
+
+fn probe_manager_health_for_project(
+    config: &CtlConfig,
+    project_text: &str,
+) -> Result<Option<Value>, EnsureError> {
+    let resp = match http_client::get_json(
+        &config.supervisor_host,
+        config.supervisor_port,
+        "/health",
+        1.5,
+    ) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    if resp.status != 200 || resp.json.get("ok") != Some(&Value::Bool(true)) {
+        return Ok(None);
+    }
+    let projects: Vec<String> = resp
+        .json
+        .get("projects")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if projects.iter().any(|p| p == project_text) {
+        return Ok(Some(resp.json));
+    }
+    if !projects.is_empty() {
+        return Err(EnsureError::ForeignProject(projects));
+    }
+    // Health endpoint without an explicit projects allowlist (e.g. minimal mock).
+    Ok(Some(resp.json))
+}
+
+fn health_matches_generation(health: &Value, expected_fp: &str) -> bool {
+    match health.get("sourceFingerprint").and_then(Value::as_str) {
+        Some(fp) if !fp.is_empty() => fp == expected_fp,
+        _ => true,
+    }
+}
+
+fn ensure_manager_ready(
+    config: &CtlConfig,
+    timeout_secs: f64,
+    allow_launch: bool,
+) -> Result<Value, EnsureError> {
+    let project = config.canonical_project();
+    let project_text = project.to_string_lossy().into_owned();
+    let expected_fp = fingerprint::supervisor_source_fingerprint(&project);
+
+    if let Some(health) = probe_manager_health_for_project(config, &project_text)? {
+        if health_matches_generation(&health, &expected_fp) {
+            return Ok(health);
+        }
+        // Manager is running an older generation: trigger in-place reload and poll.
+        let reload_body = json!({
+            "projectPath": project_text,
+            "expectedFingerprint": expected_fp,
+            "source": config.source,
+        });
+        let reload_resp = http_client::post_json(
+            &config.supervisor_host,
+            config.supervisor_port,
+            "/reload",
+            &reload_body,
+            DEFAULT_RELOAD_TIMEOUT_SECS,
+        )
+        .map_err(|err| {
+            EnsureError::Unavailable(format!("cannot refresh stale lifecycle manager: {err}"))
+        })?;
+        if reload_resp.json.get("ok") != Some(&Value::Bool(true)) {
+            let msg = reload_resp
+                .json
+                .get("message")
+                .or_else(|| reload_resp.json.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("reload refused");
+            return Err(EnsureError::Unavailable(format!(
+                "cannot refresh stale lifecycle manager: {msg}"
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(8.0));
+        while Instant::now() < deadline {
+            if let Some(refreshed) = probe_manager_health_for_project(config, &project_text)? {
+                if health_matches_generation(&refreshed, &expected_fp) {
+                    return Ok(refreshed);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        return Err(EnsureError::Unavailable(
+            "lifecycle manager restarted but did not report the current source generation".into(),
+        ));
+    }
+
+    if !allow_launch {
+        return Err(EnsureError::Unavailable(format!(
+            "manager is not running on http://{}:{}",
+            config.supervisor_host, config.supervisor_port
+        )));
+    }
+
+    let script = project.join("supervisor.sh");
+    if !script.is_file() {
+        return Err(EnsureError::Unavailable(format!(
+            "manager is not running on http://{}:{} and {} does not exist",
+            config.supervisor_host,
+            config.supervisor_port,
+            script.display()
+        )));
+    }
+
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script)
+        .arg("daemon")
+        .current_dir(&project)
+        .env("TOFU_SUPERVISOR_PROJECTS", &project_text)
+        .env("TOFU_SUPERVISOR_HOST", &config.supervisor_host)
+        .env("TOFU_SUPERVISOR_PORT", config.supervisor_port.to_string());
+    let output = cmd
+        .output()
+        .map_err(|err| EnsureError::Unavailable(format!("cannot launch manager: {err}")))?;
+
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(5.0));
+    while Instant::now() < deadline {
+        if let Some(health) = probe_manager_health_for_project(config, &project_text)? {
+            if health_matches_generation(&health, &expected_fp) {
+                return Ok(health);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let detail = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trimmed = detail.trim();
+    Err(EnsureError::Unavailable(format!(
+        "manager did not become ready on http://{}:{}; {}; log: {}",
+        config.supervisor_host,
+        config.supervisor_port,
+        if trimmed.is_empty() {
+            "no launcher output"
+        } else {
+            trimmed
+        },
+        project.join("logs/server-manager.log").display()
+    )))
+}
+
+fn emit_ensure_error(config: &CtlConfig, err: EnsureError) -> i32 {
+    match err {
+        EnsureError::ForeignProject(projects) => {
+            let msg = format!(
+                "the lifecycle manager on http://{}:{} serves {}, not {}. Nothing was changed. \
+                 Give this checkout its own manager port (TOFU_SUPERVISOR_PORT) and server PORT.",
+                config.supervisor_host,
+                config.supervisor_port,
+                projects.join(", "),
+                config.canonical_project().display()
+            );
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({"ok": false, "error": msg, "projects": projects}))
+                );
+            } else {
+                eprintln!("Refused: {msg}");
+            }
+            2
+        }
+        EnsureError::Unavailable(msg) => {
+            if config.json {
+                println!("{}", python_pretty(&json!({"ok": false, "error": msg})));
+            } else {
+                eprintln!("Tofu manager unavailable: {msg}");
+                eprintln!("Diagnose: tofu doctor");
+            }
+            1
+        }
+    }
+}
+
+fn cmd_ensure(config: &CtlConfig, args: &[String]) -> i32 {
+    let mut no_launch = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-launch" => {
+                no_launch = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!("Usage: tofu ctl ensure [--no-launch] [--project PATH] [--supervisor-port N] [--timeout SEC] [--json]");
+                return 0;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}` for `tofu ctl ensure`");
+                return 2;
+            }
+        }
+    }
+
+    let timeout = config
+        .timeout_override
+        .unwrap_or(DEFAULT_ENSURE_TIMEOUT_SECS);
+    match ensure_manager_ready(config, timeout, !no_launch) {
+        Ok(health) => {
+            if config.json {
+                println!("{}", python_pretty(&health));
+            }
+            0
+        }
+        Err(err) => emit_ensure_error(config, err),
+    }
+}
+
+/// Replace `# tofu_guard` / `# tofu_manager` entries in the user's crontab.
+pub fn render_recovery_crontab(existing: &str, project: &Path, tofu_bin: &Path) -> String {
+    let mut kept: Vec<&str> = existing
+        .lines()
+        .filter(|line| !line.contains("# tofu_guard") && !line.contains("# tofu_manager"))
+        .collect();
+    let qproject = shell_quote(&project.to_string_lossy());
+    let qtofu = shell_quote(&tofu_bin.to_string_lossy());
+    let reboot = format!(
+        "@reboot cd {qproject} && {qtofu} ctl ensure --project {qproject} >/dev/null 2>&1 # tofu_manager"
+    );
+    let minute = format!(
+        "* * * * * cd {qproject} && {qtofu} ctl ensure --project {qproject} >/dev/null 2>&1 # tofu_manager"
+    );
+    let mut out = String::new();
+    for line in kept.drain(..) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&reboot);
+    out.push('\n');
+    out.push_str(&minute);
+    out.push('\n');
+    out
+}
+
+fn replace_guard_crontab(project: &Path) -> Result<String, String> {
+    let existing = match Command::new("crontab").arg("-l").output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if stderr.contains("no crontab") {
+                String::new()
+            } else {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+            }
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tofu"));
+    let updated = render_recovery_crontab(&existing, project, &exe);
+    let mut child = Command::new("crontab")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(updated.as_bytes())
+            .map_err(|err| err.to_string())?;
+    }
+    let applied = child.wait_with_output().map_err(|err| err.to_string())?;
+    if !applied.status.success() {
+        return Err(String::from_utf8_lossy(&applied.stderr).trim().to_owned());
+    }
+    Ok(updated)
+}
+
+fn cmd_install_recovery(config: &CtlConfig, args: &[String]) -> i32 {
+    let mut dry_run = false;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: tofu ctl install-recovery [--dry-run] [--project PATH] [--supervisor-port N] [--json]\n\n\
+                     Install boot/session recovery for an existing Tofu checkout and retire legacy tofu_guard."
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}` for `tofu ctl install-recovery`");
+                return 2;
+            }
+        }
+    }
+
+    let project = config.canonical_project();
+    let project_text = project.to_string_lossy().into_owned();
+    let timeout = config
+        .timeout_override
+        .unwrap_or(DEFAULT_ENSURE_TIMEOUT_SECS);
+    let health = match ensure_manager_ready(config, timeout, !dry_run) {
+        Ok(h) => h,
+        Err(err) => return emit_ensure_error(config, err),
+    };
+
+    let query = format!(
+        "/status?projectPath={}&probe=1",
+        percent_encode(&project_text)
+    );
+    if let Ok(resp) = http_client::get_json(
+        &config.supervisor_host,
+        config.supervisor_port,
+        &query,
+        DEFAULT_STATUS_TIMEOUT_SECS,
+    ) {
+        if resp.status == 200
+            && resp.json.get("observed").and_then(Value::as_str) == Some("conflict")
+        {
+            let err = resp
+                .json
+                .get("lastError")
+                .and_then(Value::as_str)
+                .unwrap_or("external owner detected");
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({
+                        "ok": false,
+                        "error": format!("Manager cannot take ownership safely: {err}"),
+                    }))
+                );
+            } else {
+                eprintln!("Manager cannot take ownership safely: {err}");
+                eprintln!("Diagnose: tofu doctor");
+            }
+            return 1;
+        }
+    }
+
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tofu"));
+    if dry_run {
+        let preview = render_recovery_crontab("", &project, &exe);
+        if config.json {
+            println!(
+                "{}",
+                python_pretty(&json!({
+                    "ok": true,
+                    "dryRun": true,
+                    "managerPid": health.get("managerPid"),
+                    "crontabPreview": preview,
+                }))
+            );
+        } else {
+            println!("Dry-run recovery crontab entries:\n{preview}");
+        }
+        return 0;
+    }
+
+    if let Err(err) = replace_guard_crontab(&project) {
+        if config.json {
+            println!(
+                "{}",
+                python_pretty(&json!({
+                    "ok": false,
+                    "error": format!("Manager is running, but cron migration failed: {err}"),
+                }))
+            );
+        } else {
+            eprintln!("Manager is running, but cron migration failed: {err}");
+            eprintln!("Legacy recovery was left unchanged.");
+        }
+        return 1;
+    }
+
+    // Terminate any remaining legacy tofu_guard loops without invoking retired `--stop`.
+    let mut terminated_guards: Vec<i64> = Vec::new();
+    for (pid, _line) in doctor::matching_proc_pids_and_lines("tofu_guard.sh --loop", &project_text)
+    {
+        if pid > 1 {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            if rc == 0 {
+                terminated_guards.push(pid);
+            }
+        }
+    }
+
+    if config.json {
+        println!(
+            "{}",
+            python_pretty(&json!({
+                "ok": true,
+                "managerPid": health.get("managerPid"),
+                "terminatedLegacyGuardPids": terminated_guards,
+            }))
+        );
+    } else {
+        println!(
+            "Tofu manager installed (PID {:?}).",
+            health.get("managerPid").and_then(Value::as_i64)
+        );
+        println!(
+            "Legacy tofu_guard cron entries were replaced; the current server was not restarted."
+        );
+    }
+    0
+}
+
+fn cmd_inspect_conversation(config: &CtlConfig, args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("Usage: tofu ctl inspect-conversation CONVERSATION_ID [--db PATH | --api-url URL] [--api-token-env NAME] [--user-id N] [--full] [--raw] [--lines N | --no-logs]");
+        return 0;
+    }
+    // Validate `--lines` before delegating to debug/inspect_conversation.py.
+    let mut i = 0;
+    let mut forwarded: Vec<String> = Vec::new();
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lines" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --lines requires an integer from 1 to 1000");
+                    return 2;
+                };
+                if let Err(err) = parse_log_lines(val) {
+                    eprintln!("error: {err}");
+                    return 2;
+                }
+                forwarded.push("--logs".into());
+                forwarded.push(val.clone());
+                i += 2;
+            }
+            s if s.starts_with("--lines=") => {
+                let val = &s["--lines=".len()..];
+                if let Err(err) = parse_log_lines(val) {
+                    eprintln!("error: {err}");
+                    return 2;
+                }
+                forwarded.push("--logs".into());
+                forwarded.push(val.to_owned());
+                i += 1;
+            }
+            _ => {
+                forwarded.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    let project = config.canonical_project();
+    let script = project.join("debug/inspect_conversation.py");
+    if !script.is_file() {
+        eprintln!("Conversation inspector is missing: {}", script.display());
+        eprintln!("Restore the complete source checkout before inspecting storage.");
+        return 1;
+    }
+    let python = std::env::var("TOFU_SUPERVISOR_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "python3".into());
+    match Command::new(&python)
+        .arg(&script)
+        .args(&forwarded)
+        .current_dir(&project)
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            eprintln!("Could not run conversation inspector: {err}");
+            1
+        }
+    }
 }
 
 fn print_status_human(status: &Value, manager_online: bool) {
@@ -395,6 +1021,9 @@ fn print_status_human(status: &Value, manager_online: bool) {
     {
         println!("Source  : {source}");
     }
+    if status.get("clientUiLoadStale") == Some(&Value::Bool(true)) {
+        println!("Clients : no browser UI load since this worker started");
+    }
     if let Some(lease) = status.get("storageLease").and_then(Value::as_object) {
         if lease.truthy("held") {
             let label = lease.str_of("label");
@@ -414,6 +1043,19 @@ fn print_status_human(status: &Value, manager_online: bool) {
         .filter(|s| !s.is_empty())
     {
         println!("Problem : {err}");
+    }
+    if let Some(failure) = status
+        .get("lastFailureReason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let same_as_err = status.get("lastError").and_then(Value::as_str) == Some(failure);
+        if !status_is_ready(status)
+            && !same_as_err
+            && status.get("lastWorkerExitKind").and_then(Value::as_str) == Some("planned")
+        {
+            println!("Failure : {failure}");
+        }
     }
     if let Some(log) = status
         .get("workerLog")
@@ -448,6 +1090,11 @@ fn cmd_status(config: &CtlConfig, args: &[String]) -> i32 {
 
     let project = config.canonical_project();
     let project_text = project.to_string_lossy().into_owned();
+    let dotenv = resource_policy::read_project_dotenv(&project);
+    let ambient = envpolicy::process_environment();
+    let empty = Env::new();
+    let worker_data_dir = datapaths::worker_data_directory(&project, &dotenv, &empty);
+    let low_lock = lockstatus::read_lock_status(&project, &worker_data_dir);
     let query = format!(
         "/status?projectPath={}&probe={}",
         percent_encode(&project_text),
@@ -464,28 +1111,59 @@ fn cmd_status(config: &CtlConfig, args: &[String]) -> i32 {
         timeout,
     ) {
         Ok(resp) if resp.status == 200 => {
+            let port_drift = doctor::worker_port_drift(Some(&resp.json), &low_lock);
+            let obs = resp
+                .json
+                .get("observed")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let startup_age = if matches!(obs, "starting" | "degraded") {
+                (startup_age_seconds(&resp.json) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let startup_stuck = startup_is_stuck(&resp.json);
             let ready = status_is_ready(&resp.json);
             let liveness = resp.json.get("liveness") == Some(&Value::Bool(true))
-                || resp.json.get("health") == Some(&Value::Bool(true));
-            let app_url = if ready { service_url(&resp.json) } else { None };
+                || resp.json.get("health") == Some(&Value::Bool(true))
+                || port_drift
+                    .as_ref()
+                    .is_some_and(|d| d.get("liveness") == Some(&Value::Bool(true)));
+            let app_url = if ready {
+                service_url(&resp.json)
+            } else {
+                port_drift
+                    .as_ref()
+                    .filter(|d| d.get("ready") == Some(&Value::Bool(true)))
+                    .and_then(|d| d.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let (client_ui_last, client_ui_stale) =
+                doctor::client_ui_load_state(&project, Some(&resp.json));
+
             let mut merged = resp.json.as_object().cloned().unwrap_or_else(Map::new);
             merged.insert("commandOk".into(), json!(true));
             merged.insert("managerOnline".into(), json!(true));
             merged.insert("ready".into(), json!(ready));
+            merged.insert("startupStuck".into(), json!(startup_stuck));
+            merged.insert("startupAgeSeconds".into(), json!(startup_age));
+            merged.insert(
+                "portDrift".into(),
+                port_drift.clone().unwrap_or(Value::Null),
+            );
             merged.insert("applicationReachable".into(), json!(liveness));
             merged.insert("applicationUrl".into(), json!(app_url));
+            merged.insert("clientUiLastRequestAt".into(), json!(client_ui_last));
+            merged.insert("clientUiLoadStale".into(), json!(client_ui_stale));
             let payload = Value::Object(merged);
             if config.json {
                 println!("{}", python_pretty(&payload));
             } else {
                 print_status_human(&payload, true);
             }
-            let observed = payload
-                .get("observed")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let unhealthy = matches!(observed, "conflict" | "crashloop" | "degraded");
-            if unhealthy {
+            let unhealthy = matches!(obs, "conflict" | "crashloop" | "degraded");
+            if unhealthy || startup_stuck || port_drift.is_some() {
                 1
             } else {
                 0
@@ -516,19 +1194,13 @@ fn cmd_status(config: &CtlConfig, args: &[String]) -> i32 {
             }
         }
         Err(_) => {
-            // Offline fallback: inspect local lock, storage lease and listener PIDs
-            // exactly like `serverctl.py cmd_status`.
-            let dotenv = resource_policy::read_project_dotenv(&project);
-            let ambient = envpolicy::process_environment();
-            let empty = Env::new();
-            let worker_data_dir = datapaths::worker_data_directory(&project, &dotenv, &empty);
             let storage_data_dir = datapaths::storage_data_directory(&project, &empty);
-            let mut merged = lockstatus::read_lock_status(&project, &worker_data_dir);
+            let mut merged = low_lock;
             let storage_lease = lockstatus::read_storage_lease_status(&storage_data_dir);
-            let port = ambient
-                .get("PORT")
-                .or_else(|| dotenv.get("PORT"))
-                .and_then(|v| envpolicy::valid_port(v))
+            let port_cfg = doctor::configured_port_snapshot(&project, &ambient);
+            let port = port_cfg["port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
                 .unwrap_or(envpolicy::DEFAULT_SERVER_PORT);
             let pids = lockstatus::listener_pids(port);
             let lock_pid = merged.i64_of("pid");
@@ -545,17 +1217,29 @@ fn cmd_status(config: &CtlConfig, args: &[String]) -> i32 {
                 .copied()
                 .filter(|pid| Some(*pid) != lock_pid)
                 .collect();
+            let (client_ui_last, client_ui_stale) = doctor::client_ui_load_state(&project, None);
             merged.insert("desired".into(), json!("unknown"));
             merged.insert("observed".into(), json!(observed));
             merged.insert("port".into(), json!(port));
+            merged.insert("portConfigSource".into(), port_cfg["source"].clone());
+            merged.insert("portConfigValid".into(), port_cfg["valid"].clone());
+            merged.insert(
+                "portConfigError".into(),
+                port_cfg.get("error").cloned().unwrap_or(Value::Null),
+            );
             merged.insert("foreignListenerPids".into(), json!(foreign));
             merged.insert("storageLease".into(), Value::Object(storage_lease));
             merged.insert("lastError".into(), json!("manager is not running"));
             merged.insert("commandOk".into(), json!(true));
             merged.insert("managerOnline".into(), json!(false));
             merged.insert("ready".into(), json!(false));
+            merged.insert("startupStuck".into(), json!(false));
+            merged.insert("startupAgeSeconds".into(), json!(0.0));
+            merged.insert("portDrift".into(), Value::Null);
             merged.insert("applicationReachable".into(), json!(false));
             merged.insert("applicationUrl".into(), Value::Null);
+            merged.insert("clientUiLastRequestAt".into(), json!(client_ui_last));
+            merged.insert("clientUiLoadStale".into(), json!(client_ui_stale));
             let payload = Value::Object(merged);
             if config.json {
                 println!("{}", python_pretty(&payload));
@@ -588,7 +1272,8 @@ fn poll_until_ready(config: &CtlConfig, project_text: &str, wait_secs: f64) -> O
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let done = status_is_ready(&resp.json)
-                    || matches!(observed, "maintenance" | "conflict" | "crashloop");
+                    || matches!(observed, "maintenance" | "conflict" | "crashloop")
+                    || startup_is_stuck(&resp.json);
                 last = Some(resp.json);
                 if done {
                     return last;
@@ -605,6 +1290,7 @@ fn poll_until_ready(config: &CtlConfig, project_text: &str, wait_secs: f64) -> O
 fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32 {
     let mut wait_secs: f64 = 0.0;
     let mut wait_explicit = false;
+    let mut ensure_mgr = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -643,8 +1329,12 @@ fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32
                 wait_explicit = true;
                 i += 1;
             }
+            "--ensure" => {
+                ensure_mgr = true;
+                i += 1;
+            }
             "-h" | "--help" => {
-                println!("Usage: tofu ctl start [--wait SECONDS | --no-wait] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]");
+                println!("Usage: tofu ctl start [--wait SECONDS | --no-wait] [--ensure] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]");
                 return 0;
             }
             other => {
@@ -657,6 +1347,26 @@ fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32
     let project = config.canonical_project();
     let project_text = project.to_string_lossy().into_owned();
     let server_env = collect_forwarded_server_env(&project);
+    if let Some(option_err) =
+        doctor::validate_forwarded_server_options(&project, passthrough, &server_env)
+    {
+        if config.json {
+            println!(
+                "{}",
+                python_pretty(&json!({"ok": false, "error": option_err}))
+            );
+        } else {
+            eprintln!("Cannot start Tofu: {option_err}");
+        }
+        return 2;
+    }
+
+    if ensure_mgr {
+        if let Err(err) = ensure_manager_ready(config, DEFAULT_ENSURE_TIMEOUT_SECS, true) {
+            return emit_ensure_error(config, err);
+        }
+    }
+
     let body = json!({
         "projectPath": project_text,
         "source": config.source,
@@ -696,38 +1406,69 @@ fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32
 
     let maintenance = resp.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
         || resp.json.get("observed").and_then(Value::as_str) == Some("maintenance");
-    if maintenance || !wait_explicit || wait_secs <= 0.0 || status_is_ready(&resp.json) {
-        if config.json {
-            println!("{}", python_pretty(&resp.json));
-        } else if maintenance {
-            println!("Tofu start is queued behind offline storage maintenance.");
-            print_status_human(&resp.json, true);
+    let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
+
+    let final_status =
+        if maintenance || !wait_explicit || wait_secs <= 0.0 || status_is_ready(&resp.json) {
+            resp.json
         } else {
-            let label = if resp.json.get("alreadyRunning") == Some(&Value::Bool(true)) {
-                "already running"
-            } else {
-                "started"
-            };
-            println!(
-                "Tofu {label} (PID {:?}, port {:?}).",
-                resp.json.get("pid").and_then(Value::as_i64),
-                resp.json.get("port").and_then(Value::as_u64)
-            );
-            if let Some(url) = service_url(&resp.json) {
-                println!("Open  : {url}");
-            }
+            poll_until_ready(config, &project_text, wait_secs).unwrap_or(resp.json)
+        };
+
+    if final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
+        || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true))
+    {
+        if config.json {
+            println!("{}", python_pretty(&final_status));
+        } else {
+            println!("Tofu start is queued behind offline storage maintenance.");
+            print_status_human(&final_status, true);
         }
         return 0;
     }
 
-    let final_status = poll_until_ready(config, &project_text, wait_secs).unwrap_or(resp.json);
-    let ready = status_is_ready(&final_status)
-        || final_status.get("observed").and_then(Value::as_str) == Some("maintenance");
+    let ready = !wait_explicit || wait_secs <= 0.0 || status_is_ready(&final_status);
+    if status_is_ready(&final_status) && already_running {
+        if let Some(req_port) = doctor::requested_server_port(passthrough, &server_env) {
+            let actual_port = final_status
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok());
+            if actual_port.is_some() && actual_port != Some(req_port) {
+                if config.json {
+                    let mut out = final_status.as_object().cloned().unwrap_or_else(Map::new);
+                    out.insert("ok".into(), json!(false));
+                    out.insert("requestedPort".into(), json!(req_port));
+                    out.insert(
+                        "error".into(),
+                        json!(format!(
+                            "already running on port {:?}; requested port {req_port} requires restart",
+                            actual_port
+                        )),
+                    );
+                    println!("{}", python_pretty(&Value::Object(out)));
+                } else {
+                    eprintln!(
+                        "Tofu is already ready at {}, but requested port {req_port} was not applied because start is idempotent.",
+                        service_url(&final_status).unwrap_or_else(|| format!("port {:?}", actual_port))
+                    );
+                    eprintln!("Apply the configuration with a human-approved restart: tofu ctl restart -- --port {req_port}");
+                }
+                return 1;
+            }
+        }
+    }
+
     if config.json {
         println!("{}", python_pretty(&final_status));
     } else if ready {
+        let label = if already_running {
+            "already running"
+        } else {
+            "started"
+        };
         println!(
-            "Tofu started (PID {:?}, port {:?}).",
+            "Tofu {label} (PID {:?}, port {:?}).",
             final_status.get("pid").and_then(Value::as_i64),
             final_status.get("port").and_then(Value::as_u64)
         );
@@ -745,12 +1486,122 @@ fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32
     }
 }
 
+fn check_live_and_approve(
+    config: &CtlConfig,
+    project: &Path,
+    action: ApprovalAction,
+    yes_flag: bool,
+    require_approval_probe: bool,
+) -> Result<Option<String>, i32> {
+    let dotenv = resource_policy::read_project_dotenv(project);
+    let empty = Env::new();
+    let worker_data_dir = datapaths::worker_data_directory(project, &dotenv, &empty);
+    let lock = lockstatus::read_lock_status(project, &worker_data_dir);
+    let mut live = lock.truthy("running");
+
+    if !live && require_approval_probe {
+        let query = format!(
+            "/status?projectPath={}&probe=0",
+            percent_encode(&project.to_string_lossy())
+        );
+        if let Ok(resp) = http_client::get_json(
+            &config.supervisor_host,
+            config.supervisor_port,
+            &query,
+            DEFAULT_STATUS_TIMEOUT_SECS,
+        ) {
+            if resp.status == 200 && resp.json.get("running") == Some(&Value::Bool(true)) {
+                live = true;
+            }
+        }
+    }
+
+    if !live {
+        return Ok(None);
+    }
+
+    let ambient = envpolicy::process_environment();
+    match approval::approve_lifecycle_if_needed(
+        &worker_data_dir,
+        project,
+        action,
+        yes_flag,
+        &config.source,
+        &ambient,
+    ) {
+        ApprovalDecision::Approved { approval_id, .. } => Ok(approval_id),
+        ApprovalDecision::Declined => {
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({
+                        "ok": false,
+                        "action": action.as_str(),
+                        "approvalRequired": true,
+                        "error": format!("{} declined at interactive prompt", action.capitalized()),
+                    }))
+                );
+            } else {
+                eprintln!("{} cancelled.", action.capitalized());
+            }
+            Err(3)
+        }
+        ApprovalDecision::PendingRequired { request_id, reason } => {
+            let short: String = request_id.chars().take(8).collect();
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({
+                        "ok": false,
+                        "action": action.as_str(),
+                        "approvalRequired": true,
+                        "requestId": request_id,
+                        "error": format!("{} requires human approval ({reason}).", action.capitalized()),
+                    }))
+                );
+            } else {
+                eprintln!(
+                    "{} requires human approval ({reason}).",
+                    action.capitalized()
+                );
+                eprintln!(
+                    "Approve and execute the pending {} action in the Tofu UI (request {short}). \
+                     The UI runs the action; use \"tofu ctl status\" to check completion. \
+                     Human operators may instead run this command in their own interactive terminal.",
+                    action.as_str()
+                );
+            }
+            Err(3)
+        }
+        ApprovalDecision::StoreError(err) => {
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({
+                        "ok": false,
+                        "action": action.as_str(),
+                        "error": format!("{} approval check failed: {err}", action.capitalized()),
+                    }))
+                );
+            } else {
+                eprintln!("{} approval check failed: {err}", action.capitalized());
+            }
+            Err(3)
+        }
+    }
+}
+
 fn cmd_stop(config: &CtlConfig, args: &[String]) -> i32 {
+    let mut yes_flag = false;
+    let mut require_approval = false;
+    let mut ensure_mgr = false;
     for arg in args {
         match arg.as_str() {
-            "-y" | "--yes" => {}
+            "-y" | "--yes" | "--force" => yes_flag = true,
+            "--require-approval" => require_approval = true,
+            "--ensure" => ensure_mgr = true,
             "-h" | "--help" => {
-                println!("Usage: tofu ctl stop [-y|--yes] [--project PATH] [--supervisor-port N] [--json]");
+                println!("Usage: tofu ctl stop [-y|--yes|--force] [--require-approval] [--ensure] [--project PATH] [--supervisor-port N] [--json]");
                 return 0;
             }
             other => {
@@ -761,6 +1612,22 @@ fn cmd_stop(config: &CtlConfig, args: &[String]) -> i32 {
     }
 
     let project = config.canonical_project();
+    if let Err(code) = check_live_and_approve(
+        config,
+        &project,
+        ApprovalAction::Shutdown,
+        yes_flag,
+        require_approval,
+    ) {
+        return code;
+    }
+
+    if ensure_mgr {
+        if let Err(err) = ensure_manager_ready(config, DEFAULT_ENSURE_TIMEOUT_SECS, true) {
+            return emit_ensure_error(config, err);
+        }
+    }
+
     let body = json!({
         "projectPath": project.to_string_lossy(),
         "source": config.source,
@@ -804,8 +1671,12 @@ fn cmd_stop(config: &CtlConfig, args: &[String]) -> i32 {
 
 fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32 {
     let mut deferred = false;
+    let mut yes_flag = false;
+    let mut require_approval = false;
+    let mut ensure_mgr = false;
     let mut wait_secs: f64 = 0.0;
     let mut wait_explicit = false;
+    let mut uncertified_reason: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -813,7 +1684,28 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
                 deferred = true;
                 i += 1;
             }
-            "-y" | "--yes" => {
+            "-y" | "--yes" | "--force" => {
+                yes_flag = true;
+                i += 1;
+            }
+            "--require-approval" => {
+                require_approval = true;
+                i += 1;
+            }
+            "--ensure" => {
+                ensure_mgr = true;
+                i += 1;
+            }
+            "--deploy-uncertified-engine" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --deploy-uncertified-engine requires a reason");
+                    return 2;
+                };
+                uncertified_reason = Some(val.clone());
+                i += 2;
+            }
+            s if s.starts_with("--deploy-uncertified-engine=") => {
+                uncertified_reason = Some(s["--deploy-uncertified-engine=".len()..].to_owned());
                 i += 1;
             }
             "--wait" => {
@@ -852,7 +1744,9 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
                 i += 1;
             }
             "-h" | "--help" => {
-                println!("Usage: tofu ctl restart [--deferred] [--wait SECONDS | --no-wait] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]");
+                println!(
+                    "Usage: tofu ctl restart [--deferred] [-y|--yes|--force] [--wait SECONDS | --no-wait] [--require-approval] [--ensure] [--deploy-uncertified-engine REASON] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]"
+                );
                 return 0;
             }
             other => {
@@ -864,6 +1758,52 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
 
     let project = config.canonical_project();
     let project_text = project.to_string_lossy().into_owned();
+    let server_env = collect_forwarded_server_env(&project);
+    if !deferred {
+        if let Some(option_err) =
+            doctor::validate_forwarded_server_options(&project, passthrough, &server_env)
+        {
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({"ok": false, "error": option_err}))
+                );
+            } else {
+                eprintln!("Cannot restart Tofu: {option_err}");
+            }
+            return 2;
+        }
+    }
+
+    if uncertified_reason.is_some() && !approval::stdin_is_tty() {
+        eprintln!(
+            "Cannot restart Tofu: --deploy-uncertified-engine is an operator decision and is \
+             accepted only from an interactive terminal; nothing was changed."
+        );
+        return 2;
+    }
+
+    let approval_id = if !deferred {
+        match check_live_and_approve(
+            config,
+            &project,
+            ApprovalAction::Restart,
+            yes_flag,
+            require_approval,
+        ) {
+            Ok(id) => id,
+            Err(code) => return code,
+        }
+    } else {
+        None
+    };
+
+    if ensure_mgr {
+        if let Err(err) = ensure_manager_ready(config, DEFAULT_ENSURE_TIMEOUT_SECS, true) {
+            return emit_ensure_error(config, err);
+        }
+    }
+
     let timeout = config
         .timeout_override
         .unwrap_or(DEFAULT_LIFECYCLE_TIMEOUT_SECS);
@@ -878,21 +1818,30 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
             }),
         )
     } else {
-        let server_env = collect_forwarded_server_env(&project);
         let server_args_val = if passthrough.is_empty() {
             Value::Null
         } else {
             json!(passthrough)
         };
-        (
-            "/restart",
-            json!({
-                "projectPath": project_text,
-                "source": config.source,
-                "serverArgs": server_args_val,
-                "serverEnv": server_env,
-            }),
-        )
+        let mut map = Map::new();
+        map.insert("projectPath".into(), json!(project_text));
+        map.insert("source".into(), json!(config.source));
+        map.insert("serverArgs".into(), server_args_val);
+        map.insert("serverEnv".into(), json!(server_env));
+        if let Some(reason) = &uncertified_reason {
+            let operator = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_default();
+            map.insert(
+                "engineOverride".into(),
+                json!({
+                    "reason": reason,
+                    "door": "tofu ctl restart",
+                    "operator": operator,
+                }),
+            );
+        }
+        ("/restart", Value::Object(map))
     };
 
     let resp = match http_client::post_json(
@@ -903,20 +1852,34 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
         timeout,
     ) {
         Ok(resp) => resp,
-        Err(err) => return emit_manager_unavailable(config, "restart", &err),
+        Err(err) => {
+            if approval_id.is_some() {
+                approval::append_restart_outcome_log(
+                    &project,
+                    &config.source,
+                    false,
+                    "manager",
+                    &err.to_string(),
+                );
+            }
+            return emit_manager_unavailable(config, "restart", &err);
+        }
     };
 
     let ok = resp.json.get("ok") == Some(&Value::Bool(true));
     if !ok {
+        let msg = resp
+            .json
+            .get("message")
+            .or_else(|| resp.json.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("restart failed");
+        if approval_id.is_some() {
+            approval::append_restart_outcome_log(&project, &config.source, false, "manager", msg);
+        }
         if config.json {
             println!("{}", python_pretty(&resp.json));
         } else {
-            let msg = resp
-                .json
-                .get("message")
-                .or_else(|| resp.json.get("error"))
-                .and_then(Value::as_str)
-                .unwrap_or("restart failed");
             eprintln!("Restart failed: {msg}");
         }
         return 1;
@@ -926,6 +1889,9 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
         || resp.json.get("observed").and_then(Value::as_str) == Some("maintenance");
     if deferred || maintenance || !wait_explicit || wait_secs <= 0.0 || status_is_ready(&resp.json)
     {
+        if approval_id.is_some() {
+            approval::append_restart_outcome_log(&project, &config.source, true, "ready", "");
+        }
         if config.json {
             println!("{}", python_pretty(&resp.json));
         } else if deferred {
@@ -948,6 +1914,23 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
     let final_status = poll_until_ready(config, &project_text, wait_secs).unwrap_or(resp.json);
     let ready = status_is_ready(&final_status)
         || final_status.get("observed").and_then(Value::as_str) == Some("maintenance");
+    if approval_id.is_some() {
+        approval::append_restart_outcome_log(
+            &project,
+            &config.source,
+            ready,
+            if ready {
+                "ready"
+            } else {
+                "new generation readiness"
+            },
+            if ready {
+                ""
+            } else {
+                "new worker did not become ready before wait timeout"
+            },
+        );
+    }
     if config.json {
         println!("{}", python_pretty(&final_status));
     } else if ready {
@@ -1308,4 +2291,28 @@ pub fn cmd_doctor_like(config: &CtlConfig, args: &[String], mode: DoctorMode) ->
             .unwrap_or(DEFAULT_PROBE_TIMEOUT_SECS),
     };
     run_doctor(&opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_recovery_crontab_replaces_guard_and_preserves_unrelated() {
+        let existing = "\
+0 3 * * * /usr/local/bin/backup.sh
+* * * * * /srv/tofu/deploy/tofu_guard.sh --check # tofu_guard
+@reboot cd /srv/tofu && python serverctl.py ensure # tofu_manager
+";
+        let rendered = render_recovery_crontab(
+            existing,
+            Path::new("/srv/my tofu"),
+            Path::new("/usr/local/bin/tofu"),
+        );
+        assert!(rendered.contains("0 3 * * * /usr/local/bin/backup.sh"));
+        assert!(!rendered.contains("tofu_guard"));
+        assert_eq!(rendered.matches("# tofu_manager").count(), 2);
+        assert!(rendered.contains("'/srv/my tofu'"));
+        assert!(rendered.contains("ctl ensure --project '/srv/my tofu'"));
+    }
 }

@@ -356,6 +356,37 @@ def test_bing_market_and_arxiv_query_parity(rust_cli, query, lang):
                 'source': 'Bing',
             },
         ),
+        (
+            'vLLM 推理加速原理',
+            {
+                'title': 'vLLM: Easy, Fast, and Cheap LLM Serving with PagedAttention',
+                'snippet': 'vLLM is a high-throughput LLM inference engine.',
+                'url': 'https://docs.vllm.ai/',
+                'full_content': 'vLLM is a high-throughput inference and serving engine for '
+                                'LLMs. PagedAttention enables fast inference.',
+                'source': 'Bing',
+            },
+        ),
+        (
+            'vLLM inference acceleration',
+            {
+                'title': 'vLLM 推理加速原理与实践',
+                'snippet': 'vLLM 是一个高吞吐的大模型推理引擎。',
+                'url': 'https://zh.example/vllm',
+                'full_content': 'vLLM 使用 PagedAttention 实现高吞吐的大模型推理加速，支持连续批处理。',
+                'source': 'Bing',
+            },
+        ),
+        (
+            '扩散模型 采样 加速',
+            {
+                'title': '拡散モデルの高速サンプリング',
+                'snippet': '拡散モデルのサンプリングを高速化する手法。',
+                'url': 'https://ja.example/diffusion',
+                'full_content': '拡散モデルは反復的なノイズ除去によって画像を生成する。高速サンプラーはステップ数を削減する。',
+                'source': 'Bing',
+            },
+        ),
     ],
 )
 def test_quality_relevance_parity(rust_cli, query, row):

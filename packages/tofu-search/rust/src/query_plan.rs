@@ -285,11 +285,12 @@ pub fn script_families(text: &str) -> Vec<String> {
     for ch in text.chars() {
         if ch.is_ascii_alphabetic() {
             set.insert("latin");
-        } else if matches!(
-            ch,
-            '\u{3400}'..='\u{9fff}' | '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}'
-        ) {
-            set.insert("east_asian");
+        } else if matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}') {
+            set.insert("han");
+        } else if matches!(ch, '\u{3040}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}') {
+            set.insert("kana");
+        } else if ('\u{ac00}'..='\u{d7af}').contains(&ch) {
+            set.insert("hangul");
         } else if ('\u{0400}'..='\u{052f}').contains(&ch) {
             set.insert("cyrillic");
         } else if ('\u{0600}'..='\u{06ff}').contains(&ch) {

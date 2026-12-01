@@ -65,16 +65,75 @@ fn sniff_meta_charset(raw: &[u8]) -> Option<String> {
     None
 }
 
-/// Decode raw HTTP bytes into UTF-8 text with BOM/meta/hint/CJK charset fallback.
-/// Matches `tofu_search/fetch/utils.py:_decode_bytes`.
+/// Decode a declared HTML5 BOM before any charset sniff/heuristic.
+/// UTF-32LE (`FF FE 00 00`) MUST precede UTF-16LE (`FF FE`) because it starts
+/// with the shorter two-byte BOM.
+fn decode_declared_bom(raw: &[u8]) -> Option<(String, &'static str)> {
+    if let Some(rest) = raw.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+        let (chunks, rem) = rest.as_chunks::<4>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(chunks.len());
+        for chunk in chunks {
+            let cp = u32::from_be_bytes(*chunk);
+            out.push(char::from_u32(cp)?);
+        }
+        return Some((out, "utf-32be"));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
+        let (chunks, rem) = rest.as_chunks::<4>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(chunks.len());
+        for chunk in chunks {
+            let cp = u32::from_le_bytes(*chunk);
+            out.push(char::from_u32(cp)?);
+        }
+        return Some((out, "utf-32le"));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        let s = std::str::from_utf8(rest).ok()?;
+        return Some((s.to_string(), "utf-8"));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        let (chunks, rem) = rest.as_chunks::<2>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let units = chunks.iter().map(|c| u16::from_be_bytes(*c));
+        let mut out = String::with_capacity(chunks.len());
+        for decoded in char::decode_utf16(units) {
+            out.push(decoded.ok()?);
+        }
+        return Some((out, "utf-16be"));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        let (chunks, rem) = rest.as_chunks::<2>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let units = chunks.iter().map(|c| u16::from_le_bytes(*c));
+        let mut out = String::with_capacity(chunks.len());
+        for decoded in char::decode_utf16(units) {
+            out.push(decoded.ok()?);
+        }
+        return Some((out, "utf-16le"));
+    }
+    None
+}
+
+/// Decode raw HTTP bytes into UTF-8 text with strict HTML5 BOM precedence
+/// (`UTF-32BE`/`UTF-32LE`/`UTF-8`/`UTF-16BE`/`UTF-16LE`) followed by
+/// meta/hint/CJK charset fallback. Matches `tofu_search/fetch/utils.py:_decode_bytes`.
 pub fn decode_html_bytes(raw: &[u8], hint: Option<&str>) -> (String, String) {
     if raw.is_empty() {
         return (String::new(), "utf-8".to_string());
     }
-    // Check BOM first (UTF-8 / UTF-16LE / UTF-16BE).
-    if let Some((enc, bom_len)) = Encoding::for_bom(raw) {
-        let (cow, _) = enc.decode_without_bom_handling(&raw[bom_len..]);
-        return (cow.into_owned(), enc.name().to_lowercase());
+    // A declared BOM outranks every charset guess (HTML5 encoding sniffing).
+    if let Some((decoded, label)) = decode_declared_bom(raw) {
+        return (decoded, label.to_string());
     }
     let meta_enc = sniff_meta_charset(raw);
     let mut cands: Vec<String> = Vec::new();
@@ -88,7 +147,7 @@ pub fn decode_html_bytes(raw: &[u8], hint: Option<&str>) -> (String, String) {
             cands.push(norm);
         }
     }
-    for fb in ["gb18030", "gbk", "big5", "windows-1252"] {
+    for fb in ["gb18030", "gbk", "big5", "latin-1"] {
         cands.push(fb.to_string());
     }
     let mut seen: HashSet<String> = HashSet::new();
@@ -2244,6 +2303,39 @@ mod tests {
         let (decoded, enc) = decode_html_bytes(gbk_bytes, None);
         assert_eq!(decoded, "中文");
         assert!(enc.contains("gb"));
+    }
+
+    #[test]
+    fn decodes_unicode_boms_with_html5_precedence() {
+        let sample = "<h1>Hello 世界</h1>";
+        // UTF-8 BOM
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(sample.as_bytes());
+        assert_eq!(decode_html_bytes(&utf8_bom, Some("gbk")).0, sample);
+        // UTF-16BE BOM
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in sample.encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_html_bytes(&utf16be, None).0, sample);
+        // UTF-16LE BOM
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in sample.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_html_bytes(&utf16le, None).0, sample);
+        // UTF-32BE BOM
+        let mut utf32be = vec![0x00, 0x00, 0xFE, 0xFF];
+        for ch in sample.chars() {
+            utf32be.extend_from_slice(&(ch as u32).to_be_bytes());
+        }
+        assert_eq!(decode_html_bytes(&utf32be, None).0, sample);
+        // UTF-32LE BOM (must take precedence over shorter UTF-16LE FF FE prefix!)
+        let mut utf32le = vec![0xFF, 0xFE, 0x00, 0x00];
+        for ch in sample.chars() {
+            utf32le.extend_from_slice(&(ch as u32).to_le_bytes());
+        }
+        assert_eq!(decode_html_bytes(&utf32le, None).0, sample);
     }
 
     #[test]

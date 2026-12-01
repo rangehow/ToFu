@@ -9,7 +9,10 @@ import {
   resolveRuntimeAction,
   setRuntimeService,
 } from './runtime/app-runtime.js';
-import { _onLanguageChange, t } from './i18n';
+import { _i18nLang, _onLanguageChange, t, UI_LANGUAGES, type UiLanguage } from './i18n';
+import { createLanguageMirror } from './i18n/language-mirror';
+import type { createUsersEndpoints } from './api/endpoint-registry/users';
+import { createButton, toast, type ToastHandle } from './ui';
 import { installActionRegistry, registerAction, resolveRegisteredAction } from './action-registry';
 import { type FeatureCallable } from './runtime-bridge';
 import { connectFeatureRuntime, getFeatureBinding } from './feature-registry';
@@ -256,6 +259,81 @@ registerAction('jumpToPage', jumpToPage);
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 
+// The picker remains authoritative in i18n. Only explicit choices write the
+// owner mirror; startup creates it if absent and never overwrites another device.
+const selectableLanguages = new Set<string>(UI_LANGUAGES.map(language => language.code));
+const isUiLanguage = (language: unknown): language is UiLanguage => (
+  typeof language === 'string' && selectableLanguages.has(language)
+);
+const languageUsers = () => {
+  const api = getRuntimeService('Api') as { users?: ReturnType<typeof createUsersEndpoints> } | undefined;
+  if (!api?.users) throw new Error('users API unavailable');
+  return api.users;
+};
+let languageSyncWarning: ToastHandle | null = null;
+let languageSelectionFailed = false;
+let failedLanguageChoice: UiLanguage | null = null;
+let retryMirrorInitialization = false;
+const showLanguageSyncFailure = () => {
+  if (languageSyncWarning && !languageSyncWarning.el.isConnected) languageSyncWarning = null;
+  if (!languageSyncWarning) {
+    languageSyncWarning = toast(`${t('settings.language')}: ${t('modelCatalog.aa.statusUnavailable')}`,
+      { variant: 'error', duration: 0 });
+    languageSyncWarning.el.appendChild(createButton({
+      label: t('folder.settings.retry'), size: 'sm',
+      onClick: () => {
+        if (failedLanguageChoice) _onLanguageChange(failedLanguageChoice);
+        else if (retryMirrorInitialization) languageMirror.initialize(_i18nLang);
+        else languageMirror.choose(_i18nLang);
+      },
+    }));
+  }
+};
+let explicitLanguageChoice = false;
+const languageMirror = createLanguageMirror({
+  owner: async () => {
+    await runtimeReady;
+    const resolveOwner = getRuntimeService('initCurrentUserId');
+    return typeof resolveOwner === 'function' ? await resolveOwner() : null;
+  },
+  read: signal => languageUsers().readUiLanguage(signal),
+  initialize: (owner, language, signal) => languageUsers().initializeUiLanguage(owner, language, signal),
+  write: (owner, language, revision, signal) => languageUsers().setUiLanguage(owner, language, revision, signal),
+  isConflict: error => error instanceof ApiError && error.status === 409,
+  isLanguage: isUiLanguage,
+  status: status => {
+    if (status === 'synced' && !languageSelectionFailed) {
+      languageSyncWarning?.dismiss();
+      languageSyncWarning = null;
+    } else if (status === 'mismatch') {
+      // Retrying a confirmed mismatch is an explicit choice to synchronize the
+      // current UI value. A failed initial request remains create-only.
+      retryMirrorInitialization = false;
+      showLanguageSyncFailure();
+    } else if (status === 'unsynced') {
+      showLanguageSyncFailure();
+    }
+  },
+});
+window.addEventListener('tofu:language-change', event => {
+  const detail = (event as CustomEvent<{ language?: unknown; source?: string }>).detail;
+  if (detail?.source !== 'user' || !isUiLanguage(detail.language)) return;
+  explicitLanguageChoice = true;
+  retryMirrorInitialization = false;
+  languageSelectionFailed = false;
+  failedLanguageChoice = null;
+  languageMirror.choose(detail.language);
+});
+window.addEventListener('tofu:language-change-failed', event => {
+  const language = (event as CustomEvent<{ language?: unknown }>).detail?.language;
+  languageSelectionFailed = true;
+  failedLanguageChoice = isUiLanguage(language) ? language : null;
+  showLanguageSyncFailure();
+});
+window.addEventListener('pagehide', event => {
+  if (!(event as PageTransitionEvent).persisted) languageMirror.dispose();
+});
+
 /* The settings language picker (static/settings_panels/general.html) names
  * `_onLanguageChange('<code>')` in declarative data-tofu-action attributes.
  * Its owner is the i18n module — an import, not a section-owned top-level
@@ -336,6 +414,10 @@ const installIntentFeaturePreload = (): void => {
 export function startApplication(): Promise<void> {
   return Promise.resolve(runtimeReady).then(() => {
     installIntentFeaturePreload();
+    if (!explicitLanguageChoice) {
+      retryMirrorInitialization = true;
+      languageMirror.initialize(_i18nLang);
+    }
     installWorkspaceNavigation(async page => {
       if (page === 'chat') {
         const exit = getFeatureBinding('exitPaperMode');

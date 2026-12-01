@@ -179,6 +179,7 @@ def _run_harness(tmp_path, scenario: str) -> dict:
         capture_output=True,
         text=True,
         timeout=30,
+        cwd=ROOT,
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout.strip().splitlines()[-1])
@@ -822,6 +823,90 @@ def test_matrix_toolbar_static_contract():
     assert "stg-mcard" not in shared
     assert "stg-provider-v2-foot" not in shared
     assert "stg-v2-model-row" not in shared
+
+
+def test_matrix_model_card_rows_keep_layout_boundaries(tmp_path):
+    """The provider card's identity, badges and meta stay in separate rows.
+
+    A long model id must ellipsize inside the identity row; state/preset/count
+    badges keep their intrinsic width and wrap only as whole badges; the
+    metadata line wraps on its own row. These are the layout primitives the
+    narrow provider matrix depends on, checked from the shipped renderer and
+    sheet so a regression back to one inline soup fails without a browser.
+    """
+    out = _run_harness(tmp_path, r"""
+  // Two wire ids under one offering produce the root + alias label rows.
+  global._stgModelRouting.deployments.push({
+    deployment_id: 'dep-esm-alt', offering_id: 'off-esm',
+    connection_id: 'p1-conn', wire_model_id: 'esm-alt', enabled: true,
+    identity_confidence: 'high', probe_status: 'unprobed', priority: 1,
+  });
+  out.html = _renderAccessMatrix('p1');
+  const nodePath = require('node:path');
+  const {JSDOM} = require(nodePath.join(process.cwd(), 'node_modules/jsdom'));
+  const css = require('fs').readFileSync(nodePath.join(process.cwd(),
+    'frontend/src/styles/settings/07-access-matrix.css'), 'utf8');
+  const dom = new JSDOM('<!doctype html><html><head><style>' + css +
+    '</style></head><body>' + out.html + '</body></html>',
+    {pretendToBeVisual: true});
+  const w = dom.window, d = w.document;
+  const style = (el, props) => {
+    const s = w.getComputedStyle(el);
+    return Object.fromEntries(props.map(p => [p, s[p]]));
+  };
+  const rootCell = d.querySelector('.stg-mx-row.is-root .stg-mx-model');
+  const aliasCell = d.querySelector('.stg-mx-row.is-alias .stg-mx-model');
+  const card = rootCell.querySelector('.stg-mx-model-card');
+  const identity = card.querySelector('.stg-mx-identity');
+  const badges = card.querySelector('.stg-mx-badges');
+  const meta = card.querySelector('.stg-mx-meta');
+  const mid = identity.querySelector('.stg-mx-mid');
+  const toggle = identity.querySelector('.stg-mx-gtoggle');
+  const count = badges.querySelector('.stg-mx-aliascount');
+  const chip = d.createElement('span');
+  chip.className = 'stg-mx-chip pending';
+  d.body.appendChild(chip);
+  out.layout = {
+    rootCard: !!card,
+    aliasCard: !!aliasCell.querySelector('.stg-mx-model-card'),
+    cardChildren: [...card.children].map(n => n.className),
+    rootActionsOutsideCard: !card.contains(rootCell.querySelector('.stg-mx-rowacts')),
+    cardStyle: style(card, ['display', 'width', 'minWidth']),
+    identityStyle: style(identity, ['display', 'flexWrap', 'minWidth']),
+    toggleStyle: style(toggle, ['flexGrow', 'flexShrink']),
+    midStyle: style(mid, ['flexGrow', 'overflow', 'textOverflow',
+                           'whiteSpace', 'minWidth', 'maxWidth']),
+    badgesStyle: style(badges, ['display', 'flexWrap', 'minWidth']),
+    countStyle: style(count, ['flexGrow', 'flexShrink', 'whiteSpace']),
+    chipStyle: style(chip, ['whiteSpace']),
+    metaStyle: style(meta, ['display', 'flexWrap', 'width', 'minWidth']),
+    cellStyle: style(rootCell, ['width', 'minWidth', 'boxSizing']),
+  };
+""")
+    layout = out["layout"]
+    assert layout["rootCard"] and layout["aliasCard"]
+    assert layout["rootActionsOutsideCard"]
+    assert layout["cardChildren"] == [
+        "stg-mx-identity", "stg-mx-badges", "stg-mx-meta"]
+    assert layout["cardStyle"] == {
+        "display": "grid", "width": "100%", "minWidth": "0"}
+    assert layout["identityStyle"] == {
+        "display": "flex", "flexWrap": "nowrap", "minWidth": "0"}
+    assert layout["toggleStyle"] == {"flexGrow": "0", "flexShrink": "0"}
+    assert layout["midStyle"] == {
+        "flexGrow": "1", "overflow": "hidden", "textOverflow": "ellipsis",
+        "whiteSpace": "nowrap", "minWidth": "0", "maxWidth": "100%",
+    }
+    assert layout["badgesStyle"] == {
+        "display": "flex", "flexWrap": "wrap", "minWidth": "0"}
+    assert layout["countStyle"] == {
+        "flexGrow": "0", "flexShrink": "0", "whiteSpace": "nowrap"}
+    assert layout["chipStyle"] == {"whiteSpace": "nowrap"}
+    assert layout["metaStyle"] == {
+        "display": "flex", "flexWrap": "wrap", "width": "100%",
+        "minWidth": "0"}
+    assert layout["cellStyle"] == {
+        "width": "50%", "minWidth": "170px", "boxSizing": "border-box"}
 
 
 def test_all_wire_pool_logical_head_and_shared_grants(tmp_path):

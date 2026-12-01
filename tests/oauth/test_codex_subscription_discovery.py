@@ -279,6 +279,72 @@ def test_login_completion_refreshes_before_provider_ready_and_does_not_wake_work
     catalog_refresh.assert_called_once()
 
 
+def test_cold_start_status_route_projects_new_models_enabled(subscription, monkeypatch):
+    """One Settings-opening status read settles the catalog before projection.
+
+    The route is the first-frame boundary: its refresh runs before the status
+    projection, so the returned model ids already contain newly discovered
+    supply and the admitted offerings are enabled/granted. A static-table
+    response followed by a later background poll fails the first assertion.
+    """
+    from quart import Quart, g
+    import routes.api_v1.oauth as oauth_route
+
+    # The fixture returns the Codex token for every provider; keep the
+    # all-subscription refresh scoped to the one connected provider.
+    monkeypatch.setattr(
+        'lib.oauth.token_store.load_token',
+        lambda name: subscription.token if name == 'codex' else {})
+
+    before = outbound.managed_oauth_provider_status(
+        'codex', owner_user_id=1, repository=subscription.repo)
+    assert set(NEW_MODELS).isdisjoint(before['model_ids'])
+
+    def get_status(*_args, **_kwargs):
+        return outbound.managed_oauth_provider_status(
+            'codex', owner_user_id=1, repository=subscription.repo)
+
+    app = Quart(__name__)
+    app.register_blueprint(oauth_route.api_v1_oauth_bp)
+
+    @app.before_request
+    async def _principal():
+        from lib.api_keys._context import local_admin_context
+        from routes.api_v1.auth import _stamp_principal
+        g.auth_ctx = local_admin_context()
+        _stamp_principal()
+
+    with mock.patch('lib.oauth.plan_accounts.refresh_plan_supplies', return_value={}), \
+         mock.patch.object(oauth_route, '_reconcile_oauth_throttled', return_value=None), \
+         mock.patch.object(oauth_route, '_with_egress_state',
+                           side_effect=lambda status, *_: status), \
+         mock.patch.object(oauth_route, '_with_quota_state',
+                           side_effect=lambda status, *_: status), \
+         mock.patch('lib.oauth.token_store.token_snapshot',
+                    side_effect=lambda: nullcontext()), \
+         mock.patch('lib.oauth.manager.get_oauth_status', side_effect=get_status):
+
+        async def go():
+            client = app.test_client()
+            response = await client.get('/api/v1/oauth/status?provider=codex')
+            assert response.status_code == 200, await response.get_data(as_text=True)
+            return await response.get_json()
+
+        payload = asyncio.run(go())
+
+    assert payload['ok'] is True
+    assert set(NEW_MODELS) <= set(payload['model_ids'])
+    document = subscription.repo.get(subscription.boundary).document
+    scoped = _codex_credential(document)['authorization'].get(
+        'codex_account_grants', {}).get(FINGERPRINT, [])
+    for model_id in NEW_MODELS:
+        offering = _offering(document, model_id)
+        assert offering['enabled'] is True
+        assert offering['identity_state'] == 'confirmed'
+        assert {'creator_id': 'openai', 'model_id': model_id,
+                'wire_model_id': model_id} in scoped
+
+
 def test_settings_status_refreshes_all_subscription_catalogs():
     from quart import Quart, g
     import routes.api_v1.oauth as oauth_route

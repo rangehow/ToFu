@@ -1002,6 +1002,7 @@ def test_sidecar_turn_pair_enforces_lane_serialization(storage, monkeypatch):
             require_parent_is_lane_tail=True,
         )
     assert advanced.value.code == 'lane_advanced'
+    assert advanced.value.turn['turnId'] == first['turn']['turnId']
 
 
 def test_human_turn_atomically_supersedes_goal_continuation_intent(

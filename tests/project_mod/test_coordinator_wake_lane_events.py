@@ -11,6 +11,9 @@ saw starts no Turn"):
   re-derived the same final "request was stopped" verdict for dead requests.
 - M3: a wake queued during a Turn started right after that Turn ended, although
   the Turn had already been told the results it was for, and only polled.
+- M4: a wake whose birth met ``lane_advanced`` was reported as
+  ``WakeEvidenceChanged``, so one racing lane reopened the same fault episode
+  (wake 492fbb47: 5 episodes, 11 lane_busy, 0 Turns in 5.25 h).
 """
 import pytest
 
@@ -18,7 +21,7 @@ from tests.project_mod.test_coordinator_continuation import (
     run as run, controls, delegate, end, ready)
 from tests.project_mod.test_coordinator_result_wake import board as board, iso
 from tests.project_mod.test_coordinator_workers import runtime as runtime, base_runtime, context
-from lib.project_dispatch import continuation
+from lib.project_dispatch import continuation, pending_wakes
 from lib.turn_lifecycle import LifecycleConflict
 
 pytestmark = pytest.mark.unit
@@ -29,9 +32,13 @@ def lane_hints():
     """The lane hints are process-local; every spec starts and ends without any."""
     continuation._LANE_HOLDS.clear()
     continuation._LANE_OBSERVATIONS.clear()
+    pending_wakes._PENDING.pop((7, '/project'), None)
+    pending_wakes._DUE.pop((7, '/project'), None)
     yield
     continuation._LANE_HOLDS.clear()
     continuation._LANE_OBSERVATIONS.clear()
+    pending_wakes._PENDING.pop((7, '/project'), None)
+    pending_wakes._DUE.pop((7, '/project'), None)
 
 
 def busy_lane(r, attempt_id='busy-attempt'):
@@ -107,6 +114,110 @@ def test_an_unreadable_holder_falls_back_to_the_ordinary_birth(run, monkeypatch)
         return read(attempt_id, **kwargs)
     monkeypatch.setattr(r.c.repo, 'attempt_get', flaky)
     assert r.wake() == ['deferred'] and births == ['coordinator', 'coordinator']
+
+
+def test_three_lane_advanced_conflicts_defer_without_a_wake_fault(run, monkeypatch):
+    """Another Turn winning the lane before the wake's birth is concurrency, not changed evidence."""
+    r = run
+    worker = delegate(r)
+    end(r, worker)
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    faults = []
+    monkeypatch.setattr('lib.router.watchdog.signals.report_coordinator_wake_failure',
+                        lambda owner, project, error, **kwargs: faults.append(
+                            (owner, project, error, kwargs)))
+    births, advancing = [], [True]
+    create = r.service.commands.create_turn
+
+    def advanced(conv, owner, request, **kwargs):
+        births.append(conv)
+        if advancing[0]:
+            raise LifecycleConflict('lane_advanced', 'The conversation changed before admission.')
+        return create(conv, owner, request, **kwargs)
+    r.service.commands.create_turn = advanced
+
+    for _ in range(3):
+        assert r.wake() == ['deferred']
+    assert births == ['coordinator'] * 3, 'every attempt met the same lane race'
+    assert faults == [], 'a lane race is not a WakeEvidenceChanged fault'
+    assert pending_wakes.PendingWakes(7, '/project', client=r.c.repo.client).entries() == {}
+    assert len(controls(r)) == 1 and controls(r)[0]['execution'] is None
+
+    # The lane is free again: the retained wake is born normally.
+    advancing[0] = False
+    assert r.wake() == ['accepted']
+    assert controls(r)[0]['execution'] is not None
+    assert faults == []
+
+
+def test_lane_advanced_holds_the_wake_on_the_advancing_turn(run, monkeypatch):
+    """The conflict names its Turn, so later passes wait for that Turn instead of retrying."""
+    r = run
+    worker = delegate(r)
+    end(r, worker)
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    r.attempts['advancing-attempt'] = {'attemptId': 'advancing-attempt',
+        'conversationId': 'coordinator', 'turnId': 'advancing-turn',
+        'taskId': 'advancing-task', 'status': 'running', 'createdAt': 1_000_600}
+    faults = []
+    monkeypatch.setattr('lib.router.watchdog.signals.report_coordinator_wake_failure',
+                        lambda owner, project, error, **kwargs: faults.append(
+                            (owner, project, error, kwargs)))
+    births = []
+    create = r.service.commands.create_turn
+
+    def advanced(conv, owner, request, **kwargs):
+        births.append(conv)
+        raise LifecycleConflict('lane_advanced', 'The conversation changed before admission.',
+                                {'turnId': 'advancing-turn',
+                                 'currentAttemptId': 'advancing-attempt'})
+    r.service.commands.create_turn = advanced
+
+    for _ in range(3):
+        assert r.wake() == ['deferred']
+    assert births == ['coordinator'], 'the advancing Turn holds every further pass'
+    assert faults == [] and len(controls(r)) == 1
+    assert controls(r)[0]['execution'] is None
+    assert continuation._LANE_HOLDS[(7, 'coordinator')] == 'advancing-attempt'
+
+    # The advancing Turn ends; the lane's own settlement drains the held wake once.
+    r.attempts['advancing-attempt']['status'] = 'completed'
+    r.service.commands.create_turn = create
+    assert r.wake() == ['accepted']
+    assert controls(r)[0]['execution'] is not None
+    assert faults == []
+
+
+def test_a_changed_wake_frontier_still_records_its_watchdog_fault(run, monkeypatch):
+    """The CAS deriving another wake is real changed evidence and keeps its signal."""
+    r = run
+    worker = delegate(r)
+    end(r, worker)
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    faults = []
+    monkeypatch.setattr('lib.router.watchdog.signals.report_coordinator_wake_failure',
+                        lambda owner, project, error, **kwargs: faults.append(
+                            (owner, project, error, kwargs)))
+    real, seen = continuation._proposal, []
+
+    def changing(repository, value, source):
+        proposal = real(repository, value, source)
+        seen.append(proposal)
+        if len(seen) == 2 and proposal is not None:
+            from copy import deepcopy
+            proposal = deepcopy(proposal)
+            proposal['request']['brief'] += ' changed under the CAS'
+        return proposal
+    monkeypatch.setattr(continuation, '_proposal', changing)
+
+    assert r.wake() == ['deferred']
+    assert not controls(r), 'the CAS refused before writing the wake row'
+    assert len(faults) == 1
+    owner, project, error, kwargs = faults[0]
+    assert isinstance(error, continuation.WakeEvidenceChanged)
+    assert kwargs['wake'].startswith('pending:source:coordinator-attempt:')
+    assert 'source:coordinator-attempt' in pending_wakes.PendingWakes(
+        7, '/project', client=r.c.repo.client).entries()
 
 
 def test_a_final_authority_verdict_retires_the_request_after_one_evaluation(run, monkeypatch):

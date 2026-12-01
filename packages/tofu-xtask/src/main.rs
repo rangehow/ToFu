@@ -47,6 +47,13 @@
 //! | `contracts/native_checkpoint_storage_abi_v1.json` | `contracts/native_checkpoint_storage_abi_v1.h`, `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs`, `lib/native_binary/generated_checkpoint_storage_contract.py`, `lib/storage_authority_sql/generated_checkpoint_storage_contract.py` |
 //! | `contracts/native_html_projection_abi_v1.json` | `packages/tofu-runtime/src/generated_html_projection_abi.rs`, `lib/agent_core/native_html_projection_contract.py` |
 //! | `contracts/native_agent_stdio_v1.schema.json` | `packages/tofu-runtime/src/generated_usage_aggregate.rs` |
+//! | `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` | `contracts/fixtures/{events,push,sync_v3}/*.json` (87 golden wire fixtures) |
+//! | `tofu_workers/executor.py` | `packages/tofu-search/tofu_search/_worker_executor.py`, `plugins/tofu-trading/tofu_trading/_worker_executor.py` |
+//! | `tofu_workers/resources.py` (+ process_group, pdf_validation_limits, url_blocklist) | `packages/tofu-search/tofu_search/generated_{resources,process_groups,process_lifetime,url_blocklist}.py` |
+//! | `lib/orchestration/loop_policy.py` (+ loop_runtime, _stuck, _handoff, _config) | `packages/tofu-runtime/src/generated_loop_policy.rs` |
+//! | `lib/agent_verdict/_handoff.py` | `frontend/src/conversation/presentation/agent-machine-tokens.generated.ts`, `packages/tofu-db/src/turn/agent_machine_tokens.generated.rs` |
+//! | `lib/agent_core/execution_session.py` (+ native stdio/checkpoint/artifact contracts) | `packages/tofu-runtime/src/execution_contract.rs`, `lib/agent_core/native_content_contract.py` |
+//! | `lib/orchestration/wire_formats.py` | `frontend/src/features/orchestration/wire-formats.generated.ts` |
 
 mod api_v1;
 mod api_v1_model_routing;
@@ -54,21 +61,28 @@ mod api_v4;
 mod automation;
 mod conversation_sync;
 mod events;
+mod execution_and_tokens;
 mod json;
 mod json_schema_ts;
 mod names;
 mod oauth;
+mod orchestration_and_docs;
 mod output;
+mod packaged_runtime;
 mod policy_and_abi;
 mod project_contracts;
+mod py_literal;
 mod python;
 mod schema_ts;
+mod sha256;
 mod storage_and_replay;
 mod storage_operations;
 mod storage_v2;
 mod tofudb_ir;
 mod tofusql_catalog;
+mod wire_fixtures;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -78,7 +92,8 @@ use serde_json::{Map, Value};
 
 use output::Output;
 
-const USAGE: &str = "usage: tofu-xtask contracts|<subcommand> [--check] [--root DIR]";
+const USAGE: &str =
+    "usage: tofu-xtask contracts|check|generate|<subcommand> [--check] [--root DIR]";
 
 #[derive(Default)]
 struct ModelRoutingOptions {
@@ -87,11 +102,13 @@ struct ModelRoutingOptions {
     typescript_output: Option<String>,
     inference_defaults_output: Option<String>,
     print_inference_defaults: bool,
+    print_contract: bool,
 }
 
 #[derive(Default)]
 struct ConversationSyncOptions {
     print_typescript: bool,
+    print_contract: bool,
     document_stdin: bool,
 }
 
@@ -104,8 +121,13 @@ struct TofudbIrOptions {
 #[derive(Default)]
 struct EmitOptions {
     document_stdin: bool,
+    input_stdin: bool,
     emit_stdout: bool,
     emit_json: bool,
+    print_contract: bool,
+    source: Option<String>,
+    source_dir: Option<PathBuf>,
+    sample_schema: Option<String>,
 }
 
 fn read(root: &Path, relative: &str) -> Result<String, String> {
@@ -581,6 +603,39 @@ fn native_usage_aggregate_outputs(root: &Path) -> Result<Vec<Output>, String> {
     )])
 }
 
+fn wire_fixtures_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    wire_fixtures::render_outputs(
+        &read(root, wire_fixtures::EVENTS_CONTRACT)?,
+        &read(root, wire_fixtures::SYNC_CONTRACT)?,
+    )
+}
+
+fn packaged_demand_workers_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let bytes = fs::read(root.join(packaged_runtime::WORKER_EXECUTOR_SOURCE))
+        .map_err(|e| format!("{}: {e}", packaged_runtime::WORKER_EXECUTOR_SOURCE))?;
+    packaged_runtime::render_packaged_demand_workers(&bytes)
+}
+
+fn packaged_search_runtime_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    packaged_runtime::render_packaged_search_runtime(root)
+}
+
+fn native_loop_policy_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![packaged_runtime::render_native_loop_policy(root)?])
+}
+
+fn agent_machine_tokens_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    execution_and_tokens::render_agent_machine_tokens_outputs(root)
+}
+
+fn rust_execution_contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    execution_and_tokens::render_rust_execution_contract_outputs(root)
+}
+
+fn orchestration_wire_formats_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    orchestration_and_docs::render_orchestration_wire_formats_outputs(root)
+}
+
 fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     let api = api_v1::load(&read(root, api_v1::CONTRACT)?)?;
     let events = events::load(&read(root, events::CONTRACT)?)?;
@@ -639,6 +694,13 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     outputs.extend(native_checkpoint_storage_abi_outputs(root)?);
     outputs.extend(native_html_projection_abi_outputs(root)?);
     outputs.extend(native_usage_aggregate_outputs(root)?);
+    outputs.extend(wire_fixtures_outputs(root)?);
+    outputs.extend(packaged_demand_workers_outputs(root)?);
+    outputs.extend(packaged_search_runtime_outputs(root)?);
+    outputs.extend(native_loop_policy_outputs(root)?);
+    outputs.extend(agent_machine_tokens_outputs(root)?);
+    outputs.extend(rust_execution_contract_outputs(root)?);
+    outputs.extend(orchestration_wire_formats_outputs(root)?);
     Ok(outputs)
 }
 
@@ -667,6 +729,8 @@ fn is_valid_command(command: &str) -> bool {
     matches!(
         command,
         "contracts"
+            | "check"
+            | "generate"
             | "storage-v2"
             | "api-v4"
             | "api-v1-model-routing"
@@ -699,6 +763,17 @@ fn is_valid_command(command: &str) -> bool {
             | "native-checkpoint-storage-abi"
             | "native-html-projection-abi"
             | "native-usage-aggregate"
+            | "wire-fixtures"
+            | "packaged-demand-workers"
+            | "packaged-search-runtime"
+            | "native-loop-policy"
+            | "native-token-rank-tables"
+            | "agent-machine-tokens"
+            | "rust-execution-contract"
+            | "orchestration-wire-formats"
+            | "orchestration-http-contract"
+            | "orchestration-authoring-metadata"
+            | "concept-index"
     )
 }
 
@@ -736,6 +811,14 @@ fn marker_for(command: &str) -> &'static str {
         "native-checkpoint-storage-abi" => policy_and_abi::CHECKPOINT_STORAGE_ABI_CONTRACT,
         "native-html-projection-abi" => policy_and_abi::HTML_PROJECTION_ABI_CONTRACT,
         "native-usage-aggregate" => policy_and_abi::USAGE_AGGREGATE_CONTRACT,
+        "wire-fixtures" => wire_fixtures::EVENTS_CONTRACT,
+        "packaged-demand-workers" => packaged_runtime::WORKER_EXECUTOR_SOURCE,
+        "packaged-search-runtime" => packaged_runtime::SEARCH_RUNTIME_OWNERS[0].0,
+        "native-loop-policy" => packaged_runtime::LOOP_POLICY_SOURCES[0],
+        "agent-machine-tokens" => execution_and_tokens::MACHINE_TOKENS_SOURCE,
+        "rust-execution-contract" => execution_and_tokens::EXEC_SESSION_SOURCE,
+        "orchestration-wire-formats" => orchestration_and_docs::WIRE_FORMATS_SOURCE,
+        "concept-index" => orchestration_and_docs::CONCEPT_README,
         _ => api_v1::CONTRACT,
     }
 }
@@ -749,8 +832,16 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
     let mut emit_opts = EmitOptions::default();
     let mut rest = arguments.iter();
     let command = rest.next().map(String::as_str);
-    let Some(cmd) = command.filter(|c| is_valid_command(c)) else {
+    let Some(raw_cmd) = command.filter(|c| is_valid_command(c)) else {
         return Err(USAGE.into());
+    };
+    let cmd = match raw_cmd {
+        "check" => {
+            check = true;
+            "contracts"
+        }
+        "generate" => "contracts",
+        other => other,
     };
     while let Some(argument) = rest.next() {
         match argument.as_str() {
@@ -771,17 +862,55 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
             "--print-inference-defaults" if cmd == "api-v1-model-routing" => {
                 model_routing.print_inference_defaults = true;
             }
+            "--print-contract" if cmd == "api-v1-model-routing" => {
+                model_routing.print_contract = true;
+            }
             "--print-typescript" if cmd == "conversation-sync" => {
                 conv_sync.print_typescript = true;
+            }
+            "--print-contract" if cmd == "conversation-sync" => {
+                conv_sync.print_contract = true;
             }
             "--document-stdin" if cmd == "conversation-sync" => {
                 conv_sync.document_stdin = true;
             }
+            "--source" if cmd == "api-v4" => {
+                emit_opts.source = Some(rest.next().ok_or(USAGE)?.clone());
+            }
+            "--print-contract" if cmd == "api-v4" => {
+                emit_opts.print_contract = true;
+            }
             "--document-stdin" if matches!(cmd, "tofusql-catalog" | "resource-policy") => {
                 emit_opts.document_stdin = true;
             }
-            "--emit-stdout" if matches!(cmd, "tofusql-catalog" | "resource-policy") => {
+            "--input-stdin"
+                if matches!(
+                    cmd,
+                    "orchestration-http-contract" | "orchestration-authoring-metadata"
+                ) =>
+            {
+                emit_opts.input_stdin = true;
+            }
+            "--emit-stdout"
+                if matches!(
+                    cmd,
+                    "tofusql-catalog"
+                        | "resource-policy"
+                        | "orchestration-wire-formats"
+                        | "orchestration-http-contract"
+                        | "orchestration-authoring-metadata"
+                ) =>
+            {
                 emit_opts.emit_stdout = true;
+            }
+            "--source-dir" if cmd == "native-token-rank-tables" => {
+                emit_opts.source_dir = Some(PathBuf::from(rest.next().ok_or(USAGE)?));
+            }
+            "--sample-schema" if cmd == "wire-fixtures" => {
+                emit_opts.sample_schema = Some(rest.next().ok_or(USAGE)?.clone());
+            }
+            "--json" if cmd == "concept-index" => {
+                emit_opts.emit_json = true;
             }
             "--bundle-stdin" if cmd == "tofudb-ir" => {
                 ir_opts.bundle_stdin = true;
@@ -796,6 +925,8 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
                         | "native-checkpoint-storage-abi"
                         | "native-html-projection-abi"
                         | "native-usage-aggregate"
+                        | "wire-fixtures"
+                        | "agent-machine-tokens"
                 ) =>
             {
                 emit_opts.emit_json = true;
@@ -807,6 +938,28 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some(root) => root,
         None => repository_root(marker_for(cmd))?,
     };
+    if cmd == "api-v4" && emit_opts.print_contract {
+        let source_text = match &emit_opts.source {
+            Some(path) => fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?,
+            None => read(&root, api_v4::CONTRACT)?,
+        };
+        let doc = api_v4::load(&source_text)?;
+        let encoded =
+            serde_json::to_string(&doc).map_err(|e| format!("encode api-v4 contract JSON: {e}"))?;
+        print!("{encoded}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "api-v1-model-routing" && model_routing.print_contract {
+        let loaded = api_v1_model_routing::load(
+            &read(&root, api_v1_model_routing::CONTRACT)?,
+            &read(&root, api_v1_model_routing::ENTITY_SCHEMA)?,
+            &read(&root, api_v1_model_routing::RECIPE_SCHEMA)?,
+        )?;
+        let encoded = serde_json::to_string(loaded.document())
+            .map_err(|e| format!("encode model-routing contract JSON: {e}"))?;
+        print!("{encoded}");
+        return Ok(ExitCode::SUCCESS);
+    }
     if cmd == "api-v1-model-routing" && model_routing.print_inference_defaults {
         let source = model_routing
             .inference_defaults_source
@@ -814,6 +967,16 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
             .unwrap_or(api_v1_model_routing::INFERENCE_DEFAULTS_SOURCE);
         let rendered = api_v1_model_routing::render_inference_defaults(&read(&root, source)?)?;
         print!("{rendered}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "conversation-sync" && conv_sync.print_contract {
+        let loaded = conversation_sync::load(
+            &read(&root, conversation_sync::CONTRACT)?,
+            &read(&root, conversation_sync::API_RELEASE_CONTRACT)?,
+        )?;
+        let encoded = serde_json::to_string(loaded.document())
+            .map_err(|e| format!("encode conversation-sync contract JSON: {e}"))?;
+        print!("{encoded}");
         return Ok(ExitCode::SUCCESS);
     }
     if cmd == "conversation-sync" && conv_sync.print_typescript {
@@ -827,6 +990,135 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
             conversation_sync::render_typescript(&loaded)?
         };
         print!("{rendered}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "wire-fixtures" {
+        if let Some(schema_name) = &emit_opts.sample_schema {
+            let sampled = wire_fixtures::render_sample_schema(
+                &read(&root, wire_fixtures::SYNC_CONTRACT)?,
+                schema_name,
+            )?;
+            print!("{sampled}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if emit_opts.emit_json {
+            let map = wire_fixtures::render_relative_map(
+                &read(&root, wire_fixtures::EVENTS_CONTRACT)?,
+                &read(&root, wire_fixtures::SYNC_CONTRACT)?,
+            )?;
+            let mut obj = Map::with_capacity(map.len());
+            for (k, v) in map {
+                obj.insert(k, Value::String(v));
+            }
+            let encoded = serde_json::to_string(&Value::Object(obj))
+                .map_err(|e| format!("encode wire-fixtures JSON: {e}"))?;
+            print!("{encoded}");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    if cmd == "orchestration-wire-formats" && emit_opts.emit_stdout {
+        let src = read(&root, orchestration_and_docs::WIRE_FORMATS_SOURCE)?;
+        print!(
+            "{}",
+            orchestration_and_docs::render_orchestration_wire_formats(&src)?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "orchestration-http-contract" {
+        if !emit_opts.input_stdin {
+            return Err("orchestration-http-contract requires --input-stdin".into());
+        }
+        let rendered = orchestration_and_docs::render_orchestration_http_contract(&read_stdin()?)?;
+        if emit_opts.emit_stdout {
+            print!("{rendered}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let outputs = vec![Output::borrowed(
+            orchestration_and_docs::ORCH_HTTP_TS_OUTPUT,
+            rendered,
+        )];
+        let changed = output::publish(&root, &outputs, check)?;
+        if check {
+            if changed.is_empty() {
+                println!("contract outputs fresh: {} files", outputs.len());
+                return Ok(ExitCode::SUCCESS);
+            }
+            for path in &changed {
+                eprintln!("{path} is stale");
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+        for path in &changed {
+            println!("wrote {path}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "orchestration-authoring-metadata" {
+        if !emit_opts.input_stdin {
+            return Err("orchestration-authoring-metadata requires --input-stdin".into());
+        }
+        let rendered =
+            orchestration_and_docs::render_orchestration_authoring_metadata(&read_stdin()?)?;
+        if emit_opts.emit_stdout {
+            print!("{rendered}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let outputs = vec![Output::borrowed(
+            orchestration_and_docs::ORCH_AUTHORING_JS_OUTPUT,
+            rendered,
+        )];
+        let changed = output::publish(&root, &outputs, check)?;
+        if check {
+            if changed.is_empty() {
+                println!("contract outputs fresh: {} files", outputs.len());
+                return Ok(ExitCode::SUCCESS);
+            }
+            for path in &changed {
+                eprintln!("{path} is stale");
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+        for path in &changed {
+            println!("wrote {path}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "concept-index" {
+        let data = orchestration_and_docs::collect_concept_index(&root)?;
+        if !data.failures.is_empty() {
+            eprintln!("concept-index: unresolved navigation references:");
+            for failure in &data.failures {
+                eprintln!("  - {failure}");
+            }
+        }
+        if emit_opts.emit_json {
+            let encoded = serde_json::to_string_pretty(&data.concepts)
+                .map_err(|e| format!("encode concept-index JSON: {e}"))?;
+            println!("{encoded}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let rendered = orchestration_and_docs::render_concept_index_markdown(&data.concepts);
+        let outputs = vec![Output::borrowed(
+            orchestration_and_docs::CONCEPT_INDEX_OUTPUT,
+            rendered,
+        )];
+        let changed = output::publish(&root, &outputs, check)?;
+        if check {
+            if changed.is_empty() {
+                println!("concept index fresh: {} concepts", data.concepts.len());
+                return Ok(ExitCode::SUCCESS);
+            }
+            for path in &changed {
+                eprintln!("{path} is stale");
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+        println!(
+            "Wrote {} ({} concepts)",
+            root.join(orchestration_and_docs::CONCEPT_INDEX_OUTPUT)
+                .display(),
+            data.concepts.len()
+        );
         return Ok(ExitCode::SUCCESS);
     }
     if cmd == "tofudb-ir" && ir_opts.emit_json {
@@ -865,6 +1157,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
             "native-checkpoint-storage-abi" => native_checkpoint_storage_abi_outputs(&root)?,
             "native-html-projection-abi" => native_html_projection_abi_outputs(&root)?,
             "native-usage-aggregate" => native_usage_aggregate_outputs(&root)?,
+            "agent-machine-tokens" => agent_machine_tokens_outputs(&root)?,
             _ => return Err(USAGE.into()),
         };
         emit_outputs_json(outputs)?;
@@ -910,19 +1203,50 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         "native-checkpoint-storage-abi" => native_checkpoint_storage_abi_outputs(&root)?,
         "native-html-projection-abi" => native_html_projection_abi_outputs(&root)?,
         "native-usage-aggregate" => native_usage_aggregate_outputs(&root)?,
+        "wire-fixtures" => wire_fixtures_outputs(&root)?,
+        "packaged-demand-workers" => packaged_demand_workers_outputs(&root)?,
+        "packaged-search-runtime" => packaged_search_runtime_outputs(&root)?,
+        "native-loop-policy" => native_loop_policy_outputs(&root)?,
+        "native-token-rank-tables" => {
+            let source_dir = emit_opts
+                .source_dir
+                .as_deref()
+                .ok_or("native-token-rank-tables requires --source-dir DIR")?;
+            packaged_runtime::render_native_token_rank_tables(source_dir)?
+        }
+        "agent-machine-tokens" => agent_machine_tokens_outputs(&root)?,
+        "rust-execution-contract" => rust_execution_contract_outputs(&root)?,
+        "orchestration-wire-formats" => orchestration_wire_formats_outputs(&root)?,
         _ => contract_outputs(&root)?,
+    };
+    let orphans = if matches!(cmd, "wire-fixtures" | "contracts") {
+        let expected: HashSet<String> = outputs
+            .iter()
+            .filter(|o| o.path.starts_with("contracts/fixtures/"))
+            .map(|o| o.path.to_string())
+            .collect();
+        wire_fixtures::find_orphan_fixtures(&root, &expected)?
+    } else {
+        Vec::new()
     };
     let changed = output::publish(&root, &outputs, check)?;
     if check {
-        if changed.is_empty() {
+        if changed.is_empty() && orphans.is_empty() {
             println!("contract outputs fresh: {} files", outputs.len());
             return Ok(ExitCode::SUCCESS);
         }
         for path in &changed {
             eprintln!("{path} is stale");
         }
+        for path in &orphans {
+            eprintln!("{path} is an orphan fixture");
+        }
         eprintln!("run: make contracts");
         return Ok(ExitCode::FAILURE);
+    }
+    for path in &orphans {
+        let _ = fs::remove_file(root.join(path));
+        println!("removed {path}");
     }
     for path in &changed {
         println!("wrote {path}");
@@ -1291,6 +1615,135 @@ mod tests {
                 "Cargo.toml",
             ],
             policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
+        );
+    }
+
+    #[test]
+    fn batch5_subcommands_write_check_and_drift_detection() {
+        assert_write_check_and_drift(
+            "wire-fixtures",
+            &[wire_fixtures::EVENTS_CONTRACT, wire_fixtures::SYNC_CONTRACT],
+            "contracts/fixtures/events/done.json",
+        );
+        assert_write_check_and_drift(
+            "packaged-demand-workers",
+            &[packaged_runtime::WORKER_EXECUTOR_SOURCE],
+            packaged_runtime::WORKER_SEARCH_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "packaged-search-runtime",
+            &[
+                packaged_runtime::SEARCH_RUNTIME_OWNERS[0].0,
+                packaged_runtime::SEARCH_RUNTIME_OWNERS[1].0,
+                packaged_runtime::SEARCH_RUNTIME_OWNERS[2].0,
+                packaged_runtime::SEARCH_RUNTIME_OWNERS[3].0,
+            ],
+            packaged_runtime::SEARCH_RUNTIME_OWNERS[0].1,
+        );
+        assert_write_check_and_drift(
+            "native-loop-policy",
+            packaged_runtime::LOOP_POLICY_SOURCES,
+            packaged_runtime::LOOP_POLICY_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "agent-machine-tokens",
+            &[
+                execution_and_tokens::MACHINE_TOKENS_SOURCE,
+                "packages/tofu-db/Cargo.toml",
+            ],
+            execution_and_tokens::MACHINE_TOKENS_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "rust-execution-contract",
+            &[
+                execution_and_tokens::EXEC_SESSION_SOURCE,
+                execution_and_tokens::EXEC_REPLAY_SOURCE,
+                execution_and_tokens::EXEC_TOOL_CALLER_SOURCE,
+                execution_and_tokens::EXEC_SSE_CORE_SOURCE,
+                execution_and_tokens::EXEC_STREAM_RESULT_SOURCE,
+                execution_and_tokens::EXEC_SSE_FRAMER_SOURCE,
+                execution_and_tokens::EXEC_TERMINAL_RECOVERY_SOURCE,
+                execution_and_tokens::EXEC_ERROR_BUILD_SOURCE,
+                execution_and_tokens::EXEC_ERROR_CLASSIFY_SOURCE,
+                execution_and_tokens::EXEC_ERROR_CONSTANTS_SOURCE,
+                execution_and_tokens::EXEC_LLM_ERRORS_SOURCE,
+                execution_and_tokens::EXEC_TOOLS_CONTRACTS_SOURCE,
+                execution_and_tokens::EXEC_RESPONSES_SSE_SOURCE,
+                execution_and_tokens::EXEC_CONVERSION_SOURCE,
+                execution_and_tokens::EXEC_TO_RESPONSES_SOURCE,
+                execution_and_tokens::EXEC_MESSAGE_PHASE_SOURCE,
+                execution_and_tokens::EXEC_SANITIZE_FIELDS_SOURCE,
+                execution_and_tokens::EXEC_CANONICAL_WIRE_SOURCE,
+                execution_and_tokens::EXEC_SANITIZE_MESSAGES_SOURCE,
+                execution_and_tokens::EXEC_IMAGE_MIME_SOURCE,
+                execution_and_tokens::EXEC_ANTHROPIC_SSE_SOURCE,
+                execution_and_tokens::EXEC_FROM_ANTHROPIC_SOURCE,
+                execution_and_tokens::EXEC_APPROVAL_SOURCE,
+                execution_and_tokens::EXEC_COST_SOURCE,
+                execution_and_tokens::EXEC_TOKEN_BASE_SOURCE,
+                execution_and_tokens::EXEC_STDIO_SCHEMA,
+                execution_and_tokens::EXEC_CHECKPOINT_SCHEMA,
+                execution_and_tokens::EXEC_ARTIFACT_CONTRACT,
+                "packages/tofu-runtime/Cargo.toml",
+                "Cargo.toml",
+            ],
+            execution_and_tokens::EXEC_PY_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "orchestration-wire-formats",
+            &[orchestration_and_docs::WIRE_FORMATS_SOURCE],
+            orchestration_and_docs::WIRE_FORMATS_TS_OUTPUT,
+        );
+    }
+
+    #[test]
+    fn wire_fixtures_detects_orphan_files() {
+        let root = repo_root();
+        let scratch = temp_dir("wire-fixtures-orphan");
+        copy_file(&root, &scratch, wire_fixtures::EVENTS_CONTRACT);
+        copy_file(&root, &scratch, wire_fixtures::SYNC_CONTRACT);
+        let root_arg = scratch.to_string_lossy().into_owned();
+        assert_eq!(
+            run(&["wire-fixtures".into(), "--root".into(), root_arg.clone()]).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let orphan = scratch.join("contracts/fixtures/events/orphan.json");
+        fs::write(&orphan, "{}\n").unwrap();
+        assert_eq!(
+            run(&[
+                "wire-fixtures".into(),
+                "--check".into(),
+                "--root".into(),
+                root_arg.clone()
+            ])
+            .unwrap(),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run(&["wire-fixtures".into(), "--root".into(), root_arg.clone()]).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!orphan.exists());
+        assert_eq!(
+            run(&[
+                "wire-fixtures".into(),
+                "--check".into(),
+                "--root".into(),
+                root_arg
+            ])
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn check_and_generate_aliases_work_on_repository() {
+        let root = repo_root();
+        let root_arg = root.to_string_lossy().into_owned();
+        assert_eq!(
+            run(&["check".into(), "--root".into(), root_arg]).unwrap(),
+            ExitCode::SUCCESS
         );
     }
 

@@ -521,6 +521,73 @@ pub fn python_json_pretty(value: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(value).map_err(|error| format!("json encode: {error}"))
 }
 
+/// Exact mirror of Python `json.dumps(value, ensure_ascii=True, indent=2, sort_keys=sort_keys)`.
+pub fn python_json_ascii_pretty(value: &Value, sort_keys: bool) -> Result<String, String> {
+    fn write_val(
+        val: &Value,
+        sort_keys: bool,
+        indent: usize,
+        out: &mut String,
+    ) -> Result<(), String> {
+        match val {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {
+                let s =
+                    serde_json::to_string(val).map_err(|error| format!("json encode: {error}"))?;
+                out.push_str(&s);
+            }
+            Value::String(text) => out.push_str(&python_json_ascii_string(text)),
+            Value::Array(items) => {
+                if items.is_empty() {
+                    out.push_str("[]");
+                    return Ok(());
+                }
+                out.push_str("[\n");
+                let child_indent = indent + 2;
+                let pad = " ".repeat(child_indent);
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str(&pad);
+                    write_val(item, sort_keys, child_indent, out)?;
+                }
+                out.push('\n');
+                out.push_str(&" ".repeat(indent));
+                out.push(']');
+            }
+            Value::Object(map) => {
+                if map.is_empty() {
+                    out.push_str("{}");
+                    return Ok(());
+                }
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                if sort_keys {
+                    entries.sort_by_key(|(k, _)| *k);
+                }
+                out.push_str("{\n");
+                let child_indent = indent + 2;
+                let pad = " ".repeat(child_indent);
+                for (i, (key, item)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str(&pad);
+                    out.push_str(&python_json_ascii_string(key));
+                    out.push_str(": ");
+                    write_val(item, sort_keys, child_indent, out)?;
+                }
+                out.push('\n');
+                out.push_str(&" ".repeat(indent));
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
+    let mut out = String::new();
+    write_val(value, sort_keys, 0, &mut out)?;
+    Ok(out)
+}
+
 /// Exact mirror of Python `repr(float)` for finite non-huge numbers (e.g. `2.0` -> `"2.0"`).
 pub fn python_float_repr(value: f64) -> String {
     let text = value.to_string();

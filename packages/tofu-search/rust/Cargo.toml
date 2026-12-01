@@ -14,9 +14,16 @@ publish = false
 name = "tofu_search_native"
 crate-type = ["cdylib", "rlib"]
 
+# Standalone pure-Rust CLI / JSON-lines pipeline binary (zero CPython link).
+[[bin]]
+name = "tofu-search-cli"
+path = "src/bin/tofu_search_cli.rs"
+
 [features]
-# The Python extension module. Off for `cargo test` so the pure core links
-# without libpython; maturin enables it (see pyproject.toml).
+# Pure-Rust library & CLI build by default (`--no-default-features` links zero
+# CPython symbols so `tofu-core-rs` / `tofu-front-host` can embed the rlib
+# directly). Enable `python` to build the `tofu_search._native` PyO3 cdylib.
+default = []
 python = ["dep:pyo3"]
 
 [dependencies]

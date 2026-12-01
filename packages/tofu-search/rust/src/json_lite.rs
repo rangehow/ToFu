@@ -47,6 +47,14 @@ impl JsonValue {
         }
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Float(f) if f.is_finite() => Some(*f),
+            JsonValue::Int(n) => Some(*n as f64),
+            _ => None,
+        }
+    }
+
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
@@ -74,6 +82,14 @@ impl JsonValue {
 
     pub fn get_i64(&self, key: &str) -> Option<i64> {
         self.get(key).and_then(JsonValue::as_i64)
+    }
+
+    pub fn get_f64(&self, key: &str) -> Option<f64> {
+        self.get(key).and_then(JsonValue::as_f64)
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.get(key).and_then(JsonValue::as_bool)
     }
 
     pub fn get_array(&self, key: &str) -> Option<&[JsonValue]> {
@@ -323,7 +339,8 @@ impl<'a> Parser<'a> {
                                     let combined = 0x10000
                                         + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                                     out.push(
-                                        char::from_u32(combined).unwrap_or(char::REPLACEMENT_CHARACTER),
+                                        char::from_u32(combined)
+                                            .unwrap_or(char::REPLACEMENT_CHARACTER),
                                     );
                                 } else {
                                     out.push(char::REPLACEMENT_CHARACTER);
@@ -356,8 +373,8 @@ impl<'a> Parser<'a> {
         }
         let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
             .map_err(|_| "invalid hex escape".to_string())?;
-        let val = u16::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid hex escape '\\u{hex}'"))?;
+        let val =
+            u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex escape '\\u{hex}'"))?;
         self.pos += 4;
         Ok(val)
     }
@@ -421,8 +438,10 @@ mod tests {
 
     #[test]
     fn parses_objects_arrays_escapes_and_surrogates() {
-        let v = parse(r#"{"a": 42, "b": "hi\n\u4e2d\u6587\ud83d\ude80", "c": [true, false, null, -1.5]}"#)
-            .unwrap();
+        let v = parse(
+            r#"{"a": 42, "b": "hi\n\u4e2d\u6587\ud83d\ude80", "c": [true, false, null, -1.5]}"#,
+        )
+        .unwrap();
         assert_eq!(v.get_i64("a"), Some(42));
         assert_eq!(v.get_str("b"), Some("hi\n中文🚀"));
         let arr = v.get_array("c").unwrap();

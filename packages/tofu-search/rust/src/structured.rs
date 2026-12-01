@@ -77,7 +77,8 @@ fn decode_one_entity(ent: &str) -> Option<String> {
         "rdquo" => Some("”".into()),
         s if s.starts_with('#') => {
             let rest = &s[1..];
-            let code = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X')) {
+            let code = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
+            {
                 u32::from_str_radix(hex, 16).ok()?
             } else {
                 rest.parse::<u32>().ok()?
@@ -232,7 +233,10 @@ pub fn reconstruct_openalex_abstract(json_text: &str) -> String {
 }
 
 fn extract_openalex_work(val: &JsonValue) -> Option<OpenAlexWork> {
-    let title = normalize_ws(val.get_str("display_name").or_else(|| val.get_str("title"))?);
+    let title = normalize_ws(
+        val.get_str("display_name")
+            .or_else(|| val.get_str("title"))?,
+    );
     if title.is_empty() {
         return None;
     }
@@ -256,7 +260,10 @@ fn extract_openalex_work(val: &JsonValue) -> Option<OpenAlexWork> {
         .to_string();
 
     let mut arxiv_id = String::new();
-    if let Some(rest) = doi.strip_prefix("10.48550/arXiv.").or_else(|| doi.strip_prefix("10.48550/arxiv.")) {
+    if let Some(rest) = doi
+        .strip_prefix("10.48550/arXiv.")
+        .or_else(|| doi.strip_prefix("10.48550/arxiv."))
+    {
         arxiv_id = rest.to_string();
     }
 
@@ -283,7 +290,11 @@ fn extract_openalex_work(val: &JsonValue) -> Option<OpenAlexWork> {
                     .strip_prefix("abs/")
                     .or_else(|| tail.strip_prefix("pdf/"))
                     .unwrap_or("");
-                let clean = tail.trim_end_matches(".pdf").split('?').next().unwrap_or("");
+                let clean = tail
+                    .trim_end_matches(".pdf")
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
                 if !clean.is_empty() && clean.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                     arxiv_id = clean.to_string();
                     break;
@@ -488,7 +499,10 @@ fn clean_feed_url(raw: &str) -> Option<String> {
     if !(cleaned.starts_with("http://") || cleaned.starts_with("https://")) {
         return None;
     }
-    if cleaned.chars().any(|c| c.is_whitespace() || (c as u32) < 32) {
+    if cleaned
+        .chars()
+        .any(|c| c.is_whitespace() || (c as u32) < 32)
+    {
         return None;
     }
     Some(cleaned)
@@ -668,7 +682,10 @@ pub fn format_stackexchange_qa(question_json: &str, answers_json: &str) -> Optio
         if let Some(items) = a_root.get_array("items") {
             let mut answers: Vec<(bool, i64, String)> = Vec::new();
             for item in items {
-                let accepted = item.get("is_accepted").and_then(JsonValue::as_bool).unwrap_or(false);
+                let accepted = item
+                    .get("is_accepted")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
                 let a_score = item.get_i64("score").unwrap_or(0);
                 let a_body = html_fragment_to_text(item.get_str("body").unwrap_or(""));
                 if !a_body.is_empty() {
@@ -700,7 +717,10 @@ pub fn format_hn_thread(item_json: &str, comments_json: &[String]) -> Option<Str
     if title.is_empty() && text.is_empty() {
         return None;
     }
-    let by = item.get_str("by").or_else(|| item.get_str("author")).unwrap_or("unknown");
+    let by = item
+        .get_str("by")
+        .or_else(|| item.get_str("author"))
+        .unwrap_or("unknown");
     let score = item
         .get_i64("score")
         .or_else(|| item.get_i64("points"))
@@ -737,7 +757,9 @@ pub fn format_hn_thread(item_json: &str, comments_json: &[String]) -> Option<Str
     }
     for raw in comments_json.iter().take(12) {
         if let Ok(c) = json_lite::parse(raw) {
-            if c.get("deleted").and_then(JsonValue::as_bool).unwrap_or(false)
+            if c.get("deleted")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
                 || c.get("dead").and_then(JsonValue::as_bool).unwrap_or(false)
             {
                 continue;
@@ -853,7 +875,10 @@ mod tests {
     #[test]
     fn reconstructs_openalex_inverted_index_in_position_order() {
         let raw = r#"{"abstract_inverted_index":{"All":[2],"Attention":[0],"You":[3],"Is":[1],"Need.":[4]}}"#;
-        assert_eq!(reconstruct_openalex_abstract(raw), "Attention Is All You Need.");
+        assert_eq!(
+            reconstruct_openalex_abstract(raw),
+            "Attention Is All You Need."
+        );
     }
 
     #[test]

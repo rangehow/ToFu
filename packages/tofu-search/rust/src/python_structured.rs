@@ -101,11 +101,7 @@ fn format_stackexchange_qa(
 
 #[pyfunction]
 #[pyo3(signature = (item_json, comments_json = vec![]))]
-fn format_hn_thread(
-    py: Python<'_>,
-    item_json: &str,
-    comments_json: Vec<String>,
-) -> Option<String> {
+fn format_hn_thread(py: Python<'_>, item_json: &str, comments_json: Vec<String>) -> Option<String> {
     let item = item_json.to_string();
     py.detach(|| structured::format_hn_thread(&item, &comments_json))
 }

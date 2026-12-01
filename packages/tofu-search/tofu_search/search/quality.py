@@ -208,10 +208,15 @@ def unrelated_serp_evidence(query, results):
     # row is relevant: a provider-crawled body or destination URL that names a
     # distinctive identifier proves the engine did search it. (Per-row
     # relevance still treats URLs as non-evidence.) Normalize each row once.
-    normalized = [f" {_normalized(' '.join((title, str(row.get('snippet') or ''),
-                                             str(row.get('url') or ''),
-                                             str(row.get('full_content') or ''))))} "
-                  for title, row in zip(titles, rows, strict=True)]
+    normalized = [
+        ' ' + _normalized(' '.join((
+            title,
+            str(row.get('snippet') or ''),
+            str(row.get('url') or ''),
+            str(row.get('full_content') or ''),
+        ))) + ' '
+        for title, row in zip(titles, rows, strict=True)
+    ]
     normalized_ids = [f" {_normalized(subject)} " for subject in identifiers]
     if any(identifier in row for identifier in normalized_ids for row in normalized):
         return None

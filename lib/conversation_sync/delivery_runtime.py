@@ -1,48 +1,51 @@
-"""One commit watch per API lifecycle feeds the existing conversation broker.
+"""One commit watch per API lifecycle feeds the existing conversation broker."""
 
-The broker remains a content-free hint owner. Streams always read canonical
-changes with their own principal, and reconnect invalidates every local scope.
-"""
 from concurrent.futures import Future
 from dataclasses import dataclass
 import threading
 
+from lib.conversation_sync import _rust_bridge as _rb
 from lib.storage.commit_wake import StorageCommitWakeSource
 from lib.storage.errors import StorageError
 from lib.storage.generated_worker_control import CONVERSATION_FORMAT
 
 _composition = threading.Condition()
-_EXTENSION_KEY = 'tofu_conversation_delivery'
+_EXTENSION_KEY = "tofu_conversation_delivery"
 
 
 class ConversationWakeSource(StorageCommitWakeSource):
     def __init__(self, client_factory, *, cancellable_factory=False):
         from lib.conversation_sync.generated_contract import STREAM_POLICY
         from lib.durable_worker.runtime_policy import runtime_policy
-        super().__init__(client_factory, watch_method='conversation_watch',
-            interval_ms=STREAM_POLICY['heartbeatIntervalMs'],
-            backoff_ms=runtime_policy()['failureBackoffMilliseconds'],
-            thread_name='conversation-commit-wake', cancellable_factory=cancellable_factory)
+        super().__init__(
+            client_factory,
+            watch_method="conversation_watch",
+            interval_ms=STREAM_POLICY["heartbeatIntervalMs"],
+            backoff_ms=runtime_policy()["failureBackoffMilliseconds"],
+            thread_name="conversation-commit-wake",
+            cancellable_factory=cancellable_factory,
+        )
 
     def _validate(self, response):
-        if (not isinstance(response, dict) or set(response) != {'format', 'cursor', 'conversations'}
-            or response['format'] != CONVERSATION_FORMAT
-            or not isinstance(response['cursor'], dict) or set(response['cursor']) != {'epoch', 'change'}
-            or not isinstance(response['cursor']['epoch'], str)
-            or type(response['cursor']['change']) is not int or not 0 <= response['cursor']['change'] < 1 << 64
-            or (response['conversations'] is not None and (
-                not isinstance(response['conversations'], list) or any(
-                    not isinstance(scope, dict) or set(scope) != {'userId', 'conversationId'}
-                    or type(scope['userId']) is not int or scope['userId'] <= 0
-                    or not isinstance(scope['conversationId'], str) or not scope['conversationId']
-                    for scope in response['conversations'])))):
-            raise StorageError('database_protocol_error', 'Invalid conversation watch response')
+        try:
+            _rb.call("broker", {
+                "action": "validate_watch_response",
+                "response": _rb.encode_for_validation(response),
+                "expected_format": CONVERSATION_FORMAT,
+            })
+        except ValueError as err:
+            raise StorageError("database_protocol_error", str(err)) from None
 
     def _observe(self, cursor, response, hint):
-        if cursor is None or cursor['epoch'] != response['cursor']['epoch']:
+        res = _rb.call("broker", {
+            "action": "observe_watch_cursor",
+            "cursor": cursor,
+            "response": response,
+        })
+        if res["action"] == "invalidate_all":
             hint(None)
-        elif cursor != response['cursor']:
-            hint(response['conversations'])
+        elif res["action"] == "scopes":
+            hint(res["conversations"])
 
     def _interrupted(self, hint):
         hint(None)
@@ -56,16 +59,18 @@ class _Delivery:
 
 
 def ensure_started(app):
-    from lib.storage import get_storage_client
     from lib.conversation_sync.broker import broker
+    from lib.storage import get_storage_client
     with _composition:
-        shutdown = app.extensions.get('tofu_shutdown_requested')
+        shutdown = app.extensions.get("tofu_shutdown_requested")
         if shutdown is not None and shutdown.is_set():
             return
         delivery = app.extensions.get(_EXTENSION_KEY)
         if delivery is None:
-            delivery = _Delivery(ConversationWakeSource(get_storage_client, cancellable_factory=True),
-                                 Future())
+            delivery = _Delivery(
+                ConversationWakeSource(get_storage_client, cancellable_factory=True),
+                Future(),
+            )
             app.extensions[_EXTENSION_KEY] = delivery
             owns_start = True
         elif delivery.stopping:
@@ -76,7 +81,6 @@ def ensure_started(app):
     if not owns_start:
         enrollment.result()
         return
-    # Publish the cancellation owner before the synchronous first watch.
     try:
         source.start(broker.invalidate)
     except BaseException as error:
@@ -86,10 +90,9 @@ def ensure_started(app):
             enrollment.set_exception(error)
             _composition.notify_all()
         raise
-    else:
-        with _composition:
-            enrollment.set_result(None)
-            _composition.notify_all()
+    with _composition:
+        enrollment.set_result(None)
+        _composition.notify_all()
 
 
 def stop(app):
@@ -98,7 +101,9 @@ def stop(app):
         if delivery is None:
             return
         if delivery.stopping:
-            _composition.wait_for(lambda: app.extensions.get(_EXTENSION_KEY) is not delivery)
+            _composition.wait_for(
+                lambda: app.extensions.get(_EXTENSION_KEY) is not delivery
+            )
             return
         delivery.stopping = True
         delivery.source.close()

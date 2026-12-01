@@ -1,18 +1,15 @@
-"""Native Turn-image decoding matches the Python oracle byte for byte."""
+"""Single-path Rust Turn-image decoding and owner-scope hashing."""
 from __future__ import annotations
 
 import base64
+import hashlib
 
 import pytest
 
 from lib.conversation_sync import turn_images
 from lib.storage.errors import StorageError
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(turn_images._native is None,
-                       reason='native conversation-sync extension absent'),
-]
+pytestmark = pytest.mark.unit
 
 IMAGES = {
     'image/png': b'\x89PNG\r\n\x1a\n' + b'payload' * 20,
@@ -28,14 +25,13 @@ def _error(call):
     return caught.value.code, str(caught.value)
 
 
-@pytest.mark.parametrize('raw', IMAGES.values())
-def test_valid_payloads_match_the_oracle(raw):
+@pytest.mark.parametrize('mime,raw', IMAGES.items())
+def test_valid_payloads_rust(mime, raw):
     encoded = base64.b64encode(raw).decode('ascii')
-    native = turn_images.decode_stored_turn_image(encoded)
-    oracle = turn_images._python_decode_stored_turn_image(encoded)
-    assert native == oracle
-    assert native.content == raw
-    assert len(native.digest) == 64
+    decoded = turn_images.decode_stored_turn_image(encoded)
+    assert decoded.content == raw
+    assert decoded.media_type == mime
+    assert decoded.digest == hashlib.sha256(raw).hexdigest()
 
 
 @pytest.mark.parametrize('value', [
@@ -46,16 +42,24 @@ def test_valid_payloads_match_the_oracle(raw):
     'aGVs bG8=',
     '日本語',
 ])
-def test_corrupt_payloads_report_the_same_integrity_error(value):
-    native = _error(lambda: turn_images.decode_stored_turn_image(value))
-    oracle = _error(lambda: turn_images._python_decode_stored_turn_image(value))
-    assert native == oracle
-    assert native[0] == 'database_integrity'
+def test_corrupt_payloads_report_integrity_error(value):
+    code, _ = _error(lambda: turn_images.decode_stored_turn_image(value))
+    assert code == 'database_integrity'
 
 
-def test_non_string_input_still_uses_the_oracle():
+def test_non_string_input_reports_integrity_error():
     for value in (None, b'\x89PNG', 7):
-        native = _error(lambda: turn_images.decode_stored_turn_image(value))
-        oracle = _error(
-            lambda: turn_images._python_decode_stored_turn_image(value))
-        assert native == oracle
+        code, _ = _error(lambda: turn_images.decode_stored_turn_image(value))
+        assert code == 'database_integrity'
+
+
+def test_owner_scope_matches_blake2s_personalized_vectors():
+    for uid, conv in ((1, 'conv-1'), (42, 'conv:42'), (99, '对话')):
+        expected = hashlib.blake2s(
+            f'{uid}\0{conv}'.encode('utf-8'), digest_size=12, person=b'tofuimg',
+        ).hexdigest()
+        assert turn_images.turn_image_owner_scope(uid, conv) == expected
+    with pytest.raises(ValueError):
+        turn_images.turn_image_owner_scope(0, 'conv-1')
+    with pytest.raises(ValueError):
+        turn_images.turn_image_owner_scope(1, '')

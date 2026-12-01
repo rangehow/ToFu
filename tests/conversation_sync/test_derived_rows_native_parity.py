@@ -1,4 +1,4 @@
-"""Native incremental derived-row memo matches the Python oracle."""
+"""Single-path Rust incremental derived-row memo tests."""
 from __future__ import annotations
 
 import random
@@ -8,86 +8,98 @@ import pytest
 from lib.conversation_sync import settled_rows
 from lib.conversation_sync.settled_rows import derive_rows, settle
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(settled_rows._native is None,
-                       reason='native conversation-sync extension absent'),
-]
+pytestmark = pytest.mark.unit
 
 
 def _weigh(row):
     return len(row) if isinstance(row, dict) else 0
 
 
-def _fields(memo):
-    return (tuple(memo.inputs), tuple(memo.outputs), tuple(memo.live),
-            frozenset(memo.shared), memo.charge, memo.weight, memo.distinct)
+def _derive(items):
+    return [{**item, 'derived': True} if isinstance(item, dict) else item
+            for item in items]
 
 
-def _compare(rows, previous_native=None, previous_oracle=None, weigh=_weigh):
-    calls_native, calls_oracle = [], []
+def _check_invariants(rows, derived, memo, *, weigh=_weigh):
+    assert derived == _derive(rows)
+    assert memo.inputs == tuple(rows)
+    live_set = set(memo.live)
+    for i in range(len(rows)):
+        if i not in live_set:
+            assert memo.outputs[i] == derived[i]
+    reused_outputs = [
+        derived[i] for i in range(len(rows))
+        if settled_rows.is_settled(rows[i]) and settled_rows.is_settled(derived[i])
+    ]
+    expected_live = tuple(
+        i for i in range(len(rows))
+        if not (settled_rows.is_settled(rows[i]) and settled_rows.is_settled(derived[i]))
+    )
+    assert memo.live == expected_live
+    assert memo.shared == frozenset(id(item) for item in reused_outputs)
+    unique_reused = {id(item): item for item in reused_outputs}
+    assert memo.charge == sum(
+        settled_rows.settled_retained_bytes(item) for item in unique_reused.values()
+    )
+    if weigh is not None:
+        assert memo.weight == sum(weigh(item) for item in reused_outputs)
 
-    def derive_native(items):
-        calls_native.append(list(items))
-        return [{**item, 'derived': True} if isinstance(item, dict) else item
-                for item in items]
 
-    def derive_oracle(items):
-        calls_oracle.append(list(items))
-        return [{**item, 'derived': True} if isinstance(item, dict) else item
-                for item in items]
-
-    native, native_memo = derive_rows(
-        rows, derive_native, previous_native, weigh=weigh)
-    oracle, oracle_memo = settled_rows._python_derive_rows(
-        list(rows), derive_oracle, previous_oracle, weigh=weigh)
-    assert native == oracle
-    assert _fields(native_memo) == _fields(oracle_memo)
-    assert calls_native == calls_oracle
-    return native, native_memo, oracle_memo, calls_native
-
-
-def test_initial_live_and_settled_rows_match():
+def test_initial_live_and_settled_rows():
     rows = [settle({'id': 1}), {'id': 2}, 'atom', None]
-    _compare(rows)
+    derived, memo = derive_rows(rows, _derive, weigh=_weigh)
+    _check_invariants(rows, derived, memo)
 
 
-def test_incremental_rebase_replace_and_window_match():
+def test_incremental_rebase_replace_and_window():
     rows = [settle({'id': i, 'text': 'x' * i}) for i in range(4)] + [{'id': 4}]
-    native_rows, native_memo, oracle_memo, _ = _compare(rows)
+    derived, memo = derive_rows(rows, _derive, weigh=_weigh)
+    _check_invariants(rows, derived, memo)
+
     rows[4]['text'] = 'live changed'
-    native_rows, native_memo, oracle_memo, _ = _compare(
-        rows, native_memo, oracle_memo)
+    derived, memo = derive_rows(rows, _derive, memo, weigh=_weigh)
+    _check_invariants(rows, derived, memo)
+
     rows[4] = settle(rows[4])
     rows.append({'id': 5, 'text': ''})
-    _compare(rows, native_memo, oracle_memo)
+    derived, memo = derive_rows(rows, _derive, memo, weigh=_weigh)
+    _check_invariants(rows, derived, memo)
+
     del rows[:2]
-    _compare(rows, native_memo, oracle_memo)
+    derived, memo = derive_rows(rows, _derive, memo, weigh=_weigh)
+    _check_invariants(rows, derived, memo)
+
     rows[1] = settle({**rows[1], 'text': 'replaced'})
-    _compare(rows, native_memo, oracle_memo)
+    derived, memo = derive_rows(rows, _derive, memo, weigh=_weigh)
+    _check_invariants(rows, derived, memo)
+
     rows.reverse()
-    _compare(rows, native_memo, oracle_memo)
+    derived, memo = derive_rows(rows, _derive, memo, weigh=_weigh)
+    _check_invariants(rows, derived, memo)
+
     rows.clear()
-    _compare(rows, native_memo, oracle_memo)
+    derived, memo = derive_rows(rows, _derive, memo, weigh=_weigh)
+    _check_invariants(rows, derived, memo)
 
 
-def test_repeated_identity_and_alias_match():
+def test_repeated_identity_and_alias():
     repeated = settle({'id': 'repeated', 'text': 'x'})
     rows = [repeated, settle({'id': 1}), repeated, 'atom']
-    native, memo = settled_rows._native.derive_rows(
-        rows, lambda items: items, None, _weigh,
-        settled_rows.is_settled, settled_rows.settled_retained_bytes)
-    oracle, oracle_memo = settled_rows._python_derive_rows(
-        rows, lambda items: items, None, weigh=_weigh)
-    assert native == oracle
-    assert _fields(memo) == _fields(oracle_memo)
+    derived, memo = derive_rows(rows, lambda items: list(items), None, weigh=_weigh)
+    assert derived == rows
     assert memo.distinct is False
+    assert memo.live == (3,)
+    assert memo.weight == _weigh(repeated) * 2 + _weigh(rows[1])
+    assert memo.charge == (
+        settled_rows.settled_retained_bytes(repeated)
+        + settled_rows.settled_retained_bytes(rows[1])
+    )
 
 
-def test_randomized_incremental_sequences_match():
+def test_randomized_incremental_sequences():
     rng = random.Random(83)
     rows = []
-    native_memo = oracle_memo = None
+    memo = None
     for step in range(120):
         action = rng.randrange(0, 6)
         if action == 0:
@@ -106,5 +118,13 @@ def test_randomized_incremental_sequences_match():
             rows[rng.randrange(0, len(rows))] = rng.choice(rows)
         elif rows:
             rows.reverse()
-        native, native_memo, oracle_memo, _ = _compare(
-            rows, native_memo, oracle_memo)
+        derived, memo = derive_rows(
+            rows,
+            lambda items: [settle({**item, 'derived': True})
+                           if settled_rows.is_settled(item)
+                           else ({**item, 'derived': True} if isinstance(item, dict) else item)
+                           for item in items],
+            memo,
+            weigh=_weigh,
+        )
+        _check_invariants(rows, derived, memo)

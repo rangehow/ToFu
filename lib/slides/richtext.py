@@ -234,5 +234,5 @@ def parse_rich_text(text: str, theme: dict) -> list:
     except Exception as e:
         logger.warning('[Slides] rich text parse degraded (%s) — plain text',
                        e)
-        return [Paragraph(runs=[Run(text=re.sub(r'<[^>]+>', '', raw))])]
+        return [Paragraph(runs=[Run(text=re.sub(r'<(?:[A-Za-z]|/[A-Za-z]|[!?])[^>]*>', '', raw))])]
     return parser.paragraphs

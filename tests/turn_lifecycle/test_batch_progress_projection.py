@@ -107,6 +107,8 @@ def test_item_event_reaches_live_chat_snapshot_and_renderer(turn_service, storag
         settled_row = next(t for t in settled['turns']
                            if t['turnId'] == task['_turnId'])['projection']['toolRounds'][0]
         assert settled_row['status'] == 'done'
+        assert (settled_row['_batchDone'], settled_row['_batchTotal'],
+                settled_row['_batchFailed']) == (3, 3, 1)
         _assert_batch_rendered(settled_row, None, None)
 
         # A late item receipt after settlement must not reopen the counter.
@@ -119,6 +121,7 @@ def test_item_event_reaches_live_chat_snapshot_and_renderer(turn_service, storag
         late_row = next(t for t in late['turns']
                         if t['turnId'] == task['_turnId'])['projection']['toolRounds'][0]
         assert late_row['status'] == 'done'
+        assert (late_row['_batchDone'], late_row['_batchFailed']) == (3, 1)
         _assert_batch_rendered(late_row, None, None)
 
         replay = _service(storage).changes(

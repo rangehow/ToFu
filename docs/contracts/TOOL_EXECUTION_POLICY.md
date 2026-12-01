@@ -160,7 +160,12 @@ URL allowed an apparently permitted redirector to deliver a banned source.
 **Alternative rejected:** checking only the final response prevents publication
 but still contacts the forbidden target. Loopback and host tests:
 `packages/tofu-search/tests/test_fetch_redirect_bans.py` and
-`tests/tasks_pkg/test_fetch_redirect_policy.py`.
+`tests/tasks_pkg/test_fetch_redirect_policy.py`. Reader and search-vertical
+API requests through `tofu_search.http_client` apply the same matcher before
+creating the request and on every redirect hop; the browser scrape provider
+checks its requested URL before opening a tab and the final tab URL before
+extraction (`packages/tofu-search/tests/test_http_client_ban.py`,
+`tests/browser/test_browser_scrape_provider.py`).
 
 ### Browser bridge containment for operator bans
 
@@ -198,6 +203,18 @@ they do not return an empty page or claim that the
 initial URL itself matched a ban. Direct HTTP remains available under the
 canonical per-hop matcher. With an empty ban, the existing renderer and its
 call-owned context lifecycle are unchanged.
+
+**Registered pool task kinds.** A host may register additional browser task
+kinds on the shared pool. Every non-built-in kind is subject to the same
+admission rule: an optional synchronous `policy_guard(payload)` runs before any
+browser resource is acquired, and an unguarded kind refuses while the current
+operator policy is nonempty. A guard returning false, or raising, is a
+`PlaywrightPolicyRefusal` (`browser_policy_unenforceable`); no browser starts.
+The host `page_preview` kind supplies its existing preview guard, so a pinned
+passive local document remains the only allowed preview under a ban while
+URL/active previews are refused. `pdf_render` remains the self-contained,
+network-aborting built-in. A guard is a code-level host declaration, not a new
+user permission; the pool cannot prove arbitrary handler code follows it.
 
 `search.skip_domains` is deployment-wide, not per-owner. The host mirrors it
 into the package-wide configuration when Settings reloads; the `SearchConfig`

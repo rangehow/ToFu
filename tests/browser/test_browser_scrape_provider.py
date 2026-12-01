@@ -236,3 +236,32 @@ def test_scrape_cancellation_keeps_owned_tab_cleanup_live(monkeypatch):
     provider.knowledge_scope = SimpleNamespace(task={'abort_event': cancel})
     assert provider.scrape('https://www.xiaohongshu.com/search_result', extractor_js='[]') is None
     assert [name for name, _ in seen] == ['create_tab', 'list_tabs', 'close_tab']
+
+
+def test_scrape_refuses_banned_url_before_any_command(monkeypatch):
+    from tofu_search import SearchConfig
+    from tofu_search.config import bind_call_config
+
+    calls = _fake_bridge(monkeypatch, {})
+    with bind_call_config(SearchConfig(skip_domains={'xiaohongshu.com'})):
+        out = _make_provider().scrape(
+            'https://www.xiaohongshu.com/search_result',
+            wait_selector='section.note-item', extractor_js='[]')
+    assert out is None
+    assert calls == [], 'a banned scrape URL must not open a tab'
+
+
+def test_scrape_refuses_post_redirect_banned_final_url(monkeypatch):
+    from tofu_search import SearchConfig
+    from tofu_search.config import bind_call_config
+
+    calls = _fake_bridge(monkeypatch, {
+        'create_tab': {'id': 72},
+        'list_tabs': [{'id': 72, 'url': 'https://blocked.example/final'}],
+        'close_tab': {},
+    })
+    with bind_call_config(SearchConfig(skip_domains={'blocked.example'})):
+        out = _make_provider().scrape(
+            'https://www.xiaohongshu.com/search_result', extractor_js='[]')
+    assert out is None
+    assert [name for name, _ in calls] == ['create_tab', 'list_tabs', 'close_tab']

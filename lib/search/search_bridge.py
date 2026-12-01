@@ -557,6 +557,11 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
             logger.info('[Bridge] browser scrape SKIP (binary/PDF, would download to client) — %s',
                         url_for_log(url))
             return None
+        banned = self._blocked_url(url)
+        if banned:
+            logger.info('[Bridge] browser scrape refused by source ban %r — %s',
+                        banned, url_for_log(url))
+            return None
         try:
             from lib.browser.queue import send_browser_command
         except Exception as e:
@@ -610,7 +615,14 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
                     logger.warning('[Bridge] scrape cannot verify final tab URL for %s',
                                    url_for_log(url))
                     return None
-                authorize_script(current.get('url') or '')
+                final_url = current.get('url') or ''
+                final_banned = self._blocked_url(final_url)
+                if final_banned:
+                    logger.info('[Bridge] browser scrape final URL refused by '
+                                'source ban %r after transport — %s', final_banned,
+                                url_for_log(final_url))
+                    return None
+                authorize_script(final_url)
             for _ in range(max(0, int(scrolls))):
                 send_browser_command(
                     'scroll_page',

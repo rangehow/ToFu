@@ -23,7 +23,10 @@ from datetime import datetime
 from lib.identity import require_user_id
 from lib.log import get_logger
 
-from .digest_messages import error_titles, messages, normalize_language, resolve_ui_language
+from .digest_messages import (
+    LANGUAGE_UNAVAILABLE, UiLanguageUnavailable, error_titles, messages,
+    normalize_language, resolve_ui_language,
+)
 
 logger = get_logger(__name__)
 
@@ -340,10 +343,20 @@ def _digest_dependencies(task, *, client, now):
 
 def run_digest(task, *, client=None, now=None):
     """Scheduler handler for the daily digest. Returns (ok, result)."""
-    if _native is not None and isinstance(task, dict):
-        return _native.run_digest_task(
-            task, _digest_dependencies(task, client=client, now=now))
-    return _python_run_digest(task, client=client, now=now)
+    try:
+        if _native is not None and isinstance(task, dict):
+            return _native.run_digest_task(
+                task, _digest_dependencies(task, client=client, now=now))
+        return _python_run_digest(task, client=client, now=now)
+    except UiLanguageUnavailable as error:
+        # The stored language is unknown, so sending any copy would fabricate
+        # the owner's choice. Skip this run before any channel or fallback
+        # work and leave the reason in the durable scheduler result.
+        owner = require_user_id(task.get('user_id'), context='digest')
+        logger.warning('[Digest] skipped owner=%s: UI language unavailable code=%s',
+                       owner, error.code)
+        return True, (f'Digest skipped: {LANGUAGE_UNAVAILABLE} ({error.code}); '
+                      'no digest was sent.')
 
 
 def _python_run_digest(task, *, client=None, now=None):

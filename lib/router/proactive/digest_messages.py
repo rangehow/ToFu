@@ -9,20 +9,43 @@ verbatim; they are never translated.
 
 Entry points: ``messages(language)``, ``resolve_ui_language(owner, *, client)``,
 ``error_titles(language)``.
-Dependencies: standard library; ``lib.http_transport.ui_languages`` (the UI
-language manifest) and, lazily, ``lib.ui_language_settings``.
+Dependencies: standard library; ``lib.agent_core.storage_errors`` (the typed
+storage failure), ``lib.http_transport.ui_languages`` (the UI language
+manifest) and, lazily, ``lib.ui_language_settings``.
 """
 from __future__ import annotations
 
 import json
 import os
 
+from lib.agent_core.storage_errors import StorageError
 from lib.http_transport.ui_languages import (
     DEFAULT_UI_LANGUAGE,
     UI_LANGUAGE_MANIFEST_PATH,
     UI_LANGUAGES,
 )
 from lib.log import get_logger
+
+#: Durable digest-run result marker: the UI-language mirror could not be read,
+#: so this run sent nothing instead of guessing a language.
+LANGUAGE_UNAVAILABLE = 'language_unavailable'
+
+
+class UiLanguageUnavailable(StorageError):
+    """The stored UI-language mirror could not be read; it is not absent.
+
+    The digest must not fall back to a default language and send under a
+    fabricated choice. ``run_digest`` turns this into a visible skipped-run
+    result carrying :data:`LANGUAGE_UNAVAILABLE`.
+    """
+
+    def __init__(self, error: StorageError):
+        super().__init__(
+            error.code, 'UI language storage operation failed',
+            retryable=error.retryable, retry_after_ms=error.retry_after_ms,
+            operation_id=error.operation_id,
+            request_not_dispatched=error.request_not_dispatched,
+            wire_code=error.wire_code)
 
 logger = get_logger(__name__)
 
@@ -496,12 +519,16 @@ def resolve_ui_language(owner: int, *, client=None) -> str:
     """Read the owner's confirmed UI-language mirror at assembly start.
 
     A missing mirror uses the manifest default. A storage failure is not a
-    missing setting: propagate the typed error so no wrongly localized digest
-    is sent under a fabricated language.
+    missing setting: raise :class:`UiLanguageUnavailable` so the digest run
+    sends nothing instead of a wrongly localized message.
     """
     from lib.ui_language_settings import read_ui_language
 
-    return read_ui_language(owner, client=client)['language'] or DEFAULT_UI_LANGUAGE
+    try:
+        return read_ui_language(owner, client=client)['language'] or DEFAULT_UI_LANGUAGE
+    except StorageError as error:
+        raise UiLanguageUnavailable(error) from None
 
 
-__all__ = ['error_titles', 'messages', 'normalize_language', 'resolve_ui_language']
+__all__ = ['LANGUAGE_UNAVAILABLE', 'UiLanguageUnavailable', 'error_titles', 'messages',
+           'normalize_language', 'resolve_ui_language']

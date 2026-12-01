@@ -29,6 +29,7 @@ class SyntheticStore:
     def __init__(self):
         self.rows = {}
         self.reads = 0
+        self.writes = 0
 
     def query(self, operation, payload):
         assert operation == 'record.get'
@@ -38,6 +39,7 @@ class SyntheticStore:
 
     def command(self, operation, payload, _idempotency_key):
         assert operation == 'record.put'
+        self.writes += 1
         key = payload['key']
         current = self.rows.get(key)
         version = current['version'] if current else 0
@@ -118,14 +120,27 @@ class SyntheticDigestOwner(unittest.TestCase):
         self.assertIn('OWNER_QUESTION_KEEP', text)
         self.assertEqual(self.portfolio_languages, ['fr', 'ja'])
 
-    def test_read_failure_is_not_treated_as_missing(self):
+    def test_read_failure_skips_the_digest_and_is_not_treated_as_missing(self):
         def failed(*args):
             raise StorageError('database_unavailable', 'sensitive synthetic text')
         self.store.query = failed
-        with self.assertRaises(StorageError) as caught:
-            self.assemble()
-        self.assertEqual(caught.exception.code, 'database_unavailable')
-        self.assertNotIn('sensitive synthetic text', str(caught.exception))
+        chats = []
+        original = digest._push_command_chats
+        digest._push_command_chats = lambda owner, client: chats.append(owner) or []
+        try:
+            ok, result = digest.run_digest(
+                {'user_id': 101}, client=self.store,
+                now=datetime(2025, 1, 1, tzinfo=timezone.utc))
+        finally:
+            digest._push_command_chats = original
+        # The unknown language skips this run: no channel is asked, nothing is
+        # enqueued, and the durable result names why nothing was sent.
+        self.assertTrue(ok)
+        self.assertIn('language_unavailable', result)
+        self.assertIn('database_unavailable', result)
+        self.assertNotIn('sensitive synthetic text', result)
+        self.assertEqual(chats, [])
+        self.assertEqual(self.store.writes, 0)
 
 
 if __name__ == '__main__':

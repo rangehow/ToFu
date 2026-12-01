@@ -36,25 +36,30 @@ _REAL_FAULT_2026_11_25 = {
 }
 
 
-class _Conversations:
-    """The conversation.list projection the UI writes ``uiLang`` into."""
+class _LanguageStore:
+    """The durable ``ui.language.mirror.v1`` record background digests read."""
 
-    def __init__(self, languages):
-        self.languages = list(languages)
-
-    def __call__(self, **kwargs):
-        return self
+    def __init__(self, language=None, *, failure=None):
+        self.language = language
+        self.failure = failure
+        self.reads = 0
+        self.writes = 0
 
     def query(self, operation, payload, **kwargs):
-        if operation != 'conversation.list':
-            raise ValueError(operation)
-        return [
-            {'metadata': {'id': f'c{index}', 'title': 't', 'created_at': index,
-                          'updated_at': 100 - index,
-                          'settings': {'uiLang': code}},
-             'messages': []}
-            for index, code in enumerate(self.languages)
-        ]
+        assert operation == 'record.get'
+        self.reads += 1
+        if self.failure is not None:
+            raise self.failure
+        if self.language is None:
+            return None
+        return {'value': {'owner': payload['user_id'], 'language': self.language},
+                'version': 1}
+
+    def command(self, operation, payload, key, **kwargs):
+        assert operation == 'record.put'
+        self.writes += 1
+        self.language = payload['value']['language']
+        return {'version': 2}
 
 
 def _install_sources(monkeypatch, *, signals=(), questions=(), projects=(), commitments=None):
@@ -90,15 +95,20 @@ def _install_sources(monkeypatch, *, signals=(), questions=(), projects=(), comm
 
 
 def test_ui_language_comes_from_the_stored_ui_setting_and_follows_a_switch():
-    from lib.router.proactive.digest_messages import resolve_ui_language
+    from lib.router.proactive.digest_messages import normalize_language, resolve_ui_language
+    from lib.ui_language_settings import set_ui_language
 
-    assert resolve_ui_language(7, client=_Conversations(['en', 'zh'])) == 'en'
-    # The owner switched the interface language; the newest conversation's
-    # recorded uiLang is the new one.
-    assert resolve_ui_language(7, client=_Conversations(['zh', 'en'])) == 'zh'
-    # Unknown or missing records fall back to the manifest default (zh).
-    assert resolve_ui_language(7, client=_Conversations([])) == 'zh'
-    assert resolve_ui_language(7, client=_Conversations(['xx', 'ja'])) == 'ja'
+    store = _LanguageStore('en')
+    assert resolve_ui_language(7, client=store) == 'en'
+    # The owner switched the interface language; the next digest reads the
+    # newly confirmed value from the same owner mirror.
+    set_ui_language(7, 'zh', 1, client=store)
+    assert resolve_ui_language(7, client=store) == 'zh'
+    # A missing record falls back to the manifest default (zh).
+    assert resolve_ui_language(7, client=_LanguageStore()) == 'zh'
+    # An unknown code is not a selectable language; normalization keeps the
+    # manifest default rather than inventing one.
+    assert normalize_language('xx') == 'zh'
 
 
 def test_digest_text_follows_the_ui_language_end_to_end(monkeypatch):
@@ -106,9 +116,9 @@ def test_digest_text_follows_the_ui_language_end_to_end(monkeypatch):
 
     _install_sources(monkeypatch, signals=[dict(_REAL_FAULT_2026_11_25)])
     now = datetime(2026, 11, 25, 21, 0)
-    zh, zh_counts = assemble_digest(7, client=_Conversations(['zh']), now=now)
-    en, en_counts = assemble_digest(7, client=_Conversations(['en']), now=now)
-    ja, ja_counts = assemble_digest(7, client=_Conversations(['ja']), now=now)
+    zh, zh_counts = assemble_digest(7, client=_LanguageStore('zh'), now=now)
+    en, en_counts = assemble_digest(7, client=_LanguageStore('en'), now=now)
+    ja, ja_counts = assemble_digest(7, client=_LanguageStore('ja'), now=now)
 
     assert (zh_counts['language'], en_counts['language'], ja_counts['language']) == (
         'zh', 'en', 'ja')
@@ -122,8 +132,56 @@ def test_digest_text_follows_the_ui_language_end_to_end(monkeypatch):
         assert _REAL_FAULT_2026_11_25['subject']['conversationId'] in text
 
     # Switching the setting changes the next digest.
-    switched, counts = assemble_digest(7, client=_Conversations(['en']), now=now)
+    switched, counts = assemble_digest(7, client=_LanguageStore('en'), now=now)
     assert switched == en and counts['language'] == 'en'
+
+
+def test_language_storage_failure_skips_the_digest_without_sending(monkeypatch):
+    from lib.agent_core.storage_errors import StorageError
+    from lib.router.proactive import digest
+
+    _install_sources(monkeypatch, signals=[dict(_REAL_FAULT_2026_11_25)])
+    store = _LanguageStore(failure=StorageError('database_unavailable', 'sensitive text'))
+    chats, enqueues = [], []
+    monkeypatch.setattr(digest, '_push_command_chats',
+                        lambda owner, client: chats.append(owner) or [('dx', 'DX', 'chat')])
+    monkeypatch.setattr('lib.channels.outbox.enqueue',
+                        lambda *args, **kwargs: enqueues.append(args))
+
+    ok, result = digest.run_digest({'user_id': 7}, client=store,
+                                   now=datetime(2026, 11, 25, 21, 0))
+
+    # The language is unknown, so the run sends nothing on any channel and
+    # records a visible reason instead of guessing a fallback language.
+    assert ok is True
+    assert result == ('Digest skipped: language_unavailable (database_unavailable); '
+                      'no digest was sent.')
+    assert store.reads == 1 and store.writes == 0
+    assert chats == [] and enqueues == []
+    assert 'sensitive text' not in result
+
+
+def test_native_dispatch_skips_on_the_same_language_failure(monkeypatch):
+    from lib.agent_core.storage_errors import StorageError
+    from lib.router.proactive import digest
+
+    class Native:
+        @staticmethod
+        def run_digest_task(task, deps):
+            # The native scheduler calls the same assembly dependency; a
+            # language failure propagates before any delivery work.
+            return deps['assemble'](deps['owner']())
+
+    monkeypatch.setattr(digest, '_native', Native)
+    _install_sources(monkeypatch, signals=[dict(_REAL_FAULT_2026_11_25)])
+    store = _LanguageStore(failure=StorageError('database_timeout', 'late'))
+
+    ok, result = digest.run_digest({'user_id': 7}, client=store,
+                                   now=datetime(2026, 11, 25, 21, 0))
+
+    assert ok is True
+    assert result == ('Digest skipped: language_unavailable (database_timeout); '
+                      'no digest was sent.')
 
 
 def test_after_digest_states_count_subject_time_and_source_without_internal_keys(monkeypatch):

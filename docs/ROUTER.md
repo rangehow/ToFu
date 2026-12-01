@@ -2443,9 +2443,11 @@ principal and existing `conversations` scope authorize every operation.
 
 A newly assembled digest reads that owner's confirmed mirror exactly once;
 its existing in-flight assembly keeps its language snapshot. With no mirror it
-uses the UI manifest default. A storage read failure propagates as a typed
-failure rather than being mistaken for absence. If a mirror write fails, the
-browser keeps its local selection and visibly marks language synchronization
+uses the UI manifest default. A storage read failure is not absence: that digest
+run sends nothing on any channel and records `language_unavailable` (with the
+storage code) in its durable scheduler result, so the skipped send and its
+reason stay visible instead of guessing a fallback language. If a mirror write
+fails, the browser keeps its local selection and visibly marks language synchronization
 as failed; background work continues using the last confirmed mirror. If startup
 finds a different existing mirror, it leaves both values untouched; a user
 retry explicitly commits the browser's current choice using the same CAS.

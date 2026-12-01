@@ -69,6 +69,23 @@ segments as `TDBSEG01` version 2 with per-entry Zstd level-1 compression
 random sub-range reads by decompressing only the intersecting 64 KiB chunk(s)
 while keeping exact BLAKE3/CRC32C verification and full backward compatibility
 with v1 loose blocks and v1 payload segments.
+
+An authority's block store opens through `BlockStore::open_with_vfs`, which
+first scans every loose block header (`blocks/` and
+`blocks-overflow/`, one 16-byte magic/version/length read per file, never a
+payload byte). A block version above `MAX_SUPPORTED_BLOCK_VERSION`
+(`COMPRESSED_BLOCK_VERSION`) fails the open with the typed
+`UnsupportedBlockFormat` refusal (`code() == "unsupported_block_format"`),
+naming the authority path, block path, found version and supported version,
+before any catalog or payload read. The refusal is an `InvalidData` error, so
+the storage.v2 daemon keeps its shared non-retryable `database_integrity`
+startup verdict, while the diagnostic tells the operator to upgrade the engine
+or restore the authority from a backup written by this engine version. This
+guard exists for engines that predate a format: `FORMAT_VERSION` stays 1 and
+v2 writes and reads are unchanged. The scan runs before the store value is
+constructed, so a refused open leaves no partially initialized reader, cache
+or payload result.
+
 Positioned source-read timers also include the small framing reads at open;
 source-file wait timers belong only to the cursor fallback. Other VFS and
 caller admission bounds, prepared snapshot pins and authority fences remain.

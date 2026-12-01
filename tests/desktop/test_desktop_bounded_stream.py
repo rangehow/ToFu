@@ -1,10 +1,7 @@
 """Consuming desktop artifact streams retain bounded bytes and replay watermarks."""
-import threading
-
 import pytest
 
 from lib.desktop import bridge
-from lib.desktop_agent._runtime import Outbox
 
 pytestmark = pytest.mark.unit
 
@@ -78,18 +75,3 @@ def test_cancellation_commands_retire_after_claim_or_expiry(stream, monkeypatch)
     monkeypatch.setattr(bridge.time, 'time', lambda: now + 6)
     bridge.take_pending_commands(agent_id='agent', user_id='7')
     assert command not in bridge.command_queue
-
-
-def test_cancelled_artifact_producer_cannot_publish_a_new_spooled_frame():
-    lock = threading.Condition(threading.RLock())
-    box = Outbox(lock, threading.Event(), 1, 100)
-    try:
-        box.append({'first': True})
-        box.append({'second': True})  # No count-capacity wait before cancellation.
-        cancel = threading.Event()
-        cancel.set()
-        with pytest.raises(RuntimeError, match='cancelled'):
-            box.append({'third': True}, cancel=cancel)
-        assert len(box._records) == 2 and list(box) == [{'first': True}]
-    finally:
-        box.close()

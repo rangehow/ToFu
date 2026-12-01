@@ -18,17 +18,21 @@ use crate::payload_segment::{CatalogLocationTable, PayloadSegment, PayloadSegmen
 use crate::vfs::VfsPositionedReader;
 use crate::vfs::{
     hyphenated_temporary_name, is_hyphenated_temporary_name, sync_all_barrier,
-    sync_directory_barrier, FileKind, OpenRequest, RealVfs, Vfs, VfsFile,
+    sync_directory_barrier, DirectoryEntry, FileKind, OpenRequest, RealVfs, Vfs, VfsFile,
 };
 use crate::FORMAT_VERSION;
 
 const MAGIC: &[u8; 8] = b"TDBBLK01";
-const HEADER_BYTES: usize = 8 + 4 + 4;
+pub(crate) const HEADER_BYTES: usize = 8 + 4 + 4;
 /// Seekable chunked Zstd loose block format (`version = 2`). Each 64 KiB
 /// logical chunk is compressed independently with Zstd level 1 and indexed by
 /// a trailing `chunk_count * 4` byte seek table before the CRC32C/BlockId
 /// footer, preserving O(1) single-pread random access for `HistorySourceHandle`.
 const COMPRESSED_BLOCK_VERSION: u32 = 2;
+/// The newest loose-block format this engine reads. Opening an authority that
+/// holds a newer block fails at open, before any payload is read, instead of
+/// failing part-way through recovery with an integrity error.
+pub const MAX_SUPPORTED_BLOCK_VERSION: u32 = COMPRESSED_BLOCK_VERSION;
 const V2_HEADER_BYTES: usize = 8 + 4 + 4 + 4;
 const V2_CHUNK_BYTES: usize = 64 * 1024;
 const FOOTER_BYTES: usize = 4 + 32;
@@ -1099,6 +1103,219 @@ fn overflowed_shards(vfs: &dyn Vfs, overflow_root: &Path) -> io::Result<[AtomicB
     Ok(shards)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SUPPORTED_BLOCK_VERSION: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn supported_block_version() -> u32 {
+    #[cfg(test)]
+    if let Some(version) = TEST_SUPPORTED_BLOCK_VERSION.with(std::cell::Cell::get) {
+        return version;
+    }
+    MAX_SUPPORTED_BLOCK_VERSION
+}
+
+/// Runs `run` as an engine whose newest readable loose-block format is
+/// `version`, so a specification can prove the open guard an engine that
+/// predates a newer format would apply. Restores the previous value even when
+/// the specification panics.
+#[cfg(test)]
+pub(crate) fn with_supported_block_version_for_test<T>(
+    version: u32,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SUPPORTED_BLOCK_VERSION.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = TEST_SUPPORTED_BLOCK_VERSION.with(|cell| cell.replace(Some(version)));
+    let _restore = Restore(previous);
+    run()
+}
+
+/// Refuses an authority whose loose blocks use a format newer than `supported`.
+/// Each block contributes one read of its 16-byte header (magic, version,
+/// payload length) and no payload byte; the scan stops at the first newer
+/// block. Regular `blocks/<xx>/<id>.blk` and `blocks-overflow/<xx>/<yy>/<id>.blk`
+/// files are both covered. Returns how many block headers it read.
+fn scan_loose_block_headers(
+    data_dir: &Path,
+    vfs: &dyn Vfs,
+    supported: u32,
+) -> io::Result<u64> {
+    let mut scanned = 0_u64;
+    for entry in vfs.read_directory_entries(&data_dir.join("blocks"))? {
+        let kind = directory_entry_kind(vfs, &entry)?;
+        if kind == FileKind::Directory {
+            scanned += scan_block_directory(vfs, &entry.path, data_dir, supported)?;
+        } else if kind == FileKind::File && is_block_file_name(&entry.path) {
+            scanned += scan_block_header(vfs, &entry.path, data_dir, supported)?;
+        }
+    }
+    let overflow_root = data_dir.join(OVERFLOW_DIRECTORY);
+    match vfs.metadata(&overflow_root) {
+        Ok(FileKind::Directory) => {
+            for shard in vfs.read_directory_entries(&overflow_root)? {
+                if directory_entry_kind(vfs, &shard)? != FileKind::Directory {
+                    continue;
+                }
+                for leaf in vfs.read_directory_entries(&shard.path)? {
+                    if directory_entry_kind(vfs, &leaf)? == FileKind::Directory {
+                        scanned += scan_block_directory(vfs, &leaf.path, data_dir, supported)?;
+                    }
+                }
+            }
+        }
+        Ok(FileKind::File) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(scanned)
+}
+
+fn directory_entry_kind(vfs: &dyn Vfs, entry: &DirectoryEntry) -> io::Result<FileKind> {
+    match entry.kind {
+        Some(kind) => Ok(kind),
+        None => vfs.metadata(&entry.path),
+    }
+}
+
+fn is_block_file_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".blk") && !name.starts_with(".new-"))
+}
+
+fn scan_block_directory(
+    vfs: &dyn Vfs,
+    directory: &Path,
+    authority: &Path,
+    supported: u32,
+) -> io::Result<u64> {
+    let mut scanned = 0_u64;
+    for entry in vfs.read_directory_entries(directory)? {
+        if !is_block_file_name(&entry.path) {
+            continue;
+        }
+        if directory_entry_kind(vfs, &entry)? != FileKind::File {
+            continue;
+        }
+        scanned += scan_block_header(vfs, &entry.path, authority, supported)?;
+    }
+    Ok(scanned)
+}
+
+fn scan_block_header(
+    vfs: &dyn Vfs,
+    path: &Path,
+    authority: &Path,
+    supported: u32,
+) -> io::Result<u64> {
+    let mut file = match vfs.open(
+        path,
+        OpenRequest {
+            read: true,
+            ..OpenRequest::default()
+        },
+    ) {
+        Ok(file) => file,
+        // A shard listing and the open are separate VFS calls; a block that
+        // vanished between them is simply not part of this store.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut header = [0_u8; HEADER_BYTES];
+    match file.read_exact_at(0, &mut header) {
+        Ok(()) => {}
+        // A file shorter than one header is not a complete block; the normal
+        // read path reports that corruption if a committed reference names it.
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+        Err(error) => return Err(error),
+    }
+    if &header[..8] != MAGIC {
+        return Ok(0);
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    if version > supported {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            UnsupportedBlockFormat {
+                authority: authority.to_path_buf(),
+                block: path.to_path_buf(),
+                found_version: version,
+                supported_version: supported,
+            },
+        ));
+    }
+    Ok(1)
+}
+
+/// A loose block written by an engine that knows a newer block format than
+/// this one. Opening the authority is refused before any payload is read, so
+/// an old engine never half-reads a newer store and then reports a generic
+/// integrity failure.
+#[derive(Debug)]
+pub struct UnsupportedBlockFormat {
+    authority: PathBuf,
+    block: PathBuf,
+    found_version: u32,
+    supported_version: u32,
+}
+
+impl UnsupportedBlockFormat {
+    /// The engine-level error code. The storage-v2 wire keeps its shared
+    /// taxonomy (`database_integrity`, non-retryable) and carries this text in
+    /// the diagnostic, so adding a code here never widens the wire contract.
+    pub const CODE: &'static str = "unsupported_block_format";
+
+    pub fn code(&self) -> &'static str {
+        Self::CODE
+    }
+
+    pub fn authority(&self) -> &Path {
+        &self.authority
+    }
+
+    pub fn block_path(&self) -> &Path {
+        &self.block
+    }
+
+    pub fn found_version(&self) -> u32 {
+        self.found_version
+    }
+
+    pub fn supported_version(&self) -> u32 {
+        self.supported_version
+    }
+}
+
+impl fmt::Display for UnsupportedBlockFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "authority {} contains block {} written with format version {}, but this engine \
+             supports block formats up to version {}; upgrade the engine to one that supports \
+             this block format, or restore the authority from a backup written by this engine \
+             version",
+            self.authority.display(),
+            self.block.display(),
+            self.found_version,
+            self.supported_version,
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedBlockFormat {}
+
+/// The typed refusal inside an open error, for callers that classify on it.
+pub fn unsupported_block_format(error: &io::Error) -> Option<&UnsupportedBlockFormat> {
+    error.get_ref()?.downcast_ref()
+}
+
 /// The byte a two-hex-digit shard or leaf directory name spells.
 fn shard_name_byte(path: &Path) -> io::Result<u8> {
     let name = path
@@ -1669,6 +1886,12 @@ impl BlockStore {
         if vfs.metadata(&root)? != FileKind::Directory {
             return Err(invalid_data("blocks root is not a real directory"));
         }
+        // Declarative format refusal before any catalog, segment or payload
+        // read: an engine that predates a block format must answer one typed
+        // open error, never half-read the store and fail as corruption. The
+        // scan reads only 16-byte loose-block headers; no store exists yet, so
+        // the refused open leaves no partially initialized reader behind.
+        scan_loose_block_headers(data_dir, vfs.as_ref(), supported_block_version())?;
         let payload_segments = match vfs.metadata(&data_dir.join("payload-segments")) {
             Ok(FileKind::Directory) => Some(PayloadSegmentStore::open_with_vfs(
                 data_dir,
@@ -6633,6 +6856,193 @@ mod tests {
     use std::io::{Seek, SeekFrom, Write};
 
     const ENTRY: usize = BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES;
+
+    fn loose_block_path(data_dir: &Path, id: BlockId) -> PathBuf {
+        let hexadecimal = id.to_hex();
+        data_dir
+            .join("blocks")
+            .join(&hexadecimal[..2])
+            .join(format!("{hexadecimal}.blk"))
+    }
+
+    /// The guard must not widen or narrow what this engine reads: a v1 store
+    /// opens and serves its blocks, and the newest writable format (v2) is
+    /// still accepted.
+    #[test]
+    fn an_authority_with_v1_blocks_opens_and_serves_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let authority =
+            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
+        let payload = b"a v1 loose block".to_vec();
+        let id = authority.block_store_shared().put(&payload).unwrap();
+        drop(authority);
+        let path = loose_block_path(directory.path(), id);
+        let encoded = std::fs::read(&path).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            FORMAT_VERSION
+        );
+
+        let reopened = crate::authority::AuthorityDatabase::open(directory.path()).unwrap();
+        assert_eq!(reopened.read_block_for_test(id).unwrap(), payload);
+    }
+
+    /// A store with a v2 block, opened as an engine that predates the v2
+    /// format, must answer one typed refusal before any payload is read. The
+    /// compressed payload is corrupted so a payload read would fail its CRC;
+    /// the guard's answer can only come from the 16-byte header.
+    #[test]
+    fn an_engine_that_predates_the_block_format_refuses_at_open_before_reading_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let authority =
+            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
+        let payload = vec![b'a'; 128 * 1024];
+        let id = authority.block_store_shared().put(&payload).unwrap();
+        drop(authority);
+        let path = loose_block_path(directory.path(), id);
+        let mut encoded = std::fs::read(&path).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            COMPRESSED_BLOCK_VERSION
+        );
+        encoded[V2_HEADER_BYTES] ^= 0x5a;
+        std::fs::write(&path, &encoded).unwrap();
+
+        let error = with_supported_block_version_for_test(1, || {
+            crate::authority::AuthorityDatabase::open(directory.path())
+        })
+        .err()
+        .expect("the older engine refuses the v2 store");
+        let refusal = unsupported_block_format(&error).expect("typed open refusal");
+        assert_eq!(refusal.code(), UnsupportedBlockFormat::CODE);
+        assert_eq!(refusal.found_version(), COMPRESSED_BLOCK_VERSION);
+        assert_eq!(refusal.supported_version(), 1);
+        assert_eq!(refusal.authority(), directory.path());
+        assert_eq!(refusal.block_path(), path.as_path());
+        let message = error.to_string();
+        assert!(message.contains("upgrade the engine"), "{message}");
+        assert!(
+            message.contains("restore the authority from a backup"),
+            "{message}"
+        );
+    }
+
+    /// A refused open holds no lease, cache or partial reader: the same
+    /// authority opens at its real supported version and serves the block.
+    #[test]
+    fn a_refused_open_leaves_no_partial_authority_behind() {
+        let directory = tempfile::tempdir().unwrap();
+        let authority =
+            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
+        let payload = vec![b'r'; 128 * 1024];
+        let id = authority.block_store_shared().put(&payload).unwrap();
+        drop(authority);
+
+        let error = with_supported_block_version_for_test(1, || {
+            crate::authority::AuthorityDatabase::open(directory.path())
+        })
+        .err()
+        .expect("the older engine refuses the v2 store");
+        assert!(unsupported_block_format(&error).is_some(), "{error}");
+
+        let reopened = crate::authority::AuthorityDatabase::open(directory.path()).unwrap();
+        assert_eq!(reopened.read_block_for_test(id).unwrap(), payload);
+    }
+
+    /// The current engine still refuses a format newer than the one it reads.
+    #[test]
+    fn the_open_guard_refuses_a_block_format_newer_than_this_engine() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlockStore::initialize(directory.path()).unwrap();
+        let id = store.put_loose(b"a block from the future").unwrap();
+        let path = store.path(id);
+        drop(store);
+        let future = MAX_SUPPORTED_BLOCK_VERSION + 1;
+        let mut encoded = std::fs::read(&path).unwrap();
+        encoded[8..12].copy_from_slice(&future.to_le_bytes());
+        std::fs::write(&path, &encoded).unwrap();
+
+        let error = BlockStore::open(directory.path())
+            .err()
+            .expect("the current engine refuses a newer format");
+        let refusal = unsupported_block_format(&error).expect("typed open refusal");
+        assert_eq!(refusal.found_version(), future);
+        assert_eq!(refusal.supported_version(), MAX_SUPPORTED_BLOCK_VERSION);
+    }
+
+    /// The scan pays one 16-byte header read per loose block and reads no
+    /// payload: nine blocks cost exactly nine Open/Read operations.
+    #[test]
+    fn the_open_guard_reads_one_header_per_loose_block_and_no_payload() {
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        let root = Path::new("/data");
+        vfs.create_dir(root).unwrap();
+        let store = BlockStore::initialize_with_vfs(root, vfs.clone()).unwrap();
+        for value in 0..8_u8 {
+            store.put(&[value; 40]).unwrap();
+        }
+        let v2_payload = vec![b'q'; 128 * 1024];
+        store.put(&v2_payload).unwrap();
+        drop(store);
+
+        let before = vfs.trace().unwrap().len();
+        let scanned =
+            scan_loose_block_headers(root, vfs.as_ref(), MAX_SUPPORTED_BLOCK_VERSION).unwrap();
+        let trace = vfs.trace().unwrap();
+        let operations = &trace[before..];
+        assert_eq!(scanned, 9);
+        assert_eq!(
+            operations.iter().filter(|op| **op == Operation::Open).count(),
+            9
+        );
+        assert_eq!(
+            operations.iter().filter(|op| **op == Operation::Read).count(),
+            9
+        );
+
+        let error = scan_loose_block_headers(root, vfs.as_ref(), 1).unwrap_err();
+        assert_eq!(
+            unsupported_block_format(&error).unwrap().found_version(),
+            COMPRESSED_BLOCK_VERSION
+        );
+    }
+
+    /// A shard whose directory overflowed keeps its blocks under
+    /// `blocks-overflow/<xx>/<yy>/`; the open guard scans those too.
+    #[test]
+    fn the_open_guard_scans_overflow_blocks_too() {
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        let root = Path::new("/data");
+        vfs.create_dir(root).unwrap();
+        vfs.create_dir(&root.join("blocks")).unwrap();
+        let overflow_shard = root.join(OVERFLOW_DIRECTORY).join("ab");
+        let overflow_leaf = overflow_shard.join("cd");
+        vfs.create_dir(&root.join(OVERFLOW_DIRECTORY)).unwrap();
+        vfs.create_dir(&overflow_shard).unwrap();
+        vfs.create_dir(&overflow_leaf).unwrap();
+        let name = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899.blk";
+        let path = overflow_leaf.join(name);
+        let mut file = vfs
+            .open(
+                &path,
+                OpenRequest {
+                    write: true,
+                    create_new: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        let mut header = [0_u8; HEADER_BYTES];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..12].copy_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
+        file.write_all_at(0, &header).unwrap();
+        drop(file);
+
+        let error = scan_loose_block_headers(root, vfs.as_ref(), 1).unwrap_err();
+        let refusal = unsupported_block_format(&error).expect("typed overflow refusal");
+        assert_eq!(refusal.found_version(), COMPRESSED_BLOCK_VERSION);
+        assert_eq!(refusal.block_path(), path.as_path());
+    }
 
     fn numbered_id(value: u64) -> BlockId {
         let mut id = [0_u8; 32];

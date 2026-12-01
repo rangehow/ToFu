@@ -399,28 +399,26 @@ def test_root_identity_keeps_equal_names_on_different_devices_separate(stub_runt
 
 
 def test_remote_tool_routes_real_write_receipt_into_task(stub_runtime, monkeypatch, tmp_path):
-    import json
     import lib.desktop
-    from lib.desktop_agent import _project as project
     from lib.tasks_pkg.handlers import project as handler
+    from tests.support.tofu_node import LoopbackNode
+
     root = tmp_path / 'paper'
     root.mkdir()
-    config = tmp_path / 'device.json'
-    config.write_text(json.dumps({'share_roots': [{'name': 'paper', 'path': str(root)}]}))
-    monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(config))
-    monkeypatch.setattr(project, '_freshness', {})
     task = _live_task(_userId='41')
     stub_runtime([task])
     settled = []
     monkeypatch.setattr(handler, '_finalize_tool_round', lambda *args: settled.append(args))
-    def send(command, params, *, target_agent_id, user_id, timeout, cancellation=None):
-        assert command == 'project_write_file'
-        assert target_agent_id == 'device' and user_id == '41'
-        return project.cmd_project_write_file(params), None
-    monkeypatch.setattr(lib.desktop, 'send_desktop_command', send)
-    output = handler._execute_remote_project_tool(task, 'write_file', 'tool-1',
-        {'path': 'main.tex', 'content': 'committed paper'}, 1, {},
-        {'agent_id': 'device', 'root': 'paper'})
+    with LoopbackNode(tmp_path, share_roots=[{'name': 'paper', 'path': str(root)}],
+                      flags=('--allow-write',)) as node:
+        def send(command, params, *, target_agent_id, user_id, timeout, cancellation=None):
+            assert command == 'project_write_file'
+            assert target_agent_id == 'device' and user_id == '41'
+            return node.call(command, params), None
+        monkeypatch.setattr(lib.desktop, 'send_desktop_command', send)
+        output = handler._execute_remote_project_tool(task, 'write_file', 'tool-1',
+            {'path': 'main.tex', 'content': 'committed paper'}, 1, {},
+            {'agent_id': 'device', 'root': 'paper'})
     assert output[0] == 'tool-1' and 'file_receipts_version' not in output[1]
     assert len(settled) == 1
     assert (root / 'main.tex').read_text() == 'committed paper'

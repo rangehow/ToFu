@@ -127,3 +127,21 @@ def test_runtime_selection_reads_only_the_requested_owner_v2_authority():
         tenant_id='tenant-a',
         repository=repository,
     ) == 'parent-model'
+
+
+@pytest.mark.parametrize('model_id,expected_quality', [
+    ('deepseek-v4-flash', 'light'),
+    ('deepseek-v4.1-flash', 'light'),
+    ('deepseek-v4-1-flash', 'light'),
+    ('deepseek-v4.1-flash-1017', 'light'),
+    ('deepseek-v4-pro', 'heavy'),
+    ('deepseek-v4.1-pro', 'heavy'),
+])
+def test_deepseek_v4_minor_versions_match_declared_profile(model_id, expected_quality):
+    from lib.model_profiles import build_model_profile
+
+    profile = build_model_profile(model_id)
+    assert profile['family'] == 'deepseek-v4'
+    assert profile['quality'] == expected_quality
+    assert profile['autoSelectable'] is True
+    assert 'writer' in profile['roles'] or 'coder' in profile['roles']

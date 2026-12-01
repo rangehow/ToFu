@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from lib.project_mod import impact_selection as impact
-from lib.storage_authority_sql.impact_cache import SCHEMA_VERSION
+from lib.project_mod.impact_cache import SCHEMA_VERSION
 
 pytestmark = pytest.mark.unit
 

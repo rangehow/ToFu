@@ -1,63 +1,112 @@
 ---
 name: document-pipeline
-description: Write or revise a research paper (and later resumes) through Tofu's fixed staged pipeline instead of ad-hoc prompting: brief → dossier → evidence audit with experiment requests → novelty positioning → outline → draft → independent venue-rubric review → targeted revision → compile/figure QA → blind A/B vs the previous draft → delivery. Use for 论文写作/paper drafting, polishing a paper for ACL/EMNLP/ICLR, or "run the writing pipeline on my paper".
+description: End-to-end CCF-A research paper and conference talk pipeline: survey/ideation bridge → experiments → pure-vector TikZ/pgfplots figures → 11-stage CCF-A LaTeX drafting with monotonic critique-revise convergence and blind A/B → multi-reviewer frontier-model simulated PC review → native conference PPTX. Use for 论文写作/paper drafting, 文献调研到论文全流程, 模拟审稿, 论文转PPT, or polishing a paper for ACL/EMNLP/ICLR/NeurIPS/ICML.
+requires_tools: [produce_research, produce_slides, run_command, read_files]
 ---
 
-# Staged document pipeline
+# End-to-End Research, Paper, Simulated Review & Slides Pipeline
 
-Authority: `docs/DOCUMENT_PIPELINE.md` in the Tofu repository (stages, gates,
-rules and the reasons for them). Code: `lib/longform/documents/`. This guide
-tells a Worker in any project how to run it on its own paper directory.
+Authority: `docs/DOCUMENT_PIPELINE.md` and `docs/MECHANISM_ARCHITECTURE.md` in
+the Tofu repository. Code: `lib/longform/documents/` and
+`scripts/document_pipeline.py`.
 
-## What you need
+## Prerequisites
 
-- The Tofu repository root (`TOFU`: the shared checkout of the tofu project,
-  the directory holding `scripts/document_pipeline.py`).
-- The running Tofu server (model calls go through its
-  `http://127.0.0.1:15000/v1/chat/completions` routing and keys).
-- TeX Live with `latexmk` on `PATH` (plus the packages your paper uses), and
-  poppler (`pdftotext`, `pdffonts`, `pdfimages`). Check with
-  `command -v latexmk pdffonts`; the render stage reports a missing tool
-  instead of guessing.
-- Write access to your paper directory only. The pipeline writes
-  `<paper_dir>/.pipeline/` (work, artifacts, checkpoints) and
-  `<paper_dir>/<output_dir>/` (delivery). It never edits your sources.
+- Tofu repository root (`TOFU`, holding `scripts/document_pipeline.py`) and the
+  running Tofu server (`http://127.0.0.1:15000/v1/chat/completions`).
+- TeX Live (`latexmk`, `pdflatex`, `pgfplots`, `natbib`) and poppler
+  (`pdftotext`, `pdffonts`, `pdfimages`, `pdftoppm`).
+- Always specify a writer model different from the frontier judge model
+  (e.g. `--writer-model deepseek-v4.1-flash-1017` paired with
+  `judge_model: gpt-5.5`, or `gpt-6.1-sol` for multi-model simulated PC review).
 
-## Steps
+## End-to-End CCF-A Workflow
 
-Follow "Runbook for a project lead" in `docs/DOCUMENT_PIPELINE.md` (the
-authority for brief fields, exit codes and what to do on each refusal). In
-short:
+### 1. Survey & Ideation → Paper Directory (`from-research`)
 
-1. `scripts/document_pipeline.py venues` lists every registered edition
-   (e.g. `icml-2027`, `neurips-2026`) with its status, page limits and
-   anonymity rule; `check-venue <edition>` fetches the pinned official kit
-   and compiles its sample. A bare venue name works only when exactly one of
-   its editions is pinned.
-2. Write `document_brief.json` in the paper directory. For a paper that
-   already exists as LaTeX, add `"draft": {"main": "main.tex"}` (or pass
-   `--draft main.tex`): the pipeline audits and revises that draft by
-   targeted edits, keeps your figures, never invents results and A/Bs
-   against it. Without a draft it writes from `dossier.json`
-   (example: `tests/longform/fixtures/sample_paper/`; materialize a runnable
-   copy with `tests/longform/fixtures/build_sample_paper.py <dir>` because its
-   figure and blind-A/B PDF are compiled, not committed). A finished draft
-   takes `"role": "final"`: copy edits only, and render repair may fix only
-   references, floats and layout. Intake refuses fields outside the brief
-   schema ("Brief fields" in the authority) instead of ignoring them.
-3. Name the writer explicitly (`writer_model`, or `--writer-model`); keep
-   `judge_model: gpt-5.5` (the calibrated reviewer). Claude writers refuse
-   frontier-LLM research content (`content_filter`); pick another family.
-4. Run `cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py run
-   <paper_dir> [--draft main.tex]`. Exit 0 delivered (PDF, `source/`,
-   `revision.patch` for drafts, reports, `models.json`); 2 a gate refused
-   (act on it, rerun: unchanged stages resume); 1 could not proceed.
-5. `status <paper_dir>/.pipeline` lists stage artifacts and the model behind
-   every call; `rules paper` lists every rule and where it is enforced;
-   `provenance <paper_dir>/.pipeline` re-runs the source-tracing gate
-   read-only, and `tex-check main.tex --log build/main.log` checks a paper
-   built outside the pipeline.
+Run `produce_research` (via `search_tools("produce_research")` + `execute_tools`)
+to harvest papers, map open gaps, and score novel hypotheses, then initialize
+the paper directory deterministically:
 
-Do not edit generated artifacts to pass a gate, and do not swap the judge to
-the writer model. Report the delivered path, the blind verdict with both
-orders' scores ("no preference" means one win each, often position bias), the calibrated review verdict and any experiment requests.
+```bash
+cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py from-research \
+  <research_output.json> --out <paper_dir> --venue acl --paper-type long \
+  --writer-model deepseek-v4.1-flash-1017 --judge-model gpt-5.5
+```
+
+This creates validated `direction.json` (`tofu.research-direction/v1`),
+canonical author-year `references.bib`, `survey.md`, and `document_brief.json`
+(pre-wired with `"previous_pdf": "initial_draft"` for brand-new papers).
+
+### 2. Experiments & Pure-Vector Figures (`generate-figures`)
+
+Record verified experiment measurements in `<paper_dir>/results/summary.json`
+and/or numeric CSVs (`results/*.csv`), then compile publication-grade
+pure-vector TikZ/pgfplots figures (+ 200-DPI PNG previews & PDF font/vector QA):
+
+```bash
+cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py generate-figures <paper_dir>
+```
+
+Register each figure (`label`, `file`, `caption`, `supports`) and each sourced
+fact in `<paper_dir>/dossier.json`.
+
+### 3. CCF-A Venue Verification (`venues` / `check-venue`)
+
+```bash
+cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py venues
+cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py check-venue <edition>
+```
+
+### 4. 11-Stage Paper Writing, Monotonic Revision & Delivery (`run`)
+
+For a fresh paper from `dossier.json` (or an existing LaTeX draft with
+`--draft main.tex`):
+
+```bash
+cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py run <paper_dir> \
+  [--draft main.tex] --writer-model deepseek-v4.1-flash-1017
+```
+
+Key protections active for small and frontier writers alike:
+- `draft.latex-syntax` catches unescaped `%`/`_` and unbalanced braces/environments before compile, with instant per-section micro-repair (`draft-fix:*` / `revise-fix:*`).
+- Parallel section drafting/revision after shared-prefix warmup.
+- Canonical author-year novelty citations + resolved `### References` in judge prompts.
+- Monotonic multi-round critique → revise → re-critique convergence bounded strictly by lexicographic review badness and two-order style-blind A/B adoption.
+- Delivery gate verifies 0 unsourced numbers (`deliver.provenance`), 100% public-index citation truth (`deliver.references`, with Crossref/arXiv fallback on OpenAlex 429), and official venue template conformance.
+
+Exit codes: `0` delivered (`<paper_dir>/delivered/`); `2` stage gate refused
+(inspect `<paper_dir>/.pipeline/artifacts/`, fix input, rerun to resume);
+`1` setup/preflight failure.
+
+### 5. Multi-Reviewer Top-Model Simulated CCF-A Peer Review (`simulate-review`)
+
+Run a 3-specialist Program Committee (Technical Soundness & Experiments,
+Novelty & Positioning, Clarity & Visual Presentation inspecting rendered PDF
+page PNGs) + Senior Area Chair meta-review across top frontier models:
+
+```bash
+cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py simulate-review \
+  <paper_dir> --venue "ACL 2026" --models gpt-5.5,gpt-6.1-sol
+```
+
+Writes `simulated_pc_review.json` and `simulated_pc_review.md` with consensus
+decision, per-reviewer scores, fatal flaws, and prioritized revision actions.
+
+### 6. Conference Talk Slides (`slides`)
+
+Convert the delivered paper and rendered figure PNGs into verbatim evidence
+cards and build a native editable conference PPTX (`conference_talk.pptx`) via
+ToFu's slide engine:
+
+```bash
+cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py slides <paper_dir> \
+  --lang en --max-pages 10 --style academic
+```
+
+### Diagnostics
+
+- `status <paper_dir>/.pipeline`: stage artifacts and per-call model provenance.
+- `rules paper`: active `lint`, `gate`, and `checklist` rules with origins.
+- `provenance <paper_dir>/.pipeline`: read-only source-tracing audit.
+- `conformance <paper_dir>/delivered/source --venue <v> --stage submission`: standalone official template conformance audit.

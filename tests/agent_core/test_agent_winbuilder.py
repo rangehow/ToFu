@@ -163,26 +163,15 @@ def test_tk_graft_copies_the_standard_layout(isolated, monkeypatch, tmp_path):
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  the agent registration frame carries a version (owner amendment ②)
+#  the Rust node registration frame carries the checkout version (owner amendment ②)
 # ═══════════════════════════════════════════════════════════════════
 
 def test_agent_frame_carries_the_version():
-    from lib.desktop_agent._run import _build_agent_frame
-    frame = _build_agent_frame('a' * 32, {'allow_write': False})
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[2]
+    build_rs = (repo / 'packages' / 'tofu-node' / 'build.rs').read_text(encoding='utf-8')
+    poll_rs = (repo / 'packages' / 'tofu-node' / 'src' / 'poll.rs').read_text(encoding='utf-8')
+    assert 'TOFU_PRODUCT_VERSION' in build_rs and '../../VERSION' in build_rs
+    assert 'product_version' in poll_rs and '"version"' in poll_rs
     from lib.version import __version__
-    assert frame['version'] == __version__.strip(), (
-        'the poll frame must carry the agent version — the server '
-        'cannot flag agent↔server protocol drift without it (owner '
-        'amendment ②)')
-    # The historical fields are untouched.
-    assert frame['agent_id'] == 'a' * 32
-    assert 'capabilities' in frame and 'share_roots' in frame
-
-
-def test_agent_frame_version_never_breaks_the_poll(monkeypatch):
-    """A version-read failure must degrade to '' — never stop the frame."""
-    import lib.desktop_agent._run as run_mod
-    monkeypatch.setitem(__import__('sys').modules, 'lib.version', None)
-    assert run_mod._agent_version() == ''
-    frame = run_mod._build_agent_frame('b' * 32, {})
-    assert frame['version'] == ''
+    assert __version__.strip()

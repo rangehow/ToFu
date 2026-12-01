@@ -28,6 +28,7 @@ export const SYSTEM_NOTE_REASON_PRESENTATION: Readonly<
   "branch_context": { labelKey: "systemNote.reasonBranch", tone: "info", fallback: "Branch context", glyph: "gitBranch" },
   "credential_vault": { labelKey: "systemNote.reasonCredentialVault", tone: "info", fallback: "Credential vault", glyph: "key" },
   "current_date": { labelKey: "systemNote.reasonCurrentDate", tone: "info", fallback: "Current date", glyph: "calendar" },
+  "deferred_capabilities": { labelKey: "systemNote.reasonDisclosedTools", tone: "info", fallback: "Disclosed tools", glyph: "wrench" },
   "delegate_mode": { labelKey: "systemNote.reasonDelegateMode", tone: "info", fallback: "Delegate mode", glyph: "gitBranch" },
   "disclosed_tools": { labelKey: "systemNote.reasonDisclosedTools", tone: "info", fallback: "Disclosed tools", glyph: "wrench" },
   "environment": { labelKey: "systemNote.reasonEnvironment", tone: "info", fallback: "Environment", glyph: "terminal" },
@@ -112,6 +113,12 @@ export const SYSTEM_NOTE_DISPLAY_POLICY: Readonly<Record<string, SystemNoteDispl
     "provenanceField": ""
   },
   "current_date": {
+    "authority": "ambient",
+    "groupContext": true,
+    "noteKind": "context-injection",
+    "provenanceField": ""
+  },
+  "deferred_capabilities": {
     "authority": "ambient",
     "groupContext": true,
     "noteKind": "context-injection",

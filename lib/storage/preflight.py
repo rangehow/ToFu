@@ -14,7 +14,7 @@ import uuid
 
 from lib.storage.errors import StorageError
 from lib.log import get_logger
-from lib.storage_authority_sql.storage_capabilities import describe_mount
+from lib.storage.storage_capabilities import describe_mount
 
 
 logger = get_logger('tofu.storage.sidecar.preflight')

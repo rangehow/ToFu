@@ -1,12 +1,11 @@
-"""Real node processes for the chaos suite (one node program: lib.desktop_agent, or
-its Rust implementation ``tofu node`` with ``program='rust'``).
+"""Real Rust ``tofu-node`` processes for the chaos suite (``packages/tofu-node``).
 
-Responsibility: start, fault and inspect the same headless node a container
-or GPU server runs (``python -m lib.desktop_agent --join <link>``), each with
-its own HOME / config / TMPDIR under the test root, an explicit simulated host
-identity (machine id, hostname, container id: what lib/desktop_agent/
-host_identity.py reads), and the instance's leak-scan tag so a process the node
-leaks is found by its environment. Twins share one config file on purpose.
+Responsibility: start, fault and inspect the same headless Rust node a container
+or GPU server runs (``tofu-node --join <link>``), each with its own HOME /
+config / TMPDIR under the test root, an explicit simulated host identity
+(machine id, hostname, container id), and the instance's leak-scan tag so a
+process the node leaks is found by its environment. Twins share one config file
+on purpose.
 
 Entry: ``ChaosNode(root, name, tag=..., proxy=...)``; ``join(link)``;
 ``serve()``; ``kill()``; ``config()``; ``attachment()``; ``node_id``.
@@ -30,7 +29,9 @@ NODE_TAG = 'TOFU_CHAOS_NODE'
 class ChaosNode:
     def __init__(self, root: Path, name: str, *, tag: str, proxy: str, config_path: Path | None = None,
                  machine: str = 'chaos-image-machine-id', hostname: str | None = None,
-                 container: str | None = None, python: str = sys.executable, program: str = 'python'):
+                 container: str | None = None, python: str = sys.executable, program: str = 'rust'):
+        if program != 'rust':
+            raise ValueError(f'legacy Python node implementation retired; expected program="rust", got {program!r}')
         self.root = Path(root) / f'node-{name}'
         self.name = name
         self.tag = tag
@@ -40,7 +41,7 @@ class ChaosNode:
         self.hostname = hostname or f'host-{name}'
         self.container = container if container is not None else hashlib.sha256(name.encode()).hexdigest()
         self.python = python
-        # 'python' = python -m lib.desktop_agent; 'rust' = tofu node (packages/tofu-node).
+        # Sole node implementation: Rust tofu-node (packages/tofu-node).
         self.program = program
         self.process: subprocess.Popen | None = None
         self.generation = 0
@@ -109,11 +110,9 @@ class ChaosNode:
         return [self.machine, self.hostname, self.container]
 
     def _entry(self) -> list[str]:
-        """The node program on this node's simulated host identity."""
-        if self.program == 'rust':
-            from tests.support.tofu_node import node_command
-            return node_command('--simulate-host', *self._host())
-        return [self.python, '-m', 'tests.chaos.node_main', *self._host()]
+        """The Rust tofu-node binary on this node's simulated host identity."""
+        from tests.support.tofu_node import node_command
+        return node_command('--simulate-host', *self._host())
 
     def host_key(self) -> str:
         """This node's slot key, computed exactly as the node does."""

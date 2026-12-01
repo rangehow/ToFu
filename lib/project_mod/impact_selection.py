@@ -61,7 +61,7 @@ Entry points
     ``unit_of``.
 
 Dependencies: standard library, the git executable and the private
-``lib.storage_authority_sql.impact_cache`` persistence owner.
+``lib.project_mod.impact_cache`` persistence owner.
 Contract: docs/modules/project_integration.md, "Landing verification".
 """
 from __future__ import annotations
@@ -73,7 +73,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from lib.storage_authority_sql.impact_cache import (
+from lib.project_mod.impact_cache import (
     ImpactCache,
     ImpactCacheError as ImpactCacheError,
     Record as Record,

@@ -379,7 +379,7 @@ def test_offline_compact_retains_only_eligible_rows_and_shrinks(authority):
 def test_offline_compact_refuses_a_live_lease(authority):
     module = _load_module()
     project_root, _path = authority
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     lease = ProjectLease(project_root / 'data')
     lease.acquire()
     try:
@@ -973,7 +973,7 @@ def test_legacy_conversation_mirrors_retire_only_three_way_parity(tmp_path):
         connection, 'oversized', oversized, current_messages=oversized)
     connection.close()
 
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     lease = ProjectLease(
         data_dir,
         owner_kind='offline_maintenance',
@@ -1159,7 +1159,7 @@ def test_offline_compact_interns_frozen_archives_idempotently(authority):
     assert len(stored[0]) < len(plain) * 0.6
     assert stored[1] == ''
 
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     lease = ProjectLease(
         path.parent,
         owner_kind='offline_maintenance',
@@ -1244,7 +1244,7 @@ def _create_turn_projection_maintenance_db(
 
 
 def _run_turn_projection_maintenance(module, data_dir, path, *, trace=None):
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
 
     lease = ProjectLease(
         data_dir,
@@ -1402,7 +1402,7 @@ def test_archive_maintenance_clears_search_without_reencoding_messages(
     connection.commit()
     connection.close()
 
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     lease = ProjectLease(
         project_root / 'data',
         owner_kind='offline_maintenance',
@@ -1452,7 +1452,7 @@ def test_archive_maintenance_preserves_search_when_transcript_is_invalid(
     connection.commit()
     connection.close()
 
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     lease = ProjectLease(
         project_root / 'data',
         owner_kind='offline_maintenance',
@@ -1507,7 +1507,7 @@ def test_archive_maintenance_never_materializes_oversize_document(
     )
     connection.close()
 
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     lease = ProjectLease(
         data_dir,
         owner_kind='offline_maintenance',
@@ -1579,7 +1579,7 @@ def test_archive_maintenance_splits_source_payload_budget(authority):
     connection.commit()
     connection.close()
 
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     lease = ProjectLease(
         project_root / 'data',
         owner_kind='offline_maintenance',
@@ -1739,7 +1739,7 @@ def test_task_event_maintenance_projects_usage_with_rowid_keyset_and_is_idempote
         assert not any(
             key.startswith('_wire_') for key in payload['usage'])
 
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
     lease = ProjectLease(
         project_root / 'data',
         owner_kind='offline_maintenance',

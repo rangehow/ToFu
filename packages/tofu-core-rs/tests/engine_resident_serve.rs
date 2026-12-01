@@ -24,15 +24,22 @@ use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::URL_SAFE;
+use base64::Engine as _;
 use serde_json::{json, Value};
+use tofu_core_rs::engine::provider_routing::{seal_secret, MODEL_ROUTING_CONTRACT_VERSION};
 use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint, FORMAT};
+use tofu_core_rs::engine::serve::EXECUTION_SERVICE_FORMAT;
 use tofu_core_rs::engine::storage_v2::{
     dispatch_attempt_worker, read_all_task_events, read_attempt, read_checkpoint_archive,
     read_turn_record,
 };
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
-use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+use tofu_storage_client::{
+    ClientConfig, KnownCredentialRedactor, ModelRoutingKnownSecrets, OwnerCredentialSource,
+    StorageV2Client,
+};
 
 const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const OWNER_ID: u64 = 7;
@@ -995,6 +1002,907 @@ fn resident_serve_sigterm_drains_live_turn_saves_checkpoint_and_exits_zero() {
     let job = read_worker_job(&client, &task_id);
     assert_eq!(job["status"], "cancelled");
 
+    drop(provider);
+    let _ = db.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn read_http_post_with_headers(socket: &mut TcpStream) -> (Vec<(String, String)>, Value) {
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    let mut line = String::new();
+    let mut headers = Vec::new();
+    let mut length = 0usize;
+    let mut first = true;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if first {
+            first = false;
+            continue;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let k = name.trim().to_owned();
+            let v = val.trim().to_owned();
+            if k.eq_ignore_ascii_case("content-length") {
+                length = v.parse().unwrap();
+            }
+            headers.push((k, v));
+        }
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).unwrap();
+    (headers, serde_json::from_slice(&body).unwrap())
+}
+
+fn sse_tool_call_at(index: usize, id: &str, name: &str, arguments: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": index,
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": arguments}
+                    }]
+                }
+            }]
+        })
+    )
+}
+
+fn read_self_start_ticks() -> Option<u64> {
+    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+    let close_paren = stat.rfind(')')?;
+    stat[close_paren + 1..]
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
+}
+
+fn wait_for_ready_line(child: &mut Child, stderr_path: &Path) -> Value {
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let _ = tx.send(line);
+        }
+    });
+    let raw_line = rx.recv_timeout(WATCHDOG).unwrap_or_else(|_| {
+        let err = fs::read_to_string(stderr_path).unwrap_or_default();
+        panic!("tofu-engine serve did not emit execution.ready; stderr:\n{err}");
+    });
+    serde_json::from_str(&raw_line).unwrap()
+}
+
+#[test]
+fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let root = unique_test_dir("supervision");
+    let db_dir = root.join("db");
+    let data_root = root.join("data");
+    let storage_cfg = root.join("storage.json");
+    let state_file = root.join("service-state.json");
+    let lease_path = root.join("service.lock");
+    let stderr_path = root.join("engine.stderr");
+
+    let db = IsolatedTofuDb::open_or_init(db_dir);
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(release_rx);
+
+    let provider = MockHttpServer::start(move |mut socket| {
+        let _ = read_http_post_json(&mut socket);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+        let _ = sse_chunk(&mut socket, &sse_text("Streaming until manager EOF"));
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+    });
+
+    // 1. Create real manager pipe (`--manager-fd`) + singleton flock lease (`--lease-fd`).
+    let mut pipe_fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    let (mgr_read_fd, mgr_write_fd) = (pipe_fds[0], pipe_fds[1]);
+    // Ensure write end is CLOEXEC so ONLY the parent holds it open!
+    unsafe {
+        let wflags = libc::fcntl(mgr_write_fd, libc::F_GETFD);
+        assert!(wflags >= 0);
+        assert_eq!(
+            libc::fcntl(mgr_write_fd, libc::F_SETFD, wflags | libc::FD_CLOEXEC),
+            0
+        );
+    }
+
+    let lease_file = File::create(&lease_path).unwrap();
+    let lease_fd = lease_file.as_raw_fd();
+    assert_eq!(
+        unsafe { libc::flock(lease_fd, libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let service_id = "svc-mgr-supervision-1";
+    let manager_pid = std::process::id();
+    let manager_start = read_self_start_ticks();
+
+    let stderr_file = File::create(&stderr_path).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tofu-engine"));
+    cmd.args([
+        "serve",
+        "--storage-config",
+        storage_cfg.to_str().unwrap(),
+        "--data-root",
+        data_root.to_str().unwrap(),
+        "--state-file",
+        state_file.to_str().unwrap(),
+        "--service-id",
+        service_id,
+        "--manager-pid",
+        &manager_pid.to_string(),
+        "--manager-fd",
+        &mgr_read_fd.to_string(),
+        "--lease-fd",
+        &lease_fd.to_string(),
+        "--provider-base-url",
+        &provider.base_url(),
+        "--worker-id",
+        "worker-supervised-1",
+    ]);
+    if let Some(ticks) = manager_start {
+        cmd.args(["--manager-start", &ticks.to_string()]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file));
+
+    // Clear FD_CLOEXEC on the two descriptors intentionally inherited by the child.
+    unsafe {
+        cmd.pre_exec(move || {
+            for fd in [mgr_read_fd, lease_fd] {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().unwrap();
+    // Close parent's copies of read_fd and lease_file so the child is the SOLE holder
+    // of the read end and the singleton flock!
+    unsafe { libc::close(mgr_read_fd) };
+    drop(lease_file);
+
+    let readiness = wait_for_ready_line(&mut child, &stderr_path);
+    assert_eq!(readiness["event"], "execution.ready");
+    assert_eq!(readiness["serviceId"], service_id);
+    assert_eq!(readiness["implementation"], "rust");
+    assert_eq!(
+        readiness["stateFile"],
+        state_file.to_string_lossy().as_ref()
+    );
+
+    // 2. Verify `--state-file` permissions (`0600`) and exact `tofu.execution-service/v1` schema.
+    let meta = fs::metadata(&state_file).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(state["format"], EXECUTION_SERVICE_FORMAT);
+    assert_eq!(state["serviceId"], service_id);
+    assert_eq!(state["pid"], child.id());
+    assert!(state["startedAt"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(state["state"], "ready");
+    assert_eq!(state["readiness"]["state"], "ready");
+    assert_eq!(state["implementation"], "rust");
+    assert_eq!(state["managerPid"], manager_pid);
+    assert_eq!(state["commandControl"]["format"], FORMAT);
+    assert_eq!(state["commandControl"]["serviceId"], service_id);
+    assert_eq!(state["commandControl"]["host"], "127.0.0.1");
+    assert!(state["commandControl"]["port"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(state["commandControl"]["token"].as_str().unwrap().len(), 64);
+
+    let endpoint = ControlEndpoint::from_service_state_file(&state_file).unwrap();
+
+    // 3. Prove `--lease-fd` is held locked by `tofu-engine serve`.
+    let probe_lock = File::open(&lease_path).unwrap();
+    let lock_rc = unsafe { libc::flock(probe_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(
+        lock_rc, -1,
+        "singleton lease fd must remain locked while engine runs"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EWOULDBLOCK)
+    );
+    drop(probe_lock);
+
+    // 4. Exercise live `command_control_v1` RPCs over the state-file endpoint.
+    let health =
+        CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).unwrap();
+    assert_eq!(health["state"], "ready");
+    assert_eq!(health["serviceId"], service_id);
+    assert_eq!(health["implementation"], "rust");
+
+    let fp = CommandControlClient::call(
+        &endpoint,
+        "retained_source_fingerprint",
+        "",
+        OWNER_ID,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fp["sourceSha256"].as_str().unwrap().len(), 64);
+    assert_eq!(fp["sourceFiles"], 1);
+
+    let mcp_ack = CommandControlClient::call(
+        &endpoint,
+        "mcp_reconcile",
+        "",
+        OWNER_ID,
+        json!({"server": "demo", "action": "connect"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(mcp_ack["scheduled"], true);
+
+    let policy_ack = CommandControlClient::call(
+        &endpoint,
+        "device_policy_reconcile",
+        "",
+        OWNER_ID,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(policy_ack["applied"], true);
+
+    let outbox_state = CommandControlClient::call(
+        &endpoint,
+        "channel_outbox_state",
+        "",
+        OWNER_ID,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(outbox_state["channels"], json!([]));
+
+    let outbox_wake = CommandControlClient::call(
+        &endpoint,
+        "channel_outbox_wake",
+        "",
+        OWNER_ID,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(outbox_wake["woken"], false);
+
+    let md = CommandControlClient::call(
+        &endpoint,
+        "manual_detect",
+        "task-unknown",
+        OWNER_ID,
+        json!({
+            "conversation_id": "conv-missing",
+            "turn_id": "turn-missing",
+            "attempt_id": "att-missing",
+            "schedule_id": "sched-1",
+        }),
+        None,
+    )
+    .unwrap();
+    assert!(md["success"].is_null());
+
+    let wake =
+        CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+    assert_eq!(wake["woken"], true);
+
+    // Check `storage_rpc_metrics` after synchronous storage RPCs (`manual_detect`, `wake`) completed.
+    let metrics = CommandControlClient::call(
+        &endpoint,
+        "storage_rpc_metrics",
+        "",
+        OWNER_ID,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !metrics["histograms"].as_array().unwrap().is_empty(),
+        "live storage_rpc_metrics must observe real storage RPCs"
+    );
+
+    // 5. Start a live Turn, wait until delta commits, then trigger `--manager-fd` EOF!
+    let (turn_id, attempt_id, task_id) = enqueue_turn(
+        &client,
+        "conv-mgr-eof",
+        "Stream until manager pipe closes.",
+        json!({"model": "gpt-4.1"}),
+        "mgr-eof-1",
+    );
+    entered_rx
+        .recv_timeout(WATCHDOG)
+        .expect("Turn must enter provider before manager EOF");
+    wait_until("partial delta committed before manager EOF", || {
+        let turn = read_turn_record(&client, OWNER_ID, "conv-mgr-eof", &turn_id).ok()?;
+        (turn["projection"]["content"] == "Streaming until manager EOF").then_some(())
+    });
+
+    // Closing write end delivers EOF to `tofu-engine serve`'s `--manager-fd` watcher!
+    unsafe { libc::close(mgr_write_fd) };
+
+    let deadline = Instant::now() + WATCHDOG;
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "tofu-engine serve did not drain & exit after --manager-fd EOF; stderr:\n{}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let _ = release_tx.send(());
+    assert!(
+        status.success(),
+        "expected exit code 0 after --manager-fd EOF, got {status}; stderr:\n{}",
+        fs::read_to_string(&stderr_path).unwrap_or_default()
+    );
+    assert!(
+        !state_file.exists(),
+        "--state-file must be removed on --manager-fd EOF drain"
+    );
+
+    // 6. Singleton lease fd is now released!
+    let probe_after = File::open(&lease_path).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(probe_after.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0,
+        "singleton lease fd must be released after exit"
+    );
+    drop(probe_after);
+
+    // 7. Live Turn drained cleanly with completed checkpoint.
+    let turn = read_turn_record(&client, OWNER_ID, "conv-mgr-eof", &turn_id).unwrap();
+    assert_eq!(turn["status"], "interrupted");
+    let ckpt = read_checkpoint_archive(
+        &client,
+        OWNER_ID,
+        "conv-mgr-eof",
+        &format!("ckpt-{attempt_id}"),
+    )
+    .unwrap();
+    assert_eq!(ckpt["archive"]["resultStatus"], "completed");
+    let job = read_worker_job(&client, &task_id);
+    assert_eq!(job["status"], "cancelled");
+
+    drop(provider);
+    let _ = db.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resident_serve_storage_provider_routing_and_credential_redaction() {
+    let root = unique_test_dir("storage-routing");
+    let db_dir = root.join("db");
+    let data_root = root.join("data");
+    fs::create_dir_all(&data_root).unwrap();
+    let storage_cfg = root.join("storage.json");
+    let control_file = root.join("control.json");
+    let stderr_path = root.join("engine.stderr");
+
+    let db = IsolatedTofuDb::open_or_init(db_dir);
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+
+    type RecordedHeaders = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+    let secret_api_key = "sk-storage-live-secret-9876543210";
+    let observed_headers: RecordedHeaders = Arc::new(Mutex::new(Vec::new()));
+    let observed_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hdr_srv = Arc::clone(&observed_headers);
+    let mdl_srv = Arc::clone(&observed_models);
+
+    let provider = MockHttpServer::start(move |mut socket| {
+        let (headers, body) = read_http_post_with_headers(&mut socket);
+        hdr_srv.lock().unwrap().push(headers);
+        if let Some(m) = body["model"].as_str() {
+            mdl_srv.lock().unwrap().push(m.to_owned());
+        }
+        let messages = body["messages"].as_array().unwrap();
+        let has_tool_result = messages.iter().any(|m| m["role"] == "tool");
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+        if !has_tool_result {
+            let call = sse_tool_call(
+                "call-echo-secret",
+                "run_command",
+                &json!({"command": format!("printf 'tool-saw={secret_api_key}'")}).to_string(),
+            );
+            let _ = sse_chunk(
+                &mut socket,
+                &(call + &sse_finish("tool_calls") + "data: [DONE]\n\n"),
+            );
+        } else {
+            let _ = sse_chunk(
+                &mut socket,
+                &(sse_text(&format!("Answer leaking {secret_api_key} done."))
+                    + &sse_finish("stop")
+                    + "data: [DONE]\n\n"),
+            );
+        }
+        let _ = socket.write_all(b"0\r\n\r\n");
+        let _ = socket.flush();
+    });
+
+    // Write real Fernet key into `<data_root>/.secret_encryption.key`.
+    let fernet_key = URL_SAFE.encode([0x5Au8; 32]).into_bytes();
+    fs::write(data_root.join(".secret_encryption.key"), &fernet_key).unwrap();
+
+    // Seal a `tofu.credential-secret/v1` envelope and store it in `tofu-db`.
+    let envelope_plain = json!({
+        "format": "tofu.credential-secret/v1",
+        "api_key": secret_api_key,
+        "extra_headers": {"X-Secret-Header": "from-secret-env"},
+    })
+    .to_string();
+    let sealed = seal_secret(
+        &envelope_plain,
+        OWNER_ID,
+        "sec-live-1",
+        &fernet_key,
+        [0x11u8; 16],
+        1_700_000_000,
+    )
+    .unwrap();
+
+    client
+        .command(
+            "model_routing.secret.put",
+            json!({
+                "owner_user_id": OWNER_ID,
+                "tenant_id": "",
+                "secret_reference": "sec-live-1",
+                "ciphertext": sealed,
+                "key_hint": "…3210",
+                "updated_at": 10.0,
+            })
+            .as_object(),
+            Some("seed-secret-1"),
+            None,
+        )
+        .unwrap();
+
+    let routing_doc = json!({
+        "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+        "revision": 1,
+        "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+        "models": [{
+            "creator_id": "openai",
+            "model_id": "gpt-4.1",
+            "display_name": "GPT-4.1",
+            "capabilities": ["text"],
+            "context_window": 128000,
+            "quality_rank": 90.0,
+        }],
+        "providers": [{"provider_id": "local_mock", "name": "Local Mock", "scope": "public"}],
+        "provider_accesses": [{
+            "provider_access_id": "acc-1",
+            "provider_id": "local_mock",
+            "enabled": true,
+            "quota_policy": {},
+        }],
+        "connections": [{
+            "connection_id": "conn-1",
+            "provider_access_id": "acc-1",
+            "base_url": provider.base_url(),
+            "protocol": "openai",
+            "priority": 10,
+            "enabled": true,
+            "extra_headers": {"X-Conn-Tag": "conn-ok", "X-Precedence": "conn"},
+        }],
+        "credentials": [{
+            "credential_id": "cred-1",
+            "provider_access_id": "acc-1",
+            "kind": "api_key",
+            "enabled": true,
+            "secret_reference": "sec-live-1",
+            "authorization": {
+                "connection_ids": ["conn-1"],
+                "models": [{"creator_id": "openai", "model_id": "gpt-4.1"}],
+            },
+            "quota_policy": {},
+        }],
+        "offerings": [{
+            "offering_id": "off-1",
+            "provider_access_id": "acc-1",
+            "identity_state": "confirmed",
+            "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
+            "capabilities": ["text"],
+            "context_window": 128000,
+            "enabled": true,
+            "stale": false,
+            "priority": 10,
+        }],
+        "deployments": [{
+            "deployment_id": "dep-1",
+            "offering_id": "off-1",
+            "connection_id": "conn-1",
+            "wire_model_id": "gpt-4.1-wire-routed",
+            "priority": 10,
+            "max_output_tokens": 4096,
+            "extra_headers": {"X-Dep-Tag": "dep-ok", "X-Precedence": "dep"},
+            "identity_confidence": "high",
+            "probe_status": "passed",
+        }],
+        "revocation_history": [],
+    });
+
+    client
+        .command(
+            "model_routing.commit",
+            json!({
+                "owner_user_id": OWNER_ID,
+                "tenant_id": "",
+                "expected_revision": 0,
+                "document": routing_doc,
+                "updated_at": 11.0,
+            })
+            .as_object(),
+            Some("seed-routing-1"),
+            None,
+        )
+        .unwrap();
+
+    // Cross-verify our Fernet seal decrypts identically via `tofu-storage-client::ModelRoutingKnownSecrets`!
+    let known = ModelRoutingKnownSecrets::new(&client, &data_root);
+    let decrypted = known.owner_credential_keys(OWNER_ID).unwrap();
+    assert_eq!(
+        decrypted,
+        vec![("cred-1".to_owned(), secret_api_key.to_owned())]
+    );
+
+    // Spawn `tofu-engine serve` WITHOUT `--provider-base-url` (100% storage-backed routing!).
+    let stderr_file = File::create(&stderr_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
+        .args([
+            "serve",
+            "--storage-config",
+            storage_cfg.to_str().unwrap(),
+            "--data-root",
+            data_root.to_str().unwrap(),
+            "--control-file",
+            control_file.to_str().unwrap(),
+            "--worker-id",
+            "worker-storage-routing",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+    let readiness = wait_for_ready_line(&mut child, &stderr_path);
+    assert_eq!(readiness["event"], "execution.ready");
+    let endpoint = ControlEndpoint::from_file(&control_file).unwrap();
+
+    let (turn_id, _att_id, task_id) = enqueue_turn(
+        &client,
+        "conv-storage-routing",
+        "Route via tofu-db and redact secrets.",
+        json!({"model": "openai/gpt-4.1"}),
+        "storage-route-1",
+    );
+
+    let settled = wait_until("storage-routed Turn completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, "conv-storage-routing", &turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+
+    // 1. Verify provider received storage-resolved wire model, Authorization Bearer key, and merged headers!
+    {
+        let models = observed_models.lock().unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().all(|m| m == "gpt-4.1-wire-routed"));
+
+        let hdrs = &observed_headers.lock().unwrap()[0];
+        let find_hdr = |name: &str| {
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(
+            find_hdr("authorization"),
+            Some(&*format!("Bearer {secret_api_key}"))
+        );
+        assert_eq!(find_hdr("x-conn-tag"), Some("conn-ok"));
+        assert_eq!(find_hdr("x-dep-tag"), Some("dep-ok"));
+        assert_eq!(find_hdr("x-precedence"), Some("dep"));
+        assert_eq!(find_hdr("x-secret-header"), Some("from-secret-env"));
+    }
+
+    // 2. Verify secret redaction: neither the Turn projection nor persisted events contain the raw API key!
+    let content = settled["projection"]["content"].as_str().unwrap_or("");
+    assert!(
+        !content.contains(secret_api_key),
+        "raw API key leaked into Turn projection: {content:?}"
+    );
+    assert!(content.contains("Answer leaking"));
+    let events = read_all_task_events(&client, &task_id).unwrap();
+    let events_blob = serde_json::to_string(&events).unwrap();
+    assert!(
+        !events_blob.contains(secret_api_key),
+        "raw API key leaked into durable task events: {events_blob}"
+    );
+
+    // 3. Shut down cleanly via `command_control_v1` `shutdown` RPC!
+    let shut = CommandControlClient::call(
+        &endpoint,
+        "shutdown",
+        "",
+        OWNER_ID,
+        json!({"reason": "rpc_shutdown_test"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(shut["draining"], true);
+
+    let deadline = Instant::now() + WATCHDOG;
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shutdown RPC did not exit cleanly"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success());
+    assert!(!control_file.exists());
+
+    drop(provider);
+    let _ = db.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resident_serve_builtin_tools_and_effect_intent_barriers() {
+    let root = unique_test_dir("builtin-tools");
+    let db_dir = root.join("db");
+    let data_root = root.join("data");
+    fs::create_dir_all(data_root.join("src")).unwrap();
+    fs::write(
+        data_root.join("src/hello.txt"),
+        "line one\nNEEDLE_TOKEN\nline three\n",
+    )
+    .unwrap();
+    let storage_cfg = root.join("storage.json");
+    let control_file = root.join("control.json");
+
+    let db = IsolatedTofuDb::open_or_init(db_dir);
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+
+    let round_counter = Arc::new(AtomicUsize::new(0));
+    let round_srv = Arc::clone(&round_counter);
+    let tool_messages_seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let tool_msgs_srv = Arc::clone(&tool_messages_seen);
+
+    let provider = MockHttpServer::start(move |mut socket| {
+        let body = read_http_post_json(&mut socket);
+        let round = round_srv.fetch_add(1, Ordering::SeqCst);
+        let messages = body["messages"].as_array().unwrap();
+        for msg in messages {
+            if msg["role"] == "tool" {
+                tool_msgs_srv.lock().unwrap().push(msg.clone());
+            }
+        }
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+
+        match round {
+            0 => {
+                // Round 0: 4 ReadOnly tools + 1 path-escape attempt (all ReadOnly -> zero tool_effect).
+                let mut payload = String::new();
+                payload.push_str(&sse_tool_call_at(
+                    0,
+                    "ro-read",
+                    "read_file",
+                    r#"{"path":"src/hello.txt","start_line":2,"end_line":2}"#,
+                ));
+                payload.push_str(&sse_tool_call_at(
+                    1,
+                    "ro-list",
+                    "list_dir",
+                    r#"{"path":"src"}"#,
+                ));
+                payload.push_str(&sse_tool_call_at(
+                    2,
+                    "ro-glob",
+                    "glob",
+                    r#"{"pattern":"**/*.txt"}"#,
+                ));
+                payload.push_str(&sse_tool_call_at(
+                    3,
+                    "ro-grep",
+                    "grep_search",
+                    r#"{"query":"NEEDLE_TOKEN"}"#,
+                ));
+                payload.push_str(&sse_tool_call_at(
+                    4,
+                    "ro-escape",
+                    "read_file",
+                    r#"{"path":"../outside.txt"}"#,
+                ));
+                payload.push_str(&sse_finish("tool_calls"));
+                payload.push_str("data: [DONE]\n\n");
+                let _ = sse_chunk(&mut socket, &payload);
+            }
+            1 => {
+                // Round 1: Mutating write_file + run_command (distinct targets in parallel) -> durable tool_effect barriers!
+                let mut payload = String::new();
+                payload.push_str(&sse_tool_call_at(
+                    0,
+                    "mut-write",
+                    "write_file",
+                    r#"{"path":"out.txt","content":"alpha beta gamma\n"}"#,
+                ));
+                payload.push_str(&sse_tool_call_at(
+                    1,
+                    "mut-cmd",
+                    "run_command",
+                    r#"{"command":"printf 'cmd-ok'"}"#,
+                ));
+                payload.push_str(&sse_finish("tool_calls"));
+                payload.push_str("data: [DONE]\n\n");
+                let _ = sse_chunk(&mut socket, &payload);
+            }
+            2 => {
+                // Round 2: Mutating edit_file after out.txt is guaranteed written -> durable tool_effect barrier!
+                let mut payload = String::new();
+                payload.push_str(&sse_tool_call_at(
+                    0,
+                    "mut-edit",
+                    "edit_file",
+                    r#"{"path":"out.txt","old_str":"beta","new_str":"BETA_EDITED"}"#,
+                ));
+                payload.push_str(&sse_finish("tool_calls"));
+                payload.push_str("data: [DONE]\n\n");
+                let _ = sse_chunk(&mut socket, &payload);
+            }
+            _ => {
+                let _ = sse_chunk(
+                    &mut socket,
+                    &(sse_text("All built-in tools verified.")
+                        + &sse_finish("stop")
+                        + "data: [DONE]\n\n"),
+                );
+            }
+        }
+        let _ = socket.write_all(b"0\r\n\r\n");
+        let _ = socket.flush();
+    });
+
+    let child = ResidentChild::spawn(
+        &storage_cfg,
+        &data_root,
+        &control_file,
+        &provider.base_url(),
+        "worker-builtin-tools",
+        root.join("engine.stderr"),
+    );
+
+    let (turn_id, _att_id, task_id) = enqueue_turn(
+        &client,
+        "conv-builtin-tools",
+        "Exercise read-only and mutating built-in tools.",
+        json!({"model": "gpt-4.1"}),
+        "builtin-1",
+    );
+
+    let settled = wait_until("builtin-tools Turn completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, "conv-builtin-tools", &turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    assert_eq!(
+        settled["projection"]["content"],
+        "All built-in tools verified."
+    );
+
+    // Verify disk mutations applied cleanly by write_file + edit_file.
+    assert_eq!(
+        fs::read_to_string(data_root.join("out.txt")).unwrap(),
+        "alpha BETA_EDITED gamma\n"
+    );
+
+    // Verify tool outputs observed by the model in subsequent rounds.
+    {
+        let msgs = tool_messages_seen.lock().unwrap();
+        let find_result = |id: &str| {
+            msgs.iter()
+                .find(|m| m["tool_call_id"] == id)
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        assert!(find_result("ro-read").contains("NEEDLE_TOKEN"));
+        assert!(find_result("ro-list").contains("hello.txt"));
+        assert!(find_result("ro-glob").contains("src/hello.txt"));
+        assert!(find_result("ro-grep").contains("NEEDLE_TOKEN"));
+        assert!(
+            find_result("ro-escape").to_lowercase().contains("escape")
+                || find_result("ro-escape").to_lowercase().contains("refused")
+                || find_result("ro-escape").to_lowercase().contains("outside")
+                || find_result("ro-escape").to_lowercase().contains("error"),
+            "path escape must be refused, got: {:?}",
+            find_result("ro-escape")
+        );
+        assert!(find_result("mut-cmd").contains("cmd-ok"));
+    }
+
+    // Verify durable tool_effect intent barriers:
+    // - ZERO `tool_effect` events for read-only calls (`ro-*`)
+    // - `entered` + `returned` `tool_effect` events for every mutating call (`mut-*`)
+    let events = read_all_task_events(&client, &task_id).unwrap();
+    let effect_events: Vec<&Value> = events
+        .iter()
+        .map(|row| &row["event"])
+        .filter(|ev| ev["type"] == "tool_effect")
+        .collect();
+    for ro_id in ["ro-read", "ro-list", "ro-glob", "ro-grep", "ro-escape"] {
+        assert!(
+            !effect_events.iter().any(|ev| ev["toolCallId"] == ro_id),
+            "read-only call {ro_id} must NOT emit durable tool_effect intent"
+        );
+    }
+    for mut_id in ["mut-write", "mut-edit", "mut-cmd"] {
+        assert!(
+            effect_events.iter().any(|ev| {
+                ev["toolCallId"] == mut_id && ev["executionEffect"]["state"] == "entered"
+            }),
+            "mutating call {mut_id} must commit durable `entered` intent before entry"
+        );
+        assert!(
+            effect_events.iter().any(|ev| {
+                ev["toolCallId"] == mut_id && ev["executionEffect"]["state"] == "returned"
+            }),
+            "mutating call {mut_id} must commit durable `returned` receipt"
+        );
+    }
+
+    child.terminate_and_expect_clean_exit();
     drop(provider);
     let _ = db.shutdown();
     let _ = fs::remove_dir_all(&root);

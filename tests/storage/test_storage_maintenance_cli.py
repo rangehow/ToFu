@@ -419,3 +419,175 @@ def test_scheduler_migration_command_is_retired(
     assert raised.value.code == 2
     assert "invalid choice: 'migrate-scheduled-tasks'" in (
         capsys.readouterr().err)
+
+
+def test_storagectl_delegates_sqlite_maintenance_and_falls_back_cleanly(
+        tmp_path: Path, monkeypatch, capsys):
+    import lib.storage.supervisor as supervisor_mod
+    import scripts.storagectl as storagectl
+
+    fake_bin = tmp_path / 'bin' / 'tofu-sql-authority'
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    fake_bin.chmod(0o755)
+
+    captured_rust: list[list[str]] = []
+    captured_python: list[list[str]] = []
+
+    class _Done:
+        def __init__(self, stdout: str, stderr: str = '', returncode: int = 0):
+            self.stdout = stdout
+            self.stderr = stderr
+            self.returncode = returncode
+
+    def fake_run(cmd, **_kwargs):
+        captured_rust.append(list(cmd))
+        return _Done(json.dumps({'ok': True, 'via': 'rust', 'subcommand': cmd[1]}) + '\n')
+
+    monkeypatch.setattr(supervisor_mod, '_resolve_sql_authority_binary', lambda: str(fake_bin))
+    monkeypatch.setattr(storagectl.subprocess, 'run', fake_run)
+    monkeypatch.setattr(cli_module, 'main', lambda argv=None: captured_python.append(list(argv or [])) or 0)
+    monkeypatch.delenv('TOFU_STORAGE_CONNECTION_FILE', raising=False)
+    monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
+
+    backup_file = tmp_path / 'data' / 'backups' / 'b.sqlite3'
+    cases = [
+        (['status'], [str(fake_bin), 'status', '--root', str(tmp_path.resolve()), '--json']),
+        (['preflight'], [str(fake_bin), 'preflight', '--root', str(tmp_path.resolve()), '--json']),
+        (['backup'], [str(fake_bin), 'backup', '--root', str(tmp_path.resolve()), '--json']),
+        (['baseline'], [str(fake_bin), 'baseline', '--root', str(tmp_path.resolve()), '--json']),
+        (['integrity-check'], [str(fake_bin), 'integrity-check', '--root', str(tmp_path.resolve()), '--json']),
+        (
+            ['restore', str(backup_file), '--confirm'],
+            [str(fake_bin), 'restore', '--root', str(tmp_path.resolve()),
+             '--backup', str(backup_file.resolve()), '--confirm', '--json'],
+        ),
+        (
+            ['retire-fastpath', '--confirm'],
+            [str(fake_bin), 'retire-fastpath', '--root', str(tmp_path.resolve()), '--confirm', '--json'],
+        ),
+    ]
+    base = ['--backend', 'sqlite', '--project-root', str(tmp_path)]
+    for sub_args, expected_cmd in cases:
+        captured_rust.clear()
+        assert storagectl.main([*base, *sub_args]) == 0
+        assert captured_rust == [expected_cmd]
+        assert json.loads(capsys.readouterr().out)['via'] == 'rust'
+
+    # Non-Rust subcommands and PostgreSQL fall back to Python cli.main.
+    assert storagectl.main([*base, 'cutover-check']) == 0
+    assert storagectl.main([*base, 'handoff', '--target-host', 'h2']) == 0
+    assert storagectl.main(['--backend', 'postgres', '--project-root', str(tmp_path), 'status']) == 0
+    assert len(captured_python) == 3
+
+    # Absent binary falls back cleanly to Python (never reads TOFU_TEST_SQL_AUTHORITY_BIN).
+    monkeypatch.setenv('TOFU_TEST_SQL_AUTHORITY_BIN', str(fake_bin))
+    monkeypatch.setattr(supervisor_mod, '_resolve_sql_authority_binary', lambda: None)
+    captured_rust.clear()
+    assert storagectl.main([*base, 'status']) == 0
+    assert captured_rust == []
+    assert len(captured_python) == 4
+
+
+def test_storagectl_executes_all_seven_sqlite_maintenance_commands_via_rust(
+        tmp_path: Path, monkeypatch, capsys):
+    from lib.storage.supervisor import _resolve_sql_authority_binary
+    import scripts.storagectl as storagectl
+
+    if _resolve_sql_authority_binary() is None:
+        pytest.skip('compiled tofu-sql-authority binary not on PATH or release dir')
+
+    monkeypatch.setenv('TOFU_STORAGE_SQLITE_READ_POOL', '1')
+    monkeypatch.delenv('TOFU_STORAGE_CONNECTION_FILE', raising=False)
+    monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
+    monkeypatch.delenv('TOFU_STORAGE_FASTPATH', raising=False)
+
+    # 1. status & 2. preflight on fresh project root
+    fresh = tmp_path / 'fresh'
+    base_fresh = ['--backend', 'sqlite', '--project-root', str(fresh)]
+    assert storagectl.main([*base_fresh, 'status']) == 0
+    status_payload = json.loads(capsys.readouterr().out)
+    assert status_payload['backend'] == 'sqlite'
+    assert status_payload['authority_implementation'] == 'rust'
+    assert status_payload['ready'] is True
+
+    assert storagectl.main([*base_fresh, 'preflight']) == 0
+    preflight_payload = json.loads(capsys.readouterr().out)
+    assert preflight_payload['atomic_replace'] is True
+    assert preflight_payload['file_lock'] is True
+
+    # 3. baseline, 4. integrity-check, 5. backup, 6. restore on legacy non-migrated DB
+    offline = tmp_path / 'offline'
+    (offline / 'data').mkdir(parents=True)
+    db_path = offline / 'data' / 'tofu.db'
+    conn = sqlite3.connect(db_path)
+    conn.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT)')
+    conn.execute("INSERT INTO items(val) VALUES ('before')")
+    conn.commit()
+    conn.close()
+
+    base_off = ['--backend', 'sqlite', '--project-root', str(offline)]
+    assert storagectl.main([*base_off, 'baseline']) == 0
+    baseline_out = json.loads(capsys.readouterr().out)
+    assert baseline_out['table_count'] == 1
+    assert baseline_out['row_count'] == 1
+    assert baseline_out['schema_versions'] == {'application': None, 'storage': None}
+
+    assert storagectl.main([*base_off, 'integrity-check']) == 0
+    integrity_out = json.loads(capsys.readouterr().out)
+    assert integrity_out['ok'] is True
+    assert integrity_out['result'] == 'ok'
+
+    assert storagectl.main([*base_off, 'backup']) == 0
+    backup_out = json.loads(capsys.readouterr().out)
+    backup_file = offline / backup_out['backup']
+    manifest_file = offline / backup_out['manifest']
+    assert backup_file.is_file()
+    assert json.loads(manifest_file.read_text(encoding='utf-8'))['source_mode'] == 'offline-exclusive'
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE items SET val = 'after'")
+    conn.commit()
+    conn.close()
+
+    assert storagectl.main([*base_off, 'restore', str(backup_file), '--confirm']) == 0
+    restore_out = json.loads(capsys.readouterr().out)
+    assert restore_out['ok'] is True
+    assert restore_out['previous'].startswith('data/backups/pre-restore-')
+    conn = sqlite3.connect(db_path)
+    assert conn.execute('SELECT val FROM items').fetchone() == ('before',)
+    conn.close()
+
+    # 7. retire-fastpath via Rust
+    fp_root = tmp_path / 'fastpath'
+    fp_data = fp_root / 'data'
+    fp_data.mkdir(parents=True)
+    shadow_dir = fp_data / fastpath.SHADOW_DIRNAME
+    shadow_dir.mkdir()
+    snapshot, _ = fastpath.shadow_paths(shadow_dir)
+    conn = sqlite3.connect(snapshot)
+    conn.execute('CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL)')
+    conn.execute("INSERT INTO storage_meta VALUES ('authority_uuid', 'rust-retire-uuid')")
+    conn.execute('CREATE TABLE items(val TEXT NOT NULL)')
+    conn.execute("INSERT INTO items VALUES ('shadow-truth')")
+    conn.commit()
+    conn.close()
+    fastpath.write_shadow_manifest(shadow_dir, {
+        'format': 'tofu.fastpath-shadow.v1',
+        'generation': 3,
+        'authority_uuid': 'rust-retire-uuid',
+        'snapshot_bytes': snapshot.stat().st_size,
+        'wal_shipped_bytes': 0,
+    })
+
+    assert storagectl.main([
+        '--backend', 'sqlite', '--project-root', str(fp_root),
+        'retire-fastpath', '--confirm',
+    ]) == 0
+    retire_out = json.loads(capsys.readouterr().out)
+    assert retire_out['ok'] is True
+    assert retire_out['generation'] == 3
+    assert retire_out['source'] == 'durable_shadow'
+    conn = sqlite3.connect(fp_data / 'tofu.db')
+    assert conn.execute('SELECT val FROM items').fetchone() == ('shadow-truth',)
+    conn.close()

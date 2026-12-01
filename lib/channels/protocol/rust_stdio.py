@@ -1,6 +1,6 @@
 """Core side of the stdio binding through the Rust link (packages/tofu-channel-stdio).
 
-Responsibility: the same interface as ``StdioLink`` (``bind``, ``request``,
+Responsibility: the sole core-side stdio binding (``bind``, ``request``,
 ``returncode``, ``close(timeout)``, ``stderr_tail``) for ``AdapterHost``, with
 the adapter child owned by the Rust ``tofu-channel-stdio-link`` binary.
 ``link_binary()`` discovers the executable in order: ``TOFU_CHANNEL_STDIO_LINK_BIN``
@@ -96,8 +96,9 @@ class RustStdioLink:
             resolved = link_binary()
             if not resolved:
                 raise RuntimeError(
-                    f'{LINK_BIN_ENV} names no {_BINARY_NAME} binary and none was found on PATH '
-                    f'or at {_RELEASE_BINARY}'
+                    f'{_BINARY_NAME} binary not found; build packages/tofu-channel-stdio '
+                    f'(cargo build --release --bin {_BINARY_NAME}), install {_BINARY_NAME} on PATH, '
+                    f'or set {LINK_BIN_ENV} (checked PATH and {_RELEASE_BINARY})'
                 )
         self._proc = subprocess.Popen(
             [os.path.abspath(resolved), '--', *argv_list],

@@ -18,6 +18,17 @@ def retention_limits():
     return min(LIMITS['ownerBytes'], global_bytes), global_bytes
 
 
+def _tool_result_digest(artifact_ref: str) -> str:
+    from lib.storage.errors import StorageError
+    prefix = "tool-result:"
+    digest = str(artifact_ref or "")
+    if digest.startswith(prefix):
+        digest = digest[len(prefix):]
+    if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+        raise StorageError("database_protocol_error", "Invalid tool artifact ref")
+    return digest
+
+
 def validate_manifest(text):
 
     # Validation belongs to the application persistence boundary, not imports
@@ -37,7 +48,6 @@ def validate_manifest(text):
         parts, children = value['parts'], value['children']
         if type(parts) is not list or type(children) is not list or len(parts) + len(children) > LIMITS['scanNodes']:
             raise ValueError()
-        from lib.storage_authority_sql.operations_pkg._artifacts import _tool_result_digest
         for part in parts:
             if type(part) is not dict:
                 raise ValueError()

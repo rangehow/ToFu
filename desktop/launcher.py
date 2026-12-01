@@ -327,24 +327,25 @@ def _check_for_update():
 def _node_links(state: dict):
     """The node's link set, created on first use with the live perms dict.
 
-    Prefers the compiled Rust ``tofu-node`` binary (via
-    :class:`lib.desktop_agent.links.RustNodeLinks`) whenever
-    :func:`lib.desktop_wire.node_protocol.node_binary` resolves one, falling
-    back to the legacy Python :class:`NodeLinks` loop only when absent.
+    Backed solely by the compiled Rust ``tofu-node`` binary (via
+    :class:`lib.desktop_agent.links.RustNodeLinks`), failing closed with
+    :class:`lib.desktop_wire.node_protocol.RustNodeBinaryError` when absent.
     """
     links = state.get('links')
     if links is None:
-        from lib.desktop_agent.links import NodeLinks, RustNodeLinks
+        from lib.desktop_agent.links import RustNodeLinks
         from lib.desktop_agent._permissions import safe_default
-        from lib.desktop_wire.node_protocol import node_binary
+        from lib.desktop_wire.node_protocol import RustNodeBinaryError, node_binary
         if not isinstance(state.get('perms'), dict):
             state['perms'] = safe_default()
         binary = node_binary()
-        if binary is not None:
-            _log('Using Rust tofu-node binary: %s' % binary)
-            links = state['links'] = RustNodeLinks(binary, state['perms'], _log)
-        else:
-            links = state['links'] = NodeLinks(state['perms'], _log)
+        if binary is None:
+            raise RustNodeBinaryError(
+                'Rust tofu-node binary not found; build packages/tofu-node '
+                'or place tofu-node on PATH.'
+            )
+        _log('Using Rust tofu-node binary: %s' % binary)
+        links = state['links'] = RustNodeLinks(binary, state['perms'], _log)
     return links
 
 
@@ -394,7 +395,11 @@ def _diag_report(state: dict) -> str:
              'version: %s' % (_local_version() or '?'),
              'build revision: %s' % (_local_revision() or '?'),
              'platform: %s' % sys.platform]
-    links = {row['id']: row for row in _node_links(state).statuses()}
+    try:
+        links = {row['id']: row for row in _node_links(state).statuses()}
+    except Exception as e:
+        links = {}
+        lines.append('node links unavailable: %s' % e)
     try:
         from lib.desktop_agent.config import attachments, config_path
         lines.append('config: %s' % config_path())
@@ -425,8 +430,8 @@ def _diag_report(state: dict) -> str:
 
 def _join_server(port: int, state: dict, text: str, stop=None):
     """Redeem a pairing link; joining also turns this node on."""
-    from lib.desktop_agent._run import _ensure_agent_id
-    record = _node_links(state).join(text, node_id=_ensure_agent_id(),
+    from lib.desktop_agent.config import node_identity
+    record = _node_links(state).join(text, node_id=node_identity()['node_id'],
                                      name=socket.gethostname(), stop=stop)
     if not state.get('enabled'):
         _start_computer_control(port, state)

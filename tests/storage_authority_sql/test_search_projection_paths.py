@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from lib.storage_authority_sql import projection_paths as paths
+from lib.storage import projection_paths as paths
 
 pytestmark = pytest.mark.unit
 
@@ -456,7 +456,7 @@ def test_malformed_settings_fail_closed_without_overwrite(tmp_path, corruption):
 
 
 def _stub_native_launch(tmp_path, monkeypatch, *, supervisor_pin=None):
-    from lib.storage_authority_sql import native_launch
+    from lib.storage import native_launch
 
     root = tmp_path / 'project'
     authority = root / 'data/tofudb-authority'
@@ -497,7 +497,7 @@ def test_daemon_embedded_resolve_identically_and_active_snapshot_survives_apply(
     assert not daemon_path.exists(), 'native must initialize a missing leaf itself'
     monkeypatch.setattr('lib.storage.supervisor._resolve_tofudb_embedded_engine',
                         lambda: ('/test/tofu-db', '/test/libtofu_db.so'))
-    monkeypatch.setattr('lib.storage_authority_sql.preflight.ProjectLease', Mock())
+    monkeypatch.setattr('lib.storage.preflight.ProjectLease', Mock())
     runtime_factory = Mock()
     monkeypatch.setattr('tofu_db.embedded.EmbeddedRuntime', runtime_factory)
     client_factory = Mock()

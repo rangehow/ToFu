@@ -12,8 +12,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from lib.storage_authority_sql.preflight import ProjectLease
-from lib.storage_authority_sql.projection_paths import (
+from lib.storage.preflight import ProjectLease
+from lib.storage.projection_paths import (
     prepare_search_projection_paths,
     validate_search_projection_directory,
 )

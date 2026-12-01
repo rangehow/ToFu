@@ -7,9 +7,10 @@ routes are tried in order (``via`` routes first, the browser-visible base
 last); the first route whose ``POST /api/desktop/pair`` succeeds becomes the
 attachment URL and the others are kept as repair candidates. When no route
 answers directly (an SSO edge that only the owner's signed-in browser passes),
-the node opens its loopback browser relay for the link's origin and the open
-Local Control page redeems the secret on its behalf (``relay_pair`` in the
-frontend desktop endpoint registry); later polls ride the same relay.
+the Rust ``tofu-node`` binary opens its loopback browser relay for the link's
+origin (``tofu-node --relay-pair``) and the open Local Control page redeems
+the secret on its behalf (``relay_pair`` in the frontend desktop endpoint
+registry); later polls ride the same relay.
 
 Entry points: :func:`join`, :class:`JoinError`.
 Dependencies: lib.desktop_wire.node_protocol, lib.desktop_agent.config,
@@ -17,15 +18,19 @@ lib.http_transport.client (shared network authority).
 """
 from __future__ import annotations
 
+import json
 import socket
+import subprocess
 import sys
+import threading
 import time
 
 from lib.desktop_wire.node_protocol import (
     LegacyConnectLine,
-    fingerprint,
     PairingInputError,
     attachment_id,
+    fingerprint,
+    node_command,
     node_contract,
     parse_join_input,
 )
@@ -85,37 +90,117 @@ def _redeem(url: str, body: dict, timeout: float):
     return _pair_outcome(resp)
 
 
-def _redeem_via_browser(link, body: dict, log, stop=None):
-    """Redeem through the signed-in page's relay; waits while the link lives.
+class _RelayedResponse:
+    """Minimal requests.Response-shaped adapter over ``tofu-node --relay-pair``."""
 
-    The wait is the pairing lifetime (``x-pairing.ttl_seconds``): after it the
-    secret is dead anyway. ``stop`` (an Event) ends the wait early.
+    def __init__(self, status_code: int, body: str):
+        self.status_code = int(status_code)
+        self.text = body
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def _redeem_via_browser(link, body: dict, log, stop=None, *, binary=None,
+                        port_range=None):
+    """Redeem through the signed-in page via Rust ``tofu-node --relay-pair``.
+
+    Credentials travel strictly over stdin (never argv/env). ``stop`` (an Event)
+    terminates the relay child immediately when the user cancels the dialog.
     """
-    from lib.desktop_agent._browser_relay import BrowserRelay
-    relay = BrowserRelay(lambda: list(link.candidates), log=log)
-    if not relay.start():
-        return None, 'unreachable'
-    deadline = time.monotonic() + node_contract()['x-pairing']['ttl_seconds']
-    log('Waiting for the open Tofu page to carry the pairing (relay port %s)'
-        % relay.port)
+    cmd = node_command('--relay-pair', binary=binary)
+    if cmd is None:
+        return None, 'browser_unavailable'
+
+    spec = {
+        'candidates': list(link.candidates),
+        'url': link.server_url + node_contract()['x-transport']['pair_path'],
+        'body': body,
+    }
+    if port_range is not None:
+        spec['port_start'], spec['port_end'] = int(port_range[0]), int(port_range[1])
+
+    kwargs = dict(
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    if sys.platform.startswith('win'):
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
     try:
-        while not relay.browser_available():
+        proc = subprocess.Popen(cmd, **kwargs)
+    except OSError as exc:
+        logger.debug('[Agent] failed to start Rust relay-pair helper: %s', exc)
+        return None, 'unreachable'
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        try:
+            for raw in proc.stderr:
+                line = raw.rstrip('\r\n')
+                if line:
+                    try:
+                        log(line)
+                    except Exception:
+                        pass
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(spec))
+        proc.stdin.close()
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + node_contract()['x-pairing']['ttl_seconds'] + 5
+    try:
+        while proc.poll() is None:
             if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
                 return None, 'browser_unavailable'
-            time.sleep(0.5)
-        resp = relay.request(link.server_url + node_contract()['x-transport']['pair_path'],
-                             body, {},
-                             timeout=max(1.0, deadline - time.monotonic()))
-        if resp is None:
-            return None, 'browser_unavailable'
-        return _pair_outcome(resp)
+            time.sleep(0.1)
+        stdout = proc.stdout.read() if proc.stdout is not None else ''
     finally:
-        relay.close()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        stderr_thread.join(timeout=2)
+
+    try:
+        payload = json.loads(stdout.strip()) if stdout.strip() else {}
+    except ValueError:
+        payload = {}
+    if proc.returncode != 0 or 'status' not in payload:
+        reason = str(payload.get('error') or 'browser_unavailable')
+        if reason not in ('unreachable', 'browser_unavailable'):
+            reason = 'browser_unavailable'
+        return None, reason
+    return _pair_outcome(_RelayedResponse(payload['status'], str(payload.get('body') or '')))
 
 
 def join(text: str, *, node_id: str, name: str = '', timeout: float = 8.0,
          log=lambda _msg: None, via_browser: bool = True, stop=None,
-         kind: str = 'computer', publish=None) -> dict:
+         kind: str = 'computer', publish=None, binary=None) -> dict:
     """Join a server from one pasted input; returns the saved attachment.
 
     A pairing code is one-shot: a route that answered ``invalid_code`` was
@@ -151,7 +236,7 @@ def join(text: str, *, node_id: str, name: str = '', timeout: float = 8.0,
             if reason in ('invalid_code', 'rate_limited'):
                 break
         if not url and via_browser and reasons[-1] not in ('invalid_code', 'rate_limited'):
-            paired, reason = _redeem_via_browser(parsed, body, log, stop)
+            paired, reason = _redeem_via_browser(parsed, body, log, stop, binary=binary)
             if paired:
                 url, secret = parsed.server_url, paired['token']
             else:

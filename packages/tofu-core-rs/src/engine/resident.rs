@@ -20,21 +20,24 @@
 //! - Closing withdraws admission and joins every entered control callback
 //!   before returning; dropping a network client never abandons physical work.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use tofu_storage_client::{StorageObserver, StorageV2Client};
 
 use super::cancel::CancelToken;
 use super::steer::{INJECTION_PREVIEW_CHARS, MAX_STEER_TEXT_CHARS, STEER_BLOCK_PREFIX};
+use super::storage_v2::{dispatch_attempt_worker, read_attempt};
 use crate::pyjson::py_prefix;
+use std::process::Child;
 
 /// Contract format string (`contracts/command_control_v1.json`).
 pub const FORMAT: &str = "tofu.execution-command-control/v1";
@@ -80,7 +83,7 @@ pub const OWNER_METHODS: [&str; 7] = [
 ];
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
-pub const RESIDENT_OWNER_METHODS: [&str; 2] = ["health", "active_turns"];
+pub const RESIDENT_OWNER_METHODS: [&str; 4] = ["health", "active_turns", "wake", "shutdown"];
 /// Resident `tofu-engine serve` task-scoped control methods (non-empty `taskId`).
 pub const RESIDENT_TASK_METHODS: [&str; 2] = ["steer", "abort"];
 
@@ -216,6 +219,37 @@ impl ControlEndpoint {
             .map_err(|err| format!("invalid control file JSON {}: {err}", path.display()))?;
         Self::from_json(&parsed)
     }
+
+    /// Extract the authenticated control endpoint from a `tofu.execution-service/v1`
+    /// state file (`--state-file`), matching `lib/tasks_pkg/command_control_runtime.py`.
+    pub fn from_service_state_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid state file JSON {}: {err}", path.display()))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "state file must be a JSON object".to_owned())?;
+        if obj.get("format").and_then(Value::as_str) != Some("tofu.execution-service/v1") {
+            return Err("state file format must be tofu.execution-service/v1".into());
+        }
+        if obj.get("state").and_then(Value::as_str) != Some("ready") {
+            return Err("execution service state is not ready".into());
+        }
+        let service_id = obj
+            .get("serviceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "state file missing non-empty serviceId".to_owned())?;
+        let cc = obj
+            .get("commandControl")
+            .ok_or_else(|| "state file missing commandControl".to_owned())?;
+        let endpoint = Self::from_json(cc)?;
+        if endpoint.service_id != service_id {
+            return Err("commandControl.serviceId does not match state file serviceId".into());
+        }
+        Ok(endpoint)
+    }
 }
 
 /// Snapshot of the resident control server's health and live workload counts.
@@ -244,6 +278,99 @@ impl ResidentHealth {
     }
 }
 
+/// Handoff callback invoked by `command_control_v1` `background` RPC.
+/// Returns `Some(background_command_id)` ONLY after the running command has
+/// actually transferred its child process and pipe readers to background tracking.
+pub type BackgroundHandoffFn = Arc<dyn Fn(Duration) -> Option<String> + Send + Sync>;
+
+struct ForegroundCommandSlot {
+    tool_call_id: String,
+    pid: u32,
+    handoff: BackgroundHandoffFn,
+}
+
+/// Live backgrounded command tracked by the resident execution host.
+pub struct BackgroundCommandHandle {
+    pub owner_user_id: u64,
+    pub command_id: String,
+    pub command: String,
+    pub pid: u32,
+    pub started_at_ms: u64,
+    running: Arc<AtomicBool>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+    reaper: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl BackgroundCommandHandle {
+    /// Take ownership of a running `Child` and its stdout/stderr pipe drainers,
+    /// tracking its liveness until physical exit.
+    pub fn spawn_tracker(
+        owner_user_id: u64,
+        command_id: String,
+        command: String,
+        pid: u32,
+        mut child: Child,
+        stdout_handle: Option<JoinHandle<String>>,
+        stderr_handle: Option<JoinHandle<String>>,
+    ) -> Arc<Self> {
+        let running = Arc::new(AtomicBool::new(true));
+        let exit_code = Arc::new(Mutex::new(None));
+        let run_flag = Arc::clone(&running);
+        let code_slot = Arc::clone(&exit_code);
+        let reaper = thread::spawn(move || {
+            let status = child.wait().ok();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            *code_slot.lock().unwrap_or_else(|e| e.into_inner()) = status.and_then(|s| s.code());
+            run_flag.store(false, Ordering::SeqCst);
+        });
+        Arc::new(Self {
+            owner_user_id,
+            command_id,
+            command,
+            pid,
+            started_at_ms: now_unix_ms(),
+            running,
+            exit_code,
+            reaper: Mutex::new(Some(reaper)),
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn to_activity_json(&self) -> Value {
+        let code = *self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "command_id": self.command_id,
+            "command": self.command,
+            "pid": self.pid,
+            "status": if self.is_running() { "running" } else { "exited" },
+            "exitCode": code,
+            "startedAtMs": self.started_at_ms,
+        })
+    }
+
+    pub fn terminate_and_join(&self) {
+        if self.is_running() && self.pid > 0 {
+            #[cfg(unix)]
+            // SAFETY: signaling the isolated process group of the backgrounded child.
+            unsafe {
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGTERM);
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        if let Some(handle) = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Registration descriptor for a live Turn executing in this resident process.
 #[derive(Clone)]
 pub struct ActiveTurnRegistration {
@@ -266,6 +393,8 @@ struct ActiveTurnEntry {
     status: String,
     cancel: CancelToken,
     pid: Option<u32>,
+    work_unit: Option<Value>,
+    foreground_command: Option<ForegroundCommandSlot>,
     started_at_ms: u64,
     steers: VecDeque<Value>,
     guidance_answers: VecDeque<String>,
@@ -291,11 +420,12 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
-/// Owner-scoped registry of live Turns hosted in this resident process.
-/// Holds no capacity cap: every accepted Turn registers freely.
+/// Owner-scoped registry of live Turns and background commands hosted in this
+/// resident process. Holds no capacity cap: every accepted Turn registers freely.
 #[derive(Default)]
 pub struct ActiveTurnRegistry {
     turns: Mutex<HashMap<String, ActiveTurnEntry>>,
+    background_commands: Mutex<HashMap<String, Arc<BackgroundCommandHandle>>>,
 }
 
 impl ActiveTurnRegistry {
@@ -328,6 +458,8 @@ impl ActiveTurnRegistry {
                 status: reg.status,
                 cancel: reg.cancel,
                 pid: reg.pid,
+                work_unit: None,
+                foreground_command: None,
                 started_at_ms: now_unix_ms(),
                 steers: VecDeque::new(),
                 guidance_answers: VecDeque::new(),
@@ -369,6 +501,137 @@ impl ActiveTurnRegistry {
         }
     }
 
+    pub fn set_work_unit(&self, task_id: &str, work_unit: Option<Value>) {
+        if let Some(entry) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            entry.work_unit = work_unit;
+        }
+    }
+
+    pub fn register_foreground_command(
+        &self,
+        task_id: &str,
+        tool_call_id: &str,
+        pid: u32,
+        handoff: BackgroundHandoffFn,
+    ) {
+        if let Some(entry) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            entry.pid = Some(pid);
+            entry.foreground_command = Some(ForegroundCommandSlot {
+                tool_call_id: tool_call_id.to_owned(),
+                pid,
+                handoff,
+            });
+        }
+    }
+
+    pub fn clear_foreground_command(&self, task_id: &str) {
+        if let Some(entry) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            entry.foreground_command = None;
+        }
+    }
+
+    pub fn register_background_command(&self, handle: Arc<BackgroundCommandHandle>) {
+        let mut bg = self
+            .background_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        bg.retain(|_, existing| existing.is_running());
+        bg.insert(handle.command_id.clone(), handle);
+    }
+
+    /// List running background commands strictly belonging to `owner_user_id`.
+    pub fn list_background_commands_owned(&self, owner_user_id: u64) -> Vec<Value> {
+        let bg = self
+            .background_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<Value> = bg
+            .values()
+            .filter(|cmd| cmd.owner_user_id == owner_user_id && cmd.is_running())
+            .map(|cmd| cmd.to_activity_json())
+            .collect();
+        rows.sort_by(|a, b| a["command_id"].as_str().cmp(&b["command_id"].as_str()));
+        rows
+    }
+
+    /// Reap all tracked background commands during host shutdown.
+    pub fn shutdown_background_commands(&self) {
+        let handles: Vec<Arc<BackgroundCommandHandle>> = {
+            let mut bg = self
+                .background_commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            bg.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            handle.terminate_and_join();
+        }
+    }
+
+    /// Owner-scoped `background` handoff: transfers an active foreground
+    /// command to background tracking ONLY when the running command worker
+    /// confirms transfer within `deadline_unix_ms`.
+    pub fn background_owned(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        tool_call_id: &str,
+        deadline_unix_ms: u64,
+    ) -> Option<Value> {
+        let handoff: Result<BackgroundHandoffFn, &'static str> = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .get(task_id)
+                .filter(|e| e.owner_user_id == owner_user_id)?;
+            if entry.status != "running" || entry.cancel.is_cancelled() {
+                Err("task_not_running")
+            } else {
+                match &entry.foreground_command {
+                    Some(slot) if slot.tool_call_id == tool_call_id && slot.pid > 0 => {
+                        Ok(Arc::clone(&slot.handoff))
+                    }
+                    _ => Err("no_active_command"),
+                }
+            }
+        };
+        match handoff {
+            Err(reason) => Some(json!({
+                "backgrounded": false,
+                "reason": reason,
+            })),
+            Ok(cb) => {
+                let remaining_ms = deadline_unix_ms
+                    .saturating_sub(now_unix_ms())
+                    .clamp(50, ACKNOWLEDGEMENT_MS);
+                match cb(Duration::from_millis(remaining_ms)) {
+                    Some(bg_id) => Some(json!({
+                        "backgrounded": true,
+                        "commandId": bg_id,
+                    })),
+                    None => Some(json!({
+                        "backgrounded": false,
+                        "reason": "handoff_timeout",
+                    })),
+                }
+            }
+        }
+    }
+
     pub fn active_count(&self) -> usize {
         self.turns.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -399,7 +662,7 @@ impl ActiveTurnRegistry {
         })
     }
 
-    /// Owner-scoped `task_view` (`{"task": ..., "workUnit": null}` or `None`).
+    /// Owner-scoped `task_view` (`{"task": ..., "workUnit": ...}` or `None`).
     pub fn task_view_owned(&self, owner_user_id: u64, task_id: &str) -> Option<Value> {
         let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard
@@ -407,7 +670,7 @@ impl ActiveTurnRegistry {
             .filter(|e| e.owner_user_id == owner_user_id)?;
         Some(json!({
             "task": Self::project_task_view(entry),
-            "workUnit": Value::Null,
+            "workUnit": entry.work_unit.clone().unwrap_or(Value::Null),
         }))
     }
 
@@ -536,6 +799,344 @@ impl ActiveTurnRegistry {
     }
 }
 
+// ── Owner-scoped Swarm / Subagent session registry ───────────────────────────
+
+/// Registration descriptor for one subagent inside a live swarm session.
+#[derive(Clone)]
+pub struct SwarmAgentState {
+    pub agent_id: String,
+    pub role: String,
+    pub status: String,
+    pub cancel: CancelToken,
+}
+
+/// Registration descriptor for one live swarm session hosted in this process.
+#[derive(Clone)]
+pub struct SwarmSessionState {
+    pub owner_user_id: u64,
+    pub swarm_id: String,
+    pub swarm_run_id: String,
+    pub task_aliases: Vec<String>,
+    pub active: bool,
+    pub terminated: bool,
+    pub awaiting_continue: bool,
+    pub cancel: CancelToken,
+    pub agents: Vec<SwarmAgentState>,
+}
+
+/// Owner-scoped registry of live swarm sessions for `swarm_status`,
+/// `swarm_abort`, `swarm_agent_stop`, and `background_activity`.
+#[derive(Default)]
+pub struct SwarmSessionRegistry {
+    sessions: Mutex<HashMap<String, SwarmSessionState>>,
+}
+
+impl SwarmSessionRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn register(&self, session: SwarmSessionState) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.swarm_id.clone(), session);
+    }
+
+    pub fn unregister(&self, swarm_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(swarm_id)
+            .is_some()
+    }
+
+    fn find_owned_mut<'a>(
+        map: &'a mut HashMap<String, SwarmSessionState>,
+        owner_user_id: u64,
+        key: &str,
+    ) -> Option<&'a mut SwarmSessionState> {
+        map.values_mut().find(|s| {
+            s.owner_user_id == owner_user_id
+                && (s.swarm_id == key
+                    || s.swarm_run_id == key
+                    || s.task_aliases.iter().any(|alias| alias == key))
+        })
+    }
+
+    fn project_status(session: &SwarmSessionState) -> Value {
+        let agents: Vec<Value> = session
+            .agents
+            .iter()
+            .map(|a| {
+                json!({
+                    "agent_id": a.agent_id,
+                    "role": a.role,
+                    "status": a.status,
+                    "aborted": a.cancel.is_cancelled(),
+                })
+            })
+            .collect();
+        json!({
+            "active": session.active && !session.terminated,
+            "known": true,
+            "terminated": session.terminated,
+            "awaitingContinue": session.awaiting_continue,
+            "swarm_id": session.swarm_id,
+            "swarm_run_id": session.swarm_run_id,
+            "agents": agents,
+        })
+    }
+
+    pub fn status_owned(&self, owner_user_id: u64, key: &str) -> Option<Value> {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = Self::find_owned_mut(&mut map, owner_user_id, key)?;
+        Some(Self::project_status(session))
+    }
+
+    pub fn abort_owned(&self, owner_user_id: u64, key: &str) -> Option<Value> {
+        let tokens: Vec<CancelToken> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let session = Self::find_owned_mut(&mut map, owner_user_id, key)?;
+            session.active = false;
+            session.terminated = true;
+            let mut list = vec![session.cancel.clone()];
+            for agent in &mut session.agents {
+                if agent.status == "running" || agent.status == "queued" {
+                    agent.status = "stopped".to_owned();
+                }
+                list.push(agent.cancel.clone());
+            }
+            list
+        };
+        for token in tokens {
+            token.cancel("swarm_abort");
+        }
+        Some(json!({"aborted": true}))
+    }
+
+    pub fn stop_agent_owned(
+        &self,
+        owner_user_id: u64,
+        swarm_key: &str,
+        agent_id: &str,
+    ) -> Option<Value> {
+        let action: Result<CancelToken, String> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let session = Self::find_owned_mut(&mut map, owner_user_id, swarm_key)?;
+            let agent = session.agents.iter_mut().find(|a| a.agent_id == agent_id)?;
+            if agent.status == "running" || agent.status == "queued" {
+                agent.status = "stopped".to_owned();
+                Ok(agent.cancel.clone())
+            } else {
+                Err(agent.status.clone())
+            }
+        };
+        match action {
+            Ok(cancel) => {
+                cancel.cancel("swarm_agent_stop");
+                Some(json!({"stopped": true, "status": "stopped"}))
+            }
+            Err(status) => Some(json!({
+                "stopped": false,
+                "reason": "not_running",
+                "status": status,
+            })),
+        }
+    }
+
+    pub fn list_active_owned(&self, owner_user_id: u64) -> Vec<Value> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<Value> = map
+            .values()
+            .filter(|s| s.owner_user_id == owner_user_id && s.active && !s.terminated)
+            .map(Self::project_status)
+            .collect();
+        rows.sort_by(|a, b| a["swarm_id"].as_str().cmp(&b["swarm_id"].as_str()));
+        rows
+    }
+
+    pub fn cancel_all(&self, reason: &str) {
+        let tokens: Vec<CancelToken> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for session in map.values_mut() {
+                session.active = false;
+                session.terminated = true;
+                out.push(session.cancel.clone());
+                for agent in &mut session.agents {
+                    out.push(agent.cancel.clone());
+                }
+            }
+            out
+        };
+        for token in tokens {
+            token.cancel(reason);
+        }
+    }
+}
+
+// ── Owner-scoped Pending Human-Gate Registry ─────────────────────────────────
+
+struct HumanGateSlot {
+    owner_user_id: u64,
+    answer: Arc<(Mutex<Option<String>>, Condvar)>,
+}
+
+/// Owner-scoped registry of pending human guidance gates that block a Turn
+/// until resolved via `command_control_v1` `guidance_answer`.
+#[derive(Default)]
+pub struct PendingHumanGateRegistry {
+    gates: Mutex<HashMap<String, HumanGateSlot>>,
+}
+
+impl PendingHumanGateRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Open a pending gate for `(owner_user_id, guidance_id)` and return a waiter handle.
+    pub fn open_gate(&self, owner_user_id: u64, guidance_id: impl Into<String>) -> HumanGateWaiter {
+        let guidance_id = guidance_id.into();
+        let answer = Arc::new((Mutex::new(None), Condvar::new()));
+        self.gates.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            guidance_id.clone(),
+            HumanGateSlot {
+                owner_user_id,
+                answer: Arc::clone(&answer),
+            },
+        );
+        HumanGateWaiter {
+            guidance_id,
+            answer,
+        }
+    }
+
+    /// Resolve a pending gate belonging to `owner_user_id`.
+    /// Returns `Some({"resolved": true})` if found and woken, `None` if absent/foreign.
+    pub fn resolve_owned(
+        &self,
+        owner_user_id: u64,
+        guidance_id: &str,
+        response: &str,
+    ) -> Option<Value> {
+        let answer = {
+            let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = gates
+                .get(guidance_id)
+                .is_some_and(|slot| slot.owner_user_id == owner_user_id);
+            if !owned {
+                return None;
+            }
+            gates.remove(guidance_id)?.answer
+        };
+        let (lock, cv) = &*answer;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(response.to_owned());
+        cv.notify_all();
+        Some(json!({"resolved": true}))
+    }
+}
+
+pub struct HumanGateWaiter {
+    pub guidance_id: String,
+    answer: Arc<(Mutex<Option<String>>, Condvar)>,
+}
+
+impl HumanGateWaiter {
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<String> {
+        let (lock, cv) = &*self.answer;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref ans) = *guard {
+            return Some(ans.clone());
+        }
+        let (guard, _) = cv
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+}
+
+// ── Live `tofu_storage_rpc_seconds` histogram observer ───────────────────────
+
+/// Exact bucket boundaries from `lib/observability.py::_STORAGE_BUCKETS`.
+pub const STORAGE_RPC_BUCKETS: [f64; 13] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+];
+
+#[derive(Default)]
+struct HistogramSeries {
+    bucket_counts: [u64; 13],
+    sum: f64,
+    count: u64,
+}
+
+/// Implements `tofu_storage_client::StorageObserver` and exports exact
+/// `command_control_v1` `storage_rpc_metrics` cumulative histogram rows.
+#[derive(Default)]
+pub struct StorageRpcMetricsObserver {
+    series: Mutex<BTreeMap<(String, String, String), HistogramSeries>>,
+}
+
+impl StorageRpcMetricsObserver {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn snapshot(&self) -> Vec<Value> {
+        let map = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .map(|((kind, operation, outcome), stats)| {
+                let mut cumulative = Vec::with_capacity(STORAGE_RPC_BUCKETS.len());
+                let mut acc = 0u64;
+                for c in stats.bucket_counts {
+                    acc += c;
+                    cumulative.push(acc);
+                }
+                let mut labels = Map::new();
+                labels.insert("kind".into(), json!(kind));
+                labels.insert("operation".into(), json!(operation));
+                labels.insert("outcome".into(), json!(outcome));
+                if outcome == "error" {
+                    labels.insert("code".into(), json!("database_internal"));
+                }
+                json!({
+                    "labels": Value::Object(labels),
+                    "buckets": STORAGE_RPC_BUCKETS,
+                    "counts": cumulative,
+                    "sum": stats.sum,
+                    "count": stats.count,
+                })
+            })
+            .collect()
+    }
+}
+
+impl StorageObserver for StorageRpcMetricsObserver {
+    fn rpc(&self, kind: &str, operation: &str, elapsed: Duration, outcome: &str, _attempts: u32) {
+        let seconds = elapsed.as_secs_f64();
+        let norm_outcome = match outcome {
+            "success" | "error" | "cancelled" => outcome,
+            _ => "error",
+        };
+        let key = (
+            kind.to_owned(),
+            operation.to_owned(),
+            norm_outcome.to_owned(),
+        );
+        let mut map = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_default();
+        entry.sum += seconds;
+        entry.count += 1;
+        for (idx, &bound) in STORAGE_RPC_BUCKETS.iter().enumerate() {
+            if seconds <= bound {
+                entry.bucket_counts[idx] += 1;
+                break;
+            }
+        }
+    }
+}
+
 /// Authenticated, contract-validated `command_control_v1` request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlRequest {
@@ -559,12 +1160,37 @@ pub struct RetainedSourceFingerprint {
     pub source_files: u64,
 }
 
-/// Default resident control handler wired to [`ActiveTurnRegistry`].
+pub type McpReconcileCallback = Arc<dyn Fn(u64, String, String) + Send + Sync>;
+pub type ManualDetectCallback =
+    Arc<dyn Fn(u64, &str, &str, &str, &str, &str) -> (Option<bool>, String) + Send + Sync>;
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+pub type ShutdownCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type ChannelWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct OwnerChannelEntry {
+    channel: String,
+    wake: ChannelWakeCallback,
+}
+
+/// Full resident control handler wired to [`ActiveTurnRegistry`],
+/// [`SwarmSessionRegistry`], [`PendingHumanGateRegistry`],
+/// [`StorageRpcMetricsObserver`], and optional [`StorageV2Client`] / host hooks.
 pub struct ResidentControlHandler {
     pub registry: Arc<ActiveTurnRegistry>,
+    pub swarms: Arc<SwarmSessionRegistry>,
+    pub human_gates: Arc<PendingHumanGateRegistry>,
+    pub storage_metrics: Arc<StorageRpcMetricsObserver>,
     pub source_fingerprint: Option<RetainedSourceFingerprint>,
     pub hosted_channels: Mutex<Vec<String>>,
+    owner_channels: Mutex<HashMap<u64, Vec<OwnerChannelEntry>>>,
+    device_policy_cache: Mutex<HashMap<u64, Value>>,
     pub device_policy_invalidations: AtomicUsize,
+    mcp_reconcile_log: Mutex<Vec<(u64, String, String)>>,
+    mcp_reconcile_hook: Mutex<Option<McpReconcileCallback>>,
+    manual_detect_hook: Mutex<Option<ManualDetectCallback>>,
+    storage_client: OnceLock<Arc<StorageV2Client>>,
+    wake_hook: OnceLock<WakeCallback>,
+    shutdown_hook: OnceLock<ShutdownCallback>,
     endpoint: OnceLock<ControlEndpoint>,
     started_at_ms: u64,
     steer_seq: AtomicU64,
@@ -574,9 +1200,20 @@ impl ResidentControlHandler {
     pub fn new(registry: Arc<ActiveTurnRegistry>) -> Arc<Self> {
         Arc::new(Self {
             registry,
+            swarms: SwarmSessionRegistry::new(),
+            human_gates: PendingHumanGateRegistry::new(),
+            storage_metrics: StorageRpcMetricsObserver::new(),
             source_fingerprint: None,
             hosted_channels: Mutex::new(Vec::new()),
+            owner_channels: Mutex::new(HashMap::new()),
+            device_policy_cache: Mutex::new(HashMap::new()),
             device_policy_invalidations: AtomicUsize::new(0),
+            mcp_reconcile_log: Mutex::new(Vec::new()),
+            mcp_reconcile_hook: Mutex::new(None),
+            manual_detect_hook: Mutex::new(None),
+            storage_client: OnceLock::new(),
+            wake_hook: OnceLock::new(),
+            shutdown_hook: OnceLock::new(),
             endpoint: OnceLock::new(),
             started_at_ms: now_unix_ms(),
             steer_seq: AtomicU64::new(1),
@@ -589,9 +1226,20 @@ impl ResidentControlHandler {
     ) -> Arc<Self> {
         Arc::new(Self {
             registry,
+            swarms: SwarmSessionRegistry::new(),
+            human_gates: PendingHumanGateRegistry::new(),
+            storage_metrics: StorageRpcMetricsObserver::new(),
             source_fingerprint: Some(fingerprint),
             hosted_channels: Mutex::new(Vec::new()),
+            owner_channels: Mutex::new(HashMap::new()),
+            device_policy_cache: Mutex::new(HashMap::new()),
             device_policy_invalidations: AtomicUsize::new(0),
+            mcp_reconcile_log: Mutex::new(Vec::new()),
+            mcp_reconcile_hook: Mutex::new(None),
+            manual_detect_hook: Mutex::new(None),
+            storage_client: OnceLock::new(),
+            wake_hook: OnceLock::new(),
+            shutdown_hook: OnceLock::new(),
             endpoint: OnceLock::new(),
             started_at_ms: now_unix_ms(),
             steer_seq: AtomicU64::new(1),
@@ -602,6 +1250,81 @@ impl ResidentControlHandler {
     /// so `health` RPCs report exact `serviceId`, `host`, and `port`.
     pub fn bind_endpoint(&self, endpoint: ControlEndpoint) {
         let _ = self.endpoint.set(endpoint);
+    }
+
+    /// Bind the authoritative `StorageV2Client` for storage-backed RPCs (`wake`,
+    /// `manual_detect`, metrics observer).
+    pub fn bind_storage_client(&self, client: Arc<StorageV2Client>) {
+        client.set_observer(Arc::clone(&self.storage_metrics) as Arc<dyn StorageObserver>);
+        let _ = self.storage_client.set(client);
+    }
+
+    /// Bind a wake callback invoked by the resident `wake` RPC to unblock `worker_watch`.
+    pub fn bind_wake_hook(&self, hook: WakeCallback) {
+        let _ = self.wake_hook.set(hook);
+    }
+
+    /// Bind a shutdown callback invoked by the resident `shutdown` RPC to trigger clean drain.
+    pub fn bind_shutdown_hook(&self, hook: ShutdownCallback) {
+        let _ = self.shutdown_hook.set(hook);
+    }
+
+    /// Bind an async MCP reconciliation worker callback (invoked on a fresh
+    /// thread so `mcp_reconcile` acknowledges queueing immediately).
+    pub fn set_mcp_reconcile_hook(&self, hook: McpReconcileCallback) {
+        *self
+            .mcp_reconcile_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Bind a primary scheduler `manual_detect` callback.
+    pub fn set_manual_detect_hook(&self, hook: ManualDetectCallback) {
+        *self
+            .manual_detect_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Register a live owner-scoped channel executor for `channel_outbox_state` / `channel_outbox_wake`.
+    pub fn register_channel_executor(
+        &self,
+        owner_user_id: u64,
+        channel: impl Into<String>,
+        wake: ChannelWakeCallback,
+    ) {
+        self.owner_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(owner_user_id)
+            .or_default()
+            .push(OwnerChannelEntry {
+                channel: channel.into(),
+                wake,
+            });
+    }
+
+    /// Populate per-owner cached device policy (evicted synchronously by `device_policy_reconcile`).
+    pub fn cache_device_policy(&self, owner_user_id: u64, policy: Value) {
+        self.device_policy_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(owner_user_id, policy);
+    }
+
+    pub fn cached_device_policy(&self, owner_user_id: u64) -> Option<Value> {
+        self.device_policy_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&owner_user_id)
+            .cloned()
+    }
+
+    pub fn recorded_mcp_reconciles(&self) -> Vec<(u64, String, String)> {
+        self.mcp_reconcile_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -621,11 +1344,63 @@ impl ControlHandler for ResidentControlHandler {
                     "pid": std::process::id(),
                     "activeTurns": self.registry.active_count(),
                     "startedAtMs": self.started_at_ms,
+                    "implementation": "rust",
                 }))
             }
             "active_turns" => Ok(json!({
                 "turns": self.registry.list_owned(request.owner_id),
             })),
+            "wake" => {
+                let mut dispatched_attempt_id = Value::Null;
+                if let Some(attempt_id) = request
+                    .params
+                    .get("attemptId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let Some(client) = self.storage_client.get() else {
+                        return Err("control_unavailable".to_owned());
+                    };
+                    if client.owner_id() != request.owner_id {
+                        return Err("control_refused".to_owned());
+                    }
+                    let cmd_id = format!("ctrl-wake:{}:{attempt_id}", request.request_id);
+                    dispatch_attempt_worker(
+                        client,
+                        request.owner_id,
+                        attempt_id,
+                        now_unix_ms(),
+                        &cmd_id,
+                    )
+                    .map_err(|_| "control_failed".to_owned())?;
+                    dispatched_attempt_id = json!(attempt_id);
+                }
+                if let Some(hook) = self.wake_hook.get() {
+                    hook();
+                }
+                Ok(json!({
+                    "woken": true,
+                    "dispatchedAttemptId": dispatched_attempt_id,
+                }))
+            }
+            "shutdown" => {
+                let reason = request
+                    .params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("control_shutdown");
+                let active = self.registry.active_count();
+                if let Some(hook) = self.shutdown_hook.get() {
+                    hook(reason);
+                } else {
+                    self.registry.cancel_all(reason);
+                    self.swarms.cancel_all(reason);
+                }
+                Ok(json!({
+                    "draining": true,
+                    "activeTurns": active,
+                }))
+            }
             "abort" => {
                 let reason = request
                     .params
@@ -689,28 +1464,103 @@ impl ControlHandler for ResidentControlHandler {
                 .registry
                 .interrupt_owned(request.owner_id, &request.task_id, "user_abort")
                 .unwrap_or(Value::Null)),
+            "background" => {
+                let tool_call_id = request
+                    .params
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "control_refused".to_owned())?;
+                Ok(self
+                    .registry
+                    .background_owned(
+                        request.owner_id,
+                        &request.task_id,
+                        tool_call_id,
+                        request.deadline_unix_ms,
+                    )
+                    .unwrap_or(Value::Null))
+            }
+            "swarm_abort" => Ok(self
+                .swarms
+                .abort_owned(request.owner_id, &request.task_id)
+                .unwrap_or(Value::Null)),
+            "swarm_agent_stop" => {
+                let agent_id = request
+                    .params
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "control_refused".to_owned())?;
+                Ok(self
+                    .swarms
+                    .stop_agent_owned(request.owner_id, &request.task_id, agent_id)
+                    .unwrap_or(Value::Null))
+            }
+            "swarm_status" => Ok(self
+                .swarms
+                .status_owned(request.owner_id, &request.task_id)
+                .unwrap_or(Value::Null)),
             "guidance_answer" => {
                 let response = request
                     .params
                     .get("response")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if let Some(res) =
+                    self.human_gates
+                        .resolve_owned(request.owner_id, &request.task_id, response)
+                {
+                    return Ok(res);
+                }
                 Ok(self
                     .registry
                     .resolve_guidance_owned(request.owner_id, &request.task_id, response)
                     .unwrap_or(Value::Null))
             }
             "background_activity" => Ok(json!({
-                "swarms": [],
-                "backgroundCommands": [],
+                "swarms": self.swarms.list_active_owned(request.owner_id),
+                "backgroundCommands": self.registry.list_background_commands_owned(request.owner_id),
             })),
             "storage_rpc_metrics" => Ok(json!({
-                "histograms": [],
+                "histograms": self.storage_metrics.snapshot(),
             })),
-            "mcp_reconcile" => Ok(json!({
-                "scheduled": !closing,
-            })),
+            "mcp_reconcile" => {
+                if closing {
+                    return Ok(json!({"scheduled": false}));
+                }
+                let server = request
+                    .params
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let action = request
+                    .params
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.mcp_reconcile_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((request.owner_id, server.clone(), action.clone()));
+                let hook = self
+                    .mcp_reconcile_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = hook {
+                    let owner = request.owner_id;
+                    thread::spawn(move || cb(owner, server, action));
+                }
+                Ok(json!({
+                    "scheduled": true,
+                }))
+            }
             "device_policy_reconcile" => {
+                self.device_policy_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request.owner_id);
                 self.device_policy_invalidations
                     .fetch_add(1, Ordering::SeqCst);
                 Ok(json!({
@@ -718,6 +1568,21 @@ impl ControlHandler for ResidentControlHandler {
                 }))
             }
             "channel_outbox_wake" => {
+                let wakes: Vec<ChannelWakeCallback> = {
+                    let map = self
+                        .owner_channels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.get(&request.owner_id)
+                        .map(|list| list.iter().map(|e| Arc::clone(&e.wake)).collect())
+                        .unwrap_or_default()
+                };
+                if !wakes.is_empty() {
+                    for wake in wakes {
+                        wake();
+                    }
+                    return Ok(json!({"woken": true}));
+                }
                 let has_channels = !self
                     .hosted_channels
                     .lock()
@@ -726,11 +1591,22 @@ impl ControlHandler for ResidentControlHandler {
                 Ok(json!({"woken": has_channels}))
             }
             "channel_outbox_state" => {
-                let mut channels = self
-                    .hosted_channels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let mut channels: Vec<String> = {
+                    let map = self
+                        .owner_channels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.get(&request.owner_id)
+                        .map(|list| list.iter().map(|e| e.channel.clone()).collect())
+                        .unwrap_or_default()
+                };
+                channels.extend(
+                    self.hosted_channels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .cloned(),
+                );
                 channels.sort();
                 channels.dedup();
                 Ok(json!({"channels": channels}))
@@ -742,11 +1618,64 @@ impl ControlHandler for ResidentControlHandler {
                 })),
                 None => Err("control_unavailable".into()),
             },
-            "background" | "swarm_abort" | "swarm_agent_stop" | "swarm_status" => Ok(Value::Null),
-            "manual_detect" => Ok(json!({
-                "success": Value::Null,
-                "result": "manual_detect requires primary scheduler binding",
-            })),
+            "manual_detect" => {
+                let conv_id = request.params["conversation_id"].as_str().unwrap_or("");
+                let turn_id = request.params["turn_id"].as_str().unwrap_or("");
+                let attempt_id = request.params["attempt_id"].as_str().unwrap_or("");
+                let schedule_id = request.params["schedule_id"].as_str().unwrap_or("");
+                let hook = self
+                    .manual_detect_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = hook {
+                    let (success, result) = cb(
+                        request.owner_id,
+                        &request.task_id,
+                        conv_id,
+                        turn_id,
+                        attempt_id,
+                        schedule_id,
+                    );
+                    let bounded = py_prefix(&result, MANUAL_DETECT_RESULT_MAX);
+                    return Ok(json!({
+                        "success": success,
+                        "result": bounded,
+                    }));
+                }
+                if let Some(client) = self.storage_client.get() {
+                    if client.owner_id() != request.owner_id {
+                        return Ok(json!({
+                            "success": Value::Null,
+                            "result": "manual_detect refused: owner mismatch",
+                        }));
+                    }
+                    match read_attempt(client, request.owner_id, attempt_id, false) {
+                        Ok(att)
+                            if att.get("conversationId").and_then(Value::as_str)
+                                == Some(conv_id)
+                                && att.get("turnId").and_then(Value::as_str) == Some(turn_id) =>
+                        {
+                            return Ok(json!({
+                                "success": Value::Null,
+                                "result": format!(
+                                    "manual_detect validated attempt {attempt_id} for schedule {schedule_id}; scheduler runner not attached"
+                                ),
+                            }));
+                        }
+                        _ => {
+                            return Ok(json!({
+                                "success": Value::Null,
+                                "result": "manual_detect refused: attempt identity does not match",
+                            }));
+                        }
+                    }
+                }
+                Ok(json!({
+                    "success": Value::Null,
+                    "result": "manual_detect requires primary scheduler binding",
+                }))
+            }
             _ => Err("control_refused".into()),
         }
     }
@@ -801,13 +1730,21 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .and_then(Value::as_str)
                     .is_some_and(|a| matches!(a, "connect" | "disconnect" | "tools"))
         }
-        "abort" => {
+        "abort" | "shutdown" => {
             params.is_empty()
                 || (params.len() == 1
                     && params
                         .get("reason")
                         .and_then(Value::as_str)
                         .is_some_and(|r| !r.is_empty() && r.chars().count() <= 128))
+        }
+        "wake" => {
+            params.is_empty()
+                || (params.len() == 1
+                    && params
+                        .get("attemptId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty() && id.chars().count() <= 128))
         }
         "steer" => {
             params
@@ -1737,6 +2674,393 @@ mod tests {
         assert_eq!(registry.cancel_all("server_shutdown"), 1);
         assert!(cancel_9.is_cancelled());
         assert_eq!(cancel_9.reason().as_deref(), Some("server_shutdown"));
+
+        server.close();
+    }
+
+    #[test]
+    fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolation() {
+        let registry = ActiveTurnRegistry::new();
+        let handler = ResidentControlHandler::with_source_fingerprint(
+            Arc::clone(&registry),
+            RetainedSourceFingerprint {
+                source_sha256: "b".repeat(64),
+                source_files: 7,
+            },
+        );
+
+        let mcp_calls: Arc<Mutex<Vec<(u64, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (mcp_tx, mcp_rx) = mpsc::channel();
+        {
+            let mcp_calls = Arc::clone(&mcp_calls);
+            handler.set_mcp_reconcile_hook(Arc::new(move |owner, srv, act| {
+                mcp_calls
+                    .lock()
+                    .unwrap()
+                    .push((owner, srv.clone(), act.clone()));
+                let _ = mcp_tx.send((owner, srv, act));
+            }));
+        }
+
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        {
+            let wc = Arc::clone(&wake_count);
+            handler.bind_wake_hook(Arc::new(move || {
+                wc.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        let shutdown_reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let sr = Arc::clone(&shutdown_reasons);
+            handler.bind_shutdown_hook(Arc::new(move |reason| {
+                sr.lock().unwrap().push(reason.to_owned());
+            }));
+        }
+
+        handler.set_manual_detect_hook(Arc::new(|owner, task_id, conv, turn, att, sched| {
+            let oversized = format!(
+                "ok:{owner}:{task_id}:{conv}:{turn}:{att}:{sched}:{}",
+                "x".repeat(6000)
+            );
+            (Some(true), oversized)
+        }));
+
+        let channel_wakes = Arc::new(AtomicUsize::new(0));
+        {
+            let cw = Arc::clone(&channel_wakes);
+            handler.register_channel_executor(
+                7,
+                "telegram",
+                Arc::new(move || {
+                    cw.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+        }
+        handler.cache_device_policy(7, json!({"tier": "strict"}));
+        handler.cache_device_policy(9, json!({"tier": "standard"}));
+
+        // Seed storage_rpc_metrics observer with two RPC observations.
+        handler.storage_metrics.rpc(
+            "query",
+            "worker_job.claim_horizon",
+            Duration::from_millis(3),
+            "success",
+            1,
+        );
+        handler.storage_metrics.rpc(
+            "command",
+            "turn.commit_event",
+            Duration::from_millis(20),
+            "error",
+            2,
+        );
+
+        let server =
+            CommandControlServer::start("svc-all-16", handler.clone(), Some(Arc::clone(&registry)))
+                .unwrap();
+        handler.bind_endpoint(server.endpoint().clone());
+        let ep = server.endpoint().clone();
+
+        // 1. `background`: live foreground command handoff + negative cases + owner isolation.
+        let (_cancel_7, _guard_7) = register_turn(&registry, 7, "task-bg-7", None);
+        let handoff_called = Arc::new(AtomicBool::new(false));
+        {
+            let flag = Arc::clone(&handoff_called);
+            registry.register_foreground_command(
+                "task-bg-7",
+                "call-cmd-1",
+                9876,
+                Arc::new(move |_budget| {
+                    flag.store(true, Ordering::SeqCst);
+                    Some("bg-9876-call-cmd-1".to_owned())
+                }),
+            );
+        }
+        // Foreign owner sees null and never triggers handoff.
+        let foreign_bg = CommandControlClient::call(
+            &ep,
+            "background",
+            "task-bg-7",
+            9,
+            json!({"round_num": 1, "tool_call_id": "call-cmd-1"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(foreign_bg, Value::Null);
+        assert!(!handoff_called.load(Ordering::SeqCst));
+
+        // Wrong tool_call_id reports no_active_command.
+        let wrong_call_bg = CommandControlClient::call(
+            &ep,
+            "background",
+            "task-bg-7",
+            7,
+            json!({"round_num": 1, "tool_call_id": "other-call"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(wrong_call_bg["backgrounded"], false);
+        assert_eq!(wrong_call_bg["reason"], "no_active_command");
+
+        // Matching tool_call_id transfers cleanly.
+        let ok_bg = CommandControlClient::call(
+            &ep,
+            "background",
+            "task-bg-7",
+            7,
+            json!({"round_num": 1, "tool_call_id": "call-cmd-1"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok_bg["backgrounded"], true);
+        assert_eq!(ok_bg["commandId"], "bg-9876-call-cmd-1");
+        assert!(handoff_called.load(Ordering::SeqCst));
+
+        // 2. `swarm_status`, `swarm_agent_stop`, `swarm_abort`, `background_activity`.
+        let swarm_cancel = CancelToken::new();
+        let agent_a_cancel = CancelToken::new();
+        let agent_b_cancel = CancelToken::new();
+        handler.swarms.register(SwarmSessionState {
+            owner_user_id: 7,
+            swarm_id: "swarm-1".into(),
+            swarm_run_id: "run-1".into(),
+            task_aliases: vec!["task-swarm-alias".into()],
+            active: true,
+            terminated: false,
+            awaiting_continue: false,
+            cancel: swarm_cancel.clone(),
+            agents: vec![
+                SwarmAgentState {
+                    agent_id: "agent-a".into(),
+                    role: "research".into(),
+                    status: "running".into(),
+                    cancel: agent_a_cancel.clone(),
+                },
+                SwarmAgentState {
+                    agent_id: "agent-b".into(),
+                    role: "coder".into(),
+                    status: "running".into(),
+                    cancel: agent_b_cancel.clone(),
+                },
+            ],
+        });
+
+        // Owner 7 resolves swarm via alias; owner 9 sees null.
+        let sw_status =
+            CommandControlClient::call(&ep, "swarm_status", "task-swarm-alias", 7, json!({}), None)
+                .unwrap();
+        assert_eq!(sw_status["active"], true);
+        assert_eq!(sw_status["swarm_id"], "swarm-1");
+        assert_eq!(sw_status["agents"].as_array().unwrap().len(), 2);
+
+        let foreign_sw =
+            CommandControlClient::call(&ep, "swarm_status", "swarm-1", 9, json!({}), None).unwrap();
+        assert_eq!(foreign_sw, Value::Null);
+
+        let activity_7 =
+            CommandControlClient::call(&ep, "background_activity", "", 7, json!({}), None).unwrap();
+        assert_eq!(activity_7["swarms"].as_array().unwrap().len(), 1);
+        let activity_9 =
+            CommandControlClient::call(&ep, "background_activity", "", 9, json!({}), None).unwrap();
+        assert!(activity_9["swarms"].as_array().unwrap().is_empty());
+
+        // Stop single agent `agent-a`.
+        let stop_a = CommandControlClient::call(
+            &ep,
+            "swarm_agent_stop",
+            "swarm-1",
+            7,
+            json!({"agent_id": "agent-a"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stop_a["stopped"], true);
+        assert!(agent_a_cancel.is_cancelled());
+        assert!(!agent_b_cancel.is_cancelled());
+
+        // Second stop on already-stopped agent reports not_running.
+        let stop_a_again = CommandControlClient::call(
+            &ep,
+            "swarm_agent_stop",
+            "swarm-1",
+            7,
+            json!({"agent_id": "agent-a"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stop_a_again["stopped"], false);
+        assert_eq!(stop_a_again["reason"], "not_running");
+
+        // Abort entire swarm cancels swarm + remaining agent-b.
+        let aborted_sw =
+            CommandControlClient::call(&ep, "swarm_abort", "run-1", 7, json!({}), None).unwrap();
+        assert_eq!(aborted_sw["aborted"], true);
+        assert!(swarm_cancel.is_cancelled());
+        assert!(agent_b_cancel.is_cancelled());
+
+        // 3. `guidance_answer` waking a live blocking `PendingHumanGateRegistry` waiter.
+        let waiter = handler.human_gates.open_gate(7, "gate-42");
+        let waiter_thread = thread::spawn(move || waiter.wait_timeout(Duration::from_secs(3)));
+        // Foreign owner cannot resolve gate-42.
+        let foreign_gate = CommandControlClient::call(
+            &ep,
+            "guidance_answer",
+            "gate-42",
+            9,
+            json!({"response": "hijack"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(foreign_gate, Value::Null);
+        let resolved_gate = CommandControlClient::call(
+            &ep,
+            "guidance_answer",
+            "gate-42",
+            7,
+            json!({"response": "approved"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_gate, json!({"resolved": true}));
+        assert_eq!(waiter_thread.join().unwrap().as_deref(), Some("approved"));
+
+        // 4. `storage_rpc_metrics`.
+        let metrics =
+            CommandControlClient::call(&ep, "storage_rpc_metrics", "", 7, json!({}), None).unwrap();
+        let hists = metrics["histograms"].as_array().unwrap();
+        assert_eq!(hists.len(), 2);
+        assert_eq!(hists[0]["buckets"].as_array().unwrap().len(), 13);
+        assert_eq!(hists[0]["counts"].as_array().unwrap().len(), 13);
+
+        // 5. `mcp_reconcile` queues asynchronously.
+        let mcp_res = CommandControlClient::call(
+            &ep,
+            "mcp_reconcile",
+            "",
+            7,
+            json!({"server": "filesystem", "action": "connect"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(mcp_res, json!({"scheduled": true}));
+        let received = mcp_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(received, (7, "filesystem".into(), "connect".into()));
+        assert_eq!(handler.recorded_mcp_reconciles().len(), 1);
+
+        // 6. `device_policy_reconcile` evicts only caller's cached policy.
+        let policy_res =
+            CommandControlClient::call(&ep, "device_policy_reconcile", "", 7, json!({}), None)
+                .unwrap();
+        assert_eq!(policy_res, json!({"applied": true}));
+        assert!(handler.cached_device_policy(7).is_none());
+        assert!(handler.cached_device_policy(9).is_some());
+
+        // 7. `channel_outbox_state` & `channel_outbox_wake` (owner-scoped).
+        let ch_state_7 =
+            CommandControlClient::call(&ep, "channel_outbox_state", "", 7, json!({}), None)
+                .unwrap();
+        assert_eq!(ch_state_7, json!({"channels": ["telegram"]}));
+        let ch_state_9 =
+            CommandControlClient::call(&ep, "channel_outbox_state", "", 9, json!({}), None)
+                .unwrap();
+        assert_eq!(ch_state_9, json!({"channels": []}));
+        let ch_wake_7 =
+            CommandControlClient::call(&ep, "channel_outbox_wake", "", 7, json!({}), None).unwrap();
+        assert_eq!(ch_wake_7, json!({"woken": true}));
+        assert_eq!(channel_wakes.load(Ordering::SeqCst), 1);
+        let ch_wake_9 =
+            CommandControlClient::call(&ep, "channel_outbox_wake", "", 9, json!({}), None).unwrap();
+        assert_eq!(ch_wake_9, json!({"woken": false}));
+
+        // 8. `manual_detect` bounds result to 5000 chars and enforces exact params.
+        let md_res = CommandControlClient::call(
+            &ep,
+            "manual_detect",
+            "task-md-1",
+            7,
+            json!({
+                "conversation_id": "conv-1",
+                "turn_id": "turn-1",
+                "attempt_id": "att-1",
+                "schedule_id": "sched-1",
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(md_res["success"], true);
+        assert_eq!(
+            md_res["result"].as_str().unwrap().chars().count(),
+            MANUAL_DETECT_RESULT_MAX
+        );
+
+        // 9. Resident extensions: `wake` and `shutdown`.
+        let wake_res = CommandControlClient::call(&ep, "wake", "", 7, json!({}), None).unwrap();
+        assert_eq!(wake_res["woken"], true);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+
+        let shutdown_res = CommandControlClient::call(
+            &ep,
+            "shutdown",
+            "",
+            7,
+            json!({"reason": "planned_drain"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(shutdown_res["draining"], true);
+        assert_eq!(
+            shutdown_reasons.lock().unwrap().as_slice(),
+            &["planned_drain".to_owned()]
+        );
+
+        // 10. `ControlEndpoint::from_service_state_file` validation (valid, non-ready, mismatch).
+        let state_dir =
+            std::env::temp_dir().join(format!("tofu-state-file-unit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&state_dir);
+        let state_path = state_dir.join("service.json");
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec(&json!({
+                "format": "tofu.execution-service/v1",
+                "serviceId": ep.service_id,
+                "state": "ready",
+                "commandControl": ep.to_json(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ControlEndpoint::from_service_state_file(&state_path).unwrap(),
+            ep
+        );
+        // Non-ready state fails closed.
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec(&json!({
+                "format": "tofu.execution-service/v1",
+                "serviceId": ep.service_id,
+                "state": "stopped",
+                "commandControl": ep.to_json(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+        // Mismatched serviceId fails closed.
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec(&json!({
+                "format": "tofu.execution-service/v1",
+                "serviceId": "other-service",
+                "state": "ready",
+                "commandControl": ep.to_json(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+        let _ = std::fs::remove_dir_all(&state_dir);
 
         server.close();
     }

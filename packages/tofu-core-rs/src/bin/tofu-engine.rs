@@ -5,9 +5,12 @@
 //! - `tofu-engine process-recovery --storage-config FILE --data-root ROOT`
 //!   answers the real SIGKILL/reopen storage-backed crash-recovery boundary
 //!   (`tests.rust_parity_engine.process_faults`).
-//! - `tofu-engine serve --storage-config FILE --data-root ROOT --control-file FILE
-//!   [--provider-base-url URL] [--worker-id ID] [--service-id ID]` runs the
-//!   resident execution host daemon.
+//! - `tofu-engine serve [--storage-config FILE] [--data-root ROOT]
+//!   [--control-file FILE] [--state-file FILE] [--service-id ID]
+//!   [--manager-pid PID] [--manager-start TICKS] [--manager-fd FD]
+//!   [--lease-fd FD] [--provider-base-url URL] [--proxy-url URL]
+//!   [--mcp-host-bin PATH] [--worker-id ID]` runs the resident execution host
+//!   daemon supervised by `tofu-manager` or invoked standalone.
 
 use std::io;
 use std::path::PathBuf;
@@ -49,9 +52,17 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
     let mut storage_config: Option<PathBuf> = None;
     let mut data_root: Option<PathBuf> = None;
     let mut control_file: Option<PathBuf> = None;
+    let mut state_file: Option<PathBuf> = None;
     let mut provider_base_url: Option<String> = None;
+    let mut proxy_url: Option<String> = None;
+    let mut mcp_host_bin: Option<PathBuf> = None;
     let mut worker_id: Option<String> = None;
     let mut service_id: Option<String> = None;
+    let mut manager_pid: Option<u32> = None;
+    let mut manager_start: Option<u64> = None;
+    let mut manager_fd: Option<i32> = None;
+    let mut lease_fd: Option<i32> = None;
+
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
@@ -76,12 +87,33 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     .ok_or_else(|| "--control-file requires a path".to_owned())?;
                 control_file = Some(PathBuf::from(value));
             }
+            "--state-file" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--state-file requires a path".to_owned())?;
+                state_file = Some(PathBuf::from(value));
+            }
             "--provider-base-url" => {
                 idx += 1;
                 let value = args
                     .get(idx)
                     .ok_or_else(|| "--provider-base-url requires a URL".to_owned())?;
                 provider_base_url = Some(value.clone());
+            }
+            "--proxy-url" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--proxy-url requires a URL".to_owned())?;
+                proxy_url = Some(value.clone());
+            }
+            "--mcp-host-bin" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--mcp-host-bin requires a path".to_owned())?;
+                mcp_host_bin = Some(PathBuf::from(value));
             }
             "--worker-id" => {
                 idx += 1;
@@ -97,18 +129,96 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     .ok_or_else(|| "--service-id requires an identifier".to_owned())?;
                 service_id = Some(value.clone());
             }
+            "--manager-pid" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--manager-pid requires a positive integer".to_owned())?;
+                let parsed: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| format!("invalid --manager-pid {value:?}"))?;
+                manager_pid = Some(parsed);
+            }
+            "--manager-start" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--manager-start requires a positive integer".to_owned())?;
+                let parsed: u64 = value
+                    .parse()
+                    .ok()
+                    .filter(|&t| t > 0)
+                    .ok_or_else(|| format!("invalid --manager-start {value:?}"))?;
+                manager_start = Some(parsed);
+            }
+            "--manager-fd" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--manager-fd requires a file descriptor".to_owned())?;
+                let parsed: i32 = value
+                    .parse()
+                    .ok()
+                    .filter(|&fd| fd >= 0)
+                    .ok_or_else(|| format!("invalid --manager-fd {value:?}"))?;
+                manager_fd = Some(parsed);
+            }
+            "--lease-fd" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--lease-fd requires a file descriptor".to_owned())?;
+                let parsed: i32 = value
+                    .parse()
+                    .ok()
+                    .filter(|&fd| fd >= 0)
+                    .ok_or_else(|| format!("invalid --lease-fd {value:?}"))?;
+                lease_fd = Some(parsed);
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
         idx += 1;
     }
+
+    if control_file.is_none() && state_file.is_none() {
+        return Err("missing required --control-file or --state-file".to_owned());
+    }
+    let data_root = match data_root {
+        Some(root) => root,
+        None => state_file
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "missing required --data-root".to_owned())?,
+    };
+    let storage_config = match storage_config {
+        Some(cfg) => cfg,
+        None => {
+            if state_file.is_some() {
+                data_root.join("native-storage-connection.json")
+            } else {
+                return Err("missing required --storage-config".to_owned());
+            }
+        }
+    };
+
     Ok(ServeConfig {
-        storage_config: storage_config
-            .ok_or_else(|| "missing required --storage-config".to_owned())?,
-        data_root: data_root.ok_or_else(|| "missing required --data-root".to_owned())?,
-        control_file: control_file.ok_or_else(|| "missing required --control-file".to_owned())?,
+        storage_config,
+        data_root,
+        control_file,
+        state_file,
         provider_base_url,
+        proxy_url,
+        mcp_host_bin,
         worker_id,
         service_id,
+        manager_pid,
+        manager_start,
+        manager_fd,
+        lease_fd,
     })
 }
 
@@ -167,7 +277,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tofu-engine parity | tofu-engine process-recovery --storage-config FILE --data-root ROOT | tofu-engine serve --storage-config FILE --data-root ROOT --control-file FILE [--provider-base-url URL] [--worker-id ID]"
+                "usage: tofu-engine parity | tofu-engine process-recovery --storage-config FILE --data-root ROOT | tofu-engine serve [--storage-config FILE] [--data-root ROOT] [--control-file FILE] [--state-file FILE] [--service-id ID] [--manager-pid PID] [--manager-start TICKS] [--manager-fd FD] [--lease-fd FD] [--provider-base-url URL] [--proxy-url URL] [--mcp-host-bin PATH] [--worker-id ID]"
             );
             ExitCode::from(2)
         }

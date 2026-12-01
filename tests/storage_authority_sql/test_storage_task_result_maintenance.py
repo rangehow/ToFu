@@ -10,7 +10,7 @@ import pytest
 
 from lib.storage_authority_sql import offline_maintenance
 from lib.storage_authority_sql import offline_task_result_maintenance as maintenance
-from lib.storage_authority_sql.preflight import ProjectLease
+from lib.storage.preflight import ProjectLease
 from lib.storage_authority_sql.task_result_field_codec import (
     TASK_RESULT_FIELD_CODEC_KEY,
     decode_task_result_fields_from_storage,

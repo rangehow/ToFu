@@ -49,11 +49,16 @@ def test_contract_is_a_valid_schema_with_read_only_default():
 
 
 def test_every_device_command_and_desktop_tool_has_a_tier():
-    from lib.desktop_agent._dispatch import COMMANDS
+    import re
     from lib.desktop_tools import DESKTOP_TOOL_NAMES
     from lib.desktop_wire.node_protocol import required_tier
-    for name in set(COMMANDS) | set(DESKTOP_TOOL_NAMES) | {
-            'egress_http_stream', 'egress_cancel', 'paper_build', 'paper_build_cancel'}:
+    rust_mod = (ROOT / 'packages/tofu-node/src/commands/mod.rs').read_text(encoding='utf-8')
+    rust_commands: set[str] = set()
+    for name in ('SYNC_COMMANDS', 'STREAMED_COMMANDS', 'LINK_COMMANDS'):
+        match = re.search(rf'const\s+{name}\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];', rust_mod, re.S)
+        assert match, f'{name} missing from packages/tofu-node/src/commands/mod.rs'
+        rust_commands.update(re.findall(r'"([a-z0-9_]+)"', match.group(1)))
+    for name in set(_schema()['x-command-tiers']) | rust_commands | set(DESKTOP_TOOL_NAMES):
         assert required_tier(name) is not None, name
     assert required_tier('desktop_system_info', {'type': 'kill'}) == 'exec'
     assert required_tier('desktop_system_info', {'type': 'overview'}) == 'read'
@@ -177,29 +182,41 @@ def test_join_tries_via_routes_first_and_stops_on_a_refused_code(tmp_path, monke
 
 
 def test_sso_fronted_server_is_joined_through_the_signed_in_page(tmp_path, monkeypatch):
-    """No direct route answers (an SSO edge): the node opens its loopback
+    """No direct route answers (an SSO edge): the Rust node opens its loopback
     relay for the link origin and the page carries the one-shot redeem."""
+    import re
     import requests
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'agent.json'))
     import lib.desktop_agent.attachments as attachments_mod
-    from lib.desktop_agent import _browser_relay
+    from tests.support.tofu_node import node_binary as built_node_binary
+
+    binary = str(built_node_binary())
     monkeypatch.setattr(attachments_mod, '_redeem', lambda *a, **k: (None, 'http_401'))
-    started = []
-    real = _browser_relay.BrowserRelay
+    real_via_browser = attachments_mod._redeem_via_browser
+    monkeypatch.setattr(
+        attachments_mod,
+        '_redeem_via_browser',
+        lambda link, body, log, stop=None, *, binary=binary, port_range=(0, 0): real_via_browser(
+            link, body, log, stop, binary=binary, port_range=port_range,
+        ),
+    )
 
-    class Relay(real):
-        def __init__(self, urls, **kwargs):
-            super().__init__(urls, port_start=15580, port_end=15589, **kwargs)
-            started.append(self)
-
-    monkeypatch.setattr(_browser_relay, 'BrowserRelay', Relay)
-    out = {}
+    logs: list[str] = []
+    out: dict = {}
     worker = threading.Thread(target=lambda: out.update(record=attachments_mod.join(
         'https://ide.example/proxy/15000/#tofu-pair=abcdefgh', node_id='n9',
-        name='office')))
+        name='office', log=logs.append, binary=binary)))
     worker.start()
-    _wait(lambda: started and started[0].port)
-    base = 'http://127.0.0.1:%d' % started[0].port
+
+    def _port() -> int | None:
+        for line in list(logs):
+            match = re.search(r'relay port (\d+)', line)
+            if match:
+                return int(match.group(1))
+        return None
+
+    _wait(lambda: _port() is not None)
+    base = 'http://127.0.0.1:%d' % _port()
     origin = {'Origin': 'https://ide.example'}
     assert requests.get(base + '/v1/status', headers={'Origin': 'https://evil.example'},
                         timeout=2).status_code == 403
@@ -213,10 +230,12 @@ def test_sso_fronted_server_is_joined_through_the_signed_in_page(tmp_path, monke
     assert requests.post(base + '/v1/result', headers=origin, timeout=2, json={
         'id': job['id'], 'status': 201, 'body': json.dumps({'token': 'tok-via-page'})},
     ).status_code == 200
-    worker.join(5)
+    worker.join(10)
+    assert not worker.is_alive()
     assert out['record']['url'] == 'https://ide.example/proxy/15000'
     assert out['record']['secret'] == 'tok-via-page'
-    assert started[0]._closed
+    with pytest.raises(requests.RequestException):
+        requests.get(base + '/v1/status', headers=origin, timeout=1)
 
 
 # ── Server: pairing → nodes → routing → tiers → revoke ───────────────
@@ -401,15 +420,17 @@ def test_pair_link_base_is_pinned_to_the_request_host(flask_client, clean_bridge
 
 
 def test_device_refuses_tiers_it_was_not_granted():
-    from lib.desktop_agent._dispatch import dispatch_command
     from lib.desktop_agent._permissions import safe_default
+    from lib.desktop_wire.node_protocol import tier_refusal, tiers_from_permissions
+    tiers = tiers_from_permissions(safe_default())
     for cmd, params in (('desktop_write_file', {'path': 'x', 'content': ''}),
                         ('desktop_run_command', {'command': 'id'}),
                         ('desktop_screenshot', {}),
                         ('desktop_clipboard', {}),
                         ('egress_http', {}),
                         ('desktop_system_info', {'type': 'kill', 'pid': 1})):
-        assert 'requires --allow-' in dispatch_command(cmd, params, safe_default())['error'], cmd
+        err = tier_refusal(cmd, params, tiers)
+        assert err and 'permission' in err, (cmd, err)
 
 
 # ── helpers ──────────────────────────────────────────────────────────

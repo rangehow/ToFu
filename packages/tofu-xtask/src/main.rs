@@ -43,6 +43,10 @@
 //! | `contracts/tool_result_query_v1.json` | `lib/tool_results/tool_result_query_generated.py` |
 //! | `contracts/native_flow_abi_v1.json` | `packages/tofu-runtime/src/generated_flow_abi.rs`, `lib/orchestration/native_flow_contract.py` |
 //! | `contracts/execution_account_frontier_v1.schema.json` | `lib/agent_core/account_frontier_contract.py` |
+//! | `contracts/research_progress_v1.schema.json` | `frontend/src/api/research-progress.generated.ts` |
+//! | `contracts/native_checkpoint_storage_abi_v1.json` | `contracts/native_checkpoint_storage_abi_v1.h`, `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs`, `lib/native_binary/generated_checkpoint_storage_contract.py`, `lib/storage_authority_sql/generated_checkpoint_storage_contract.py` |
+//! | `contracts/native_html_projection_abi_v1.json` | `packages/tofu-runtime/src/generated_html_projection_abi.rs`, `lib/agent_core/native_html_projection_contract.py` |
+//! | `contracts/native_agent_stdio_v1.schema.json` | `packages/tofu-runtime/src/generated_usage_aggregate.rs` |
 
 mod api_v1;
 mod api_v1_model_routing;
@@ -526,6 +530,57 @@ fn execution_account_frontier_outputs(root: &Path) -> Result<Vec<Output>, String
     )])
 }
 
+fn research_progress_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    Ok(vec![Output::borrowed(
+        schema_ts::RESEARCH_PROGRESS_TS_OUTPUT,
+        schema_ts::render_research_progress_ts(&read(
+            root,
+            schema_ts::RESEARCH_PROGRESS_CONTRACT,
+        )?)?,
+    )])
+}
+
+fn native_checkpoint_storage_abi_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let ckpt = policy_and_abi::render_native_checkpoint_storage_abi(&read(
+        root,
+        policy_and_abi::CHECKPOINT_STORAGE_ABI_CONTRACT,
+    )?)?;
+    Ok(vec![
+        Output::borrowed(policy_and_abi::CHECKPOINT_STORAGE_ABI_H_OUTPUT, ckpt.header),
+        Output::borrowed(policy_and_abi::CHECKPOINT_STORAGE_ABI_RS_OUTPUT, ckpt.rust),
+        Output::borrowed(
+            policy_and_abi::CHECKPOINT_STORAGE_ABI_PY_OUTPUT,
+            ckpt.python,
+        ),
+        Output::borrowed(
+            policy_and_abi::CHECKPOINT_STORAGE_ABI_COMPAT_PY_OUTPUT,
+            ckpt.compat_python,
+        ),
+    ])
+}
+
+fn native_html_projection_abi_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let (rs, py) = policy_and_abi::render_native_html_projection_abi(&read(
+        root,
+        policy_and_abi::HTML_PROJECTION_ABI_CONTRACT,
+    )?)?;
+    Ok(vec![
+        Output::borrowed(policy_and_abi::HTML_PROJECTION_ABI_RS_OUTPUT, rs),
+        Output::borrowed(policy_and_abi::HTML_PROJECTION_ABI_PY_OUTPUT, py),
+    ])
+}
+
+fn native_usage_aggregate_outputs(root: &Path) -> Result<Vec<Output>, String> {
+    let rs_raw = policy_and_abi::render_native_usage_aggregate(&read(
+        root,
+        policy_and_abi::USAGE_AGGREGATE_CONTRACT,
+    )?)?;
+    Ok(vec![Output::borrowed(
+        policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
+        output::rustfmt(root, policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT, rs_raw)?,
+    )])
+}
+
 fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     let api = api_v1::load(&read(root, api_v1::CONTRACT)?)?;
     let events = events::load(&read(root, events::CONTRACT)?)?;
@@ -580,6 +635,10 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     outputs.extend(tool_result_query_outputs(root)?);
     outputs.extend(native_flow_abi_outputs(root)?);
     outputs.extend(execution_account_frontier_outputs(root)?);
+    outputs.extend(research_progress_outputs(root)?);
+    outputs.extend(native_checkpoint_storage_abi_outputs(root)?);
+    outputs.extend(native_html_projection_abi_outputs(root)?);
+    outputs.extend(native_usage_aggregate_outputs(root)?);
     Ok(outputs)
 }
 
@@ -636,6 +695,10 @@ fn is_valid_command(command: &str) -> bool {
             | "tool-result-query"
             | "native-flow-abi"
             | "execution-account-frontier"
+            | "research-progress"
+            | "native-checkpoint-storage-abi"
+            | "native-html-projection-abi"
+            | "native-usage-aggregate"
     )
 }
 
@@ -669,6 +732,10 @@ fn marker_for(command: &str) -> &'static str {
         "tool-result-query" => policy_and_abi::TOOL_QUERY_CONTRACT,
         "native-flow-abi" => policy_and_abi::FLOW_ABI_CONTRACT,
         "execution-account-frontier" => policy_and_abi::ACCOUNT_FRONTIER_CONTRACT,
+        "research-progress" => schema_ts::RESEARCH_PROGRESS_CONTRACT,
+        "native-checkpoint-storage-abi" => policy_and_abi::CHECKPOINT_STORAGE_ABI_CONTRACT,
+        "native-html-projection-abi" => policy_and_abi::HTML_PROJECTION_ABI_CONTRACT,
+        "native-usage-aggregate" => policy_and_abi::USAGE_AGGREGATE_CONTRACT,
         _ => api_v1::CONTRACT,
     }
 }
@@ -722,7 +789,15 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
             "--emit-json" if cmd == "tofudb-ir" => {
                 ir_opts.emit_json = true;
             }
-            "--emit-json" if cmd == "task-event-delivery" => {
+            "--emit-json"
+                if matches!(
+                    cmd,
+                    "task-event-delivery"
+                        | "native-checkpoint-storage-abi"
+                        | "native-html-projection-abi"
+                        | "native-usage-aggregate"
+                ) =>
+            {
                 emit_opts.emit_json = true;
             }
             _ => return Err(USAGE.into()),
@@ -784,8 +859,15 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         print!("{}", policy_and_abi::render_resource_policy(&text)?);
         return Ok(ExitCode::SUCCESS);
     }
-    if cmd == "task-event-delivery" && emit_opts.emit_json {
-        emit_outputs_json(task_event_delivery_outputs(&root)?)?;
+    if emit_opts.emit_json {
+        let outputs = match cmd {
+            "task-event-delivery" => task_event_delivery_outputs(&root)?,
+            "native-checkpoint-storage-abi" => native_checkpoint_storage_abi_outputs(&root)?,
+            "native-html-projection-abi" => native_html_projection_abi_outputs(&root)?,
+            "native-usage-aggregate" => native_usage_aggregate_outputs(&root)?,
+            _ => return Err(USAGE.into()),
+        };
+        emit_outputs_json(outputs)?;
         return Ok(ExitCode::SUCCESS);
     }
     let outputs = match cmd {
@@ -824,6 +906,10 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         "tool-result-query" => tool_result_query_outputs(&root)?,
         "native-flow-abi" => native_flow_abi_outputs(&root)?,
         "execution-account-frontier" => execution_account_frontier_outputs(&root)?,
+        "research-progress" => research_progress_outputs(&root)?,
+        "native-checkpoint-storage-abi" => native_checkpoint_storage_abi_outputs(&root)?,
+        "native-html-projection-abi" => native_html_projection_abi_outputs(&root)?,
+        "native-usage-aggregate" => native_usage_aggregate_outputs(&root)?,
         _ => contract_outputs(&root)?,
     };
     let changed = output::publish(&root, &outputs, check)?;
@@ -1177,6 +1263,34 @@ mod tests {
             "execution-account-frontier",
             &[policy_and_abi::ACCOUNT_FRONTIER_CONTRACT],
             policy_and_abi::ACCOUNT_FRONTIER_PY_OUTPUT,
+        );
+    }
+
+    #[test]
+    fn batch4_subcommands_write_check_and_drift_detection() {
+        assert_write_check_and_drift(
+            "research-progress",
+            &[schema_ts::RESEARCH_PROGRESS_CONTRACT],
+            schema_ts::RESEARCH_PROGRESS_TS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "native-checkpoint-storage-abi",
+            &[policy_and_abi::CHECKPOINT_STORAGE_ABI_CONTRACT],
+            policy_and_abi::CHECKPOINT_STORAGE_ABI_H_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "native-html-projection-abi",
+            &[policy_and_abi::HTML_PROJECTION_ABI_CONTRACT],
+            policy_and_abi::HTML_PROJECTION_ABI_RS_OUTPUT,
+        );
+        assert_write_check_and_drift(
+            "native-usage-aggregate",
+            &[
+                policy_and_abi::USAGE_AGGREGATE_CONTRACT,
+                "packages/tofu-runtime/Cargo.toml",
+                "Cargo.toml",
+            ],
+            policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
         );
     }
 

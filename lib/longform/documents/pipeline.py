@@ -25,11 +25,14 @@ and the judge are different models, checked at intake.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import hashlib
+import itertools
 import json
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -37,11 +40,13 @@ from lib.log import get_logger
 from lib.production.stages import Stage
 from lib.production.workflows import AgentToolWorkflow, WorkflowNode, run_workflow
 
-from .rules import (lint_text, numbers_in, outline_guidance, reported_numbers, rules_for, stated_numbers,
-                    strip_latex_arguments)
+from .rules import (latex_syntax_errors, lint_text, numbers_in, outline_guidance,
+                    reported_numbers, rules_for, stated_numbers, strip_latex_arguments)
 from .types import document_type
 
 logger = get_logger(__name__)
+_MODEL_LOG_LOCK = threading.Lock()
+_REPLY_SEQ = itertools.count(1)
 
 __all__ = ['run_document_pipeline', 'STAGE_NAMES', 'BRIEF_FILE', 'DOSSIER_FILE']
 
@@ -166,11 +171,12 @@ def _persist(ctx: dict, name: str, artifact: dict, *, markdown: str = '') -> dic
 def _record_model(ctx: dict, role: str, label: str, requested: str, reported: str) -> None:
     """Append who wrote what to ``artifacts/models.json`` (one row per call)."""
     path = Path(ctx['workdir']) / 'artifacts' / 'models.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []
-    rows.append({'stage_call': label, 'role': role, 'requested': requested or 'routing default',
-                 'reported': reported or 'unreported', 'at': time.time()})
-    path.write_text(json.dumps(rows, indent=2), encoding='utf-8')
+    with _MODEL_LOG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []
+        rows.append({'stage_call': label, 'role': role, 'requested': requested or 'routing default',
+                     'reported': reported or 'unreported', 'at': time.time()})
+        path.write_text(json.dumps(rows, indent=2), encoding='utf-8')
 
 
 def _chat(ctx: dict, role: str, messages: list, label: str) -> str:
@@ -202,7 +208,8 @@ def _chat(ctx: dict, role: str, messages: list, label: str) -> str:
     replies = Path(ctx['workdir']) / 'artifacts' / 'model-replies'
     replies.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime('%Y%m%dT%H%M%S')
-    (replies / f'{stamp}-{label.replace(":", "-")}-{role}.txt').write_text(
+    seq = next(_REPLY_SEQ)
+    (replies / f'{stamp}-{seq:04d}-{label.replace(":", "-")}-{role}.txt').write_text(
         content or '', encoding='utf-8')
     if not (content or '').strip():
         reason = (usage or {}).get('finish_reason') if isinstance(usage, dict) else None
@@ -213,8 +220,39 @@ def _chat(ctx: dict, role: str, messages: list, label: str) -> str:
     return content
 
 
+_FENCED_JSON_RE = re.compile(r'```(?:json)?\s*([\[{].*?[\]}])\s*```', re.DOTALL | re.IGNORECASE)
+_INVALID_JSON_ESCAPE_RE = re.compile(r'(?<!\\)\\(?!["\\/bfnrtu])')
+
+
+def _decode_json_candidate(raw: str):
+    """Parse one JSON candidate, repairing raw LaTeX backslashes if needed."""
+    decoder = json.JSONDecoder()
+    for text in (raw, _INVALID_JSON_ESCAPE_RE.sub(r'\\\\', raw)):
+        try:
+            obj, _end = decoder.raw_decode(text.lstrip())
+            return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
 def _json_reply(content: str):
-    match = re.search(r'[\[{].*[\]}]', content or '', re.DOTALL)
+    """Extract a JSON object or array from a model reply.
+
+    Smaller models occasionally add prose containing bracketed citations like
+    ``[1]`` before a JSON block or leave unescaped LaTeX backslashes inside
+    strings; prefer fenced JSON first, then scan balanced JSON starts.
+    """
+    text = content or ''
+    for match in _FENCED_JSON_RE.finditer(text):
+        parsed = _decode_json_candidate(match.group(1))
+        if parsed is not None:
+            return parsed
+    for match in re.finditer(r'[\[{]', text):
+        parsed = _decode_json_candidate(text[match.start():])
+        if parsed is not None:
+            return parsed
+    match = re.search(r'[\[{].*[\]}]', text, re.DOTALL)
     if not match:
         raise ValueError('model reply has no JSON')
     return json.loads(match.group(0))
@@ -222,11 +260,15 @@ def _json_reply(content: str):
 
 _LATEX_BLOCK_RE = re.compile(r'<latex(?:\s+id="([^"]+)")?>\s*(.*?)\s*</latex>',
                              re.DOTALL)
+_FENCED_LATEX_RE = re.compile(r'```(?:latex|tex)\s*\n(.*?)\n```', re.DOTALL | re.IGNORECASE)
 
 
 def _latex_blocks(content: str) -> list[tuple[str, str]]:
-    return [(block_id or '', body) for block_id, body
-            in _LATEX_BLOCK_RE.findall(content or '')]
+    found = [(block_id or '', body) for block_id, body
+             in _LATEX_BLOCK_RE.findall(content or '')]
+    if found:
+        return found
+    return [('', body.strip()) for body in _FENCED_LATEX_RE.findall(content or '') if body.strip()]
 
 
 def _feedback(ctx: dict, stage: str) -> str:
@@ -907,6 +949,49 @@ def _gate_evidence(ctx: dict, art: dict) -> list:
 
 # ── novelty positioning ─────────────────────────────────────────────────────
 
+_TITLE_STOPWORDS = frozenset({
+    'a', 'an', 'the', 'on', 'of', 'for', 'in', 'to', 'with', 'and', 'or',
+    'towards', 'toward', 'via', 'by', 'from', 'using', 'into', 'under', 'over',
+})
+
+
+def _record_authors_list(record: dict) -> list[str]:
+    authors = record.get('authors') or []
+    if isinstance(authors, str):
+        return [part.strip() for part in re.split(r'\s+and\s+|,', authors) if part.strip()]
+    if isinstance(authors, list):
+        return [str(a.get('name') if isinstance(a, dict) else a).strip()
+                for a in authors if str(a.get('name') if isinstance(a, dict) else a).strip()]
+    return []
+
+
+def _canonical_bib_key(record: dict | None, used: set[str], fallback_cid: str) -> str:
+    """Author-year-word BibTeX key so reviewers never see synthetic ``relatedc1`` keys."""
+    if not record:
+        base = f'related{fallback_cid}'
+    else:
+        authors = _record_authors_list(record)
+        surname = ''
+        if authors:
+            first = authors[0]
+            part = first.split(',')[0].strip() if ',' in first else first.split()[-1]
+            surname = re.sub(r'[^a-z]', '', part.lower())
+        year = str(record.get('year') or '')
+        words = [re.sub(r'[^a-z]', '', w.lower())
+                 for w in re.findall(r'[A-Za-z]+', str(record.get('title') or ''))]
+        sig = next((w for w in words if len(w) >= 3 and w not in _TITLE_STOPWORDS),
+                   words[0] if words else '')
+        base = f'{surname}{year}{sig}' if surname else (f'{sig}{year}' if sig else f'related{fallback_cid}')
+    candidate = base or f'related{fallback_cid}'
+    suffix = 0
+    while candidate in used:
+        suffix += 1
+        letter = chr(ord('a') + ((suffix - 1) % 26))
+        candidate = f'{base}{letter}' if suffix <= 26 else f'{base}{suffix}'
+    used.add(candidate)
+    return candidate
+
+
 def _bib_entry(key: str, record: dict) -> str:
     authors = record.get('authors') or []
     if isinstance(authors, list):
@@ -958,9 +1043,11 @@ def _run_novelty(ctx: dict) -> dict:
                       for row in (ctx['artifacts'].get('evidence') or {}).get('rows') or []
                       if row.get('source') == 'draft']
     digest = [{'cid': c['cid'], 'title': c.get('title'), 'year': c['year'],
+               'authors': _record_authors_list(c)[:4],
                'venue': c.get('venue') or '', 'abstract': c.get('abstract') or ''}
               for c in candidates]
     rows = []
+    used_keys = set((ctx['artifacts'].get('dossier') or {}).get('bib_keys') or ())
     if candidates:
         prompt = (
             'You position a paper against the closest recent work. From the '
@@ -979,12 +1066,14 @@ def _run_novelty(ctx: dict) -> dict:
         by_cid = {c['cid']: c for c in candidates}
         for row in reply if isinstance(reply, list) else []:
             record = by_cid.get(row.get('cid'))
+            bib_key = _canonical_bib_key(record, used_keys, str(row.get('cid') or ''))
             rows.append({**row, 'title': (record or {}).get('title'),
+                         'authors': _record_authors_list(record or {})[:4],
                          'year': (record or {}).get('year'),
                          'url': (record or {}).get('url') or (
                              f'https://arxiv.org/abs/{record["arxiv_id"]}'
                              if record and record.get('arxiv_id') else ''),
-                         'bib_key': f'related{row.get("cid")}'})
+                         'bib_key': bib_key})
     bib = ''.join(_bib_entry(row['bib_key'], by_cid[row['cid']])
                   for row in rows if row.get('cid') in {c['cid'] for c in candidates})
     artifact = {'applies': True, 'queries': statuses, 'candidates': digest,
@@ -1070,9 +1159,10 @@ def _writer_context(ctx: dict) -> str:
     if novelty.get('rows'):
         parts.append('Positioning against closest work'
                      + (' (context only; add no new citation)' if _draft_mode(ctx)
-                        else ' (cite with \\citep{bib_key})') + ':\n'
+                        else ' (name authors/methods and cite with \\citep{bib_key})') + ':\n'
                      + json.dumps([{k: row.get(k) for k in (
-                         'bib_key', 'title', 'year', 'what_they_do', 'what_we_add')}
+                         'bib_key', 'authors', 'title', 'year', 'what_they_do', 'what_we_add')
+                         if row.get(k) is not None}
                          for row in novelty['rows']], ensure_ascii=False))
     keys = _bib_keys(ctx)
     if keys:
@@ -1115,20 +1205,36 @@ def _run_outline(ctx: dict) -> dict:
         return _run_outline_existing(ctx)
     doc_type = ctx['doc_type']
     sections = ', '.join(f'{sid} ("{title}")' for sid, title in doc_type.sections)
+    extra = (
+        ' Give each quantitative result fact a primary home section (typically '
+        'experiments) so sections do not dump identical numbers verbatim across '
+        'four places; abstract/introduction/conclusion may cite only headline '
+        'numbers that match their takeaway. Also include a shared "notation" map '
+        '(symbol -> definition) and realistic "target_words" per section.'
+        if doc_type.name == 'paper' else ''
+    )
     prompt = (_writer_context(ctx) + '\n\nPlan the document. Use exactly these '
               f'section ids, in this order: {sections}. For each section give its '
               'title, the ONE takeaway a reader must leave with, the fact ids it '
               'uses and the figure labels placed in it (each figure in exactly one '
-              'section). Reply ONLY JSON: {"sections":[{"id":"...","title":"...",'
-              '"takeaway":"...","facts":["..."],"figures":["fig:..."]}]}'
+              'section).' + extra + ' Reply ONLY JSON: {"sections":[{"id":"...","title":"...",'
+              '"takeaway":"...","facts":["..."],"figures":["fig:..."],"target_words":350}],'
+              '"notation":{"symbol":"meaning"}}'
               + _feedback(ctx, 'outline'))
     reply = _json_reply(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}], 'outline'))
     artifact = {'sections': list(reply.get('sections') or [])}
+    if isinstance(reply.get('notation'), dict) and reply['notation']:
+        artifact['notation'] = {str(k): str(v) for k, v in reply['notation'].items()}
     md = ['# Outline', ''] + [f'## {row.get("title")} (`{row.get("id")}`)\n\n'
                               f'**Takeaway:** {row.get("takeaway")}\n\n'
                               f'Facts: {", ".join(row.get("facts") or [])}; '
-                              f'figures: {", ".join(row.get("figures") or [])}\n'
+                              f'figures: {", ".join(row.get("figures") or [])}'
+                              + (f'; target words: {row["target_words"]}' if row.get('target_words') else '')
+                              + '\n'
                               for row in artifact['sections']]
+    if artifact.get('notation'):
+        md += ['', '## Shared notation', ''] + [
+            f'- `{sym}`: {desc}' for sym, desc in artifact['notation'].items()]
     return _persist(ctx, 'outline', artifact, markdown='\n'.join(md))
 
 
@@ -1247,11 +1353,13 @@ def _provenance_pool(ctx: dict):
     return ctx['_provenance_pool']
 
 
-def _section_check(ctx: dict, section_id: str, text: str) -> list[str]:
-    """Deterministic draft gate for one section (lint, numbers, refs, cites)."""
+def _section_check(ctx: dict, section_id: str, text: str, *,
+                   fragment: bool = False) -> list[str]:
+    """Deterministic draft gate for one section (lint, syntax, numbers, refs, cites)."""
     from .provenance import check
     rules = rules_for(ctx['doc_type'].name)
     errors = lint_text(rules, section_id, text)
+    errors += latex_syntax_errors(section_id, text, check_balance=not fragment)
     found = check({section_id: text}, _provenance_pool(ctx))['unsourced']
     invented = [row['value'] for row in found if row['kind'] == 'number']
     if invented:
@@ -1320,17 +1428,103 @@ def _packages(ctx: dict) -> str:
         or 'those of the document template'
 
 
+_PAPER_SECTION_CRAFT = {
+    'abstract': (
+        'Section craft (Abstract): 150-220 words in one tight paragraph. Move cleanly '
+        'from problem -> specific mechanism -> exact quantitative outcomes (attributing '
+        'each metric strictly to the exact variant that achieved it, never blending '
+        'distinct variants) -> tested scope.'
+    ),
+    'introduction': (
+        'Section craft (Introduction): Paragraph 1 MUST state the problem, why current '
+        'approaches fall short, and our concrete mechanism/contribution. Name the closest '
+        'prior works explicitly by author/method with \\citep{...} and state the exact '
+        'delta. End with concise numbered contributions pointing to exact sections/figures/'
+        'tables. Do not repeat the same numerical result verbatim across adjacent sentences.'
+    ),
+    'related_work': (
+        'Section craft (Related Work): Group works thematically into 2-3 subsections or '
+        'bold paragraph headers. For every positioned recent work, name its authors/method '
+        'with \\citep{...}, state what it does, and contrast cleanly with our mechanism '
+        'without repeating the full results table.'
+    ),
+    'method': (
+        'Section craft (Method): Introduce notation before first use and keep symbols '
+        'consistent with the outline notation ledger. Present the mathematical update rule '
+        'or algorithmic criterion cleanly (with numbered equations where appropriate), '
+        'derive the memory/compute accounting strictly from verified facts, and never '
+        'invent unverified hyperparameters or complexity claims.'
+    ),
+    'experiments': (
+        'Section craft (Experiments): State setup and baselines clearly, include a compact '
+        'booktabs main results table (\\toprule, \\midrule, \\bottomrule) whose \\caption '
+        'states the key quantitative takeaway rather than merely listing column names, '
+        'interpret every placed figure explicitly via Figure~\\ref{...}, and attribute '
+        'each metric accurately to the exact method variant tested.'
+    ),
+    'conclusion': (
+        'Section craft (Conclusion): Synthesize the mechanism, empirical takeaway, and '
+        'implications in 1-2 tight paragraphs without copy-pasting the abstract verbatim '
+        'or conflating baseline and proposed-method metrics.'
+    ),
+    'limitations': (
+        'Section craft (Limitations): State concrete scientific boundaries (model scales, '
+        'datasets, tasks, or precision regimes not yet evaluated) in direct scholarly prose.'
+    ),
+}
+
+
 def _draft_prompt(ctx: dict, prefix: str, row: dict) -> str:
-    return (prefix + '\n\nOutline:\n' + json.dumps(_art(ctx, 'outline')['sections'],
-                                                   ensure_ascii=False)
+    outline = _art(ctx, 'outline')
+    notation = outline.get('notation') or {}
+    craft = _PAPER_SECTION_CRAFT.get(row['id'], '') if ctx['doc_type'].name == 'paper' else ''
+    target_words = row.get('target_words')
+    word_hint = f' Target length for this section: roughly {target_words} words.' if target_words else ''
+    notation_hint = ('\nShared notation (use consistently): '
+                     + json.dumps(notation, ensure_ascii=False)
+                     if notation else '')
+    return (prefix + '\n\nOutline:\n' + json.dumps(outline['sections'], ensure_ascii=False)
+            + notation_hint
             + f'\n\nWrite ONLY the body of section "{row["id"]}" ({row["title"]}); '
-            f'its takeaway: {row["takeaway"]}. The pipeline adds the \\section '
-            f'heading and figure floats. Available LaTeX packages (use nothing else): '
-            f'{_packages(ctx)}. The body must fit {_page_limit(ctx)} pages '
-            'in total, so write tightly. Use LaTeX (\\subsection, booktabs tables, '
-            'math), non-breaking spaces before \\citep/\\ref (~), and refer to '
-            'other sections with \\ref{sec:<id>}. Reply with the body inside '
-            '<latex>...</latex>.')
+            f'its takeaway: {row["takeaway"]}.{word_hint}'
+            + (f'\n{craft}' if craft else '')
+            + ' The pipeline adds the \\section heading and figure floats. '
+            f'Available LaTeX packages (use nothing else): {_packages(ctx)}. '
+            f'The body must fit {_page_limit(ctx)} pages in total, so write tightly '
+            'and avoid repeating verbatim sentences from other sections. '
+            'Always escape percent signs as \\% (never bare 61.5%) and underscores in '
+            'prose as \\_. Use LaTeX (\\subsection, booktabs tables, math), '
+            'non-breaking spaces before \\citep/\\ref (~), and refer to other sections '
+            'with \\ref{sec:<id>}. Reply with the body inside <latex>...</latex>.')
+
+
+def _draft_one_section(ctx: dict, prefix: str, row: dict, own_feedback: list[str]) -> str:
+    """Draft one section and immediately micro-repair deterministic gate errors."""
+    sid = row['id']
+    prompt = _draft_prompt(ctx, prefix, row)
+    if own_feedback:
+        prompt += ('\n\nYour previous version was rejected:\n'
+                   + '\n'.join(f'- {item}' for item in own_feedback))
+    blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
+                                 f'draft:{sid}'))
+    body = blocks[0][1] if blocks else ''
+    problems = _section_check(ctx, sid, body) if body.strip() else [f'section {sid!r} is empty']
+    if problems and body.strip():
+        fix_prompt = (
+            prefix + f'\n\nYou just drafted section "{sid}" ({row["title"]}):\n'
+            f'<latex>\n{body}\n</latex>\n\n'
+            'Fix ONLY these deterministic gate errors while preserving all valid '
+            'prose and numbers:\n' + '\n'.join(f'- {item}' for item in problems)
+            + '\n\nReply with the corrected full section body inside <latex>...</latex>.'
+        )
+        repaired_blocks = _latex_blocks(
+            _chat(ctx, 'writer', [{'role': 'user', 'content': fix_prompt}], f'draft-fix:{sid}'))
+        repaired = repaired_blocks[0][1] if repaired_blocks else ''
+        if repaired.strip():
+            repaired_problems = _section_check(ctx, sid, repaired)
+            if len(repaired_problems) < len(problems):
+                body = repaired
+    return body
 
 
 def _run_draft_existing(ctx: dict) -> dict:
@@ -1355,23 +1549,39 @@ def _run_draft(ctx: dict) -> dict:
     prefix = _writer_context(ctx)
     feedback = (ctx.get('_feedback') or {}).get('draft') or []
     previous = (ctx.get('_draft_attempt') or {})
-    sections = {}
-    for row in _art(ctx, 'outline')['sections']:
+    outline_rows = list(_art(ctx, 'outline')['sections'])
+    sections: dict[str, str] = {}
+    to_write: list[tuple[dict, list[str]]] = []
+    for row in outline_rows:
         sid = row['id']
         own = [item for item in feedback if f"'{sid}'" in item]
         if previous.get(sid) is not None and feedback and not own:
             sections[sid] = previous[sid]
-            continue
-        prompt = _draft_prompt(ctx, prefix, row)
-        if own:
-            prompt += ('\n\nYour previous version was rejected:\n'
-                       + '\n'.join(f'- {item}' for item in own))
-        blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
-                                     f'draft:{sid}'))
-        sections[sid] = blocks[0][1] if blocks else ''
-    ctx['_draft_attempt'] = sections
-    artifact = {'sections': sections}
-    md = '\n\n'.join(f'%% ===== {sid} =====\n{text}' for sid, text in sections.items())
+        else:
+            to_write.append((row, own))
+    if to_write:
+        # Warm the shared prompt prefix on the first section (typically abstract),
+        # then draft remaining independent sections concurrently.
+        first_row, first_own = to_write[0]
+        sections[first_row['id']] = _draft_one_section(ctx, prefix, first_row, first_own)
+        rest = to_write[1:]
+        if len(rest) == 1:
+            row, own = rest[0]
+            sections[row['id']] = _draft_one_section(ctx, prefix, row, own)
+        elif rest:
+            # Ensure provenance pool is initialized once before spawning threads.
+            _provenance_pool(ctx)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(rest)) as pool:
+                future_map = {
+                    row['id']: pool.submit(_draft_one_section, ctx, prefix, row, own)
+                    for row, own in rest
+                }
+                for row, _own in rest:
+                    sections[row['id']] = future_map[row['id']].result()
+    ordered = {row['id']: sections[row['id']] for row in outline_rows if row['id'] in sections}
+    ctx['_draft_attempt'] = ordered
+    artifact = {'sections': ordered}
+    md = '\n\n'.join(f'%% ===== {sid} =====\n{text}' for sid, text in ordered.items())
     return _persist(ctx, 'draft', artifact, markdown=md)
 
 
@@ -1397,6 +1607,35 @@ def _checklist(ctx: dict) -> tuple:
                  if rule.kind == 'checklist')
 
 
+def _references_block(ctx: dict, sections: dict) -> str:
+    """Compact bibliography resolution for every key cited in ``sections``."""
+    from lib.paper import citations
+    bib_text = _bibliography_text(ctx)
+    if not bib_text.strip():
+        return ''
+    cited = sorted({key.strip()
+                    for text in sections.values()
+                    for group in _CITE_RE.findall(text or '')
+                    for key in group.split(',') if key.strip()})
+    if not cited:
+        return ''
+    entries = {entry['key']: entry for entry in citations.collect_entries(bib_text)}
+    lines = []
+    for key in cited:
+        entry = entries.get(key)
+        if not entry:
+            continue
+        authors = entry.get('authors') or ([entry['author']] if entry.get('author') else [])
+        who = ', '.join(str(a) for a in authors[:3]) + (' et al.' if len(authors) > 3 else '')
+        year = str(entry.get('year') or '')
+        title = str(entry.get('title') or '').strip()
+        venue = str(entry.get('venue') or entry.get('journal') or entry.get('booktitle') or '').strip()
+        parts = [p for p in (who, f'({year})' if year else '', f'{title}.' if title else '', venue) if p]
+        if parts:
+            lines.append(f'- [{key}] ' + ' '.join(parts))
+    return ('\n\n### References\n' + '\n'.join(lines)) if lines else ''
+
+
 def _submission_text(ctx: dict, sections: dict) -> str:
     rows = {row['id']: row for row in _art(ctx, 'outline')['sections']}
     figures = {f['label']: f for f in _art(ctx, 'dossier')['figures']}
@@ -1404,10 +1643,11 @@ def _submission_text(ctx: dict, sections: dict) -> str:
     def floats(sid):
         return ''.join(f'[Figure \\ref{{{label}}} is placed here: {figures[label]["caption"]}]\n'
                        for label in (rows.get(sid) or {}).get('figures') or [] if label in figures)
-    return f'Title: {ctx["brief"]["title"]}\n\n' + '\n\n'.join(
+    body = f'Title: {ctx["brief"]["title"]}\n\n' + '\n\n'.join(
         f'### [{sid}] {(rows.get(sid) or {}).get("title", sid)}\n{floats(sid)}'
         f'{_reading(ctx, text)}'
         for sid, text in sections.items())
+    return body + _references_block(ctx, sections)
 
 
 def _run_critique(ctx: dict) -> dict:
@@ -1561,7 +1801,7 @@ def _apply_checked_edits(ctx: dict, files: dict, proposals: list[tuple[str, dict
     defined = _defined_labels(ctx, {})
     for sid, edit in proposals:
         old, new = str(edit.get('old') or ''), str(edit.get('new') or '')
-        problems = _section_check(ctx, sid, new)
+        problems = _section_check(ctx, sid, new, fragment=True)
         dropped = sorted((stated_numbers(strip_latex_arguments(_reading(ctx, old))) & kept)
                          - stated_numbers(strip_latex_arguments(_reading(ctx, new))))
         if dropped:

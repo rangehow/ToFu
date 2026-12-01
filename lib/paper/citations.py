@@ -576,34 +576,190 @@ def _classify(entry: dict, work: dict | None, similarity: float) -> dict:
             'evidence': evidence}
 
 
-def _verify_one(entry: dict) -> dict:
+_ARXIV_API = 'https://export.arxiv.org/api/query'
+
+
+def _crossref_item_to_work(item: dict) -> dict:
+    """Adapt a Crossref work JSON item to the OpenAlex-like dict ``_normalize_work`` reads."""
+    titles = item.get('title') or []
+    title = str(titles[0]) if isinstance(titles, list) and titles else str(titles or '')
+    year = ''
+    for field in ('published-print', 'published-online', 'issued', 'created'):
+        parts = ((item.get(field) or {}).get('date-parts') or [[]])[0]
+        if parts and str(parts[0]).isdigit():
+            year = int(parts[0])
+            break
+    authorships = []
+    for author in (item.get('author') or [])[:_MAX_AUTHORS]:
+        if not isinstance(author, dict):
+            continue
+        given = str(author.get('given') or '').strip()
+        family = str(author.get('family') or author.get('name') or '').strip()
+        full = (f'{given} {family}').strip() or family
+        if full:
+            authorships.append({'author': {'display_name': full}})
+    containers = item.get('container-title') or []
+    venue = str(containers[0]) if isinstance(containers, list) and containers else str(containers or '')
+    retracted = any(
+        isinstance(u, dict) and 'retract' in str(u.get('type') or '').lower()
+        for u in (item.get('update-to') or [])
+    )
+    doi = str(item.get('DOI') or '').strip()
+    return {
+        'id': '',
+        'doi': f'https://doi.org/{doi}' if doi else '',
+        'display_name': title,
+        'authorships': authorships,
+        'publication_year': year,
+        'primary_location': {'source': {'display_name': venue}},
+        'is_retracted': retracted,
+    }
+
+
+def _verify_via_crossref(entry: dict) -> tuple[bool, dict | None]:
+    """Fallback verifier using Crossref when OpenAlex is rate-limited/unavailable."""
     doi = str(entry.get('doi') or '').strip()
+    title = str(entry.get('title') or '').strip()
     if doi:
-        work = _openalex_work_by_doi(doi.lower())
-        similarity = 0.0
-        if work and entry.get('title'):
-            similarity = _title_similarity(
-                str(entry['title']), str(work.get('display_name') or ''))
-        return _classify(entry, work, similarity)
+        data = _get_json('%s/works/%s' % (_CROSSREF_API, quote(doi, safe='')),
+                         params={'mailto': _MAILTO}, allow_404=True)
+        if data is None:
+            return True, None
+        item = data.get('message')
+        if not isinstance(item, dict):
+            raise BuildError('citation_backend', 'Crossref returned malformed work payload')
+        work = _crossref_item_to_work(item)
+        sim = _title_similarity(title, work['display_name']) if title else 1.0
+        return True, _classify(entry, work, sim)
+    if not title:
+        return False, None
+    data = _get_json('%s/works' % _CROSSREF_API, params={
+        'query.title': title[:_MAX_QUERY_CHARS], 'rows': 5, 'mailto': _MAILTO})
+    message = (data or {}).get('message')
+    if not isinstance(message, dict) or not isinstance(message.get('items'), list):
+        raise BuildError('citation_backend', 'Crossref returned malformed search payload')
+    items = message['items']
+    best, best_sim = None, 0.0
+    for item in items[:5]:
+        if not isinstance(item, dict):
+            continue
+        work = _crossref_item_to_work(item)
+        sim = _title_similarity(title, work['display_name'])
+        if sim > best_sim:
+            best, best_sim = work, sim
+    if best is None or best_sim < _SIMILARITY_THRESHOLD:
+        return True, None
+    return True, _classify(entry, best, best_sim)
+
+
+def _verify_via_arxiv(entry: dict) -> tuple[bool, dict | None]:
+    """Fallback verifier using arXiv Atom API for preprints when OpenAlex is rate-limited."""
+    import xml.etree.ElementTree as ET
     title = str(entry.get('title') or '').strip()
     if not title:
+        return False, None
+    # Strip punctuation for clean arXiv title query.
+    clean_q = re.sub(r'[^A-Za-z0-9\s]+', ' ', _ascii(title)).strip()
+    if not clean_q:
+        return False, None
+    resp = _get(_ARXIV_API, params={'search_query': f'ti:"{clean_q[:200]}"', 'max_results': 5})
+    if resp is None or not (resp.text or '').strip():
+        raise BuildError('citation_backend', 'arXiv returned empty payload')
+    ns = {'atom': 'http://www.w3.org/2005/Atom'}
+    try:
+        root = ET.fromstring(resp.text)
+    except ET.ParseError as exc:
+        raise BuildError('citation_backend', 'arXiv returned malformed XML') from exc
+    if not str(root.tag).endswith('feed'):
+        raise BuildError('citation_backend', 'arXiv returned non-feed XML')
+    best, best_sim = None, 0.0
+    for node in root.findall('atom:entry', ns)[:5]:
+        t = ' '.join((node.findtext('atom:title', '', ns) or '').split())
+        sim = _title_similarity(title, t)
+        if sim > best_sim:
+            pub = (node.findtext('atom:published', '', ns) or '')[:4]
+            upd = (node.findtext('atom:updated', '', ns) or '')[:4]
+            year_val: int | str = int(pub) if pub.isdigit() else ''
+            entry_year = str(entry.get('year') or '')[:4]
+            if (entry_year.isdigit() and pub.isdigit() and upd.isdigit()
+                    and abs(int(entry_year) - int(pub)) > _YEAR_TOLERANCE
+                    and abs(int(entry_year) - int(upd)) <= _YEAR_TOLERANCE):
+                year_val = int(upd)
+            authors = [
+                {'author': {'display_name': ' '.join((a.findtext('atom:name', '', ns) or '').split())}}
+                for a in node.findall('atom:author', ns)[:_MAX_AUTHORS]
+            ]
+            aid = (node.findtext('atom:id', '', ns) or '').rsplit('/abs/', 1)[-1]
+            aid_clean = re.sub(r'v\d+$', '', aid)
+            best = {
+                'id': '',
+                'doi': f'https://doi.org/10.48550/arXiv.{aid_clean}' if aid_clean else '',
+                'display_name': t,
+                'authorships': authors,
+                'publication_year': year_val,
+                'primary_location': {'source': {'display_name': 'arXiv'}},
+                'is_retracted': False,
+            }
+            best_sim = sim
+    if best is None or best_sim < _SIMILARITY_THRESHOLD:
+        return True, None
+    return True, _classify(entry, best, best_sim)
+
+
+def _verify_one(entry: dict) -> dict:
+    doi = str(entry.get('doi') or '').strip()
+    title = str(entry.get('title') or '').strip()
+    if not doi and not title:
         return {'key': entry.get('key') or '', 'status': 'skipped',
                 'evidence': {'matched_title': '', 'matched_year': '',
                              'matched_venue': '', 'doi': '', 'openalex_id': '',
                              'similarity': 0.0},
                 'note': 'entry has neither DOI nor title'}
-    data = _get_json('%s/works' % _OPENALEX_API, params={
-        'search': title[:_MAX_QUERY_CHARS], 'per-page': 5, 'mailto': _MAILTO})
-    best, best_similarity = None, 0.0
-    for raw in ((data or {}).get('results') or [])[:5]:
-        if not isinstance(raw, dict):
-            continue
-        similarity = _title_similarity(title, str(raw.get('display_name') or ''))
-        if similarity > best_similarity:
-            best, best_similarity = raw, similarity
-    if best is None or best_similarity < _SIMILARITY_THRESHOLD:
-        return _classify(entry, None, best_similarity)
-    return _classify(entry, best, best_similarity)
+    try:
+        if doi:
+            work = _openalex_work_by_doi(doi.lower())
+            similarity = 0.0
+            if work and title:
+                similarity = _title_similarity(
+                    title, str(work.get('display_name') or ''))
+            return _classify(entry, work, similarity)
+        data = _get_json('%s/works' % _OPENALEX_API, params={
+            'search': title[:_MAX_QUERY_CHARS], 'per-page': 5, 'mailto': _MAILTO})
+        best, best_similarity = None, 0.0
+        for raw in ((data or {}).get('results') or [])[:5]:
+            if not isinstance(raw, dict):
+                continue
+            similarity = _title_similarity(title, str(raw.get('display_name') or ''))
+            if similarity > best_similarity:
+                best, best_similarity = raw, similarity
+        if best is None or best_similarity < _SIMILARITY_THRESHOLD:
+            return _classify(entry, None, best_similarity)
+        return _classify(entry, best, best_similarity)
+    except BuildError as openalex_err:
+        if openalex_err.code != 'citation_backend':
+            raise
+        # OpenAlex may return HTTP 429 when an anonymous IP daily budget is exhausted;
+        # fall back to Crossref and arXiv under the exact same verification contract.
+        any_answered = False
+        mismatch_row = None
+        for fallback in (_verify_via_crossref, _verify_via_arxiv):
+            try:
+                answered, row = fallback(entry)
+            except BuildError:
+                continue
+            if answered:
+                any_answered = True
+            if row is None:
+                continue
+            if row.get('status') in ('verified', 'retracted'):
+                return row
+            if row.get('status') == 'mismatch' and mismatch_row is None:
+                mismatch_row = row
+        if mismatch_row is not None:
+            return mismatch_row
+        if any_answered:
+            return _classify(entry, None, 0.0)
+        raise openalex_err
 
 
 def verify_entries(entries: list[dict], *,

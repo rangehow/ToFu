@@ -1026,6 +1026,28 @@ new signals do not wake it either (the review will), and its next
 `watchdog_snapshot` closes its own failures. Without an enabled review every new
 signal still wakes it, so a failure cannot silence it for good. A wake lost
 after its signal committed surfaces at the next review or snapshot.
+
+**Re-check coalescing and evidence gating (2026-12-02).** Problem: over a
+measured 5.25 h window the Watchdog ran 85 Turns (16.2/h) while per-turn cost
+was already low ($0.00827): a 32-signal snapshot never changed, and each
+self-armed `watchdog_schedule_recheck` woke the model every 6-10 minutes even
+though it had judged the identical snapshot when arming the re-check. Decision:
+at most one one-shot re-check is pending per Watchdog conversation; a later
+request with a different idempotency key folds into that row and the earlier due
+time wins. Every re-check carries a digest of the review-relevant snapshot (open
+signal identities, stalled-lead/Worker/board facts, outbox states and channel
+states; volatile activity timestamps are excluded). A re-check that fires with
+the digest it was armed with ends without a model turn; a changed digest, every
+periodic review, and every new fault signal still wake. A re-check without a
+stamp (armed before this change, or stamped when storage could not be read)
+always wakes, so the gate cannot silence a fault it cannot compare. Alternatives
+rejected: a fixed minimum interval or other tuning knob (constraint 5); gating
+the periodic review (it is the regular judgment and the out-of-band heartbeat);
+waking on unchanged evidence (the defect). Specs:
+`tests/router/test_watchdog_recheck_evidence.py` (gate and 24-event replay) and
+`tests/router/test_watchdog_authority.py` (one pending row; changed evidence
+still wakes).
+
 `health_snapshot` (`snapshot.py`) is a deterministic read with no model call or
 side effect: the Global Router and a page of Project Routers (availability,
 last activity, open signal IDs, the main lane's newest Turn as `lead_turn`,

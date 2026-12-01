@@ -451,7 +451,7 @@ class _FrozenClock(datetime):
         return datetime(2030, 1, 1, 12, 0, 30)
 
 
-def test_scheduled_reviews_skip_idle_snapshots_and_rechecks_always_wake(world, monkeypatch):
+def test_scheduled_reviews_skip_idle_snapshots_and_rechecks_wake_on_changed_evidence(world, monkeypatch):
     from lib.router.watchdog import review
     from lib.router.watchdog.signals import FaultSignals
     from lib.scheduler.manager import get_scheduler
@@ -483,6 +483,37 @@ def test_scheduled_reviews_skip_idle_snapshots_and_rechecks_always_wake(world, m
     FaultSignals(owner).resolve([signal['signalId']], 'Recovered.')
     success, _ = scheduler._execute_task(scheduler.get_task(armed['task_id'], user_id=owner))
     assert success and len(wakes) == 3 and arguments['reason'] in wakes[-1]['content']
+
+
+def test_rechecks_share_one_pending_row_and_unchanged_evidence_skips_the_wake(world, monkeypatch):
+    from lib.router.watchdog import review
+    from lib.scheduler.manager import get_scheduler
+    owner, scheduler = world.owner, get_scheduler()
+    wakes = []
+    monkeypatch.setattr('lib.router.watchdog.signals.wake_watchdog',
+                        lambda owner, watchdog, **kwargs: wakes.append(kwargs) or 'started')
+    _fail(world, world.worker, 'coalesce')
+    wakes.clear()  # the signal's own wake is not the re-check's
+    principal = review.watchdog_principal(owner)
+    now = datetime(2030, 1, 1, 12, 0, 30)
+    later = review.schedule_recheck(
+        owner, world.watchdog['conversationId'],
+        {'after_minutes': 20, 'reason': 'later review', 'idempotency_key': 'later'},
+        principal=principal, now=now)
+    earlier = review.schedule_recheck(
+        owner, world.watchdog['conversationId'],
+        {'after_minutes': 5, 'reason': 'earlier review', 'idempotency_key': 'earlier'},
+        principal=principal, now=now)
+    rows = [task for task in scheduler.list_tasks(user_id=owner)
+            if task['task_type'] == review.REVIEW_TASK_TYPE
+            and task['schedule'].startswith('once:')]
+    assert len(rows) == 1
+    assert later['task_id'] == earlier['task_id'] == rows[0]['id']
+    assert rows[0]['schedule'] == 'once:2030-01-01 12:05'
+    assert rows[0]['command'] == 'earlier review'
+    success, text = scheduler._execute_task(scheduler.get_task(rows[0]['id'], user_id=owner))
+    assert success and 'No change since this re-check was armed' in text
+    assert wakes == []
 
 
 def test_review_tool_acts_only_on_the_owners_own_message(world, monkeypatch):

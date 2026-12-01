@@ -47,6 +47,10 @@ use tofu_front_push::PushFrontDoor;
 use tokio::net::TcpListener;
 
 const INDEX_TEMPLATE_MARKER: &[u8] = b"<!-- TOFU_APP_ASSETS -->";
+/// Bounded JSON request body cap for claimed native mutation endpoints
+/// (mirrors Quart's default bounded JSON boundary for small control payloads;
+/// uploads and large streaming bodies stay proxied untouched).
+const MAX_NATIVE_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -277,18 +281,83 @@ impl FrontHost {
             }
         }
         if let Some(routes) = &self.native_routes {
-            if let Some(response) = routes
-                .handle(
-                    request.method(),
-                    request.uri().path(),
-                    request.uri().query(),
-                    request.headers(),
-                    principal.as_ref(),
+            if matches!(request.method(), &Method::GET | &Method::HEAD) {
+                if let Some(response) = routes
+                    .handle(
+                        request.method(),
+                        request.uri().path(),
+                        request.uri().query(),
+                        request.headers(),
+                        Bytes::new(),
+                        principal.as_ref(),
+                        &request_id,
+                    )
+                    .await
+                {
+                    return Ok(with_request_id(response, &request_id));
+                }
+            } else if routes.claims_mutation(request.method(), request.uri().path()) {
+                let (parts, incoming) = request.into_parts();
+                let path = parts.uri.path().to_owned();
+                let query = parts.uri.query().map(str::to_owned);
+                let body_bytes =
+                    match collect_bounded_body(incoming, MAX_NATIVE_JSON_BODY_BYTES).await {
+                        Ok(bytes) => bytes,
+                        Err(BodyReadError::TooLarge) => {
+                            return Ok(with_request_id(
+                                v4_problem_response(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "payload_too_large",
+                                    "Payload too large",
+                                    &format!(
+                                        "Payload too large (max {:.1} MB)",
+                                        MAX_NATIVE_JSON_BODY_BYTES as f64 / (1024.0 * 1024.0)
+                                    ),
+                                    &path,
+                                    &request_id,
+                                ),
+                                &request_id,
+                            ));
+                        }
+                        Err(BodyReadError::Transport) => {
+                            return Ok(with_request_id(
+                                v4_problem_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "bad_request",
+                                    "Bad request",
+                                    "Failed to read request body",
+                                    &path,
+                                    &request_id,
+                                ),
+                                &request_id,
+                            ));
+                        }
+                    };
+                if let Some(response) = routes
+                    .handle(
+                        &parts.method,
+                        &path,
+                        query.as_deref(),
+                        &parts.headers,
+                        body_bytes,
+                        principal.as_ref(),
+                        &request_id,
+                    )
+                    .await
+                {
+                    return Ok(with_request_id(response, &request_id));
+                }
+                return Ok(with_request_id(
+                    v4_problem_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "Internal server error",
+                        "Internal server error",
+                        &path,
+                        &request_id,
+                    ),
                     &request_id,
-                )
-                .await
-            {
-                return Ok(with_request_id(response, &request_id));
+                ));
             }
         }
         if matches!(request.method(), &Method::GET | &Method::HEAD) {
@@ -997,6 +1066,28 @@ fn hop_by_hop(name: &HeaderName) -> bool {
             | "upgrade"
             | "host"
     )
+}
+
+enum BodyReadError {
+    TooLarge,
+    Transport,
+}
+
+async fn collect_bounded_body(
+    mut body: Incoming,
+    max_bytes: usize,
+) -> Result<Bytes, BodyReadError> {
+    let mut buffer = Vec::new();
+    while let Some(frame_result) = body.frame().await {
+        let frame = frame_result.map_err(|_| BodyReadError::Transport)?;
+        if let Ok(chunk) = frame.into_data() {
+            if buffer.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(BodyReadError::TooLarge);
+            }
+            buffer.extend_from_slice(&chunk);
+        }
+    }
+    Ok(Bytes::from(buffer))
 }
 
 pub(crate) fn full_body(bytes: Bytes) -> BoxBody {

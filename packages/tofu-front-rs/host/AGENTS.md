@@ -27,23 +27,90 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
   storage client pool across `StorageAuth`, `ConversationSse`, and
   `NativeRoutes`); without a storage connection those routes stay transparently
   proxied to the upstream application.
-- `routes/mod.rs` is the Phase 5 strangler-highway router:
-  - `routes/meta.rs`: `GET`/`HEAD` `/api/v4/meta` (contract constants from
-    `contracts/api_v4.yaml` + `tofu_storage_client::contract()`) and
+- `routes/mod.rs` is the Phase 5 strangler-highway router. Read routes (`GET`/`HEAD`)
+  inspect only the path/query/headers with zero body buffering so proxy fallthroughs
+  never consume the request stream. Native mutation routes (`POST`/`PUT`/`PATCH`/`DELETE`)
+  are explicitly opt-in via `NativeRoutes::claims_mutation(method, path)`, which
+  collects a bounded JSON body (`MAX_NATIVE_JSON_BODY_BYTES = 2 MiB`, returning
+  RFC 7807 `413` if exceeded); every unclaimed mutation or upload streams untouched
+  to `proxy()`. `open_storage_client()` installs production write redaction
+  (`client.install_credential_redaction(&config_dir)`) on the shared `StorageV2Client`.
+  Every storage query/command binds an explicit `owner_user_id` derived from the
+  validated `AuthContext` (never falling back to an implicit global owner):
+  - `routes/meta.rs` (2 endpoints): `GET`/`HEAD` `/api/v4/meta` (contract constants
+    from `contracts/api_v4.yaml` + `tofu_storage_client::contract()`) and
     `GET`/`HEAD` `/api/v4/auth/mode` (`credential.exists` + `auth_mode.rs` +
     conditional weak `ETag`).
-  - `routes/conversations.rs`: `GET`/`HEAD` `/api/v4/conversations` (owner-scoped
-    catalog page, strong `ETag`, `X-Total-Count`, `Cache-Control: private, max-age=5`,
-    best-effort `worker_job.active.list` busy projection, optional `prefetch`),
-    `GET`/`HEAD` `/api/v4/conversations/{id}` (single conversation read with
-    complete-read windowed fallback + conditional weak `ETag`, excluding static
-    `pending-resume` and `search`), `GET`/`HEAD` `/api/v4/conversations/{id}/turns/rounds`,
-    `GET`/`HEAD` `/api/v4/conversations/{id}/turns/history` (`segmentPayload=full`
-    natively; `segmentPayload=refs` proxied), and `GET`/`HEAD`
+  - `routes/conversations.rs` (5 endpoints): `GET`/`HEAD` `/api/v4/conversations`
+    (owner-scoped catalog page, strong `ETag`, `X-Total-Count`,
+    `Cache-Control: private, max-age=5`, best-effort `worker_job.active.list` busy
+    projection, optional `prefetch`), `GET`/`HEAD` `/api/v4/conversations/{id}`
+    (single conversation read with complete-read windowed fallback + conditional
+    weak `ETag`, excluding static `pending-resume` and `search`),
+    `GET`/`HEAD` `/api/v4/conversations/{id}/turns/rounds`, `GET`/`HEAD`
+    `/api/v4/conversations/{id}/turns/history` (`segmentPayload=full` natively;
+    `segmentPayload=refs` proxied), and `GET`/`HEAD`
     `/api/v4/conversations/{id}/turns/{turnId}` (`turn.get` with read adapters;
     legacy un-normalized rows fall through to proxy). `DELETE /api/v4/conversations/{id}`
-    stays proxied because it aborts active tasks on the resident execution host,
-    publishes push invalidations, and cancels desktop device waits.
+    and `PATCH /api/v4/conversations/{id}/settings*` stay proxied because they abort
+    active tasks on the resident execution host, publish push invalidations, cancel
+    desktop device waits, or reconcile coordinator/project settings.
+  - `routes/users.rs` (7 endpoints): `GET`/`HEAD` `/api/v4/users/me` (principal &
+    tenant user introspection via `tenant.user.get`), `GET`/`HEAD` `/api/v4/users`
+    (admin tenant listing via `tenant.user.list`), `GET`/`HEAD` `/api/v4/users/{id}`
+    and `PATCH /api/v4/users/{id}` (`tenant.user.get` / `tenant.user.update`), and
+    owner-scoped UI language mirror `GET`/`HEAD` / `POST` / `PUT`
+    `/api/v4/users/me/ui-language` (`record.get` / `record.put` in namespace
+    `ui_language_settings_v1` with explicit `expectedOwnerId` and optimistic CAS
+    `expectedRevision`). Signup/login/logout (`POST /api/v4/users/{signup,login,logout}`),
+    `POST /api/v4/users`, and `POST /api/v4/users/{id}/keys` stay proxied because
+    they run password hashing, `relay.json` provisioning, welcome-credit billing,
+    and session cookie issuance.
+  - `routes/credentials.rs` (6 endpoints): `GET`/`HEAD` `/api/v4/keys/whoami`,
+    `GET`/`HEAD` & `POST` `/api/v4/keys` (CSPRNG `tofu_live_` / `tofu_admin_` token
+    minting via `/dev/urandom` + SHA-256 hashing + `credential.create`), and
+    `GET`/`HEAD` / `PATCH` / `DELETE` `/api/v4/keys/{key_id}` (`credential.get` /
+    `credential.update` / `credential.revoke`). Local Fernet file vault endpoints
+    (`/api/v4/credentials*`) stay proxied.
+  - `routes/folders.rs` (1 endpoint): `GET`/`HEAD` `/api/v4/folders` (reads
+    owner-filtered normalized presets from `<data_dir>/config/folders.json` with
+    deterministic weak `ETag` and `If-None-Match` -> `304`). Folder mutations
+    (`POST`/`PUT`/`DELETE /api/v4/folders*`, `POST /api/v4/folders/reorder`) stay
+    proxied because they invoke `ProjectLifecycle._ensure_project_router`, file
+    locking, and Python `PushHub` `folders_changed` broadcasts.
+  - `routes/memory.rs` (3 endpoints): `GET`/`HEAD` `/api/v4/memory` and
+    `GET`/`HEAD` `/api/v4/memory/{memory_id}` (global/project flat experience
+    markdown reads from `<data_dir>/memories/global/` and `<project>/.tofu/memories/`;
+    legacy unmigrated `.tofu/skills/` trees or nested-YAML frontmatter fall through
+    to proxy) plus `GET`/`HEAD` `/api/v4/conversations/{conv_id}/working-facts`
+    (owner-checked `conversation.get` + `record.get` in `working_facts_v1` + acyclic
+    fact-dependency evaluator; active facts citing external live `file`, `tool_result`,
+    `artifact`, or `criterion` witnesses fall through to proxy). Flat memory writes,
+    `/owner-memory*`, `/context*`, `/profile*`, `/agents/memory/search`, and
+    working-facts mutations stay proxied for resident listing/flock/secret-scanning
+    and witness capture parity.
+  - `routes/scheduler.rs` (9 endpoints): `GET`/`HEAD` `/api/v4/scheduler/tasks`,
+    `GET`/`HEAD` & `DELETE` `/api/v4/scheduler/tasks/{id}`, `GET`/`HEAD`
+    `/api/v4/scheduler/tasks/{id}/poll-log`, `GET`/`HEAD`
+    `/api/v4/scheduler/proactive/status`, `POST` `/api/v4/scheduler/tasks/{id}/{pause,resume}`,
+    `GET`/`HEAD` `/api/v4/timer/list`, and `GET`/`HEAD` `/api/v4/timer/{id}/status`
+    (directly over `scheduler.task.*`, `scheduler.poll.list`, and `timer.*` with
+    pure-safe-Rust RFC 8536 TZif local-time cron evaluation matching `lib/scheduler/cron.py`;
+    task rows carrying an active project creator grant fall through to proxy for live
+    `creator_state` enrichment). `GET /api/v4/scheduler/tasks/{id}/history` (reads
+    Python's in-process `_execution_log` ring buffer), task create/update/trigger,
+    and timer cancel/trigger/check stay proxied for in-process scheduler/watcher side effects.
+  - `routes/model_routing.rs` (4 endpoints): `GET`/`HEAD` `/api/v4/model-routing`
+    (owner-scoped `model_routing.get` snapshot when no derived model/offering pricing
+    or legacy `"…"` key-hint refresh is required; populated `models`/`offerings` or
+    legacy `"…"` hints fall through to proxy), `GET`/`HEAD` `/api/v4/providers`,
+    `GET`/`HEAD` `/api/v4/providers/{id}` (full provider-aggregate projection from
+    `model_routing.get` with `model_routing_secrets` key redaction), and `GET`/`HEAD`
+    `/api/v4/conversations/{conv_id}/diagnostic` (bounded owner-scoped
+    `conversation.diagnostic` read for `header`, `turn`, and `tool`). Model-routing
+    and provider mutations, `GET /api/v4/providers/templates`, and conversation
+    settings patches stay proxied for registration admission, secret encryption,
+    dispatcher hot-reload, and push broadcast parity.
 - `static_http.rs` implements deterministic strong Adler-32 `ETag`
   (`"<mtime>-<size>-<adler32>"`, matching `lib/static_serving.py`), RFC 9110
   HTTP-date parsing/formatting, `If-None-Match`/`If-Modified-Since` -> `304`,
@@ -97,6 +164,7 @@ cargo fmt --check
 ```
 
 The auth-state tests mirror `lib/api_keys/_context.py` and
-`lib/identity.require_user_id`. Static and SSE integration suites
-(`tests/static_serving.rs`, `tests/conversation_sse.rs`, `tests/proxy.rs`) pin
-wire parity alongside the live `tests/blackbox` differential gate.
+`lib/identity.require_user_id`. Static, SSE, native route, and proxy integration
+suites (`tests/static_serving.rs`, `tests/conversation_sse.rs`,
+`tests/native_routes.rs`, `tests/proxy.rs`) pin wire parity alongside the live
+`tests/blackbox` differential gate.

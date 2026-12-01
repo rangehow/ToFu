@@ -4,10 +4,9 @@
 //! Responsibility: mount native Rust API v4 domain handlers directly inside
 //! [`FrontHost`](crate::FrontHost) AFTER [`AuthGate`](crate::storage_auth::AuthGate)
 //! and BEFORE [`FrontHost::proxy`], backed by the shared
-//! [`StorageV2Client`](tofu_storage_client::StorageV2Client). Every future
-//! Phase 5 domain cutover simply registers another domain module in
-//! [`NativeRoutes::handle`] without touching the transport, auth, or proxy
-//! layers.
+//! [`StorageV2Client`](tofu_storage_client::StorageV2Client). Every Phase 5
+//! domain cutover registers its module in [`NativeRoutes::handle`] without
+//! touching the transport, auth, or proxy layers.
 //!
 //! Entry points: [`ApiStoragePort`], [`NativeRoutes`], [`RouteStorageError`].
 //!
@@ -24,7 +23,13 @@
 //!   `tokio::task::spawn_blocking`.
 
 pub mod conversations;
+pub mod credentials;
+pub mod folders;
+pub mod memory;
 pub mod meta;
+pub mod model_routing;
+pub mod scheduler;
+pub mod users;
 
 use crate::auth::AuthContext;
 use crate::auth_mode::{AuthMode, AuthModeState};
@@ -37,6 +42,9 @@ use http::header::{
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_storage_client::{StorageError, StorageV2Client};
@@ -124,6 +132,13 @@ pub trait ApiStoragePort: Send + Sync {
         operation: &str,
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError>;
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError>;
 }
 
 struct StorageV2ApiPort {
@@ -140,6 +155,17 @@ impl ApiStoragePort for StorageV2ApiPort {
             .query(operation, Some(payload), None, None)
             .map_err(RouteStorageError::from_storage_error)
     }
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        self.client
+            .command(operation, Some(payload), command_id, None)
+            .map_err(RouteStorageError::from_storage_error)
+    }
 }
 
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
@@ -147,6 +173,8 @@ pub struct NativeRoutes {
     store: Arc<dyn ApiStoragePort>,
     auth_mode_provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
     server_build: String,
+    data_dir_override: Option<PathBuf>,
+    project_root_override: Option<PathBuf>,
 }
 
 impl NativeRoutes {
@@ -165,6 +193,8 @@ impl NativeRoutes {
             store,
             auth_mode_provider: Arc::new(AuthMode::current_state),
             server_build,
+            data_dir_override: None,
+            project_root_override: None,
         })
     }
 
@@ -187,12 +217,44 @@ impl NativeRoutes {
         self
     }
 
+    /// Override the resolved `data/` directory (used by deterministic tests).
+    pub fn with_data_dir(mut self: Arc<Self>, data_dir: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("data dir attaches before NativeRoutes is shared")
+            .data_dir_override = Some(data_dir.into());
+        self
+    }
+
+    /// Override the default project root for memory lookups (used by tests).
+    pub fn with_project_root(mut self: Arc<Self>, root: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("project root attaches before NativeRoutes is shared")
+            .project_root_override = Some(root.into());
+        self
+    }
+
     pub(crate) fn auth_mode_state(&self) -> AuthModeState {
         (self.auth_mode_provider)()
     }
 
     pub(crate) fn server_build(&self) -> &str {
         &self.server_build
+    }
+
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.data_dir_override
+            .clone()
+            .unwrap_or_else(crate::auth_mode::data_dir)
+    }
+
+    pub(crate) fn config_dir(&self) -> PathBuf {
+        self.data_dir().join("config")
+    }
+
+    pub(crate) fn project_root(&self) -> PathBuf {
+        self.project_root_override
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     }
 
     pub(crate) async fn query(
@@ -214,21 +276,88 @@ impl NativeRoutes {
             })?
     }
 
+    pub(crate) async fn command(
+        &self,
+        operation: &'static str,
+        payload: Map<String, Value>,
+        command_id: Option<String>,
+    ) -> Result<Value, RouteStorageError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            store.command(operation, &payload, command_id.as_deref())
+        })
+        .await
+        .map_err(|error| {
+            RouteStorageError::new(
+                "database_unavailable",
+                format!("storage worker task failed: {error}"),
+                true,
+                Some(100),
+                None,
+            )
+        })?
+    }
+
+    /// Whether `NativeRoutes` owns this non-GET/HEAD mutation path natively.
+    ///
+    /// Only claimed mutation paths have their JSON body collected by
+    /// [`FrontHost::handle`](crate::FrontHost::handle); every other mutation
+    /// keeps streaming untouched straight to [`FrontHost::proxy`].
+    pub fn claims_mutation(&self, method: &Method, path: &str) -> bool {
+        users::claims_mutation(method, path)
+            || credentials::claims_mutation(method, path)
+            || scheduler::claims_mutation(method, path)
+    }
+
     /// Dispatch a request to the first matching native domain module.
     ///
     /// Returns `None` for any route still owned by the upstream Python
     /// application so [`FrontHost::handle`](crate::FrontHost::handle) proxies
     /// it transparently.
+    #[allow(clippy::too_many_arguments)]
     pub async fn handle(
         &self,
         method: &Method,
         path: &str,
         query: Option<&str>,
         headers: &HeaderMap,
+        body: Bytes,
         principal: Option<&AuthContext>,
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
         if let Some(response) = meta::handle(self, method, path, headers, request_id).await {
+            return Some(response);
+        }
+        if let Some(response) = users::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            credentials::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            folders::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            memory::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            scheduler::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            model_routing::handle(self, method, path, query, headers, principal, request_id).await
+        {
             return Some(response);
         }
         if let Some(response) =
@@ -249,12 +378,54 @@ pub(crate) fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn now_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Cryptographically secure random lowercase hex string (`2 * byte_len` chars)
+/// sourced directly from the OS CSPRNG (`/dev/urandom`).
+pub(crate) fn random_hex(byte_len: usize) -> Result<String, String> {
+    let mut bytes = vec![0u8; byte_len];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("CSPRNG unavailable: {error}"))?;
+    file.read_exact(&mut bytes)
+        .map_err(|error| format!("CSPRNG read failed: {error}"))?;
+    Ok(hex::encode(bytes))
+}
+
+pub(crate) fn sha256_hex(value: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(value);
+    hex::encode(hasher.finalize())
+}
+
 /// Extract explicit `owner_user_id` from the validated principal.
 /// Never falls back to personal user id `1`.
 pub(crate) fn require_owner_id(principal: Option<&AuthContext>) -> Option<i64> {
     principal
         .and_then(|context| context.owner_user_id)
         .filter(|owner| *owner > 0)
+}
+
+pub(crate) fn tenant_id_str(principal: Option<&AuthContext>) -> String {
+    principal
+        .and_then(|context| context.tenant_id.as_deref())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned()
+}
+
+pub(crate) fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == name {
+            return Some(value.into_owned());
+        }
+    }
+    None
 }
 
 pub(crate) fn v4_envelope_json(data_json: &str, request_id: &str, server_time_ms: i64) -> String {
@@ -320,6 +491,22 @@ pub(crate) fn sort_json_value(value: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
         other => other.clone(),
     }
+}
+
+/// Build a projected API v4 non-conditional response (mutations `POST`/`PUT`/
+/// `PATCH`/`DELETE` and `201 Created`) matching `lib/api_v4.py:translate_v4_envelope`:
+/// wraps recursively sorted `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`
+/// without setting `ETag` or `Cache-Control`.
+pub(crate) fn v4_json_response(
+    method: &Method,
+    status: StatusCode,
+    data: &Value,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let sorted_data = sort_json_value(data);
+    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
+    let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
+    json_bytes_response(method, status, body, None, &[])
 }
 
 /// Build a projected API v4 conditional GET/HEAD response matching
@@ -397,6 +584,109 @@ pub(crate) fn v4_problem(
     response
 }
 
+pub(crate) fn v4_status_title(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "Bad request",
+        StatusCode::UNAUTHORIZED => "Authentication required",
+        StatusCode::FORBIDDEN => "Permission denied",
+        StatusCode::NOT_FOUND => "Resource not found",
+        StatusCode::METHOD_NOT_ALLOWED => "Method not allowed",
+        StatusCode::CONFLICT => "Conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "Payload too large",
+        StatusCode::UPGRADE_REQUIRED => "API client upgrade required",
+        StatusCode::TOO_MANY_REQUESTS => "Rate limit exceeded",
+        StatusCode::INTERNAL_SERVER_ERROR => "Internal server error",
+        StatusCode::SERVICE_UNAVAILABLE => "Service unavailable",
+        _ => "HTTP error",
+    }
+}
+
+pub(crate) fn v4_bad_request(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "Bad request",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_forbidden(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+        "Permission denied",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_not_found(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "Resource not found",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_unauthorized(
+    method: &Method,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Authentication required",
+        "Authentication required",
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_problem_with_code(
+    method: &Method,
+    status: StatusCode,
+    code: &str,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        status,
+        code,
+        v4_status_title(status),
+        detail,
+        instance,
+        request_id,
+    )
+}
+
 /// Map a [`RouteStorageError`] to an RFC 7807 response on projected v4 routes
 /// (mirroring `routes/common.py:_db_safe` + `lib/api_response.py:_v4_error_response`
 /// + `lib/http_transport/error_handlers.py:handle_uncaught`).
@@ -440,6 +730,223 @@ pub(crate) fn v4_storage_problem(
         request_id,
     )
 }
+
+// ── Request JSON body parsing (mirrors `lib/request_parser.py`) ───────
+
+fn request_is_json(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
+}
+
+/// Parse a request JSON body into an object map, mirroring
+/// `lib/request_parser.py:parse_body`.
+pub(crate) fn parse_json_body(
+    body: &[u8],
+    headers: &HeaderMap,
+    force: bool,
+    strict: bool,
+    exact: Option<&[&str]>,
+) -> Result<Map<String, Value>, String> {
+    let trimmed = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|start| &body[start..])
+        .unwrap_or(&[]);
+    if trimmed.is_empty() {
+        return Ok(Map::new());
+    }
+    if !force && !request_is_json(headers) {
+        if strict {
+            return Err("Request body contains malformed JSON".to_owned());
+        }
+        return Ok(Map::new());
+    }
+    let parsed: Value = match serde_json::from_slice(trimmed) {
+        Ok(value) => value,
+        Err(_) if !strict => return Ok(Map::new()),
+        Err(_) => return Err("Request body contains malformed JSON".to_owned()),
+    };
+    let map = match parsed {
+        Value::Null => Map::new(),
+        Value::Object(map) => map,
+        _ => return Err("Request body must be a JSON object".to_owned()),
+    };
+    if let Some(allowed) = exact {
+        let allowed_set: BTreeSet<&str> = allowed.iter().copied().collect();
+        let unknown: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !allowed_set.contains(key))
+            .collect();
+        if !unknown.is_empty() {
+            let mut sorted = unknown;
+            sorted.sort_unstable();
+            return Err(format!("Unexpected field(s): {}", sorted.join(", ")));
+        }
+    }
+    Ok(map)
+}
+
+pub(crate) fn require_str(
+    body: &Map<String, Value>,
+    field: &str,
+    max_len: Option<usize>,
+) -> Result<String, String> {
+    let Some(val) = body.get(field) else {
+        return Err(format!("{field} is required"));
+    };
+    if val.is_null() {
+        return Err(format!("{field} is required"));
+    }
+    let Some(text) = val.as_str() else {
+        return Err(format!("{field} must be a string"));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} is required"));
+    }
+    if let Some(limit) = max_len {
+        if trimmed.chars().count() > limit {
+            return Err(format!("{field} too long (max {limit} chars)"));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn optional_str(
+    body: &Map<String, Value>,
+    field: &str,
+    default: &str,
+    max_len: Option<usize>,
+) -> Result<String, String> {
+    let Some(val) = body.get(field) else {
+        return Ok(default.to_owned());
+    };
+    if val.is_null() {
+        return Ok(default.to_owned());
+    }
+    let Some(text) = val.as_str() else {
+        return Err(format!("{field} must be a string"));
+    };
+    let trimmed = text.trim();
+    if let Some(limit) = max_len {
+        if trimmed.chars().count() > limit {
+            return Err(format!("{field} too long (max {limit} chars)"));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn coerce_int(val: &Value, field: &str) -> Result<i64, String> {
+    match val {
+        Value::Bool(_) => Err(format!("{field} must be an integer")),
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                Ok(i)
+            } else if let Some(f) = num.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
+                {
+                    Ok(f as i64)
+                } else {
+                    Err(format!("{field} must be an integer"))
+                }
+            } else {
+                Err(format!("{field} must be an integer"))
+            }
+        }
+        Value::String(text) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("{field} must be an integer")),
+        _ => Err(format!("{field} must be an integer")),
+    }
+}
+
+pub(crate) fn optional_int(
+    body: &Map<String, Value>,
+    field: &str,
+    default: Option<i64>,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> Result<Option<i64>, String> {
+    let Some(val) = body.get(field) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    let n = coerce_int(val, field)?;
+    if let Some(lo) = min {
+        if n < lo {
+            return Err(format!("{field} must be >= {lo}"));
+        }
+    }
+    if let Some(hi) = max {
+        if n > hi {
+            return Err(format!("{field} must be <= {hi}"));
+        }
+    }
+    Ok(Some(n))
+}
+
+pub(crate) fn optional_bool(
+    body: &Map<String, Value>,
+    field: &str,
+    default: bool,
+) -> Result<bool, String> {
+    let Some(val) = body.get(field) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    match val {
+        Value::Bool(b) => Ok(*b),
+        Value::Number(n) => Ok(n.as_f64().is_some_and(|v| v != 0.0)),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" | "" => Ok(false),
+            _ => Err(format!("{field} must be a boolean")),
+        },
+        _ => Err(format!("{field} must be a boolean")),
+    }
+}
+
+pub(crate) fn optional_list_str(
+    body: &Map<String, Value>,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    let Some(val) = body.get(field) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("{field} must be a list"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(format!("{field}[{idx}] must be a str"));
+        };
+        out.push(text.to_owned());
+    }
+    Ok(out)
+}
+
+// ── Native conversation-sync/v3 error helpers ─────────────────────────
 
 /// Native `tofu.conversation-sync/v3` error JSON matching
 /// `lib/api_response.py` on `NativeContractBlueprint` (sorted keys + trailing `\n`).
@@ -630,6 +1137,270 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+// ── Pure-Rust local time & RFC 8536 TZif reader (no `unsafe`) ─────────
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CivilDateTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub microsecond: u32,
+    /// Python `datetime.weekday()`: Monday = 0 .. Sunday = 6.
+    pub weekday: i32,
+}
+
+impl CivilDateTime {
+    pub fn format_iso_no_micros(&self) -> String {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
+    pub fn format_iso(&self) -> String {
+        if self.microsecond == 0 {
+            self.format_iso_no_micros()
+        } else {
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}",
+                self.year,
+                self.month,
+                self.day,
+                self.hour,
+                self.minute,
+                self.second,
+                self.microsecond
+            )
+        }
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian).
+pub(crate) fn civil_from_unix_secs(local_secs: i64, microsecond: u32) -> CivilDateTime {
+    let days = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // 1970-01-01 was Thursday (Python weekday = 3).
+    let weekday = (days + 3).rem_euclid(7) as i32;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = (y + i64::from(month <= 2)) as i32;
+
+    CivilDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        microsecond,
+        weekday,
+    }
+}
+
+pub(crate) fn unix_secs_from_civil(dt: &CivilDateTime) -> i64 {
+    let y = i64::from(dt.year) - i64::from(dt.month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(dt.month);
+    let d = u64::from(dt.day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    days * 86_400 + i64::from(dt.hour) * 3_600 + i64::from(dt.minute) * 60 + i64::from(dt.second)
+}
+
+/// Resolve the local timezone's UTC offset (seconds east of UTC) at `unix_secs`
+/// by reading `TZ` or `/etc/localtime` (RFC 8536 TZif). Falls back to UTC (`0`)
+/// if no timezone data is available.
+pub(crate) fn local_utc_offset_seconds(unix_secs: i64) -> i64 {
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim();
+        if !tz.is_empty() {
+            if tz.eq_ignore_ascii_case("UTC")
+                || tz.eq_ignore_ascii_case("GMT")
+                || tz == "UTC0"
+                || tz == "GMT0"
+            {
+                return 0;
+            }
+            let spec = tz.strip_prefix(':').unwrap_or(tz);
+            let candidate = if Path::new(spec).is_absolute() {
+                PathBuf::from(spec)
+            } else {
+                PathBuf::from("/usr/share/zoneinfo").join(spec)
+            };
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                if let Some(offset) = parse_tzif_offset(&bytes, unix_secs) {
+                    return offset;
+                }
+            }
+            if let Some(offset) = parse_simple_posix_tz_offset(spec) {
+                return offset;
+            }
+        }
+    }
+    if let Ok(bytes) = std::fs::read("/etc/localtime") {
+        if let Some(offset) = parse_tzif_offset(&bytes, unix_secs) {
+            return offset;
+        }
+    }
+    0
+}
+
+fn parse_simple_posix_tz_offset(spec: &str) -> Option<i64> {
+    // Handle fixed POSIX TZ strings without DST rules like `CST-8` or `EST+5:00`.
+    let mut chars = spec.chars().peekable();
+    if chars.peek() == Some(&'<') {
+        chars.next();
+        for ch in chars.by_ref() {
+            if ch == '>' {
+                break;
+            }
+        }
+    } else {
+        while chars.peek().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+            chars.next();
+        }
+    }
+    let rest: String = chars.collect();
+    if rest.is_empty() || rest.contains(',') {
+        return None;
+    }
+    // POSIX TZ sign is inverted: negative means east of UTC (`CST-8` == +08:00).
+    let (sign, digits) = if let Some(r) = rest.strip_prefix('-') {
+        (1i64, r)
+    } else if let Some(r) = rest.strip_prefix('+') {
+        (-1i64, r)
+    } else {
+        (-1i64, rest.as_str())
+    };
+    let mut parts = digits.split(':');
+    let hours: i64 = parts.next()?.parse().ok()?;
+    let mins: i64 = parts.next().map(|s| s.parse().ok()).unwrap_or(Some(0))?;
+    let secs: i64 = parts.next().map(|s| s.parse().ok()).unwrap_or(Some(0))?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + mins * 60 + secs))
+}
+
+fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(slice))
+}
+
+fn read_be_i32(data: &[u8], offset: usize) -> Option<i32> {
+    let slice: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+    Some(i32::from_be_bytes(slice))
+}
+
+fn read_be_i64(data: &[u8], offset: usize) -> Option<i64> {
+    let slice: [u8; 8] = data.get(offset..offset + 8)?.try_into().ok()?;
+    Some(i64::from_be_bytes(slice))
+}
+
+fn parse_tzif_offset(data: &[u8], unix_secs: i64) -> Option<i64> {
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let version = data[4];
+    let isutcnt = read_be_u32(data, 20)? as usize;
+    let isstdcnt = read_be_u32(data, 24)? as usize;
+    let leapcnt = read_be_u32(data, 28)? as usize;
+    let timecnt = read_be_u32(data, 32)? as usize;
+    let typecnt = read_be_u32(data, 36)? as usize;
+    let charcnt = read_be_u32(data, 40)? as usize;
+
+    let (base, is_64, timecnt, typecnt) = if version >= b'2' {
+        let v1_body = timecnt
+            .checked_mul(5)?
+            .checked_add(typecnt.checked_mul(6)?)?
+            .checked_add(charcnt)?
+            .checked_add(leapcnt.checked_mul(8)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        let h2 = 44usize.checked_add(v1_body)?;
+        if data.get(h2..h2 + 4) != Some(b"TZif") || data.len() < h2 + 44 {
+            return None;
+        }
+        let t2 = read_be_u32(data, h2 + 32)? as usize;
+        let ty2 = read_be_u32(data, h2 + 36)? as usize;
+        (h2 + 44, true, t2, ty2)
+    } else {
+        (44, false, timecnt, typecnt)
+    };
+
+    if typecnt == 0 {
+        return None;
+    }
+    let time_size = if is_64 { 8 } else { 4 };
+    let transitions_bytes = timecnt.checked_mul(time_size)?;
+    let types_offset = base.checked_add(transitions_bytes)?;
+    let ttinfo_offset = types_offset.checked_add(timecnt)?;
+    if data.len() < ttinfo_offset.checked_add(typecnt.checked_mul(6)?)? {
+        return None;
+    }
+
+    let type_index = if timecnt == 0 {
+        0usize
+    } else {
+        // Binary search for the last transition <= unix_secs.
+        let mut lo = 0usize;
+        let mut hi = timecnt;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ts = if is_64 {
+                read_be_i64(data, base + mid * 8)?
+            } else {
+                i64::from(read_be_i32(data, base + mid * 4)?)
+            };
+            if ts <= unix_secs {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            0usize
+        } else {
+            usize::from(*data.get(types_offset + lo - 1)?)
+        }
+    };
+    if type_index >= typecnt {
+        return None;
+    }
+    let gmtoff = read_be_i32(data, ttinfo_offset + type_index * 6)?;
+    Some(i64::from(gmtoff))
+}
+
+pub(crate) fn local_now() -> CivilDateTime {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let unix_secs = duration.as_secs() as i64;
+    let micros = duration.subsec_micros();
+    let offset = local_utc_offset_seconds(unix_secs);
+    civil_from_unix_secs(unix_secs.saturating_add(offset), micros)
+}
+
+pub(crate) fn local_iso_now() -> String {
+    local_now().format_iso()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,5 +1452,61 @@ mod tests {
             err("database_internal").http_status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn civil_datetime_round_trip_and_weekday_match_python() {
+        // 2026-11-30 09:30:00 is a Monday (weekday = 0).
+        let dt = CivilDateTime {
+            year: 2026,
+            month: 11,
+            day: 30,
+            hour: 9,
+            minute: 30,
+            second: 0,
+            microsecond: 0,
+            weekday: 0,
+        };
+        let secs = unix_secs_from_civil(&dt);
+        let back = civil_from_unix_secs(secs, 0);
+        assert_eq!(back, dt);
+        assert_eq!(back.format_iso_no_micros(), "2026-11-30T09:30:00");
+
+        // 1970-01-01 00:00:00 is a Thursday (weekday = 3).
+        let epoch = civil_from_unix_secs(0, 0);
+        assert_eq!(epoch.year, 1970);
+        assert_eq!(epoch.month, 1);
+        assert_eq!(epoch.day, 1);
+        assert_eq!(epoch.weekday, 3);
+    }
+
+    #[test]
+    fn posix_tz_offset_parser_handles_east_and_west() {
+        assert_eq!(parse_simple_posix_tz_offset("CST-8"), Some(28_800));
+        assert_eq!(parse_simple_posix_tz_offset("EST+5"), Some(-18_000));
+        assert_eq!(parse_simple_posix_tz_offset("IST-5:30"), Some(19_800));
+    }
+
+    #[test]
+    fn parse_json_body_enforces_exact_and_type_checks() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let ok = parse_json_body(br#"{"name":"a"}"#, &headers, false, false, Some(&["name"]));
+        assert!(ok.is_ok());
+
+        let unknown = parse_json_body(
+            br#"{"name":"a","extra":1,"bad":2}"#,
+            &headers,
+            false,
+            false,
+            Some(&["name"]),
+        );
+        assert_eq!(unknown.unwrap_err(), "Unexpected field(s): bad, extra");
+
+        let array = parse_json_body(b"[1,2]", &headers, false, false, None);
+        assert_eq!(array.unwrap_err(), "Request body must be a JSON object");
+
+        let empty = parse_json_body(b"", &headers, false, false, Some(&["name"]));
+        assert_eq!(empty.unwrap(), Map::new());
     }
 }

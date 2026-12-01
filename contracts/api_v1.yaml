@@ -38357,11 +38357,11 @@ paths:
       operationId: api_v1_devices_v4_device_fabric_4_get
       tags:
       - capabilities
-      summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services,
-        graph)
+      summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces,
+        services, graph)
       description: Projects existing node registries, live manifests, SSH hosts, model services, distributed
-        workspaces, network observations and exports through the Rust tofu-fabric authority. Never returns secrets
-        or credentials.
+        workspaces, network observations and exports through the Rust tofu-fabric authority. Never returns
+        secrets or credentials.
       parameters: []
       responses:
         '200':
@@ -38379,10 +38379,10 @@ paths:
                     type: object
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
         '503':
           description: Resource Fabric binary or storage unavailable
           content:
@@ -38396,8 +38396,8 @@ paths:
         rule: /api/v4/devices/fabric
         transport: http
         responseContract: tofu.api/v4
-        summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services,
-          graph)
+        summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces,
+          services, graph)
         tags:
         - capabilities
         scope: ''
@@ -38413,8 +38413,8 @@ paths:
       - capabilities
       summary: Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants,
         services, network exports)
-      description: Validates the full resulting inventory through the Rust tofu-fabric authority before committing
-        via storage CAS and publishing devices.changed.
+      description: Validates the full resulting inventory through the Rust tofu-fabric authority before
+        committing via storage CAS and publishing devices.changed.
       parameters: []
       responses:
         '200':
@@ -38432,10 +38432,10 @@ paths:
                     type: object
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
         '400':
           description: Invalid fabric configuration or contract refusal
           content:
@@ -38498,8 +38498,8 @@ paths:
         rule: /api/v4/devices/fabric/config
         transport: http
         responseContract: tofu.api/v4
-        summary: Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants,
-          services, network exports)
+        summary: Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces,
+          grants, services, network exports)
         tags:
         - capabilities
         scope: ''
@@ -38514,8 +38514,8 @@ paths:
       tags:
       - capabilities
       summary: Run basic read-only discovery on an owner-registered SSH host without installing ToFu
-      description: Executes the Rust tofu-fabric SSH discovery probe against the registered host, persists the
-        resulting NodeManifest snapshot and returns it.
+      description: Executes the Rust tofu-fabric SSH discovery probe against the registered host, persists
+        the resulting NodeManifest snapshot and returns it.
       parameters:
       - name: node_id
         in: path
@@ -38538,10 +38538,10 @@ paths:
                     type: object
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-                  retain their declared boundaries.
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
         '404':
           description: SSH host not found
           content:
@@ -51238,6 +51238,35 @@ paths:
                 - action
                 - provider
                 - method
+                - api_key
+                - expected_revision
+                properties:
+                  action:
+                    const: add
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  method:
+                    const: api_credit
+                  api_key:
+                    type: string
+                    minLength: 1
+                    maxLength: 16384
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+                  alias:
+                    type: string
+                    maxLength: 128
+                  base_url:
+                    type: string
+                    maxLength: 2048
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - method
                 - account_id
                 - expected_revision
                 properties:
@@ -51289,6 +51318,39 @@ paths:
                   alias:
                     type: string
                     maxLength: 128
+              - type: object
+                additionalProperties: false
+                required:
+                - action
+                - provider
+                - method
+                - account_id
+                - api_key
+                - expected_revision
+                properties:
+                  action:
+                    const: reauth
+                  provider:
+                    type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  method:
+                    const: api_credit
+                  account_id:
+                    type: string
+                    pattern: ^oa_[a-f0-9]{32}$
+                  api_key:
+                    type: string
+                    minLength: 1
+                    maxLength: 16384
+                  expected_revision:
+                    type: integer
+                    minimum: 0
+                  alias:
+                    type: string
+                    maxLength: 128
+                  base_url:
+                    type: string
+                    maxLength: 2048
               - type: object
                 additionalProperties: false
                 required:
@@ -61519,8 +61581,8 @@ paths:
                     maxLength: 256
                     pattern: \S
                   - type: 'null'
-                  description: Economical model for delegate_project_work(tier='fast'); null clears it and falls
-                    back to workerModel.
+                  description: Economical model for delegate_project_work(tier='fast'); null clears it
+                    and falls back to workerModel.
                 reviewerModel:
                   anyOf:
                   - type: string
@@ -61528,8 +61590,8 @@ paths:
                     maxLength: 256
                     pattern: \S
                   - type: 'null'
-                  description: Model for independent review-loop reviewers; null clears it and falls back to
-                    workerModel.
+                  description: Model for independent review-loop reviewers; null clears it and falls back
+                    to workerModel.
                 workerThinkingDepth:
                   anyOf:
                   - enum:
@@ -61540,8 +61602,8 @@ paths:
                     - xhigh
                     - max
                   - type: 'null'
-                  description: Thinking depth for delegated Workers decoupled from the Coordinator's own thinkingDepth;
-                    null restores inheritance.
+                  description: Thinking depth for delegated Workers decoupled from the Coordinator's own
+                    thinkingDepth; null restores inheritance.
       security:
       - bearerAuth:
         - conversations

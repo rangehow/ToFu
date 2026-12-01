@@ -117,8 +117,8 @@ summary.thinking-header::-webkit-details-marker{display:none}
  * .bilingual-* so the transition is seamless; colors lean on CSS
  * variables / low-alpha accent so they hold up on light/tofu themes. */
 .translate-loading{margin-top:10px;border:1px solid var(--accent-subtle);border-radius:var(--radius-sm);background:linear-gradient(180deg,rgba(110,86,207,0.07),rgba(110,86,207,0.02));overflow:hidden;position:relative;contain:layout style}
-.translate-loading::before{content:"";position:absolute;top:0;left:-40%;width:40%;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:translate-sheen 1.8s ease-in-out infinite;opacity:.7}
-@keyframes translate-sheen{0%{left:-40%}100%{left:100%}}
+.translate-loading::before{content:"";position:absolute;top:0;left:0;width:40%;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:translate-sheen 1.8s ease-in-out infinite;opacity:.7}
+@keyframes translate-sheen{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}
 .translate-loading-head{display:flex;align-items:center;gap:var(--space-2);padding:9px 13px}
 .translate-loading.has-preview .translate-loading-head{border-bottom:1px solid var(--accent-subtle)}
 .translate-loading-label{font-size:var(--font-size-sm);font-weight:600;letter-spacing:.02em;color:var(--accent);background:linear-gradient(90deg,var(--accent) 0%,var(--text-secondary) 50%,var(--accent) 100%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:translate-shimmer 2.4s linear infinite}

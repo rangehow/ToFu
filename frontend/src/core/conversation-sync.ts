@@ -174,6 +174,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
   private readonly roundScope = ++roundDirectoryScope;
   private roundOwner = 0;
 
+  get hasRoundDirectoryOwner(): boolean { return this.roundOwner > 0; }
   get roundDirectoryRevision(): string { return `${this.roundScope}:${this.roundOwner}:${this.roundRevision}`; }
   // History reads awaiting a head the live stream reports; one per read flight.
   private readonly headWaiters = new Set<{ sequence: number; settle(reached: boolean): void }>();

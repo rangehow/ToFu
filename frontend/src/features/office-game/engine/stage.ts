@@ -113,9 +113,11 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
     if(!insetsMoving())insets={...targetInsets};
     setInsets(camera,insets);
   }
-  function resize(){
+  function resize(entries?: ResizeObserverEntry[]){
     if(disposed)return;
-    const width=host.clientWidth||960,height=host.clientHeight||720;
+    const rect=entries?.[0]?.contentRect;
+    const width=(rect&&rect.width)||(host.isConnected?host.clientWidth:0)||960;
+    const height=(rect&&rect.height)||(host.isConnected?host.clientHeight:0)||720;
     dpr=window.devicePixelRatio||1;
     const w=Math.round(width*dpr),h=Math.round(height*dpr);
     if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;metrics.resizes++;}
@@ -253,6 +255,7 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
       next.setStill?.(still());loop.wake();
     },
     setInsets(next:Insets){
+      if(next.top===targetInsets.top&&next.right===targetInsets.right&&next.bottom===targetInsets.bottom&&next.left===targetInsets.left)return;
       targetInsets={...next};
       if(still()||!scene){insets={...next};setInsets(camera,insets);}
       signature='';loop.wake();

@@ -155,7 +155,6 @@ import { createExplicitFallbackRecovery } from '../conversation/application/expl
 import { configuredFallbackPhaseOffer } from '../conversation/presentation/live-phase';
 
 import { createComposerTranslationStatus } from '../conversation/application/composer-translation-status';
-import { createPreferenceActionsController } from '../features/memory/preference-actions';
 import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
 import { createGlobalRouterEntry } from '../features/global-router';
 import { createRouterWatchdogEntry } from '../features/router-watchdog';
@@ -940,40 +939,51 @@ function _removeTranslatingBubble(conversationId) {
   sendPreparationOverlay.remove(conversationId);
 }
 
-const preferenceActionsController = createPreferenceActionsController({
-  resolvePendingPreference: async (pendingId, accept) => {
-    await Api.profile.resolvePending(pendingId, accept);
-  },
-  undoContextChange: async (changeId) => {
-    await Api.userContext.undo(changeId);
-  },
-  translate: (key) => t(key),
-  iconHtml: (name, size) => Icon(name, size),
-  reportResolveFailure: (error) => {
-    console.warn('[resolvePreference] failed', error);
-    if (typeof showToast === 'function') {
-      showToast('⚠️', 'Error', String(error), 4000);
-    }
-  },
-  reportUndoFailure: (error) => {
-    const detail = error && typeof error === 'object' && 'message' in error
-      ? error.message : error;
-    if (typeof showToast === 'function') {
-      showToast('⚠️', t('context.undoFailed'), String(detail), 4000);
-    }
-  },
-});
+let _preferenceActionsPromise = null;
+function _getPreferenceActionsController() {
+  if (!_preferenceActionsPromise) {
+    _preferenceActionsPromise = loadLazyFeature(
+      'preferenceActions', () => import('../features/memory/preference-actions'),
+    ).then(({ createPreferenceActionsController }) => createPreferenceActionsController({
+      resolvePendingPreference: async (pendingId, accept) => {
+        await Api.profile.resolvePending(pendingId, accept);
+      },
+      undoContextChange: async (changeId) => {
+        await Api.userContext.undo(changeId);
+      },
+      translate: (key) => t(key),
+      iconHtml: (name, size) => Icon(name, size),
+      reportResolveFailure: (error) => {
+        console.warn('[resolvePreference] failed', error);
+        if (typeof showToast === 'function') {
+          showToast('⚠️', 'Error', String(error), 4000);
+        }
+      },
+      reportUndoFailure: (error) => {
+        const detail = error && typeof error === 'object' && 'message' in error
+          ? error.message : error;
+        if (typeof showToast === 'function') {
+          showToast('⚠️', t('context.undoFailed'), String(detail), 4000);
+        }
+      },
+    })).catch((error) => {
+      _preferenceActionsPromise = null;
+      throw error;
+    });
+  }
+  return _preferenceActionsPromise;
+}
 
 /** @param {Element|null} button @param {string} pendingId @param {boolean} accept */
 async function resolvePreference(button, pendingId, accept) {
-  await preferenceActionsController.resolvePreference(
-    button, pendingId, Boolean(accept),
-  );
+  const controller = await _getPreferenceActionsController();
+  await controller.resolvePreference(button, pendingId, Boolean(accept));
 }
 
 /** @param {HTMLButtonElement|null} button @param {string} changeId */
 async function undoContextChange(button, changeId) {
-  await preferenceActionsController.undoContextChange(button, changeId);
+  const controller = await _getPreferenceActionsController();
+  await controller.undoContextChange(button, changeId);
 }
 
 /** @param {any} conversation */
@@ -4282,593 +4292,26 @@ const _FEATURE_ENTRY_POINTS = [
 _FEATURE_ENTRY_POINTS.forEach(_installFeatureStub);
 runtimeScope._FEATURE_ENTRY_POINTS = Object.freeze(_FEATURE_ENTRY_POINTS.slice());
 /* ===== migrated source: export-images.js ===== */
-/* ══════════════════════════════════════════════════════════════
-   Export Assistant Message to Phone-Screen Images (9:16, 1080×1920)
-   ══════════════════════════════════════════════════════════════ */
-
+/* Lazy adapter for phone-screen image export (frontend/src/features/export-images.ts). */
 const ExportImages = (() => {
-  // ── Lazy-load html2canvas (199KB) on first use ─────────────
-  let _html2canvasReady = null;
-  function _ensureHtml2Canvas() {
-    if (html2canvas) return Promise.resolve();
-    if (_html2canvasReady) return _html2canvasReady;
-    _html2canvasReady = loadHtml2Canvas().then((module) => { html2canvas = module; });
-    return _html2canvasReady;
+  function _ports() {
+    return {
+      getActiveConv: () => (typeof getActiveConv === 'function' ? getActiveConv() : null),
+      getTurn: (convId, turnId) => runtimeScope.ConversationTurnStore
+        ?.ensureRuntimeStore?.(convId)?.getState?.().turnsById?.[turnId],
+      icon: (name, size) => (typeof Icon === 'function' ? Icon(name, size) : ''),
+      showToast: (iconOrMsg, title, detail) => {
+        if (typeof showToast === 'function') showToast(iconOrMsg, title, detail);
+      },
+    };
   }
-
-  // ── Constants ──────────────────────────────────────────────
-  const PAGE_W = 1080;
-  const PAGE_H = 1920;
-  const PAD_X = 72;
-  const PAD_TOP = 100;
-  const PAD_BOT = 120; // extra room for page number footer
-  const CONTENT_W = PAGE_W - PAD_X * 2;
-  const CONTENT_H = PAGE_H - PAD_TOP - PAD_BOT;
-  const SCALE = 2; // render at 2x for crisp text
-
-  // ── Theme colors (dark) ────────────────────────────────────
-  const THEME = {
-    bg:       '#0a0a0c',
-    bgCard:   '#111115',
-    text:     '#e8e8ed',
-    textSec:  '#9898a8',
-    textTer:  '#6a6a7a',
-    accent:   '#6e56cf',
-    border:   '#2a2a35',
-    codeBg:   '#111115',
-    blockBg:  '#1a1a21',
+  function _load() {
+    return loadLazyFeature('exportImages', () => import('../features/export-images'));
+  }
+  return {
+    exportMessage: (turnId) => _load().then((mod) => mod.exportMessage(turnId, _ports())),
+    exportMessageWithPreview: (turnId) => _load().then((mod) => mod.exportMessageWithPreview(turnId, _ports())),
   };
-
-  /**
-   * Main entry: export an assistant Turn by stable identity.
-   */
-  async function exportMessage(turnId) {
-    const conv = getActiveConv();
-    if (!conv) return;
-    const turn = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conv.id)
-      ?.getState?.().turnsById?.[turnId];
-    if (!turn || !['assistant', 'planner'].includes(turn.actor)) return;
-
-    // Show progress toast
-    const toastId = _showProgress('Preparing export…', 0);
-
-    try {
-      // 1. Get the rendered HTML from the DOM
-      const msgEl = Array.from(document.querySelectorAll('[data-turn-id]'))
-        .find(node => node.dataset.turnId === turnId);
-      if (!msgEl) throw new Error('Message element not found');
-
-      const mdEl = msgEl.querySelector('.md-content');
-      if (!mdEl) throw new Error('No content to export');
-
-      // 2. Build the offscreen container
-      const { container, contentDiv } = _createOffscreenContainer();
-      document.body.appendChild(container);
-
-      // 3. Clone content into the measurement container
-      const clonedContent = mdEl.cloneNode(true);
-      // Remove any user-content class (it changes white-space handling)
-      clonedContent.classList.remove('user-content');
-      contentDiv.appendChild(clonedContent);
-
-      // 4. Wait for any images/fonts to settle
-      await new Promise(r => setTimeout(r, 200));
-
-      // 5. Measure & split into pages
-      const pages = _splitIntoPages(contentDiv);
-      _updateProgress(toastId, `Rendering ${pages.length} page(s)…`, 10);
-
-      // 6. Render each page to canvas
-      const images = [];
-      for (let i = 0; i < pages.length; i++) {
-        const pct = 10 + Math.round((i / pages.length) * 80);
-        _updateProgress(toastId, `Rendering page ${i + 1}/${pages.length}…`, pct);
-
-        const canvas = await _renderPage(contentDiv, pages[i], i, pages.length);
-        images.push(canvas);
-      }
-
-      // 7. Download
-      _updateProgress(toastId, 'Downloading…', 95);
-      await _downloadImages(images);
-
-      // 8. Cleanup
-      document.body.removeChild(container);
-      _updateProgress(toastId, `✅ Exported ${images.length} image(s)`, 100);
-      setTimeout(() => _removeProgress(toastId), 2500);
-
-    } catch (err) {
-      console.error('[ExportImages] Error:', err);
-      _updateProgress(toastId, `❌ Export failed: ${err.message}`, -1);
-      setTimeout(() => _removeProgress(toastId), 4000);
-    }
-  }
-
-  // ── Create offscreen measuring/rendering container ─────────
-  function _createOffscreenContainer() {
-    const container = document.createElement('div');
-    container.id = 'export-offscreen';
-    container.style.cssText = `
-      position: fixed; left: -9999px; top: 0; z-index: -1;
-      width: ${CONTENT_W}px; overflow: hidden;
-      background: ${THEME.bg}; color: ${THEME.text};
-      font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
-    `;
-
-    const contentDiv = document.createElement('div');
-    contentDiv.className = 'md-content export-md-content';
-    contentDiv.style.cssText = `
-      width: ${CONTENT_W}px;
-      font-size: 17px;
-      line-height: 1.8;
-      color: ${THEME.text};
-      overflow: visible;
-    `;
-
-    container.appendChild(contentDiv);
-    return { container, contentDiv };
-  }
-
-  // ── Split content into page ranges ─────────────────────────
-  // Returns array of { startY, endY } for each page slice
-  function _splitIntoPages(contentDiv) {
-    const totalHeight = contentDiv.scrollHeight;
-    if (totalHeight <= CONTENT_H) {
-      return [{ startY: 0, endY: totalHeight }];
-    }
-
-    const pages = [];
-    let currentY = 0;
-
-    while (currentY < totalHeight) {
-      let endY = currentY + CONTENT_H;
-      if (endY >= totalHeight) {
-        pages.push({ startY: currentY, endY: totalHeight });
-        break;
-      }
-
-      // Try to find a good break point (between block elements)
-      const breakY = _findBreakPoint(contentDiv, currentY, endY);
-      pages.push({ startY: currentY, endY: breakY });
-      currentY = breakY;
-    }
-
-    return pages;
-  }
-
-  // ── Find a good break point near targetY ───────────────────
-  function _findBreakPoint(contentDiv, startY, targetY) {
-    // Walk all top-level children and find the last one that ends before targetY
-    const children = contentDiv.children;
-    let bestBreak = targetY;
-
-    // Check all descendant elements for break points
-    const allElements = contentDiv.querySelectorAll('p, h1, h2, h3, h4, li, pre, blockquote, table, hr, .code-header, .katex-display, br');
-    let lastGoodBreak = startY + CONTENT_H * 0.3; // minimum 30% fill
-
-    for (const el of allElements) {
-      const rect = el.getBoundingClientRect();
-      const containerRect = contentDiv.getBoundingClientRect();
-      const elBottom = rect.bottom - containerRect.top;
-      const elTop = rect.top - containerRect.top;
-
-      // We want elements that end within our page range
-      if (elBottom > startY && elBottom <= targetY) {
-        // Break after this element
-        if (elBottom > lastGoodBreak) {
-          lastGoodBreak = elBottom;
-        }
-      }
-      // If element starts before target but extends past, break before it
-      if (elTop > startY + CONTENT_H * 0.3 && elTop <= targetY && elBottom > targetY) {
-        if (elTop > startY + CONTENT_H * 0.2) {
-          bestBreak = elTop;
-          return bestBreak;
-        }
-      }
-    }
-
-    return lastGoodBreak > startY ? lastGoodBreak : targetY;
-  }
-
-  // ── Render a single page to canvas ─────────────────────────
-  async function _renderPage(contentDiv, pageRange, pageIdx, totalPages) {
-    const { startY, endY } = pageRange;
-    const sliceH = endY - startY;
-
-    // Create a wrapper with exact page dimensions
-    const pageDiv = document.createElement('div');
-    pageDiv.style.cssText = `
-      width: ${PAGE_W}px;
-      height: ${PAGE_H}px;
-      background: ${THEME.bg};
-      position: fixed;
-      left: -9999px;
-      top: 0;
-      z-index: -1;
-      overflow: hidden;
-    `;
-
-    // ── Decorative header gradient bar ──
-    const headerBar = document.createElement('div');
-    headerBar.style.cssText = `
-      position: absolute; top: 0; left: 0; right: 0; height: 4px;
-      background: linear-gradient(90deg, ${THEME.accent}, #a78bfa, #6e56cf);
-    `;
-    pageDiv.appendChild(headerBar);
-
-    // ── Page number / branding (top-right) ──
-    if (totalPages > 1) {
-      const pageLabel = document.createElement('div');
-      pageLabel.style.cssText = `
-        position: absolute; top: 24px; right: ${PAD_X}px;
-        font-size: 13px; color: ${THEME.textTer};
-        font-family: 'JetBrains Mono', monospace;
-        letter-spacing: 0.05em;
-      `;
-      pageLabel.textContent = `${pageIdx + 1} / ${totalPages}`;
-      pageDiv.appendChild(pageLabel);
-    }
-
-    // ── Brand label (top-left) ──
-    const brand = document.createElement('div');
-    brand.style.cssText = `
-      position: absolute; top: 22px; left: ${PAD_X}px;
-      font-size: 14px; font-weight: 700; letter-spacing: -0.02em;
-      background: linear-gradient(135deg, ${THEME.accent}, #a78bfa);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
-    `;
-    brand.textContent = '✦ Claude';
-    pageDiv.appendChild(brand);
-
-    // ── Content viewport ──
-    const viewport = document.createElement('div');
-    viewport.style.cssText = `
-      position: absolute;
-      left: ${PAD_X}px;
-      top: ${PAD_TOP}px;
-      width: ${CONTENT_W}px;
-      height: ${CONTENT_H}px;
-      overflow: hidden;
-    `;
-
-    // Clone the full content and offset it
-    const contentClone = contentDiv.cloneNode(true);
-    contentClone.style.cssText = `
-      position: absolute;
-      top: ${-startY}px;
-      left: 0;
-      width: ${CONTENT_W}px;
-      font-size: 17px;
-      line-height: 1.8;
-      color: ${THEME.text};
-    `;
-    viewport.appendChild(contentClone);
-    pageDiv.appendChild(viewport);
-
-    // ── Footer watermark ──
-    const footer = document.createElement('div');
-    footer.style.cssText = `
-      position: absolute;
-      bottom: 32px;
-      left: 0; right: 0;
-      text-align: center;
-      font-size: 11px;
-      color: ${THEME.textTer};
-      font-family: 'JetBrains Mono', monospace;
-      opacity: 0.5;
-    `;
-    footer.textContent = 'Generated by Tofu';
-    pageDiv.appendChild(footer);
-
-    // ── Bottom gradient bar (mirror of top) ──
-    const footerBar = document.createElement('div');
-    footerBar.style.cssText = `
-      position: absolute; bottom: 0; left: 0; right: 0; height: 3px;
-      background: linear-gradient(90deg, #a78bfa, ${THEME.accent});
-      opacity: 0.5;
-    `;
-    pageDiv.appendChild(footerBar);
-
-    document.body.appendChild(pageDiv);
-
-    // Lazy-load & use html2canvas to render
-    await _ensureHtml2Canvas();
-    const canvas = await html2canvas(pageDiv, {
-      width: PAGE_W,
-      height: PAGE_H,
-      scale: SCALE,
-      backgroundColor: THEME.bg,
-      useCORS: true,
-      logging: false,
-      // Ensure fonts are rendered
-      onclone: (doc) => {
-        // Copy computed styles for code blocks, etc.
-        const styles = doc.querySelectorAll('style, link[rel="stylesheet"]');
-        // html2canvas handles this automatically
-      }
-    });
-
-    document.body.removeChild(pageDiv);
-    return canvas;
-  }
-
-  // ── Download images ────────────────────────────────────────
-  async function _downloadImages(canvases) {
-    const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
-    const prefix = `chat-export-${timestamp}`;
-
-    if (canvases.length === 1) {
-      // Single image — direct download
-      const blob = await _canvasToBlob(canvases[0]);
-      _downloadBlob(blob, `${prefix}.png`);
-    } else {
-      // Multiple images — download individually with slight delay
-      for (let i = 0; i < canvases.length; i++) {
-        const blob = await _canvasToBlob(canvases[i]);
-        _downloadBlob(blob, `${prefix}-${String(i + 1).padStart(2, '0')}.png`);
-        // Small delay to avoid browser throttling
-        if (i < canvases.length - 1) {
-          await new Promise(r => setTimeout(r, 300));
-        }
-      }
-    }
-  }
-
-  function _canvasToBlob(canvas) {
-    return new Promise(resolve => {
-      canvas.toBlob(blob => resolve(blob), 'image/png');
-    });
-  }
-
-  // Synchronous blob creation for preview (avoids async per-card)
-  function _canvasToBlobSync(canvas) {
-    try {
-      const dataUrl = canvas.toDataURL('image/png');
-      const parts = dataUrl.split(',');
-      const mime = parts[0].match(/:(.*?);/)[1];
-      const bstr = atob(parts[1]);
-      const n = bstr.length;
-      const u8 = new Uint8Array(n);
-      for (let i = 0; i < n; i++) u8[i] = bstr.charCodeAt(i);
-      return new Blob([u8], { type: mime });
-    } catch {
-      return null;
-    }
-  }
-
-  function _downloadBlob(blob, filename) {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => {
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    }, 100);
-  }
-
-  // ── Progress toast helpers ─────────────────────────────────
-  let _toastCounter = 0;
-
-  function _showProgress(text, pct) {
-    const id = `export-progress-${++_toastCounter}`;
-    const el = document.createElement('div');
-    el.id = id;
-    el.className = 'export-progress-toast';
-    el.innerHTML = `
-      <div class="export-progress-icon">${Icon('image', 18)}</div>
-      <div class="export-progress-body">
-        <div class="export-progress-text">${text}</div>
-        <div class="export-progress-bar-wrap">
-          <div class="export-progress-bar-fill" style="width:${Math.max(pct, 0)}%"></div>
-        </div>
-      </div>
-    `;
-    const container = document.getElementById('toastContainer');
-    if (container) container.appendChild(el);
-    return id;
-  }
-
-  function _updateProgress(id, text, pct) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    const textEl = el.querySelector('.export-progress-text');
-    const barEl = el.querySelector('.export-progress-bar-fill');
-    if (textEl) textEl.textContent = text;
-    if (barEl) barEl.style.width = `${Math.max(pct, 0)}%`;
-    if (pct >= 100 || pct < 0) {
-      el.classList.add(pct >= 100 ? 'done' : 'error');
-    }
-  }
-
-  function _removeProgress(id) {
-    const el = document.getElementById(id);
-    if (el) {
-      el.style.opacity = '0';
-      el.style.transform = 'translateX(100%)';
-      setTimeout(() => el.remove(), 300);
-    }
-  }
-
-  // ── Preview modal (optional — shows all pages before download) ──
-  async function exportMessageWithPreview(turnId) {
-    const conv = getActiveConv();
-    if (!conv) return;
-    const turn = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conv.id)
-      ?.getState?.().turnsById?.[turnId];
-    if (!turn || !['assistant', 'planner'].includes(turn.actor)) return;
-
-    const toastId = _showProgress('Preparing preview…', 0);
-
-    try {
-      const msgEl = Array.from(document.querySelectorAll('[data-turn-id]'))
-        .find(node => node.dataset.turnId === turnId);
-      if (!msgEl) throw new Error('Message element not found');
-      const mdEl = msgEl.querySelector('.md-content');
-      if (!mdEl) throw new Error('No content to export');
-
-      const { container, contentDiv } = _createOffscreenContainer();
-      document.body.appendChild(container);
-
-      const clonedContent = mdEl.cloneNode(true);
-      clonedContent.classList.remove('user-content');
-      contentDiv.appendChild(clonedContent);
-      await new Promise(r => setTimeout(r, 200));
-
-      const pages = _splitIntoPages(contentDiv);
-      _updateProgress(toastId, `Rendering ${pages.length} page(s)…`, 10);
-
-      const canvases = [];
-      for (let i = 0; i < pages.length; i++) {
-        const pct = 10 + Math.round((i / pages.length) * 80);
-        _updateProgress(toastId, `Rendering page ${i + 1}/${pages.length}…`, pct);
-        const canvas = await _renderPage(contentDiv, pages[i], i, pages.length);
-        canvases.push(canvas);
-      }
-
-      document.body.removeChild(container);
-      _updateProgress(toastId, '✅ Preview ready', 100);
-      setTimeout(() => _removeProgress(toastId), 1500);
-
-      // Show preview modal
-      _showPreviewModal(canvases);
-
-    } catch (err) {
-      console.error('[ExportImages] Error:', err);
-      _updateProgress(toastId, `❌ Export failed: ${err.message}`, -1);
-      setTimeout(() => _removeProgress(toastId), 4000);
-    }
-  }
-
-  let _previewModalEscHandler = null;
-  function _showPreviewModal(canvases) {
-    // Remove any existing modal
-    const existing = document.getElementById('export-preview-modal');
-    if (existing) {
-      // Revoke any old blob URLs to free memory
-      existing.querySelectorAll('img[src^="blob:"]').forEach(img => URL.revokeObjectURL(img.src));
-      existing.remove();
-    }
-    if (_previewModalEscHandler) {
-      document.removeEventListener('keydown', _previewModalEscHandler);
-      _previewModalEscHandler = null;
-    }
-
-    const overlay = document.createElement('div');
-    overlay.id = 'export-preview-modal';
-    overlay.className = 'export-preview-overlay';
-
-    // Track blob URLs so we can revoke on close
-    const blobUrls = [];
-    function _cleanup() {
-      blobUrls.forEach(u => URL.revokeObjectURL(u));
-      blobUrls.length = 0;
-      overlay.remove();
-      document.removeEventListener('keydown', escHandler);
-      if (_previewModalEscHandler === escHandler) _previewModalEscHandler = null;
-    }
-
-    overlay.onclick = (e) => {
-      if (e.target === overlay) _cleanup();
-    };
-
-    // ── Toolbar (matches CSS .epv-toolbar) ──
-    const toolbar = document.createElement('div');
-    toolbar.className = 'epv-toolbar';
-    toolbar.innerHTML = `
-      <span style="font-size:15px;display:flex;align-items:center;gap:6px">
-        ${Icon('image', 16)} <strong>Export Preview</strong>
-        <span style="opacity:0.6;font-weight:400">${canvases.length} page${canvases.length > 1 ? 's' : ''}</span>
-      </span>
-      <button class="primary" id="exportDownloadAll">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-          <polyline points="7 10 12 15 17 10"/>
-          <line x1="12" y1="15" x2="12" y2="3"/>
-        </svg>
-        Download All
-      </button>
-      <button id="exportCloseBtn">✕ Close</button>
-    `;
-    overlay.appendChild(toolbar);
-
-    // ── Pages grid (matches CSS .epv-grid > .epv-card) ──
-    const grid = document.createElement('div');
-    grid.className = 'epv-grid';
-
-    canvases.forEach((canvas, i) => {
-      const card = document.createElement('div');
-      card.className = 'epv-card';
-
-      // Use blob URL instead of data URL — far less memory pressure
-      const img = document.createElement('img');
-      const blob = _canvasToBlobSync(canvas);
-      if (blob) {
-        const blobUrl = URL.createObjectURL(blob);
-        blobUrls.push(blobUrl);
-        img.src = blobUrl;
-      } else {
-        // Fallback: toDataURL (synchronous but heavier)
-        img.src = canvas.toDataURL('image/png');
-      }
-      img.alt = `Page ${i + 1}`;
-      img.loading = 'lazy';
-
-      const label = document.createElement('div');
-      label.className = 'epv-label';
-      label.innerHTML = `
-        <span>Page ${i + 1}</span>
-        <button class="epv-card-dl" data-idx="${i}" title="Download this page">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="7 10 12 15 17 10"/>
-            <line x1="12" y1="15" x2="12" y2="3"/>
-          </svg>
-        </button>
-      `;
-
-      card.appendChild(img);
-      card.appendChild(label);
-      grid.appendChild(card);
-    });
-
-    overlay.appendChild(grid);
-    document.body.appendChild(overlay);
-
-    // Event listeners
-    document.getElementById('exportCloseBtn').onclick = () => _cleanup();
-    document.getElementById('exportDownloadAll').onclick = async () => {
-      await _downloadImages(canvases);
-      showToast('✅', 'Downloaded', `${canvases.length} image(s) saved`);
-    };
-
-    // Individual page download
-    grid.querySelectorAll('.epv-card-dl').forEach(btn => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const i = parseInt(btn.dataset.idx);
-        const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
-        const blob = await _canvasToBlob(canvases[i]);
-        _downloadBlob(blob, `chat-export-${timestamp}-${String(i + 1).padStart(2, '0')}.png`);
-      };
-    });
-
-    // ESC to close
-    const escHandler = (e) => {
-      if (e.key === 'Escape') _cleanup();
-    };
-    _previewModalEscHandler = escHandler;
-    document.addEventListener('keydown', escHandler);
-  }
-
-  // Public API
-  return { exportMessage, exportMessageWithPreview };
 })();
 /* ===== migrated source: artifacts.js ===== */
 /* artifacts.js — Retained right-side panel bridge for published artifacts.
@@ -13214,6 +12657,14 @@ function _enrichConvProjectContext(conv, eligible) {
   const id = conv && conv.id;
   if (!id || activeConvId !== id || !conversations.some(x => x && x.id === id)
       || (eligible && !eligible())) return;
+  const primaryPath = typeof _getConvProjectPath === 'function' ? _getConvProjectPath(conv) : (conv.projectPath || '');
+  const extraPaths = typeof _getConvExtraProjectPaths === 'function' ? _getConvExtraProjectPaths(conv) : (conv.extraProjectPaths || []);
+  const pathsKey = JSON.stringify([primaryPath, extraPaths]);
+  const last = _enrichConvProjectContext._last;
+  if (eligible && last && last.eligible === eligible && last.id === id && last.pathsKey === pathsKey) {
+    return;
+  }
+  _enrichConvProjectContext._last = { eligible, id, pathsKey };
   const current = _conversationProjectController.beginEnrichment();
   const stillCurrent = () => current() && activeConvId === id
     && conversations.some(x => x && x.id === id)
@@ -15586,7 +15037,7 @@ function newChat() {
 
   composerTranslationStatus.refresh();
   renderComposerModelNotice(document.getElementById('composerModelNotice'), null);
-  runtimeScope.updateBackgroundActivity?.();
+  runtimeScope.updateBackgroundActivity?.({ refresh: false });
   sessionStorage.removeItem('tofu_activeConvId');
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id,
@@ -15712,7 +15163,7 @@ function loadConversation(id) {
     delete draftOwner._unsentComposerDraft;
     _restoreCapturedComposerDraft(draft);
   }
-  runtimeScope.updateBackgroundActivity?.();
+  runtimeScope.updateBackgroundActivity?.({ refresh: false });
   sessionStorage.setItem('tofu_activeConvId', id);
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id, id,
@@ -19951,6 +19402,8 @@ function _scheduleReflow() {
  *   3. Set --toolbar-w to that measured value (clamped to viewport - padding).
  *   4. (Removed) --chat-w is no longer synced — chat area is decoupled.
  */
+let _lastToolbarReflowSig = '';
+
 function _reflowToolbar() {
   const inputBox = document.querySelector('.input-box');
   const isIgMode = inputBox && inputBox.classList.contains('ig-active');
@@ -19966,6 +19419,21 @@ function _reflowToolbar() {
    * persists after returning to chat. Skip entirely; exitPaperMode()
    * re-runs the reflow once the area is visible again. */
   if (inputInner.offsetParent === null) return;
+
+  /* Skip the 9999px blow-out + forced synchronous layout when neither the
+   * toolbar's visible child structure/labels nor viewport/theme/font status
+   * changed since the last settled measurement. */
+  const vw = document.documentElement.clientWidth;
+  const theme = document.documentElement.getAttribute('data-theme') || '';
+  const fontStatus = (document.fonts && document.fonts.status) || '';
+  let sig = (isIgMode ? '1' : '0') + '|' + vw + '|' + theme + '|' + fontStatus;
+  for (const ch of bar.children) {
+    if (ch.classList.contains('ig-flex')) continue;
+    sig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
+      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+  }
+  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w');
+  if (existingToolbarW && sig === _lastToolbarReflowSig) return;
 
   /* 1. Blow out max-width so toolbar lays out naturally */
   inputInner.style.transition = 'none';
@@ -20015,7 +19483,6 @@ function _reflowToolbar() {
    *    browser's gap/margin computation that getBoundingClientRect
    *    might not perfectly capture. */
   w = Math.ceil(w) + 1;
-  const vw = document.documentElement.clientWidth;
   const maxW = vw - 48; /* 24px padding each side */
   /* Floor the composer to the chat reading column so the input box lines up
    * with the Turns above it, instead of collapsing to the (now much
@@ -20049,6 +19516,7 @@ function _reflowToolbar() {
     : 3;
   w += boxBorder;
 
+  _lastToolbarReflowSig = sig;
   inputInner.style.setProperty('--toolbar-w', w + 'px');
 
   /* Re-enable transition after a frame so the initial set is instant */
@@ -21950,12 +21418,14 @@ let backgroundConversationActivity = new Map();
   }
 
   /* ── Poll loop ────────────────────────────────────────────────── */
+  let _fetched = false;
 
   const controller = createBackgroundActivityController({
     hidden: () => document.hidden || runtimeScope.nativeVisibility?.isHidden() === true,
     read: () => Promise.resolve().then(() =>
       typeof Api !== 'undefined' && Api?.activity ? Api.activity.background() : null),
     apply(data) {
+        _fetched = true;
         _last = data;
         const next = backgroundActivityByConversation(data);
         const changedIds = changedBackgroundActivityConversations(backgroundConversationActivity, next);
@@ -21998,14 +21468,17 @@ let backgroundConversationActivity = new Map();
   const _unsubscribeNativeVisibility = runtimeScope.nativeVisibility?.subscribe?.(
     () => controller.visibilityChanged());
 
-  function updateBackgroundActivity() {
+  function updateBackgroundActivity(options) {
 
     if (_disposed) return;
     _closePopover();
     const sum = _summarize(_last);
     _lastSig = _sigOf(sum);
+    _updateDock();
     _apply(sum);
-    controller.refresh(true);
+    if (!options || options.refresh !== false || !_fetched) {
+      controller.refresh(true);
+    }
   }
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
@@ -22045,6 +21518,7 @@ let backgroundConversationActivity = new Map();
       _state.el.remove();
     }
     _state = null;
+    _fetched = false;
     _last = { swarms: [], backgroundCommands: [] };
     backgroundConversationActivity = new Map();
   }
@@ -22110,10 +21584,27 @@ let backgroundConversationActivity = new Map();
     var api = typeof Api !== 'undefined' ? Api.project : null;
     if (!root || !api) return null;
     // Every surface reads through one join: identical reads in one task share a request.
+    // While subscribed to project push invalidations at the same epoch, non-Coordinator
+    // conversation switches inside the same project reuse settled project-level facts
+    // without repeating coordination/reports/progress requests on every click.
     function sharedRead(endpoint, args, signal) {
-      return joinRead([projectReadEpoch, endpoint].concat(args), signal, function (shared) {
+      if (signal && signal.aborted) return Promise.reject(signal.reason);
+      var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
+      var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
+      var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
+      var cacheKey = cacheable ? JSON.stringify([projectReadEpoch, endpoint].concat(args)) : '';
+      if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
+        return Promise.resolve(epochReadCache.get(cacheKey));
+      }
+      var epoch = projectReadEpoch;
+      var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
         return api[endpoint].apply(api, args.concat([shared]));
       }, projectReadRecovery);
+      if (!cacheable) return flight;
+      return flight.then(function (value) {
+        if (epoch === projectReadEpoch && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
+        return value;
+      });
     }
     return {
           path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,
@@ -22186,7 +21677,7 @@ let backgroundConversationActivity = new Map();
 
           reports: {
             read: function (path, signal) { return sharedRead('coordinatorReports', [path], signal); },
-            markRead: function (body) { return api.markCoordinatorReportRead(body); },
+            markRead: function (body) { return Promise.resolve(api.markCoordinatorReportRead(body)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
           },
           budget: {
             read: function (path, signal) { return sharedRead('coordinatorBudget', [path], signal); },
@@ -22208,11 +21699,11 @@ let backgroundConversationActivity = new Map();
           },
           messages: function (path, id, beforeId) { return api.coordinationMessages(path, id, beforeId); },
           board: function (path, signal) { return sharedRead('board', [path], signal); },
-          bind: function (path, id, revision) { return api.bindCoordinator(path, id, revision); },
+          bind: function (path, id, revision) { return Promise.resolve(api.bindCoordinator(path, id, revision)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
 
           create: function (path, revision) {
             var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
-            return api.createCoordinator(path, folderId, revision);
+            return Promise.resolve(api.createCoordinator(path, folderId, revision)).then(function (r) { resetProjectReadEpoch(false); return r; });
           },
           navigate: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },
 
@@ -22265,19 +21756,27 @@ let backgroundConversationActivity = new Map();
   var list = document.getElementById('convList');
   if (!host || !list) return;
   var joinRead = createSameTaskReadJoin();
+  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true };
+  var epochReadCache = new Map();
   var projectReadEpoch = 0;
   var projectReadRecovery = false;
   var projectReadListeners = new Set();
   var projectReadOwnerWired = false;
   var projectReadPushHandler = null;
   var stopProjectReadPush = null, stopProjectReadReconnect = null;
+  function resetProjectReadEpoch(recovery) {
+    projectReadEpoch++;
+    projectReadRecovery = !!recovery;
+    epochReadCache.clear();
+    joinRead.beginEpoch();
+  }
   function wireProjectReadOwner() {
     if (projectReadOwnerWired) return;
     projectReadOwnerWired = true;
     projectReadPushHandler = function (frame) {
       // A frame is newer than every read it precedes; do not let a read from
       // before the frame satisfy one started after it.
-      projectReadEpoch++; projectReadRecovery = false; joinRead.beginEpoch();
+      resetProjectReadEpoch(false);
       for (var listener of Array.from(projectReadListeners)) listener('frame');
     };
     var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
@@ -22290,8 +21789,7 @@ let backgroundConversationActivity = new Map();
     stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
       // One connection generation for both surfaces: stale joined reads are
       // retired here, before either surface's synchronous reconnect refresh.
-      projectReadEpoch++; projectReadRecovery = true;
-      joinRead.beginEpoch();
+      resetProjectReadEpoch(true);
       for (var listener of Array.from(projectReadListeners)) listener('reconnect');
     }) : null;
   }
@@ -22328,7 +21826,7 @@ let backgroundConversationActivity = new Map();
       if (created.availability === 'available') ports.navigate(created.conversationId);
     },
     details: function (ports) {
-      openProjectCoordinationWorkspace(ports).then(function () { surface.refresh(true); sidebarSurface.refresh(true); }).catch(function (error) {
+      openProjectCoordinationWorkspace(ports).then(function () { resetProjectReadEpoch(false); surface.refresh(true); sidebarSurface.refresh(true); }).catch(function (error) {
         if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
       });
     },
@@ -22411,10 +21909,12 @@ let backgroundConversationActivity = new Map();
   };
   // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
   runtimeScope.observeCoordinatorProgress = function (progress) {
+    resetProjectReadEpoch(false);
     surface.observeProgress(progress); sidebarSurface.observeProgress(progress);
   };
   // The shared revalidation (core/conversation_invalidation.js) retries failed binding reads.
   runtimeScope.recoverProjectCoordination = function () {
+    resetProjectReadEpoch(false);
     surface.recover(); sidebarSurface.recover();
   };
   // Reached from the main coordinator's card and settings, never as list rows.
@@ -22504,6 +22004,7 @@ let backgroundConversationActivity = new Map();
     if (!event.persisted) {
       delete runtimeScope.recoverProjectCoordination;
       stopProjectReadReconnect?.(); stopProjectReadPush?.();
+      epochReadCache.clear();
       projectReadListeners.clear();
       surface.destroy(); sidebarSurface.destroy(); globalRouter.destroy(); routerWatchdog.destroy();
       coordinatorConversationGroups.destroy();
@@ -22866,60 +22367,80 @@ let backgroundConversationActivity = new Map();
   }
 
   /* Writes only track lengths, the pane height and paint state, none of
-   * which resizes an observed box, so it is safe inside a resize callback. */
+   * which resizes an observed box, so it is safe inside a resize callback.
+   * Strict two-phase read-then-write: reading offsetParent / rects / computed
+   * style after setting --tctx-pane-h or rail.style.height forces a full-tree
+   * style recalc + layout on every container and rail. */
   function _measureRailTracks() {
-    for (const cont of document.querySelectorAll('.chat-container')) {
-      const paneHeight = cont.clientHeight + 'px';
-      if (cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight) {
-        cont.style.setProperty('--tctx-pane-h', paneHeight);
-      }
+    const containers = document.querySelectorAll('.chat-container');
+    if (!containers.length) return;
+    const plan = [];
+    for (const cont of containers) {
+      const paneClientH = cont.clientHeight;
+      const paneHeight = paneClientH + 'px';
+      const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
+      const hidden = [];
       const live = [];
       for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.offsetParent === null || rail.hidden) {
-          /* Fold mode / empty rail: drop its track so a re-granted rail
-           * never resurrects a stale length. toggle(false) leaves an absent
-           * class untouched; remove() rewrites the class attribute. */
-          _setRailTrack(rail, null);
-          rail.classList.toggle('tctx-no-space', false);
-          continue;
-        }
-        live.push(rail);
+        if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
+        else live.push(rail);
       }
-      const transcript = cont.querySelector('.chat-inner');
-      if (!live.length || !transcript) continue;
-      const contR = cont.getBoundingClientRect();
-      /* The last track ends with the transcript's in-flow content, or at the
-       * pane's bottom while the transcript is shorter than the pane. Never
-       * the scroll height, which a track's own extent could feed. */
-      const end = Math.max(transcript.getBoundingClientRect().bottom,
-        contR.top + cont.clientTop + cont.clientHeight - cont.scrollTop);
-      const railedHosts = new Set(live.map((rail) => rail.parentElement));
-      const tracks = live.map((rail) => {
-        const host = rail.parentElement;
-        let nextTop = end;
-        /* The next visible card, a new round's or a railed assistant's,
-         * ends this one. Sibling hosts keep independent lanes from
-         * constraining each other. Hidden/empty rails never reserve a
-         * boundary. */
-        for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
-          if (railedHosts.has(el)) {
-            nextTop = el.getBoundingClientRect().top;
-            break;
+      const transcript = live.length ? cont.querySelector('.chat-inner') : null;
+      let tracks = null;
+      if (live.length && transcript) {
+        const contR = cont.getBoundingClientRect();
+        /* The last track ends with the transcript's in-flow content, or at the
+         * pane's bottom while the transcript is shorter than the pane. Never
+         * the scroll height, which a track's own extent could feed. */
+        const end = Math.max(transcript.getBoundingClientRect().bottom,
+          contR.top + cont.clientTop + paneClientH - cont.scrollTop);
+        const railedHosts = new Set(live.map((rail) => rail.parentElement));
+        /* Every .tctx-card inside one container shares the same padding/border
+         * tokens, so read computed insets once per container instead of per rail. */
+        let sharedInsets = null;
+        tracks = live.map((rail) => {
+          const host = rail.parentElement;
+          let nextTop = end;
+          /* The next visible card, a new round's or a railed assistant's,
+           * ends this one. Sibling hosts keep independent lanes from
+           * constraining each other. Hidden/empty rails never reserve a
+           * boundary. */
+          for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
+            if (railedHosts.has(el)) {
+              nextTop = el.getBoundingClientRect().top;
+              break;
+            }
           }
-        }
-        const card = rail.querySelector(':scope > .tctx-card');
-        const style = card ? getComputedStyle(card) : null;
-        const insets = style
-          ? parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
-            + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth)
-          : 0;
-        /* From the track's own top: its grid placement inside the host may
-         * start below the host's border edge, and its top never depends on
-         * the length written below. */
-        return { rail, insets,
-          length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
-      });
-      for (const { rail, length, insets } of tracks) {
+          const card = rail.querySelector(':scope > .tctx-card');
+          let insets = 0;
+          if (card) {
+            if (sharedInsets === null) {
+              const style = getComputedStyle(card);
+              sharedInsets = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
+                + (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+            }
+            insets = sharedInsets;
+          }
+          /* From the track's own top: its grid placement inside the host may
+           * start below the host's border edge, and its top never depends on
+           * the length written below. */
+          return { rail, insets,
+            length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
+        });
+      }
+      plan.push({ cont, paneHeight, writePaneH, hidden, tracks });
+    }
+    for (const item of plan) {
+      if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
+      for (const rail of item.hidden) {
+        /* Fold mode / empty rail: drop its track so a re-granted rail
+         * never resurrects a stale length. toggle(false) leaves an absent
+         * class untouched; remove() rewrites the class attribute. */
+        _setRailTrack(rail, null);
+        rail.classList.toggle('tctx-no-space', false);
+      }
+      if (!item.tracks) continue;
+      for (const { rail, length, insets } of item.tracks) {
         _setRailTrack(rail, length);
         /* A card cannot shrink below its padding, so a shorter track would
          * paint a sliver of it over the next card. Suppress it without

@@ -132,7 +132,7 @@ test('typing/scroll bursts get one frame each; unchanged height notifications do
   Object.defineProperty(input, 'clientHeight', { value: 100 });
   const dispose = installApplicationInteractions(f.ports);
   for (let i = 0; i < 100; i++) { f.fire(input, 'input'); f.fire(chat, 'scroll'); }
-  assert.equal(f.frames.size, 2); assert.equal(reads, 0); f.frame(); assert.equal(reads, 2); assert.equal(input.style.height, '200px');
+  assert.equal(f.frames.size, 2); assert.equal(reads, 0); f.frame(); assert.equal(reads, 1); assert.equal(input.style.height, '200px');
   assert.equal(f.calls.filter(c => c[0] === 'turn').length, 1);
   const initialPaints = f.calls.filter(c => c[0] === 'scroll-button').length;
   for (let i = 0; i < 100; i++) f.observers[0].fn();

@@ -499,8 +499,7 @@
     },
     {
       "path": "14-toasts.css",
-      "responsibility": "Application notification geometry and interaction",
-      "legacyTokenSha256": "05d4c9e547ac3fd5c594b87a7ab750849e81eba772be833bd1044bb0f0512553"
+      "responsibility": "Application notification geometry and interaction"
     },
     {
       "path": "14-thinking-controls.css",

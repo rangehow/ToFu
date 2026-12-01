@@ -115,7 +115,12 @@ export function mountProviderReasoningEditors(root: HTMLElement, getDraft: () =>
   const draft = getDraft();
   const accesses = new Map(draft.provider_accesses.map(a => [a.provider_access_id, a.provider_id]));
   const models = new Map(draft.models.map(m => [`${m.creator_id}::${m.model_id}`, m]));
-  for (const card of root.querySelectorAll<HTMLElement>('.stg-provider-card-v2')) {
+  const cards = typeof root.matches === 'function' && root.matches('.stg-provider-card-v2')
+    ? [root]
+    : Array.from(root.querySelectorAll<HTMLElement>('.stg-provider-card-v2'));
+  for (const card of cards) {
+    const body = card.querySelector<HTMLElement>('.stg-provider-body');
+    if (!body || body.dataset.lazyBody === '1') continue;
     const offerings = draft.offerings.filter(o => accesses.get(o.provider_access_id) === card.dataset.providerId);
     if (!offerings.length) continue;
     const group = document.createElement('details');
@@ -163,6 +168,6 @@ export function mountProviderReasoningEditors(root: HTMLElement, getDraft: () =>
         group.append(editor);
       }
     });
-    card.querySelector('.stg-provider-body')?.append(group);
+    body.append(group);
   }
 }

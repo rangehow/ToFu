@@ -141,8 +141,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   /** The docked column lies over the right of the floor: the camera keeps its scale and frames what stays
    * visible. A column that covers the whole floor (narrow windows) hides it, so the view is left as it was. */
   function syncInsets() {
+    if (panel.head.hidden) {
+      scene.setInsets({ top: 0, right: 0, bottom: 0, left: 0 });
+      return;
+    }
     const box = stage.getBoundingClientRect();
-    const edge = panel.head.hidden ? box.right : panel.head.getBoundingClientRect().left;
+    const edge = panel.head.getBoundingClientRect().left;
     scene.setInsets({ top: 0, right: edge > box.left ? Math.max(0, box.right - edge) : 0, bottom: 0, left: 0 });
   }
   function dock(mode: ConversationDock) {
@@ -385,15 +389,29 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
 
   // The floor plan follows the stage, which spans the workspace under the HUD: a docked panel is an inset over
   // the floor (the camera pans to the chosen person) and never rearranges the office.
-  const onResize = () => {
-    scene.resize(scene.element.clientWidth || window.innerWidth, scene.element.clientHeight || window.innerHeight);
+  const applyResize = (width: number, height: number) => {
+    scene.resize(width || window.innerWidth, height || window.innerHeight);
     syncInsets();
     schedule();
   };
-  window.addEventListener('resize', onResize);
-  const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : undefined;
+  const onWindowResize = () => {
+    applyResize(scene.element.clientWidth, scene.element.clientHeight);
+  };
+  window.addEventListener('resize', onWindowResize);
+  const resizeObserver = typeof ResizeObserver !== 'undefined'
+    ? new ResizeObserver(entries => {
+        const rect = entries[0]?.contentRect;
+        applyResize(rect?.width || scene.element.clientWidth, rect?.height || scene.element.clientHeight);
+      })
+    : undefined;
   resizeObserver?.observe(stage);
-  onResize();
+  if (resizeObserver) {
+    // ResizeObserver delivers the initial box before first paint without forcing
+    // a synchronous layout immediately after root.append().
+    schedule();
+  } else {
+    onWindowResize();
+  }
 
   function onKey(event: KeyboardEvent) {
     if (event.key !== 'Escape' || !panel.isOpen()) return;
@@ -412,7 +430,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       journals.dispose();
       resizeObserver?.disconnect();
       scene.destroy();
-      window.removeEventListener('resize', onResize);
+      window.removeEventListener('resize', onWindowResize);
       document.removeEventListener('keydown', onKey);
       window.clearInterval(minute);
       if (frame) cancelAnimationFrame(frame);

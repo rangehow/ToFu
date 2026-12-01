@@ -1083,6 +1083,13 @@
   --signal-latency-gap:6px;
   --signal-latency-inline-pad:10px;
   --signal-latency-bar-gap:2px;
+
+  /* ── Toast notifications (14-toasts.css) ── */
+  --toast-accent-info:#60a5fa;
+  --toast-accent-success:#34d399;
+  --toast-accent-error:#f87171;
+  --toast-accent-warning:#fbbf24;
+  --toast-shadow:0 10px 30px -8px rgba(0,0,0,0.45),0 2px 8px rgba(0,0,0,0.18),inset 0 1px 0 rgba(255,255,255,0.05);
 }
 
 /* Swarm inbox receipts (08-injection-receipts.css): peer-bubble ink, update
@@ -2230,8 +2237,8 @@ summary.thinking-header::-webkit-details-marker{display:none}
  * .bilingual-* so the transition is seamless; colors lean on CSS
  * variables / low-alpha accent so they hold up on light/tofu themes. */
 .translate-loading{margin-top:10px;border:1px solid var(--accent-subtle);border-radius:var(--radius-sm);background:linear-gradient(180deg,rgba(110,86,207,0.07),rgba(110,86,207,0.02));overflow:hidden;position:relative;contain:layout style}
-.translate-loading::before{content:"";position:absolute;top:0;left:-40%;width:40%;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:translate-sheen 1.8s ease-in-out infinite;opacity:.7}
-@keyframes translate-sheen{0%{left:-40%}100%{left:100%}}
+.translate-loading::before{content:"";position:absolute;top:0;left:0;width:40%;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:translate-sheen 1.8s ease-in-out infinite;opacity:.7}
+@keyframes translate-sheen{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}
 .translate-loading-head{display:flex;align-items:center;gap:var(--space-2);padding:9px 13px}
 .translate-loading.has-preview .translate-loading-head{border-bottom:1px solid var(--accent-subtle)}
 .translate-loading-label{font-size:var(--font-size-sm);font-weight:600;letter-spacing:.02em;color:var(--accent);background:linear-gradient(90deg,var(--accent) 0%,var(--text-secondary) 50%,var(--accent) 100%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:translate-shimmer 2.4s linear infinite}
@@ -3956,7 +3963,7 @@ body.paper-mode-active #presenceStrip{display:none !important}
 .paper-fetch-bar-wrap{width:100%;height:4px;background:var(--border);border-radius:2px;overflow:hidden;margin-top:var(--space-1)}
 .paper-fetch-bar{height:100%;background:var(--accent);border-radius:2px;transition:width .15s ease}
 .paper-fetch-detail{color:var(--text-tertiary);font-size:var(--font-size-sm);font-variant-numeric:tabular-nums}
-@keyframes paperProgressIndet{0%{margin-left:-40%}100%{margin-left:100%}}
+@keyframes paperProgressIndet{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}
 .paper-error{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--space-2);padding:var(--space-10);color:var(--text-tertiary);font-size:var(--font-size-md);text-align:center}
 .paper-error-detail{font-size:var(--font-size-sm);color:var(--text-secondary);max-width:560px;word-break:break-word;font-family:var(--font-mono,monospace)}
 .paper-retry-btn{margin-top:var(--space-2);padding:var(--space-2) var(--space-5);border:1px solid var(--border);border-radius:8px;background:var(--bg-hover);color:var(--text-primary);font-size:var(--font-size-sm);font-weight:600;cursor:pointer;transition:all .15s;font-family:inherit}
@@ -5692,8 +5699,8 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 @keyframes pmEq{0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)}}
 .pm-clap{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:10px;color:#fff;background:linear-gradient(135deg,#0ea5e9,#6366f1);box-shadow:0 8px 18px -8px rgba(14,165,233,.7)}
 .pm-renderbar{position:relative;height:4px;border-radius:2px;background:var(--bg-tertiary);overflow:hidden}
-.pm-renderbar::after{content:'';position:absolute;top:0;bottom:0;left:-40%;width:40%;border-radius:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:pmScan 1.7s ease-in-out infinite}
-@keyframes pmScan{0%{left:-40%}100%{left:100%}}
+.pm-renderbar::after{content:'';position:absolute;top:0;bottom:0;left:0;width:40%;border-radius:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:pmScan 1.7s ease-in-out infinite}
+@keyframes pmScan{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}
 .paper-podcast-progress{display:flex;align-items:center;gap:10px;padding:2px;font-size:var(--font-size-md);color:var(--text-secondary);min-height:20px}
 .paper-podcast-spinner{width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:paperPodcastSpin 1s linear infinite;flex-shrink:0}
 @keyframes paperPodcastSpin{to{transform:rotate(360deg)}}
@@ -19424,8 +19431,8 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
 /* ── Toast Notifications ── */
 .toast-container {
   position: fixed;
-  bottom: 22px;
-  right: 22px;
+  bottom: var(--space-5);
+  right: var(--space-5);
   z-index: 10000;
   display: flex;
   flex-direction: column-reverse;
@@ -19435,13 +19442,13 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
 }
 
 .toast {
-  --toast-accent: #60a5fa;
+  --toast-accent: var(--toast-accent-info);
   pointer-events: auto;
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 11px;
-  padding: 13px 14px 13px var(--space-4);
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
   border-radius: 12px;
   background: color-mix(in srgb, var(--bg-secondary) 88%, transparent);
   -webkit-backdrop-filter: blur(14px) saturate(160%);
@@ -19450,10 +19457,7 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
   color: var(--text-primary);
   font-size: var(--font-size-md);
   font-family: inherit;
-  box-shadow:
-    0 10px 30px -8px rgba(0, 0, 0, 0.45),
-    0 2px 8px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: var(--toast-shadow);
   opacity: 0;
   transform: translateX(120%) scale(0.96);
   animation: toastSlideIn 0.42s cubic-bezier(0.21, 1.02, 0.45, 1) forwards;
@@ -19493,15 +19497,15 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
 }
 .toast-icon-wrap svg { display: block; }
 
-.toast.t-success, .toast-icon-wrap.t-success { --toast-accent: #34d399; }
-.toast.t-error,   .toast-icon-wrap.t-error   { --toast-accent: #f87171; }
-.toast.t-warning, .toast-icon-wrap.t-warning { --toast-accent: #fbbf24; }
-.toast.t-info,    .toast-icon-wrap.t-info    { --toast-accent: #60a5fa; }
+.toast.t-success, .toast-icon-wrap.t-success { --toast-accent: var(--toast-accent-success); }
+.toast.t-error,   .toast-icon-wrap.t-error   { --toast-accent: var(--toast-accent-error); }
+.toast.t-warning, .toast-icon-wrap.t-warning { --toast-accent: var(--toast-accent-warning); }
+.toast.t-info,    .toast-icon-wrap.t-info    { --toast-accent: var(--toast-accent-info); }
 
 .toast-body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--signal-latency-bar-gap);
   min-width: 0;
   flex: 1;
   padding-top: var(--space-1);
@@ -19536,8 +19540,8 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
   gap: var(--space-1);
   align-self: flex-start;
   max-width: 100%;
-  margin-bottom: 3px;
-  padding: 1px 7px 1px 5px;
+  margin-bottom: var(--signal-reason-gap);
+  padding: var(--signal-icon-nudge) var(--space-2) var(--signal-icon-nudge) var(--signal-kind-gap);
   border-radius: 999px;
   font-size: var(--font-size-xs);
   line-height: 1.5;
@@ -19565,10 +19569,10 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
 
 /* Quieter "what can you do?" guidance line under the detail. */
 .toast-hint {
-  margin-top: 5px;
-  padding-top: 5px;
+  margin-top: var(--signal-kind-gap);
+  padding-top: var(--signal-kind-gap);
   border-top: 1px solid var(--border-light);
-  font-size: 11.5px;
+  font-size: var(--font-size-xs);
   color: var(--text-tertiary);
   line-height: 1.5;
   word-break: break-word;
@@ -19584,7 +19588,7 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
   border: none;
   color: var(--text-tertiary);
   cursor: pointer;
-  padding: 3px;
+  padding: var(--signal-reason-gap);
   border-radius: 6px;
   line-height: 0;
   display: flex;
@@ -19592,7 +19596,7 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
   justify-content: center;
   transition: color 0.15s, background 0.15s;
   flex-shrink: 0;
-  margin-top: 2px;
+  margin-top: var(--signal-latency-bar-gap);
 }
 .toast-close svg { display: block; }
 .toast-close:hover {
@@ -19610,7 +19614,7 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
   font-family: inherit;
   font-size: var(--font-size-sm);
   font-weight: 600;
-  padding: 5px var(--space-3);
+  padding: var(--signal-kind-gap) var(--space-3);
   border-radius: 8px;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
@@ -19620,14 +19624,16 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
   border-color: var(--toast-accent);
 }
 
-/* Timer progress bar at bottom */
+/* Timer progress bar at bottom — GPU-composited scaleX avoids 60fps full-page layout. */
 .toast-progress {
   position: absolute;
   bottom: 0;
   left: 0;
+  width: 100%;
   height: 2px;
   background: var(--toast-accent);
   opacity: 0.7;
+  transform-origin: left center;
 }
 
 @keyframes toastSlideIn {
@@ -19638,8 +19644,8 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
   to   { opacity: 0; transform: translateX(120%) scale(0.96); }
 }
 @keyframes toastTimer {
-  from { width: 100%; }
-  to   { width: 0%; }
+  from { transform: scaleX(1); }
+  to   { transform: scaleX(0); }
 }
 /* Capsule slider: a thick groove with one solid fill, a tick dot at each
  * stop (two-tone — the second dots layer is clipped to the filled width),

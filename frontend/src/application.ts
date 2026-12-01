@@ -297,8 +297,45 @@ const preloadIdleFeatures = (): void => {
   preloadUtilityPanels();
   mountDevicesPill();
 };
+const WORKSPACE_PRELOAD_ENTRIES: Readonly<Record<string, string>> = {
+  world: 'openWorld',
+  devices: '_mountDevicesPage',
+  paper: 'togglePaperMode',
+};
+const installIntentFeaturePreload = (): void => {
+  // Warm lazy feature JS+CSS chunks on explicit pointer hover or keyboard
+  // focus so clicks open panels immediately without blanket idle loading.
+  const preloaded = new WeakSet<() => Promise<DomainModule>>();
+  const warmFromTarget = (target: EventTarget | null): void => {
+    if (!(target instanceof Element)) return;
+    const trigger = target.closest('[data-workspace-link], [data-tofu-action]');
+    if (!trigger) return;
+    const workspace = trigger.getAttribute('data-workspace-link');
+    let entry = workspace ? WORKSPACE_PRELOAD_ENTRIES[workspace] : undefined;
+    if (!entry) {
+      const action = trigger.getAttribute('data-tofu-action');
+      if (action) {
+        const match = /(?:^|;\s*)([A-Za-z_$][\w$]*)\s*\(/.exec(action);
+        if (match && routedFeatureEntries.has(match[1])) entry = match[1];
+      }
+    }
+    if (!entry) return;
+    const loader = domainLoader(entry);
+    if (preloaded.has(loader)) return;
+    preloaded.add(loader);
+    void loadFeatureModule(loader).catch(() => {});
+  };
+  document.addEventListener('pointerenter', event => {
+    if ((event as PointerEvent).pointerType === 'touch') return;
+    warmFromTarget(event.target);
+  }, { capture: true, passive: true });
+  document.addEventListener('focusin', event => {
+    warmFromTarget(event.target);
+  }, { passive: true });
+};
 export function startApplication(): Promise<void> {
   return Promise.resolve(runtimeReady).then(() => {
+    installIntentFeaturePreload();
     installWorkspaceNavigation(async page => {
       if (page === 'chat') {
         const exit = getFeatureBinding('exitPaperMode');

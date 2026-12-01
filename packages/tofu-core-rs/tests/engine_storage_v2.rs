@@ -52,7 +52,9 @@ impl StorageProjection for Projection {
             sequence: event["seq"]
                 .as_u64()
                 .unwrap_or_else(|| self.0.fetch_add(1, Ordering::SeqCst)),
-            now_ms: 100,
+            // Fixed post-cutover timestamp so idempotent replays remain byte-identical
+            // without falling before TofuDB's sync retention locator cutoff.
+            now_ms: 1_800_000_000_000,
         })
     }
 }
@@ -251,12 +253,16 @@ mod real_authority {
     }
     impl Daemon {
         pub(super) fn start() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root = std::env::temp_dir()
-                .join(format!("engine-storage-v2-{}-{nonce}", std::process::id()));
+            let root = std::env::temp_dir().join(format!(
+                "engine-storage-v2-{}-{seq}-{nonce}",
+                std::process::id()
+            ));
             let db = root.join("db");
             std::fs::create_dir_all(&root).unwrap();
             drop(Engine::initialize(&db).unwrap());
@@ -325,13 +331,17 @@ mod real_authority {
     fn real_storage_commits_events_checkpoint_and_terminal_projection() {
         let daemon = Daemon::start();
         let client = daemon.client();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let pair = command(
             &client,
             "turn.create_pair",
             json!({
                 "conversation_id": "real-conversation", "user_id": 7, "command_id": "create-real-pair",
                 "input_projection": {"content": "synthetic input"}, "config": {"model": "fixture"},
-                "now": 100, "conversation_defaults": {"allowCreate": true, "title": "storage binding", "createdAt": 100, "settings": {}},
+                "now": now, "conversation_defaults": {"allowCreate": true, "title": "storage binding", "createdAt": now, "settings": {}},
             }),
             "create-real-pair",
         );

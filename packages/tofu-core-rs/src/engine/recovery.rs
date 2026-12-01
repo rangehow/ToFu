@@ -1,0 +1,1816 @@
+//! Fail-closed crash-recovery protocol and checkpoint view adoption for the
+//! Phase 4 execution engine.
+//!
+//! Responsibility: retire or verify a proven-dead source Attempt through the
+//! storage.v2 authority, validate the storage-issued accepted successor
+//! lineage (`_resumeSource`) and live worker publication fence
+//! (`worker_job.claim_state`), validate the completed checkpoint archive
+//! against authenticated source policy/history digests and durable tool &
+//! presentation prefixes, and return an `AdoptedRecoveryView` that a successor
+//! session can continue without re-entering already-settled tool calls or
+//! duplicating committed presentation text.
+//!
+//! Pure validation entry points (`parse_checkpoint_messages`,
+//! `validate_accepted_successor_lineage`, `summarize_source_task_log`,
+//! `validate_checkpoint_view`) perform no I/O and fail closed with exact
+//! `RecoveryRefusalCode` values. Storage-backed orchestration
+//! (`retire_dead_source_attempt`, `open_accepted_successor`,
+//! `verify_and_adopt_checkpoint`) talks exclusively through
+//! `tofu_storage_client::StorageV2Client` via `engine::storage_v2`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+
+use serde_json::{Map, Value};
+use tofu_storage_client::StorageV2Client;
+
+use super::checkpoint::{
+    is_protocol_valid_boundary, resume_execution_digest, CHECKPOINT_IMPLEMENTATION,
+    MAX_CHECKPOINT_MESSAGES, MAX_CHECKPOINT_VIEW_BYTES,
+};
+use super::ports::StoreError;
+use super::storage_v2::{
+    claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker, read_all_task_events,
+    read_attempt, read_checkpoint_archive, read_resume_source_plan, read_turn_record,
+    retire_attempt_interrupted, start_attempt, verify_worker_claim_state, StorageIdentity,
+    WorkerClaim,
+};
+use super::types::{Message, Role, ToolCall};
+use crate::pyjson::dumps_spaced;
+
+/// Machine-readable fail-closed refusal codes for recovery validation and adoption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryRefusalCode {
+    InvalidIdentity,
+    SourceAttemptNotFound,
+    SourceProcessNotDead,
+    SourceAttemptStillActive,
+    SourceRetirementRefused,
+    SourcePlanStaleOrUnavailable,
+    SuccessorNotAccepted,
+    SuccessorSuperseded,
+    SuccessorLineageMismatch,
+    PublicationFenceMissing,
+    PublicationFenceMismatch,
+    CheckpointNotFound,
+    CheckpointNotCompleted,
+    CheckpointIdentityMismatch,
+    CheckpointPolicyMismatch,
+    CheckpointHistoryMismatch,
+    CheckpointBoundaryInvalid,
+    CheckpointToolPrefixMismatch,
+    CheckpointPresentationMismatch,
+    UncertainToolEffect,
+    StorageFailure,
+}
+
+impl RecoveryRefusalCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidIdentity => "invalid_identity",
+            Self::SourceAttemptNotFound => "source_attempt_not_found",
+            Self::SourceProcessNotDead => "source_process_not_dead",
+            Self::SourceAttemptStillActive => "source_attempt_still_active",
+            Self::SourceRetirementRefused => "source_retirement_refused",
+            Self::SourcePlanStaleOrUnavailable => "source_plan_stale_or_unavailable",
+            Self::SuccessorNotAccepted => "successor_not_accepted",
+            Self::SuccessorSuperseded => "successor_superseded",
+            Self::SuccessorLineageMismatch => "successor_lineage_mismatch",
+            Self::PublicationFenceMissing => "publication_fence_missing",
+            Self::PublicationFenceMismatch => "publication_fence_mismatch",
+            Self::CheckpointNotFound => "checkpoint_not_found",
+            Self::CheckpointNotCompleted => "checkpoint_not_completed",
+            Self::CheckpointIdentityMismatch => "checkpoint_identity_mismatch",
+            Self::CheckpointPolicyMismatch => "checkpoint_policy_mismatch",
+            Self::CheckpointHistoryMismatch => "checkpoint_history_mismatch",
+            Self::CheckpointBoundaryInvalid => "checkpoint_boundary_invalid",
+            Self::CheckpointToolPrefixMismatch => "checkpoint_tool_prefix_mismatch",
+            Self::CheckpointPresentationMismatch => "checkpoint_presentation_mismatch",
+            Self::UncertainToolEffect => "uncertain_tool_effect",
+            Self::StorageFailure => "storage_failure",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryError {
+    pub code: RecoveryRefusalCode,
+    pub detail: String,
+}
+
+impl RecoveryError {
+    pub fn new(code: RecoveryRefusalCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for RecoveryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.detail)
+    }
+}
+
+impl std::error::Error for RecoveryError {}
+
+impl From<StoreError> for RecoveryError {
+    fn from(error: StoreError) -> Self {
+        Self::new(
+            RecoveryRefusalCode::StorageFailure,
+            format!("{}: {}", error.code, error.message),
+        )
+    }
+}
+
+/// Physical-exit evidence required before retiring a live source Attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeadProcessProof {
+    /// The source Attempt is already settled in storage (`interrupted`/`truncated`/`failed`).
+    AlreadyRetired,
+    /// OS PID of the dead initial worker; verified non-existent via `kill(pid, 0) == ESRCH`.
+    ExitedPid(u32),
+    /// A storage-issued takeover claim for a worker-owned source job (`fencing_token` > entry token).
+    WorkerTakeoverClaim(WorkerClaim),
+}
+
+/// Verified physical-exit check for a Unix PID.
+pub fn verify_process_dead(pid: u32) -> Result<(), RecoveryError> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SourceProcessNotDead,
+            "invalid source process pid",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` sends no signal; it only probes process existence.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::SourceProcessNotDead,
+                format!("source process pid {pid} is still alive"),
+            ));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(RecoveryError::new(
+            RecoveryRefusalCode::SourceProcessNotDead,
+            format!("cannot prove source process pid {pid} exited: {err}"),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(RecoveryError::new(
+            RecoveryRefusalCode::SourceProcessNotDead,
+            "OS process-exit proof is unsupported on this platform",
+        ))
+    }
+}
+
+/// Checked storage-issued successor relation (`dispatch_contract.py::AcceptedResumeLineage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedRecoveryLineage {
+    pub owner_user_id: u64,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub successor_attempt_id: String,
+    pub successor_task_id: String,
+    pub successor_operation: String,
+    pub source_attempt_id: String,
+    pub source_task_id: String,
+    pub source_status: String,
+    pub source_cause: String,
+}
+
+/// Settled tool evidence reconstructed from the authoritative source task log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledToolEvidence {
+    pub call_id: String,
+    pub tool_name: String,
+    pub effect_state: String,
+    pub is_error: bool,
+    pub result: String,
+    pub operation_id: Option<String>,
+}
+
+/// An `entered` mutating `tool_effect` intent with no durable settlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsettledEffect {
+    pub call_id: String,
+    pub tool_name: String,
+    pub operation_id: String,
+}
+
+/// A tool call announced in a cut round (`tool_start`) without an `entered` intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncedTool {
+    pub round_num: u64,
+    pub tool_name: String,
+    pub query: String,
+}
+
+/// Authoritative summary folded from the source Attempt's committed task event log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLogSummary {
+    pub settled_tools: Vec<SettledToolEvidence>,
+    pub unsettled_entered_effects: Vec<UnsettledEffect>,
+    pub announced_without_entry: Vec<AnnouncedTool>,
+    pub committed_content: String,
+    pub committed_thinking: String,
+    pub saw_deltas: bool,
+    /// Folded `(content, thinking)` snapshot at each settled tool-round count boundary.
+    pub presentation_at_tool_round: HashMap<usize, (String, String)>,
+}
+
+/// Authenticated expectations supplied by the host/policy authority when
+/// validating a candidate checkpoint archive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointPolicyExpectations {
+    pub policy_digest: Option<String>,
+    pub history_digest: Option<String>,
+    pub tool_prefix_digest: Option<String>,
+    /// Refuse adoption when any mutating `tool_effect` entered without settling.
+    pub forbid_uncertain_effects: bool,
+}
+
+/// Verified checkpoint view returned by pure validation before adoption.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedCheckpointView {
+    pub archive_id: String,
+    pub receipt: Value,
+    pub messages: Vec<Message>,
+    pub tool_round_count: usize,
+    pub execution_digest: String,
+    pub committed_content: String,
+    pub committed_thinking: String,
+    pub settled_tools: Vec<SettledToolEvidence>,
+    pub announced_without_entry: Vec<AnnouncedTool>,
+}
+
+/// Complete, fail-closed recovery state authorized for successor continuation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdoptedRecoveryView {
+    pub lineage: AcceptedRecoveryLineage,
+    pub claim: WorkerClaim,
+    pub archive_id: String,
+    pub checkpoint_receipt: Value,
+    pub messages: Vec<Message>,
+    pub committed_content: String,
+    pub committed_thinking: String,
+    pub settled_tools: Vec<SettledToolEvidence>,
+    pub announced_without_entry: Vec<AnnouncedTool>,
+    pub source_events: Vec<Value>,
+    pub projection_revision: u64,
+}
+
+/// Pinned retired source snapshot verified via `turn.resume.plan.read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredSourceSnapshot {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub source_attempt_id: String,
+    pub source_task_id: String,
+    pub projection_revision: u64,
+    pub source_status: String,
+}
+
+/// Accepted, worker-claimed, started successor Attempt handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedSuccessorHandle {
+    pub attempt_id: String,
+    pub task_id: String,
+    pub claim: WorkerClaim,
+    pub base_projection_revision: u64,
+}
+
+fn is_hex64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(Value::as_str)
+}
+
+/// Parse and validate `postMessages` from a checkpoint archive against protocol
+/// boundaries, message count, and continuation byte limits.
+pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryError> {
+    let rows = raw.as_array().ok_or_else(|| {
+        RecoveryError::new(
+            RecoveryRefusalCode::CheckpointBoundaryInvalid,
+            "checkpoint postMessages must be a JSON array",
+        )
+    })?;
+    if rows.is_empty() || rows.len() > MAX_CHECKPOINT_MESSAGES {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointBoundaryInvalid,
+            format!(
+                "checkpoint postMessages count {} out of bounds (1..={MAX_CHECKPOINT_MESSAGES})",
+                rows.len()
+            ),
+        ));
+    }
+    if dumps_spaced(raw).len() > MAX_CHECKPOINT_VIEW_BYTES {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointBoundaryInvalid,
+            "checkpoint postMessages exceeds continuation byte bound",
+        ));
+    }
+    let mut messages = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let obj = row.as_object().ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                format!("checkpoint postMessages[{idx}] must be an object"),
+            )
+        })?;
+        let role = match str_field(obj, "role") {
+            Some("system") => Role::System,
+            Some("user") => Role::User,
+            Some("assistant") => Role::Assistant,
+            Some("tool") => Role::Tool,
+            other => {
+                return Err(RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                    format!("checkpoint postMessages[{idx}] has invalid role {other:?}"),
+                ));
+            }
+        };
+        let content = match obj.get("content") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => text.clone(),
+            Some(_) => {
+                return Err(RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                    format!("checkpoint postMessages[{idx}].content must be a string"),
+                ));
+            }
+        };
+        let mut tool_calls = Vec::new();
+        if let Some(raw_calls) = obj.get("tool_calls") {
+            let calls = raw_calls.as_array().ok_or_else(|| {
+                RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                    format!("checkpoint postMessages[{idx}].tool_calls must be an array"),
+                )
+            })?;
+            for call in calls {
+                let call_obj = call.as_object().ok_or_else(|| {
+                    RecoveryError::new(
+                        RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                        format!("checkpoint postMessages[{idx}] tool_call must be an object"),
+                    )
+                })?;
+                let id = str_field(call_obj, "id")
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        RecoveryError::new(
+                            RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                            format!("checkpoint postMessages[{idx}] tool_call missing id"),
+                        )
+                    })?;
+                let func = call_obj
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        RecoveryError::new(
+                            RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                            format!("checkpoint postMessages[{idx}] tool_call missing function"),
+                        )
+                    })?;
+                let name = str_field(func, "name")
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        RecoveryError::new(
+                            RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                            format!("checkpoint postMessages[{idx}] tool_call missing name"),
+                        )
+                    })?;
+                let arguments = str_field(func, "arguments").ok_or_else(|| {
+                    RecoveryError::new(
+                        RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                        format!(
+                            "checkpoint postMessages[{idx}] tool_call arguments must be string"
+                        ),
+                    )
+                })?;
+                tool_calls.push(ToolCall {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    arguments: arguments.to_owned(),
+                });
+            }
+        }
+        let tool_call_id = match obj.get("tool_call_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+            Some(_) => {
+                return Err(RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                    format!(
+                        "checkpoint postMessages[{idx}].tool_call_id must be a non-empty string"
+                    ),
+                ));
+            }
+        };
+        if role == Role::Tool && tool_call_id.is_none() {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                format!("checkpoint postMessages[{idx}] tool message missing tool_call_id"),
+            ));
+        }
+        messages.push(Message {
+            role,
+            content,
+            tool_calls,
+            tool_call_id,
+        });
+    }
+    if !is_protocol_valid_boundary(&messages) {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointBoundaryInvalid,
+            "checkpoint postMessages has an open or unpaired tool batch",
+        ));
+    }
+    Ok(messages)
+}
+
+/// Expected target identity when validating a storage-issued successor lineage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuccessorLineageTarget<'a> {
+    pub owner_user_id: u64,
+    pub conversation_id: &'a str,
+    pub turn_id: &'a str,
+    pub successor_attempt_id: &'a str,
+    pub successor_task_id: &'a str,
+}
+
+/// Validate the storage-issued accepted successor lineage against the source
+/// Attempt and current Turn head (`dispatch_contract.py::read_accepted_resume_lineage`).
+pub fn validate_accepted_successor_lineage(
+    target: SuccessorLineageTarget<'_>,
+    successor_attempt: &Value,
+    source_attempt: &Value,
+    current_turn: &Value,
+) -> Result<AcceptedRecoveryLineage, RecoveryError> {
+    let SuccessorLineageTarget {
+        owner_user_id,
+        conversation_id,
+        turn_id,
+        successor_attempt_id: expected_successor_attempt_id,
+        successor_task_id: expected_successor_task_id,
+    } = target;
+    if owner_user_id == 0
+        || conversation_id.is_empty()
+        || turn_id.is_empty()
+        || expected_successor_attempt_id.is_empty()
+        || expected_successor_task_id.is_empty()
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::InvalidIdentity,
+            "recovery lineage requires non-empty owner, conversation, turn, attempt, and task IDs",
+        ));
+    }
+    let succ = successor_attempt.as_object().ok_or_else(|| {
+        RecoveryError::new(
+            RecoveryRefusalCode::SuccessorNotAccepted,
+            "successor attempt document is missing",
+        )
+    })?;
+    let operation = str_field(succ, "operation").unwrap_or("");
+    if str_field(succ, "attemptId") != Some(expected_successor_attempt_id)
+        || str_field(succ, "taskId") != Some(expected_successor_task_id)
+        || str_field(succ, "turnId") != Some(turn_id)
+        || str_field(succ, "conversationId") != Some(conversation_id)
+        || !matches!(
+            operation,
+            "continue" | "checkpoint_resume" | "answer_guidance"
+        )
+        || str_field(succ, "status") != Some("running")
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SuccessorNotAccepted,
+            format!(
+                "successor attempt {} is not an accepted running resume attempt (status={:?}, op={operation:?})",
+                expected_successor_attempt_id,
+                str_field(succ, "status"),
+            ),
+        ));
+    }
+
+    let resume_source = succ
+        .get("config")
+        .and_then(Value::as_object)
+        .and_then(|cfg| cfg.get("_resumeSource"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::SuccessorLineageMismatch,
+                "successor attempt missing storage-issued _resumeSource receipt",
+            )
+        })?;
+    if resume_source.len() != 4
+        || !["attemptId", "taskId", "status", "cause"]
+            .iter()
+            .all(|k| resume_source.get(*k).is_some_and(Value::is_string))
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SuccessorLineageMismatch,
+            "successor _resumeSource receipt is malformed",
+        ));
+    }
+    let receipt_attempt_id = str_field(resume_source, "attemptId").unwrap_or("");
+    let receipt_task_id = str_field(resume_source, "taskId").unwrap_or("");
+    let receipt_status = str_field(resume_source, "status").unwrap_or("");
+    let receipt_cause = str_field(resume_source, "cause").unwrap_or("");
+    if receipt_attempt_id.is_empty()
+        || receipt_task_id.is_empty()
+        || receipt_attempt_id == expected_successor_attempt_id
+        || receipt_task_id == expected_successor_task_id
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SuccessorLineageMismatch,
+            "successor _resumeSource receipt is ambiguous or self-referential",
+        ));
+    }
+
+    let src = source_attempt.as_object().ok_or_else(|| {
+        RecoveryError::new(
+            RecoveryRefusalCode::SourceAttemptNotFound,
+            "source attempt document is missing",
+        )
+    })?;
+    let source_status = str_field(src, "status").unwrap_or("");
+    if matches!(source_status, "pending" | "running") {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SourceAttemptStillActive,
+            format!("source attempt {receipt_attempt_id} is still {source_status}"),
+        ));
+    }
+    if str_field(src, "attemptId") != Some(receipt_attempt_id)
+        || str_field(src, "taskId") != Some(receipt_task_id)
+        || str_field(src, "conversationId") != Some(conversation_id)
+        || str_field(src, "turnId") != Some(turn_id)
+        || !matches!(source_status, "interrupted" | "truncated" | "failed")
+        || source_status != receipt_status
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SuccessorLineageMismatch,
+            "source attempt differs from accepted _resumeSource receipt",
+        ));
+    }
+
+    let turn = current_turn.as_object().ok_or_else(|| {
+        RecoveryError::new(
+            RecoveryRefusalCode::SuccessorSuperseded,
+            "current turn document is missing",
+        )
+    })?;
+    if str_field(turn, "turnId") != Some(turn_id)
+        || str_field(turn, "conversationId") != Some(conversation_id)
+        || str_field(turn, "currentAttemptId") != Some(expected_successor_attempt_id)
+        || str_field(turn, "status") != Some("running")
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SuccessorSuperseded,
+            format!(
+                "successor attempt {expected_successor_attempt_id} was superseded (currentAttemptId={:?}, status={:?})",
+                str_field(turn, "currentAttemptId"),
+                str_field(turn, "status"),
+            ),
+        ));
+    }
+
+    Ok(AcceptedRecoveryLineage {
+        owner_user_id,
+        conversation_id: conversation_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        successor_attempt_id: expected_successor_attempt_id.to_owned(),
+        successor_task_id: expected_successor_task_id.to_owned(),
+        successor_operation: operation.to_owned(),
+        source_attempt_id: receipt_attempt_id.to_owned(),
+        source_task_id: receipt_task_id.to_owned(),
+        source_status: source_status.to_owned(),
+        source_cause: receipt_cause.to_owned(),
+    })
+}
+
+/// Reconstruct settled tools, unsettled intents, and committed presentation
+/// strictly from the source Attempt's authoritative task-log rows (`event.list`).
+pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSummary, RecoveryError> {
+    let mut settled_tools: Vec<SettledToolEvidence> = Vec::new();
+    let mut settled_call_ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut entered_effects: Vec<UnsettledEffect> = Vec::new();
+    let mut settled_effect_ids: HashMap<String, ()> = HashMap::new();
+    let mut announced_in_round: Vec<AnnouncedTool> = Vec::new();
+    let mut content = String::new();
+    let mut thinking = String::new();
+    let mut saw_deltas = false;
+    let mut presentation_at_tool_round: HashMap<usize, (String, String)> = HashMap::new();
+    presentation_at_tool_round.insert(0, (String::new(), String::new()));
+
+    for row in task_events {
+        let event = row.get("event").unwrap_or(row);
+        let Some(obj) = event.as_object() else {
+            continue;
+        };
+        match str_field(obj, "type") {
+            Some("delta") => {
+                saw_deltas = true;
+                if let Some(chunk) = str_field(obj, "content") {
+                    content.push_str(chunk);
+                }
+                if let Some(chunk) = str_field(obj, "thinking") {
+                    thinking.push_str(chunk);
+                }
+            }
+            Some("delta_reset" | "retry_reset") => {
+                content.clear();
+                thinking.clear();
+            }
+            Some("round_start") => {
+                announced_in_round.clear();
+            }
+            Some("tool_start") => {
+                announced_in_round.push(AnnouncedTool {
+                    round_num: obj.get("roundNum").and_then(Value::as_u64).unwrap_or(0),
+                    tool_name: str_field(obj, "toolName").unwrap_or("").to_owned(),
+                    query: str_field(obj, "query").unwrap_or("").to_owned(),
+                });
+            }
+            Some("tool_effect") => {
+                let call_id = str_field(obj, "toolCallId").unwrap_or("").to_owned();
+                let tool_name = str_field(obj, "toolName").unwrap_or("").to_owned();
+                let effect = obj.get("executionEffect").and_then(Value::as_object);
+                let state = effect
+                    .and_then(|e| str_field(e, "state"))
+                    .unwrap_or("")
+                    .to_owned();
+                let op_id = effect
+                    .and_then(|e| str_field(e, "operationId"))
+                    .unwrap_or("")
+                    .to_owned();
+                if state == "entered" {
+                    entered_effects.push(UnsettledEffect {
+                        call_id,
+                        tool_name,
+                        operation_id: op_id,
+                    });
+                } else if matches!(state.as_str(), "returned" | "not_started" | "unknown") {
+                    if !call_id.is_empty() {
+                        settled_effect_ids.insert(call_id.clone(), ());
+                    }
+                    let result = str_field(obj, "toolContent").unwrap_or("").to_owned();
+                    let is_error = obj.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    let evidence = SettledToolEvidence {
+                        call_id: call_id.clone(),
+                        tool_name,
+                        effect_state: state,
+                        is_error,
+                        result,
+                        operation_id: (!op_id.is_empty()).then_some(op_id),
+                    };
+                    if let Some(&existing_idx) = settled_call_ids.get(&call_id) {
+                        settled_tools[existing_idx] = evidence;
+                    } else {
+                        settled_call_ids.insert(call_id, settled_tools.len());
+                        settled_tools.push(evidence);
+                    }
+                }
+            }
+            Some("tool_complete") => {
+                let call_id = str_field(obj, "toolCallId").unwrap_or("").to_owned();
+                let tool_name = str_field(obj, "toolName").unwrap_or("").to_owned();
+                let result = str_field(obj, "toolContent").unwrap_or("").to_owned();
+                let is_error = obj.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                if !call_id.is_empty() && !settled_call_ids.contains_key(&call_id) {
+                    settled_call_ids.insert(call_id.clone(), settled_tools.len());
+                    settled_tools.push(SettledToolEvidence {
+                        call_id,
+                        tool_name,
+                        effect_state: if is_error {
+                            "unknown".to_owned()
+                        } else {
+                            "returned".to_owned()
+                        },
+                        is_error,
+                        result,
+                        operation_id: None,
+                    });
+                }
+            }
+            Some("round_end") => {
+                announced_in_round.clear();
+                presentation_at_tool_round
+                    .insert(settled_tools.len(), (content.clone(), thinking.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    let unsettled_entered_effects: Vec<UnsettledEffect> = entered_effects
+        .into_iter()
+        .filter(|e| !settled_effect_ids.contains_key(&e.call_id))
+        .collect();
+
+    // Any tool_start still open in the cut round without a committed intent or settlement.
+    let announced_without_entry: Vec<AnnouncedTool> = announced_in_round
+        .into_iter()
+        .filter(|ann| {
+            !unsettled_entered_effects
+                .iter()
+                .any(|u| u.tool_name == ann.tool_name)
+        })
+        .collect();
+
+    Ok(SourceLogSummary {
+        settled_tools,
+        unsettled_entered_effects,
+        announced_without_entry,
+        committed_content: content,
+        committed_thinking: thinking,
+        saw_deltas,
+        presentation_at_tool_round,
+    })
+}
+
+/// Extract ordered `(call_id, tool_name, result_content)` pairs from validated
+/// protocol-closed `postMessages`.
+fn extract_post_tool_pairs(messages: &[Message]) -> Vec<(String, String, String)> {
+    let mut call_names: HashMap<&str, &str> = HashMap::new();
+    let mut pairs = Vec::new();
+    for msg in messages {
+        if msg.role == Role::Assistant {
+            for call in &msg.tool_calls {
+                call_names.insert(call.id.as_str(), call.name.as_str());
+            }
+        } else if msg.role == Role::Tool {
+            if let Some(id) = msg.tool_call_id.as_deref() {
+                let name = call_names.get(id).copied().unwrap_or("");
+                pairs.push((id.to_owned(), name.to_owned(), msg.content.clone()));
+            }
+        }
+    }
+    pairs
+}
+
+/// Fail-closed validation of a candidate checkpoint archive against the
+/// verified lineage, source task log, Turn projection, and policy expectations.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_checkpoint_view(
+    lineage: &AcceptedRecoveryLineage,
+    archive_id: &str,
+    archive_response: &Value,
+    source_summary: &SourceLogSummary,
+    turn_projection: Option<&Map<String, Value>>,
+    expectations: &CheckpointPolicyExpectations,
+) -> Result<ValidatedCheckpointView, RecoveryError> {
+    if archive_id.is_empty() {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointNotFound,
+            "checkpoint archive id is empty",
+        ));
+    }
+    let response = archive_response.as_object().ok_or_else(|| {
+        RecoveryError::new(
+            RecoveryRefusalCode::CheckpointNotFound,
+            format!("checkpoint archive {archive_id} not found"),
+        )
+    })?;
+    let archive = response
+        .get("archive")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::CheckpointNotFound,
+                format!("checkpoint archive {archive_id} missing archive header"),
+            )
+        })?;
+    if str_field(archive, "convId") != Some(lineage.conversation_id.as_str()) {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointIdentityMismatch,
+            "checkpoint archive belongs to a different conversation",
+        ));
+    }
+    if str_field(archive, "resultStatus") != Some("completed") {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointNotCompleted,
+            format!(
+                "checkpoint archive {archive_id} resultStatus is {:?}, not completed",
+                str_field(archive, "resultStatus")
+            ),
+        ));
+    }
+    let receipt = archive
+        .get("receipt")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::CheckpointNotCompleted,
+                "checkpoint archive missing receipt object",
+            )
+        })?;
+    if str_field(receipt, "status") != Some("completed")
+        || str_field(receipt, "implementation") != Some(CHECKPOINT_IMPLEMENTATION)
+        || str_field(receipt, "trigger") != Some("checkpoint")
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointNotCompleted,
+            "checkpoint receipt is not a completed suspended_working_context checkpoint",
+        ));
+    }
+    if str_field(receipt, "turnId") != Some(lineage.turn_id.as_str())
+        || str_field(receipt, "attemptId") != Some(lineage.source_attempt_id.as_str())
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointIdentityMismatch,
+            "checkpoint receipt turnId/attemptId disagrees with accepted source lineage",
+        ));
+    }
+    let witness = receipt
+        .get("resumeWitness")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::CheckpointIdentityMismatch,
+                "checkpoint receipt missing resumeWitness",
+            )
+        })?;
+    if witness.get("version").and_then(Value::as_u64) != Some(1)
+        || str_field(witness, "turnId") != Some(lineage.turn_id.as_str())
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointIdentityMismatch,
+            "checkpoint resumeWitness version or turnId mismatch",
+        ));
+    }
+
+    // Policy & history digest checks: fail closed whenever expected OR witnessed.
+    match (
+        &expectations.policy_digest,
+        str_field(witness, "policyDigest"),
+    ) {
+        (Some(expected), Some(actual)) if expected == actual => {}
+        (None, None) => {}
+        _ => {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointPolicyMismatch,
+                "checkpoint policyDigest disagrees with authenticated policy",
+            ));
+        }
+    }
+    match (
+        &expectations.history_digest,
+        str_field(witness, "historyDigest"),
+    ) {
+        (Some(expected), Some(actual)) if expected == actual => {}
+        (None, None) => {}
+        _ => {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointHistoryMismatch,
+                "checkpoint historyDigest disagrees with authenticated source history",
+            ));
+        }
+    }
+
+    let raw_post = response.get("postMessages").ok_or_else(|| {
+        RecoveryError::new(
+            RecoveryRefusalCode::CheckpointBoundaryInvalid,
+            "checkpoint archive missing postMessages",
+        )
+    })?;
+    let messages = parse_checkpoint_messages(raw_post)?;
+
+    // Tool-prefix verification against committed durable settlements.
+    let tool_round_count = witness
+        .get("toolRoundCount")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                "checkpoint resumeWitness missing valid toolRoundCount",
+            )
+        })?;
+    let post_pairs = extract_post_tool_pairs(&messages);
+    if post_pairs.len() != tool_round_count {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+            format!(
+                "checkpoint postMessages has {} tool results but witness toolRoundCount is {tool_round_count}",
+                post_pairs.len()
+            ),
+        ));
+    }
+    if tool_round_count > source_summary.settled_tools.len() {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+            format!(
+                "checkpoint claims {tool_round_count} settled tool rounds but source only committed {}",
+                source_summary.settled_tools.len()
+            ),
+        ));
+    }
+    for (idx, (call_id, tool_name, result_text)) in post_pairs.iter().enumerate() {
+        let committed = &source_summary.settled_tools[idx];
+        if committed.call_id != *call_id
+            || committed.tool_name != *tool_name
+            || committed.result != *result_text
+        {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                format!(
+                    "checkpoint tool pair {idx} ({call_id}/{tool_name}) disagrees with committed source tool prefix ({}/{})",
+                    committed.call_id, committed.tool_name
+                ),
+            ));
+        }
+    }
+    match (
+        &expectations.tool_prefix_digest,
+        str_field(witness, "toolPrefixDigest"),
+    ) {
+        (Some(expected), Some(actual)) if expected == actual => {}
+        (None, None) => {}
+        _ => {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                "checkpoint toolPrefixDigest disagrees with committed tool prefix",
+            ));
+        }
+    }
+
+    if expectations.forbid_uncertain_effects && !source_summary.unsettled_entered_effects.is_empty()
+    {
+        let ids: Vec<&str> = source_summary
+            .unsettled_entered_effects
+            .iter()
+            .map(|e| e.call_id.as_str())
+            .collect();
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::UncertainToolEffect,
+            format!(
+                "source attempt has unsettled entered mutating tool effects: {}",
+                ids.join(", ")
+            ),
+        ));
+    }
+
+    // Committed presentation-prefix validation.
+    let execution_digest = str_field(witness, "executionDigest")
+        .filter(|digest| is_hex64(digest))
+        .ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::CheckpointPresentationMismatch,
+                "checkpoint resumeWitness missing valid 64-hex executionDigest",
+            )
+        })?;
+    let (committed_content, committed_thinking) = if let Some(proj) = turn_projection {
+        let proj_content = str_field(proj, "content").unwrap_or("");
+        let proj_thinking = str_field(proj, "thinking").unwrap_or("");
+        if source_summary.saw_deltas && proj_content != source_summary.committed_content {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointPresentationMismatch,
+                "durable turn projection content disagrees with acknowledged delta log",
+            ));
+        }
+        (
+            if source_summary.saw_deltas {
+                source_summary.committed_content.clone()
+            } else {
+                proj_content.to_owned()
+            },
+            if source_summary.saw_deltas {
+                source_summary.committed_thinking.clone()
+            } else {
+                proj_thinking.to_owned()
+            },
+        )
+    } else {
+        (
+            source_summary.committed_content.clone(),
+            source_summary.committed_thinking.clone(),
+        )
+    };
+
+    let frontier_digest = resume_execution_digest(&committed_content, &committed_thinking);
+    let boundary_matches = source_summary.saw_deltas
+        && source_summary
+            .presentation_at_tool_round
+            .get(&tool_round_count)
+            .is_some_and(|(boundary_content, boundary_thinking)| {
+                resume_execution_digest(boundary_content, boundary_thinking) == execution_digest
+            });
+    if execution_digest != frontier_digest && !boundary_matches {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointPresentationMismatch,
+            "checkpoint executionDigest disagrees with committed durable presentation prefix",
+        ));
+    }
+
+    Ok(ValidatedCheckpointView {
+        archive_id: archive_id.to_owned(),
+        receipt: Value::Object(receipt.clone()),
+        messages,
+        tool_round_count,
+        execution_digest: execution_digest.to_owned(),
+        committed_content,
+        committed_thinking,
+        settled_tools: source_summary.settled_tools.clone(),
+        announced_without_entry: source_summary.announced_without_entry.clone(),
+    })
+}
+
+/// Request parameters for retiring or verifying a dead source Attempt.
+pub struct RetireSourceRequest {
+    pub owner_user_id: u64,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub source_attempt_id: String,
+    pub proof: DeadProcessProof,
+    pub cause: String,
+    pub now_ms: u64,
+    pub command_id: String,
+}
+
+/// Verify a source Attempt is retired (or retire a proven-dead source Attempt
+/// to `interrupted` through `turn.event.record`) and pin its settled snapshot
+/// via `turn.resume.plan.read`.
+pub fn retire_dead_source_attempt(
+    client: &StorageV2Client,
+    req: &RetireSourceRequest,
+) -> Result<RetiredSourceSnapshot, RecoveryError> {
+    if req.owner_user_id == 0
+        || req.conversation_id.is_empty()
+        || req.turn_id.is_empty()
+        || req.source_attempt_id.is_empty()
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::InvalidIdentity,
+            "retire_dead_source_attempt requires complete identity",
+        ));
+    }
+    let source = read_attempt(client, req.owner_user_id, &req.source_attempt_id, true)?;
+    let src_obj = source.as_object().ok_or_else(|| {
+        RecoveryError::new(
+            RecoveryRefusalCode::SourceAttemptNotFound,
+            format!("source attempt {} not found", req.source_attempt_id),
+        )
+    })?;
+    if str_field(src_obj, "attemptId") != Some(req.source_attempt_id.as_str())
+        || str_field(src_obj, "conversationId") != Some(req.conversation_id.as_str())
+        || str_field(src_obj, "turnId") != Some(req.turn_id.as_str())
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SourceAttemptNotFound,
+            "source attempt identity disagrees with target conversation/turn",
+        ));
+    }
+    let source_task_id = str_field(src_obj, "taskId").unwrap_or("").to_owned();
+    let status = str_field(src_obj, "status").unwrap_or("");
+    let turn = read_turn_record(
+        client,
+        req.owner_user_id,
+        &req.conversation_id,
+        &req.turn_id,
+    )?;
+    let turn_obj = turn.as_object().ok_or_else(|| {
+        RecoveryError::new(
+            RecoveryRefusalCode::SourceAttemptNotFound,
+            "turn record not found",
+        )
+    })?;
+    if str_field(turn_obj, "currentAttemptId") != Some(req.source_attempt_id.as_str()) {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SourcePlanStaleOrUnavailable,
+            "source attempt is no longer the Turn's currentAttemptId",
+        ));
+    }
+
+    let (projection_revision, final_status) = if matches!(
+        status,
+        "interrupted" | "truncated" | "failed"
+    ) {
+        let rev = turn_obj
+            .get("projectionRevision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                RecoveryError::new(
+                    RecoveryRefusalCode::SourcePlanStaleOrUnavailable,
+                    "retired turn missing projectionRevision",
+                )
+            })?;
+        (rev, status.to_owned())
+    } else if matches!(status, "pending" | "running") {
+        let worker_claim = match &req.proof {
+            DeadProcessProof::AlreadyRetired => {
+                return Err(RecoveryError::new(
+                    RecoveryRefusalCode::SourceAttemptStillActive,
+                    format!(
+                        "source attempt {} is still {status} and no physical-exit proof was provided",
+                        req.source_attempt_id
+                    ),
+                ));
+            }
+            DeadProcessProof::ExitedPid(pid) => {
+                verify_process_dead(*pid)?;
+                None
+            }
+            DeadProcessProof::WorkerTakeoverClaim(claim) => {
+                let state = verify_worker_claim_state(client, &source_task_id, claim, req.now_ms)?;
+                if state.get("ok") != Some(&Value::Bool(true)) {
+                    return Err(RecoveryError::new(
+                        RecoveryRefusalCode::PublicationFenceMismatch,
+                        "worker takeover claim is stale or invalid",
+                    ));
+                }
+                Some(claim)
+            }
+        };
+        if source_task_id.is_empty() {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::SourceRetirementRefused,
+                "source attempt has no bound taskId",
+            ));
+        }
+        let base_revision = turn_obj
+            .get("projectionRevision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                RecoveryError::new(
+                    RecoveryRefusalCode::SourceRetirementRefused,
+                    "turn missing projectionRevision",
+                )
+            })?;
+        let projection = turn_obj
+            .get("projection")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let existing_events = read_all_task_events(client, &source_task_id)?;
+        let next_sequence = existing_events
+            .last()
+            .and_then(|row| row.get("sequence"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        let identity = StorageIdentity {
+            owner_user_id: req.owner_user_id,
+            conversation_id: req.conversation_id.clone(),
+            task_id: source_task_id.clone(),
+            turn_id: req.turn_id.clone(),
+            attempt_id: req.source_attempt_id.clone(),
+        };
+        let ack = retire_attempt_interrupted(
+            client,
+            &identity,
+            base_revision,
+            projection,
+            next_sequence,
+            &req.cause,
+            req.now_ms,
+            worker_claim,
+            &req.command_id,
+        )?;
+        if ack.get("applied") != Some(&Value::Bool(true)) {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::SourceRetirementRefused,
+                format!("storage refused source retirement: {ack}"),
+            ));
+        }
+        let updated_turn = read_turn_record(
+            client,
+            req.owner_user_id,
+            &req.conversation_id,
+            &req.turn_id,
+        )?;
+        let rev = updated_turn
+            .get("projectionRevision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                RecoveryError::new(
+                    RecoveryRefusalCode::SourceRetirementRefused,
+                    "retired turn missing updated projectionRevision",
+                )
+            })?;
+        (rev, "interrupted".to_owned())
+    } else {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SourceRetirementRefused,
+            format!("source attempt status {status:?} is not recoverable"),
+        ));
+    };
+
+    // Pin exact settled source snapshot via `turn.resume.plan.read`.
+    let plan = read_resume_source_plan(
+        client,
+        req.owner_user_id,
+        &req.conversation_id,
+        &req.turn_id,
+        &req.source_attempt_id,
+        projection_revision,
+    )?;
+    if plan.get("status").and_then(Value::as_str) != Some("source_pinned")
+        || plan.get("conversationId").and_then(Value::as_str) != Some(req.conversation_id.as_str())
+        || plan.get("turnId").and_then(Value::as_str) != Some(req.turn_id.as_str())
+        || plan.get("attemptId").and_then(Value::as_str) != Some(req.source_attempt_id.as_str())
+        || plan.get("projectionRevision").and_then(Value::as_u64) != Some(projection_revision)
+        || plan.get("sourceStatus").and_then(Value::as_str) != Some(final_status.as_str())
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SourcePlanStaleOrUnavailable,
+            format!("turn.resume.plan.read did not pin settled source: {plan}"),
+        ));
+    }
+
+    Ok(RetiredSourceSnapshot {
+        conversation_id: req.conversation_id.clone(),
+        turn_id: req.turn_id.clone(),
+        source_attempt_id: req.source_attempt_id.clone(),
+        source_task_id,
+        projection_revision,
+        source_status: final_status,
+    })
+}
+
+/// Request parameters for creating, dispatching, claiming, and starting an
+/// accepted successor Attempt with a storage-issued worker publication fence.
+pub struct OpenSuccessorRequest {
+    pub owner_user_id: u64,
+    pub source: RetiredSourceSnapshot,
+    pub operation: String,
+    pub config: Value,
+    pub worker_id: String,
+    pub now_ms: u64,
+    pub lease_ms: u64,
+    pub command_id: String,
+    pub worker_process: Option<Value>,
+}
+
+/// Create an accepted successor Attempt (`turn.attempt.create`), dispatch its
+/// durable worker job (`turn.attempt.dispatch_worker`), claim it to acquire
+/// the storage-issued publication fence (`worker_job.claim_next`), and start it
+/// (`turn.attempt.start`).
+pub fn open_accepted_successor(
+    client: &StorageV2Client,
+    req: &OpenSuccessorRequest,
+) -> Result<AcceptedSuccessorHandle, RecoveryError> {
+    if !matches!(
+        req.operation.as_str(),
+        "continue" | "checkpoint_resume" | "answer_guidance"
+    ) {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SuccessorNotAccepted,
+            format!("unsupported successor operation {:?}", req.operation),
+        ));
+    }
+    let plan = read_resume_source_plan(
+        client,
+        req.owner_user_id,
+        &req.source.conversation_id,
+        &req.source.turn_id,
+        &req.source.source_attempt_id,
+        req.source.projection_revision,
+    )?;
+    if plan.get("status").and_then(Value::as_str) != Some("source_pinned") {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SourcePlanStaleOrUnavailable,
+            format!("resume source pin is stale or unavailable: {plan}"),
+        ));
+    }
+    let created = create_successor_attempt(
+        client,
+        req.owner_user_id,
+        &req.source.conversation_id,
+        &req.source.turn_id,
+        &req.operation,
+        req.source.projection_revision,
+        req.config.clone(),
+        &req.command_id,
+    )?;
+    let attempt_id = created
+        .get("attempt")
+        .and_then(|a| a.get("attemptId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::SuccessorNotAccepted,
+                format!("turn.attempt.create did not return an attemptId: {created}"),
+            )
+        })?
+        .to_owned();
+    let expected_task_id = format!("conversation-attempt:{attempt_id}");
+    dispatch_attempt_worker(
+        client,
+        req.owner_user_id,
+        &attempt_id,
+        req.now_ms,
+        &format!("{}:dispatch", req.command_id),
+    )?;
+    let claimed = claim_next_worker_job(
+        client,
+        &req.worker_id,
+        &["conversation-attempt"],
+        req.now_ms,
+        req.lease_ms,
+        &format!("{}:claim", req.command_id),
+    )?;
+    if claimed.is_null() {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::PublicationFenceMissing,
+            "worker_job.claim_next returned no claimable successor job",
+        ));
+    }
+    let claimed_task_id = claimed
+        .get("taskId")
+        .or_else(|| claimed.get("task_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if claimed_task_id != expected_task_id {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::PublicationFenceMismatch,
+            format!(
+                "claimed worker job {claimed_task_id:?} does not match successor {expected_task_id:?}"
+            ),
+        ));
+    }
+    let claim = WorkerClaim::from_job_document(&claimed, &req.worker_id).map_err(|err| {
+        RecoveryError::new(
+            RecoveryRefusalCode::PublicationFenceMismatch,
+            format!("invalid claimed worker fence: {}", err.message),
+        )
+    })?;
+    let started = start_attempt(
+        client,
+        req.owner_user_id,
+        &attempt_id,
+        &expected_task_id,
+        &claim,
+        req.worker_process.clone(),
+        &format!("{}:start", req.command_id),
+    )?;
+    if started.get("status").and_then(Value::as_str) != Some("running") {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::SuccessorNotAccepted,
+            format!("turn.attempt.start refused successor entry: {started}"),
+        ));
+    }
+    let turn = read_turn_record(
+        client,
+        req.owner_user_id,
+        &req.source.conversation_id,
+        &req.source.turn_id,
+    )?;
+    let base_projection_revision = turn
+        .get("projectionRevision")
+        .and_then(Value::as_u64)
+        .unwrap_or(req.source.projection_revision);
+    Ok(AcceptedSuccessorHandle {
+        attempt_id,
+        task_id: expected_task_id,
+        claim,
+        base_projection_revision,
+    })
+}
+
+/// Request parameters for fail-closed verification and adoption of a checkpoint
+/// archive into an accepted, worker-fenced successor Attempt.
+pub struct AdoptRecoveryRequest {
+    pub owner_user_id: u64,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub successor_attempt_id: String,
+    pub successor_task_id: String,
+    pub claim: WorkerClaim,
+    pub archive_id: String,
+    pub expectations: CheckpointPolicyExpectations,
+    pub now_ms: u64,
+}
+
+/// Verify accepted successor lineage, live worker publication fence, source
+/// task log prefixes, and checkpoint archive through the storage.v2 authority,
+/// failing closed on any tamper, mismatch, or stale fence.
+pub fn verify_and_adopt_checkpoint(
+    client: &StorageV2Client,
+    req: &AdoptRecoveryRequest,
+) -> Result<AdoptedRecoveryView, RecoveryError> {
+    if req.owner_user_id == 0
+        || client.owner_id() != req.owner_user_id
+        || req.conversation_id.is_empty()
+        || req.turn_id.is_empty()
+        || req.successor_attempt_id.is_empty()
+        || req.successor_task_id.is_empty()
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::InvalidIdentity,
+            "verify_and_adopt_checkpoint requires valid owner, conversation, turn, and successor IDs",
+        ));
+    }
+    let expected_worker_task = format!("conversation-attempt:{}", req.successor_attempt_id);
+    if req.successor_task_id != expected_worker_task {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::PublicationFenceMissing,
+            format!(
+                "successor task {} is not a durable conversation-attempt worker binding",
+                req.successor_task_id
+            ),
+        ));
+    }
+    if req.claim.worker_id.is_empty() || req.claim.fencing_token == 0 {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::PublicationFenceMissing,
+            "successor publication fence requires non-empty worker_id and positive fencing_token",
+        ));
+    }
+
+    // 1. Verify live worker publication fence directly with storage authority.
+    let claim_state =
+        verify_worker_claim_state(client, &req.successor_task_id, &req.claim, req.now_ms)?;
+    if claim_state.get("ok") != Some(&Value::Bool(true)) {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::PublicationFenceMismatch,
+            format!("successor worker publication fence rejected by authority: {claim_state}"),
+        ));
+    }
+    if claim_state
+        .get("cancelRequestedAtMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0
+    {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::PublicationFenceMismatch,
+            "successor worker job has a pending cancellation request",
+        ));
+    }
+
+    // 2. Read authoritative successor Attempt, Turn head, and storage-named source Attempt.
+    let successor_attempt =
+        read_attempt(client, req.owner_user_id, &req.successor_attempt_id, true)?;
+    let source_attempt_id = successor_attempt
+        .get("config")
+        .and_then(|c| c.get("_resumeSource"))
+        .and_then(|s| s.get("attemptId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::SuccessorLineageMismatch,
+                "successor attempt lacks storage-issued _resumeSource.attemptId",
+            )
+        })?
+        .to_owned();
+    let source_attempt = read_attempt(client, req.owner_user_id, &source_attempt_id, true)?;
+    let current_turn = read_turn_record(
+        client,
+        req.owner_user_id,
+        &req.conversation_id,
+        &req.turn_id,
+    )?;
+
+    // 3. Validate accepted successor relation and immutable _resumeSource lineage.
+    let lineage = validate_accepted_successor_lineage(
+        SuccessorLineageTarget {
+            owner_user_id: req.owner_user_id,
+            conversation_id: &req.conversation_id,
+            turn_id: &req.turn_id,
+            successor_attempt_id: &req.successor_attempt_id,
+            successor_task_id: &req.successor_task_id,
+        },
+        &successor_attempt,
+        &source_attempt,
+        &current_turn,
+    )?;
+
+    // 4. Read source task event log and summarize committed tool & presentation prefixes.
+    let source_events = read_all_task_events(client, &lineage.source_task_id)?;
+    let source_summary = summarize_source_task_log(&source_events)?;
+
+    // 5. Read and fail-closed validate the completed checkpoint archive.
+    let archive_response = read_checkpoint_archive(
+        client,
+        req.owner_user_id,
+        &req.conversation_id,
+        &req.archive_id,
+    )?;
+    let turn_projection = current_turn.get("projection").and_then(Value::as_object);
+    let validated = validate_checkpoint_view(
+        &lineage,
+        &req.archive_id,
+        &archive_response,
+        &source_summary,
+        turn_projection,
+        &req.expectations,
+    )?;
+
+    let projection_revision = current_turn
+        .get("projectionRevision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    Ok(AdoptedRecoveryView {
+        lineage,
+        claim: req.claim.clone(),
+        archive_id: validated.archive_id,
+        checkpoint_receipt: validated.receipt,
+        messages: validated.messages,
+        committed_content: validated.committed_content,
+        committed_thinking: validated.committed_thinking,
+        settled_tools: validated.settled_tools,
+        announced_without_entry: validated.announced_without_entry,
+        source_events,
+        projection_revision,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::checkpoint::message_json;
+    use serde_json::json;
+
+    fn sample_lineage() -> AcceptedRecoveryLineage {
+        AcceptedRecoveryLineage {
+            owner_user_id: 7,
+            conversation_id: "conv-1".into(),
+            turn_id: "turn-1".into(),
+            successor_attempt_id: "att-2".into(),
+            successor_task_id: "conversation-attempt:att-2".into(),
+            successor_operation: "continue".into(),
+            source_attempt_id: "att-1".into(),
+            source_task_id: "task-1".into(),
+            source_status: "interrupted".into(),
+            source_cause: "server_restart".into(),
+        }
+    }
+
+    fn sample_source_events() -> Vec<Value> {
+        vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "delta", "content": "Writing. "}}),
+            json!({"sequence": 3, "event": {"type": "tool_start", "roundNum": 1, "toolName": "write_file", "query": "{}"}}),
+            json!({"sequence": 4, "event": {"type": "delta_reset", "roundNum": 1}}),
+            json!({"sequence": 5, "event": {"type": "tool_effect", "roundNum": 1, "toolCallId": "c1", "toolName": "write_file", "executionEffect": {"operationId": "op-1", "state": "entered", "recovery": "reconcile", "scope": "attempt"}}}),
+            json!({"sequence": 6, "event": {"type": "tool_effect", "roundNum": 1, "toolCallId": "c1", "toolName": "write_file", "executionEffect": {"operationId": "op-1", "state": "returned", "recovery": "reconcile", "scope": "attempt"}, "toolContent": "WROTE", "isError": false}}),
+            json!({"sequence": 7, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "c1", "toolName": "write_file", "toolContent": "WROTE", "isError": false}}),
+            json!({"sequence": 8, "event": {"type": "round_end", "roundNum": 1, "reason": "tool_calls"}}),
+        ]
+    }
+
+    fn sample_archive(content: &str, tool_result: &str) -> Value {
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        });
+        json!({
+            "archive": {
+                "id": "arch-1",
+                "convId": "conv-1",
+                "resultStatus": "completed",
+                "receipt": {
+                    "status": "completed",
+                    "implementation": CHECKPOINT_IMPLEMENTATION,
+                    "trigger": "checkpoint",
+                    "turnId": "turn-1",
+                    "attemptId": "att-1",
+                    "resumeWitness": {
+                        "version": 1,
+                        "turnId": "turn-1",
+                        "toolRoundCount": 1,
+                        "executionDigest": resume_execution_digest(content, ""),
+                        "policyDigest": "policy-abc",
+                        "historyDigest": "history-xyz",
+                    }
+                }
+            },
+            "postMessages": [
+                message_json(&Message::text(Role::User, "write")),
+                message_json(&assistant),
+                message_json(&Message::tool_result("c1", tool_result)),
+            ]
+        })
+    }
+
+    #[test]
+    fn valid_checkpoint_and_lineage_pass_fail_closed_validation() {
+        let lineage = sample_lineage();
+        let summary = summarize_source_task_log(&sample_source_events()).unwrap();
+        let archive = sample_archive("", "WROTE");
+        let expectations = CheckpointPolicyExpectations {
+            policy_digest: Some("policy-abc".into()),
+            history_digest: Some("history-xyz".into()),
+            tool_prefix_digest: None,
+            forbid_uncertain_effects: true,
+        };
+        let validated =
+            validate_checkpoint_view(&lineage, "arch-1", &archive, &summary, None, &expectations)
+                .unwrap();
+        assert_eq!(validated.tool_round_count, 1);
+        assert_eq!(validated.messages.len(), 3);
+        assert_eq!(validated.settled_tools.len(), 1);
+        assert_eq!(validated.committed_content, "");
+    }
+
+    #[test]
+    fn tampered_checkpoint_fields_fail_closed_with_exact_refusal_codes() {
+        let lineage = sample_lineage();
+        let summary = summarize_source_task_log(&sample_source_events()).unwrap();
+        let expectations = CheckpointPolicyExpectations {
+            policy_digest: Some("policy-abc".into()),
+            history_digest: Some("history-xyz".into()),
+            tool_prefix_digest: None,
+            forbid_uncertain_effects: true,
+        };
+
+        // Tampered tool output
+        let err = validate_checkpoint_view(
+            &lineage,
+            "arch-1",
+            &sample_archive("", "TAMPERED"),
+            &summary,
+            None,
+            &expectations,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+
+        // Tampered executionDigest (presentation mismatch)
+        let err = validate_checkpoint_view(
+            &lineage,
+            "arch-1",
+            &sample_archive("forged prose", "WROTE"),
+            &summary,
+            None,
+            &expectations,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            RecoveryRefusalCode::CheckpointPresentationMismatch
+        );
+
+        // Policy digest mismatch
+        let mut wrong_policy = expectations.clone();
+        wrong_policy.policy_digest = Some("policy-other".into());
+        let err = validate_checkpoint_view(
+            &lineage,
+            "arch-1",
+            &sample_archive("", "WROTE"),
+            &summary,
+            None,
+            &wrong_policy,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointPolicyMismatch);
+
+        // History digest mismatch
+        let mut wrong_history = expectations.clone();
+        wrong_history.history_digest = Some("history-other".into());
+        let err = validate_checkpoint_view(
+            &lineage,
+            "arch-1",
+            &sample_archive("", "WROTE"),
+            &summary,
+            None,
+            &wrong_history,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointHistoryMismatch);
+
+        // Pending / uncompleted archive
+        let mut pending = sample_archive("", "WROTE");
+        pending["archive"]["resultStatus"] = json!("pending");
+        let err =
+            validate_checkpoint_view(&lineage, "arch-1", &pending, &summary, None, &expectations)
+                .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointNotCompleted);
+
+        // Open tool batch in postMessages
+        let mut open = sample_archive("", "WROTE");
+        open["postMessages"].as_array_mut().unwrap().pop();
+        let err =
+            validate_checkpoint_view(&lineage, "arch-1", &open, &summary, None, &expectations)
+                .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointBoundaryInvalid);
+    }
+
+    #[test]
+    fn unsettled_mutating_tool_effect_fails_closed() {
+        let lineage = sample_lineage();
+        let events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "tool_effect", "roundNum": 1, "toolCallId": "c1", "toolName": "write_file", "executionEffect": {"operationId": "op-1", "state": "entered", "recovery": "reconcile", "scope": "attempt"}}}),
+        ];
+        let summary = summarize_source_task_log(&events).unwrap();
+        let archive = json!({
+            "archive": {
+                "id": "arch-0",
+                "convId": "conv-1",
+                "resultStatus": "completed",
+                "receipt": {
+                    "status": "completed",
+                    "implementation": CHECKPOINT_IMPLEMENTATION,
+                    "trigger": "checkpoint",
+                    "turnId": "turn-1",
+                    "attemptId": "att-1",
+                    "resumeWitness": {
+                        "version": 1,
+                        "turnId": "turn-1",
+                        "toolRoundCount": 0,
+                        "executionDigest": resume_execution_digest("", ""),
+                    }
+                }
+            },
+            "postMessages": [message_json(&Message::text(Role::User, "write"))]
+        });
+        let err = validate_checkpoint_view(
+            &lineage,
+            "arch-0",
+            &archive,
+            &summary,
+            None,
+            &CheckpointPolicyExpectations {
+                forbid_uncertain_effects: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::UncertainToolEffect);
+    }
+
+    #[test]
+    fn lineage_refuses_active_source_forged_resume_source_and_superseded_turn() {
+        let succ = json!({
+            "attemptId": "att-2",
+            "taskId": "conversation-attempt:att-2",
+            "turnId": "turn-1",
+            "conversationId": "conv-1",
+            "operation": "continue",
+            "status": "running",
+            "config": {
+                "_resumeSource": {
+                    "attemptId": "att-1",
+                    "taskId": "task-1",
+                    "status": "interrupted",
+                    "cause": "server_restart",
+                }
+            }
+        });
+        let src_retired = json!({
+            "attemptId": "att-1",
+            "taskId": "task-1",
+            "turnId": "turn-1",
+            "conversationId": "conv-1",
+            "status": "interrupted",
+        });
+        let turn_ok = json!({
+            "turnId": "turn-1",
+            "conversationId": "conv-1",
+            "currentAttemptId": "att-2",
+            "status": "running",
+        });
+
+        let target = SuccessorLineageTarget {
+            owner_user_id: 7,
+            conversation_id: "conv-1",
+            turn_id: "turn-1",
+            successor_attempt_id: "att-2",
+            successor_task_id: "conversation-attempt:att-2",
+        };
+
+        // Happy path
+        assert!(validate_accepted_successor_lineage(target, &succ, &src_retired, &turn_ok).is_ok());
+
+        // Active source refused
+        let mut src_running = src_retired.clone();
+        src_running["status"] = json!("running");
+        let err =
+            validate_accepted_successor_lineage(target, &succ, &src_running, &turn_ok).unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::SourceAttemptStillActive);
+
+        // Superseded turn refused
+        let mut turn_superseded = turn_ok.clone();
+        turn_superseded["currentAttemptId"] = json!("att-3");
+        let err =
+            validate_accepted_successor_lineage(target, &succ, &src_retired, &turn_superseded)
+                .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::SuccessorSuperseded);
+
+        // Missing _resumeSource refused
+        let mut succ_no_source = succ.clone();
+        succ_no_source["config"] = json!({});
+        let err =
+            validate_accepted_successor_lineage(target, &succ_no_source, &src_retired, &turn_ok)
+                .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::SuccessorLineageMismatch);
+    }
+}

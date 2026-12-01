@@ -10,7 +10,7 @@ import hashlib
 import time
 
 from lib.storage_authority_sql.receipt_codec import command_receipt_key_v2, decode_receipt_response
-from lib.storage_authority_sql.migration.tofudb_migration_source import MigrationSourceError
+from lib.storage.tofudb_migration.tofudb_migration_source import MigrationSourceError
 from lib.storage.generated_tofudb_migration import LEGACY_RECEIPT_IMPORT
 
 TABLE_KEYS = {'storage_command_receipts': 'command_id', 'storage_command_receipts_v2': 'command_key'}

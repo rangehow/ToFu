@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import hashlib
 
-from lib.storage_authority_sql.migration import tofudb_migration_import as m
-from lib.storage_authority_sql.migration.tofudb_migration_transcript import frozen_snapshot
+from lib.storage.tofudb_migration import tofudb_migration_import as m
+from lib.storage.tofudb_migration.tofudb_migration_transcript import frozen_snapshot
 from lib.storage.generated_tofudb_migration import MAX_MIGRATION_TRASH_TURNS
 
 

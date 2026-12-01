@@ -696,8 +696,8 @@ def tofudb_daemon(tofudb_binary: Path, request):
             check=True, capture_output=True, text=True, timeout=120,
         )
         if payment_tie_documents:
-            from lib.storage_authority_sql.migration import tofudb_migration_import as importer
-            from lib.storage_authority_sql.migration.tofudb_migration_target import OfflineMigrationSession
+            from lib.storage.tofudb_migration import tofudb_migration_import as importer
+            from lib.storage.tofudb_migration.tofudb_migration_target import OfflineMigrationSession
 
             authority_uuid = next(
                 word.split('=', 1)[1] for word in initialized.stdout.split()

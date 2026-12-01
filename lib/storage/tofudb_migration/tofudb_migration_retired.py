@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Any
-from lib.storage_authority_sql.migration.tofudb_migration_metadata import TABLE as METADATA_TABLE, validate_metadata
+from lib.storage.tofudb_migration.tofudb_migration_metadata import TABLE as METADATA_TABLE, validate_metadata
 
 NAMESPACE = 'migration.retired_sqlite.v1'
 MAX_ARCHIVE_ROWS = 50_000
@@ -187,7 +187,7 @@ def _value(cell: list[Any]) -> Any:
 
 
 def _document(table, row):
-    from lib.storage_authority_sql.migration import tofudb_migration_import as m
+    from lib.storage.tofudb_migration import tofudb_migration_import as m
     if table['name'] == METADATA_TABLE['name']:
         try:
             validate_metadata(row)
@@ -205,7 +205,7 @@ def _document(table, row):
 
 def preflight(source):
     """Admit complete source columns and a bounded total before target writes."""
-    from lib.storage_authority_sql.migration import tofudb_migration_import as m
+    from lib.storage.tofudb_migration import tofudb_migration_import as m
     count = 0
     total_bytes = 0
     for table in TABLES:
@@ -231,7 +231,7 @@ def preflight(source):
 
 
 def _catalog(source, session, selected_table):
-    from lib.storage_authority_sql.migration import tofudb_migration_import as m
+    from lib.storage.tofudb_migration import tofudb_migration_import as m
     table_by_name = {table['name']: table for table in TABLES}
     cursor = None
     previous = b''
@@ -296,7 +296,7 @@ def _catalog(source, session, selected_table):
 
 
 def import_retired(source, session, checkpoint, *, batch_rows, after_verified_prefix):
-    from lib.storage_authority_sql.migration import tofudb_migration_import as m
+    from lib.storage.tofudb_migration import tofudb_migration_import as m
     for table in TABLES:
         domain = 'retired.' + table['name']
         progress = m._resume_or_empty(checkpoint, domain)

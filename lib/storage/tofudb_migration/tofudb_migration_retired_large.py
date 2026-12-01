@@ -13,7 +13,7 @@ from contextlib import closing
 
 from lib.storage.generated_tofudb_migration import RETIRED_LARGE_ARCHIVE as LIMITS
 from lib.storage.generated_tofudb_migration import MAX_SOURCE_CHUNK_BYTES
-from lib.storage_authority_sql.migration.tofudb_migration_retired import _cell, _value
+from lib.storage.tofudb_migration.tofudb_migration_retired import _cell, _value
 
 NAMESPACE = 'migration.retired_sqlite_parts.v1'
 TABLES = [{'keys': ['id', 'user_id'],
@@ -137,7 +137,7 @@ TABLES = [{'keys': ['id', 'user_id'],
 
 
 def _m():
-    from lib.storage_authority_sql.migration import tofudb_migration_import
+    from lib.storage.tofudb_migration import tofudb_migration_import
     return tofudb_migration_import
 
 

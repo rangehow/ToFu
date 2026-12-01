@@ -3,9 +3,9 @@ import sqlite3
 
 import pytest
 
-from lib.storage_authority_sql.migration.tofudb_migration_coverage import source_table_coverage
-from lib.storage_authority_sql.migration.tofudb_migration_source import SQLiteMigrationSource
-from lib.storage_authority_sql.migration.tofudb_migration_transport import (
+from lib.storage.tofudb_migration.tofudb_migration_coverage import source_table_coverage
+from lib.storage.tofudb_migration.tofudb_migration_source import SQLiteMigrationSource
+from lib.storage.tofudb_migration.tofudb_migration_transport import (
     RETIRED_TRANSPORT_POLICY,
     verified_reconstructible_projections,
     verified_retired_transport,
@@ -103,15 +103,15 @@ def test_populated_checkpoint_blocks_but_empty_checkpoint_classified(tmp_path):
     assert report['unmappedPopulatedTables'] == ['storage_turn_projection_checkpoints']
     assert report['sourceTableCoverageComplete'] is False
 
-    from lib.storage_authority_sql.migration.tofudb_migration_projection import require_materialized_turns
-    from lib.storage_authority_sql.migration.tofudb_migration_import import MigrationImportError
+    from lib.storage.tofudb_migration.tofudb_migration_projection import require_materialized_turns
+    from lib.storage.tofudb_migration.tofudb_migration_import import MigrationImportError
     with SQLiteMigrationSource(populated) as source:
         with pytest.raises(MigrationImportError, match='projection checkpoints'):
             require_materialized_turns(source)
 
 
 def test_coverage_preflight_names_the_settle_instruction_before_an_unmapped_table(tmp_path):
-    from lib.storage_authority_sql.migration.tofudb_migration_import import (
+    from lib.storage.tofudb_migration.tofudb_migration_import import (
         MigrationImportError, _require_source_table_coverage)
 
     path = tmp_path / 'source.db'

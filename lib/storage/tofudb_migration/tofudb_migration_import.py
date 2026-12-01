@@ -35,25 +35,25 @@ from lib.storage.generated_tofudb_migration import (
 )
 from lib.storage.generated_worker_job_contract import WORKER_JOB_STATES
 from lib.storage_authority_sql.schema import SCHEMA_VERSION
-from lib.storage_authority_sql.migration.tofudb_migration_checkpoint import (
+from lib.storage.tofudb_migration.tofudb_migration_checkpoint import (
     MigrationBinding,
     MigrationCheckpoint,
     MigrationCheckpointError,
 )
-from lib.storage_authority_sql.migration.tofudb_migration_source import (
+from lib.storage.tofudb_migration.tofudb_migration_source import (
     MigrationSourceError,
     SQLiteMigrationSource,
 )
 from tofu_db.wire import StorageV2Error
-from lib.storage_authority_sql.migration.tofudb_migration_target import OfflineMigrationSession
+from lib.storage.tofudb_migration.tofudb_migration_target import OfflineMigrationSession
 
 from lib.log import get_logger
 
-from lib.storage_authority_sql.migration import tofudb_migration_turn_payload as turn_payload
-from lib.storage_authority_sql.migration import tofudb_migration_retired as retired
-from lib.storage_authority_sql.migration import tofudb_migration_retired_large as retired_large
-from lib.storage_authority_sql.migration import tofudb_migration_project_brain as project_brain_fold
-from lib.storage_authority_sql.migration.tofudb_migration_metadata import POLICY as SOURCE_METADATA_POLICY
+from lib.storage.tofudb_migration import tofudb_migration_turn_payload as turn_payload
+from lib.storage.tofudb_migration import tofudb_migration_retired as retired
+from lib.storage.tofudb_migration import tofudb_migration_retired_large as retired_large
+from lib.storage.tofudb_migration import tofudb_migration_project_brain as project_brain_fold
+from lib.storage.tofudb_migration.tofudb_migration_metadata import POLICY as SOURCE_METADATA_POLICY
 
 
 logger = get_logger(__name__)
@@ -1371,7 +1371,7 @@ def compute_binding(
     source: SQLiteMigrationSource, target_authority_uuid: str,
 ) -> MigrationBinding:
     schema_version = _schema_version(source)
-    from lib.storage_authority_sql.migration.tofudb_migration_projection import require_materialized_turns
+    from lib.storage.tofudb_migration.tofudb_migration_projection import require_materialized_turns
     require_materialized_turns(source)
     retired.preflight(source)
     retired_large.preflight(source)
@@ -1406,10 +1406,10 @@ def compute_binding(
                 elif table['name'] in turn_payload.TABLES:
                     row = {**row, **turn_payload.body_fingerprints(source, table, row)}
                 elif domain['name'] == 'frozen_transcripts':
-                    from lib.storage_authority_sql.migration.tofudb_migration_transcript import frozen_source_metadata
+                    from lib.storage.tofudb_migration.tofudb_migration_transcript import frozen_source_metadata
                     row = {**row, 'archive': frozen_source_metadata(source, row['id'], row['user_id'], row['created_at_ms'])}
                 elif table['name'] == 'storage_conversation_trash':
-                    from lib.storage_authority_sql.migration.tofudb_migration_transcript import frozen_source_metadata
+                    from lib.storage.tofudb_migration.tofudb_migration_transcript import frozen_source_metadata
                     row = {**row, 'archive': frozen_source_metadata(source, row['conversation_id'], row['user_id'], row['created_at_ms'], trashed=True)}
                 elif table['name'] == 'storage_records' and domain['name'] == 'task_results':
                     if row['namespace'] != 'task_results':
@@ -6567,7 +6567,7 @@ def _compaction_archive_document(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _replay_frozen_transcript(source, session, document, *, trashed=False):
-    from lib.storage_authority_sql.migration.tofudb_migration_transcript import frozen_pages
+    from lib.storage.tofudb_migration.tofudb_migration_transcript import frozen_pages
     identity = document['source']['conversation_id']
     _command(session, 'migration.frozen.transcript.begin', document['source'])
     for index, (raw, descriptor) in enumerate(frozen_pages(source, identity, session.owner_id, trashed=trashed)):
@@ -6591,7 +6591,7 @@ def _replay_frozen_transcript(source, session, document, *, trashed=False):
 
 
 def _import_frozen_transcripts(source, session, checkpoint, *, batch_rows, after_verified_prefix):
-    from lib.storage_authority_sql.migration.tofudb_migration_transcript import frozen_snapshot
+    from lib.storage.tofudb_migration.tofudb_migration_transcript import frozen_snapshot
 
     def owner(row):
         if _int(row['user_id']) != session.owner_id:
@@ -7840,9 +7840,9 @@ def _verify_redeem_catalog(
 def _require_source_table_coverage(source: SQLiteMigrationSource) -> None:
     # A populated live projection head is not an unknown table: report the
     # precise settle instruction before the generic unmapped-table refusal.
-    from lib.storage_authority_sql.migration.tofudb_migration_projection import require_materialized_turns
+    from lib.storage.tofudb_migration.tofudb_migration_projection import require_materialized_turns
     require_materialized_turns(source)
-    from lib.storage_authority_sql.migration.tofudb_migration_coverage import source_table_coverage
+    from lib.storage.tofudb_migration.tofudb_migration_coverage import source_table_coverage
 
     coverage = source_table_coverage(source, PLAN)
     if not coverage['sourceTableCoverageComplete']:
@@ -7883,7 +7883,7 @@ def import_sqlite_authority(
                     source, session, checkpoint, batch_rows=batch_rows,
                     after_verified_prefix=after_verified_prefix,
                 )
-                from lib.storage_authority_sql.migration.tofudb_migration_trash import import_trash
+                from lib.storage.tofudb_migration.tofudb_migration_trash import import_trash
                 import_trash(source, session, checkpoint, batch_rows=batch_rows,
                              after_verified_prefix=after_verified_prefix)
                 _import_conversations(
@@ -7917,7 +7917,7 @@ def import_sqlite_authority(
                     source, session, checkpoint, batch_rows=batch_rows,
                     after_verified_prefix=after_verified_prefix,
                 )
-                from lib.storage_authority_sql.migration.tofudb_migration_tombstones import import_tombstones
+                from lib.storage.tofudb_migration.tofudb_migration_tombstones import import_tombstones
                 import_tombstones(source, session, checkpoint, batch_rows=batch_rows,
                                   after_verified_prefix=after_verified_prefix)
                 _import_frozen_transcripts(
@@ -8153,7 +8153,7 @@ def certify_rollback(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog='python -m lib.storage_authority_sql.migration.tofudb_migration_import',
+        prog='python -m lib.storage.tofudb_migration.tofudb_migration_import',
         description='Explicit SQLite to Tofu-DB domain import; never a startup path.',
     )
     parser.add_argument('--source', type=Path, required=True)

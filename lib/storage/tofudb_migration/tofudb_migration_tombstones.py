@@ -4,7 +4,7 @@ The source row is the ownership authority even after its parent is gone. Native
 claim, delta and retention indexes publish atomically. Enumeration independently
 checks identities against source primary keys and exact deletion timestamps.
 """
-from lib.storage_authority_sql.migration import tofudb_migration_import as m
+from lib.storage.tofudb_migration import tofudb_migration_import as m
 
 
 def import_tombstones(source, session, checkpoint, *, batch_rows, after_verified_prefix):

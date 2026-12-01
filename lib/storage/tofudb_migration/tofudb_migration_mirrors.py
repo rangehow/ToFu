@@ -12,7 +12,7 @@ import hashlib
 import json
 from typing import Any
 
-from lib.storage_authority_sql.migration.tofudb_migration_source import SQLiteMigrationSource
+from lib.storage.tofudb_migration.tofudb_migration_source import SQLiteMigrationSource
 
 _MAX_ROWS = 50_000
 _MAX_OPERATIONS = 256

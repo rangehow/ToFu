@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 from typing import Any
+from urllib.parse import quote
 
 from lib.storage.generated_tofudb_migration import (
     MAX_KEY_COLUMNS,
@@ -25,7 +26,25 @@ from lib.storage.generated_tofudb_migration import (
     MAX_SOURCE_TABLES,
     MAX_SOURCE_WIDE_ROW_BYTES,
 )
-from lib.storage_authority_sql.offline import open_readonly_sqlite_authority
+
+
+def open_readonly_sqlite_authority(path: str | Path) -> sqlite3.Connection:
+    """Open an existing SQLite authority with driver-level write denial."""
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f'SQLite authority does not exist: {resolved}')
+    uri = f'file:{quote(str(resolved))}?mode=ro'
+    connection = sqlite3.connect(
+        uri,
+        uri=True,
+        timeout=30,
+        isolation_level=None,
+        check_same_thread=False,
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute('PRAGMA busy_timeout=30000')
+    connection.execute('PRAGMA query_only=ON')
+    return connection
 
 
 class MigrationSourceError(ValueError):

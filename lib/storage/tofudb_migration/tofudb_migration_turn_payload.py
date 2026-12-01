@@ -62,7 +62,7 @@ def point(source, table, key):
 
 
 def encoded_snapshot(value):
-    from lib.storage_authority_sql.migration.tofudb_migration_import import MigrationImportError
+    from lib.storage.tofudb_migration.tofudb_migration_import import MigrationImportError
     raw = json.dumps(value, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode()
     if len(raw) > MAX_TURN_SNAPSHOT_BYTES:
         raise MigrationImportError('Turn snapshot exceeds its domain byte budget')
@@ -70,7 +70,7 @@ def encoded_snapshot(value):
 
 
 def upload(session, raw):
-    from lib.storage_authority_sql.migration import tofudb_migration_import as m
+    from lib.storage.tofudb_migration import tofudb_migration_import as m
     begin = m._command(session, 'migration.turn.transfer.begin', {
         'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()})
     try:
@@ -93,7 +93,7 @@ def upload(session, raw):
 
 
 def read(session, identity):
-    from lib.storage_authority_sql.migration import tofudb_migration_import as m
+    from lib.storage.tofudb_migration import tofudb_migration_import as m
     manifest = m._command(session, 'migration.turn.transfer.read.begin', identity)
     raw = bytearray()
     try:

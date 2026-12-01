@@ -28,7 +28,7 @@ from lib.storage_authority_sql.operations_pkg._project_brain import (
     _empty_projection,
     _fold_event,
 )
-from lib.storage_authority_sql.migration.tofudb_migration_source import SQLiteMigrationSource
+from lib.storage.tofudb_migration.tofudb_migration_source import SQLiteMigrationSource
 
 # Retired legacy authorities the fold consumes. ``storage_watch_runs`` is part
 # of the same retired family but carried no durable intent; it is listed so the

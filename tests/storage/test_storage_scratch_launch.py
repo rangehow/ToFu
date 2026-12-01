@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from lib.storage import StorageSupervisor
-from lib.storage_authority_sql.cli import main
+from scripts.storagectl import main
 
 pytestmark = pytest.mark.api
 

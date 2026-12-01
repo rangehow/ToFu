@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
-from lib.storage_authority_sql.migration.tofudb_migration_source import SQLiteMigrationSource
+from lib.storage.tofudb_migration.tofudb_migration_source import SQLiteMigrationSource
 
 
 def source_table_coverage(
@@ -23,7 +23,7 @@ def source_table_coverage(
     mirror_error = False
     if (plan.get('retiredTradingMirrorPolicy') == 'exact-current-plugin-rows'
             and {'storage_plugin_manifests', 'storage_plugin_rows'}.issubset(mapped)):
-        from lib.storage_authority_sql.migration.tofudb_migration_mirrors import verified_trading_mirrors
+        from lib.storage.tofudb_migration.tofudb_migration_mirrors import verified_trading_mirrors
         try:
             mirrors = verified_trading_mirrors(source)
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -33,7 +33,7 @@ def source_table_coverage(
         {'table': name, 'mapped': name in mapped, 'populated': source.table_has_rows(name)}
         for name in source.tables
     ]
-    from lib.storage_authority_sql.migration.tofudb_migration_search import verified_retired_search
+    from lib.storage.tofudb_migration.tofudb_migration_search import verified_retired_search
     rebuild_error = False
     try:
         rebuilds = verified_retired_search(source, plan)
@@ -41,7 +41,7 @@ def source_table_coverage(
         rebuilds = {}
         rebuild_error = True
     try:
-        from lib.storage_authority_sql.migration.tofudb_migration_transport import (
+        from lib.storage.tofudb_migration.tofudb_migration_transport import (
             verified_reconstructible_projections,
             verified_retired_transport,
         )
@@ -91,7 +91,7 @@ def _verified_legacy_project_brain_fold(
             or any(not isinstance(name, str) for name in consumed)):
         return {}, True
     try:
-        from lib.storage_authority_sql.migration import tofudb_migration_project_brain as fold
+        from lib.storage.tofudb_migration import tofudb_migration_project_brain as fold
         if tuple(consumed) != tuple(fold.CONSUMED_TABLES):
             return {}, True
         # Force the fold to enumerate what it owns. Any read/shape error means
@@ -116,7 +116,7 @@ def _verified_legacy_project_brain_fold(
 
 
 def main(argv: list[str] | None = None) -> int:
-    from lib.storage_authority_sql.migration.tofudb_migration_import import PLAN
+    from lib.storage.tofudb_migration.tofudb_migration_import import PLAN
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', required=True, type=Path)

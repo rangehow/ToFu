@@ -30,6 +30,11 @@ class SQLiteAuthorityDiscoveryError(RuntimeError):
     """Raised when no candidate can be proven authoritative."""
 
 
+_SHADOW_DIRNAME = 'fastpath-shadow'
+_SHADOW_MANIFEST_NAME = 'manifest.json'
+_LOCAL_MANIFEST_NAME = 'tofu-fastpath.json'
+
+
 def _read_json_object(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file() or path.stat().st_size > 64 * 1024:
@@ -38,6 +43,48 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def _local_front_matches_shadow(front_db: Path, data_dir: Path) -> bool:
+    shadow_dir = (data_dir / _SHADOW_DIRNAME).resolve()
+    shadow_manifest = _read_json_object(shadow_dir / _SHADOW_MANIFEST_NAME)
+    local_manifest = _read_json_object(front_db.parent / _LOCAL_MANIFEST_NAME)
+    if shadow_manifest is None or local_manifest is None:
+        return False
+    shadow_uuid = str(shadow_manifest.get('authority_uuid') or '').strip()
+    local_uuid = str(local_manifest.get('authority_uuid') or '').strip()
+    if not shadow_uuid or local_uuid != shadow_uuid:
+        return False
+    recorded_shadow = str(local_manifest.get('shadow_dir') or '').strip()
+    if not recorded_shadow:
+        return False
+    try:
+        return Path(recorded_shadow).expanduser().resolve() == shadow_dir
+    except OSError:
+        return False
+
+
+def _matching_local_fronts(data_dir: Path, *, environ: Any = os.environ) -> list[Path]:
+    shadow_dir = (data_dir / _SHADOW_DIRNAME).resolve()
+    if _read_json_object(shadow_dir / _SHADOW_MANIFEST_NAME) is None:
+        return []
+    candidates: list[Path] = []
+    override = str(environ.get('TOFU_STORAGE_FASTPATH_DIR') or '').strip()
+    if override:
+        candidates.append(Path(override).expanduser() / 'tofu.db')
+    seen: set[Path] = set()
+    matches: list[Path] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        if _local_front_matches_shadow(resolved, data_dir):
+            matches.append(resolved)
+    return matches
 
 
 def _lease_is_live(data_dir: Path, lease: dict[str, Any]) -> bool:
@@ -98,8 +145,7 @@ def _location_from_live_lease(
             f'active SQLite lease names a missing authority: {path}')
     fastpath_active = bool(locator.get('fastpath_active'))
     if fastpath_active:
-        from lib.storage_authority_sql.fastpath import local_front_matches_shadow
-        if not local_front_matches_shadow(path, data_dir):
+        if not _local_front_matches_shadow(path, data_dir):
             raise SQLiteAuthorityDiscoveryError(
                 'active lease locator does not match this deployment\'s '
                 'fastpath shadow lineage')
@@ -121,8 +167,6 @@ def _locations_from_process_fds(
     if not fd_dir.is_dir():
         return []
 
-    from lib.storage_authority_sql.fastpath import local_front_matches_shadow
-
     classic = (data_dir / 'tofu.db').resolve()
     found: dict[str, SQLiteAuthorityLocation] = {}
     try:
@@ -142,7 +186,7 @@ def _locations_from_process_fds(
         if target == classic:
             found[str(target)] = SQLiteAuthorityLocation(
                 target, 'live_sidecar_open_file', False)
-        elif local_front_matches_shadow(target, data_dir):
+        elif _local_front_matches_shadow(target, data_dir):
             found[str(target)] = SQLiteAuthorityLocation(
                 target, 'live_sidecar_open_fastpath', True)
     return list(found.values())
@@ -182,11 +226,7 @@ def resolve_readonly_sqlite_authority(
             raise SQLiteAuthorityDiscoveryError(
                 f'live Sidecar has multiple plausible SQLite authorities: {choices}')
 
-    from lib.storage_authority_sql.fastpath import (
-        SHADOW_DIRNAME,
-        matching_local_fronts,
-    )
-    fronts = matching_local_fronts(root, environ=environ)
+    fronts = _matching_local_fronts(root, environ=environ)
     if len(fronts) == 1:
         return SQLiteAuthorityLocation(
             fronts[0].resolve(), 'fastpath_manifest_lineage', True)
@@ -195,7 +235,7 @@ def resolve_readonly_sqlite_authority(
         raise SQLiteAuthorityDiscoveryError(
             f'multiple fastpath fronts match this deployment: {choices}')
 
-    shadow_manifest = root / SHADOW_DIRNAME / 'manifest.json'
+    shadow_manifest = root / _SHADOW_DIRNAME / _SHADOW_MANIFEST_NAME
     if shadow_manifest.exists():
         raise SQLiteAuthorityDiscoveryError(
             'a fastpath shadow exists but no unique live write front can be '

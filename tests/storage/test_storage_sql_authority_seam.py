@@ -11,7 +11,7 @@ import pytest
 
 from lib.storage import StorageSupervisor
 import lib.storage.supervisor as supervisor_mod
-from lib.storage_authority_sql.cli import main
+from scripts.storagectl import main
 
 pytestmark = pytest.mark.unit
 
@@ -84,7 +84,7 @@ def test_default_sqlite_authority_selects_release_binary_when_present(tmp_path, 
     ]
 
 
-def test_default_sqlite_authority_falls_back_to_path_then_python(tmp_path, monkeypatch):
+def test_default_sqlite_authority_selects_path_and_fails_closed_when_absent(tmp_path, monkeypatch):
     checkout = tmp_path / 'empty-checkout'
     checkout.mkdir()
     decoy_test_binary = _make_executable(tmp_path / 'decoy-test-authority')
@@ -100,11 +100,10 @@ def test_default_sqlite_authority_falls_back_to_path_then_python(tmp_path, monke
         str(path_binary.resolve()), '--root', str(tmp_path.resolve()),
     ]
 
-    # Without checkout release build or PATH binary, fall back to Python (never TOFU_TEST_SQL_AUTHORITY_BIN).
+    # Without checkout release build or PATH binary, SQLite fails closed (never falls back to Python or TOFU_TEST_SQL_AUTHORITY_BIN).
     monkeypatch.setattr(supervisor_mod.shutil, 'which', lambda _name: None)
-    assert supervisor._resolve_sql_authority_command('sqlite') == [
-        sys.executable, '-m', 'lib.storage_authority_sql',
-    ]
+    with pytest.raises(RuntimeError, match='tofu-sql-authority'):
+        supervisor._resolve_sql_authority_command('sqlite')
 
 
 def test_explicit_sql_authority_command_overrides_default_rust_binary(tmp_path, monkeypatch):

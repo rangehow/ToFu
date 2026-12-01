@@ -1,143 +1,80 @@
-"""lib/memory/relevance/_tokenize.py — tokenizer + shared BM25 constants.
+"""lib/memory/relevance/_tokenize.py — single-path Rust CJK/Latin tokenizer."""
 
-Latin + CJK tokenization used by every scorer in this package. CJK runs are
-tokenized into overlapping bigrams (segmenter-free) so Chinese/Japanese
-memories are searchable; the Latin stream splits on whitespace/punctuation and
-drops stop words. Also hosts the BM25 hyper-parameters and the default top-K
-shared by the memory-facing entrypoints.
-"""
+from __future__ import annotations
 
-import re
 from typing import Any
 
 from lib.log import get_logger
+from lib.memory import _rust_bridge as _rb
 from lib.memory.contracts import MEMORY_SEARCH_BODY_MAX_CHARS
 
 logger = get_logger(__name__)
 
 try:
     import tofu_memory as _native
-except ImportError:  # source checkout / pure install: Python oracle below.
+except ImportError:
     _native = None
-
-# ═══════════════════════════════════════════════════════
-#  Constants
-# ═══════════════════════════════════════════════════════
 
 DEFAULT_TOP_K = 30
 BM25_K1 = 1.5
 BM25_B = 0.75
 
-# Common English stop words — excluded from both query and document tokens
-_STOP_WORDS = frozenset({
-    'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'do', 'for',
-    'from', 'has', 'have', 'he', 'in', 'is', 'it', 'its', 'of', 'on',
-    'or', 'she', 'so', 'the', 'to', 'was', 'we', 'will', 'with', 'you',
-    'that', 'this', 'not', 'but', 'they', 'what', 'all', 'if', 'can',
-    'had', 'her', 'his', 'how', 'may', 'no', 'our', 'out', 'too',
-    'use', 'when', 'who', 'new', 'get', 'set', 'one', 'two', 'any',
-})
 
-# Regex: split on whitespace + common punctuation (also treats every
-# non-Latin char — including CJK — as a delimiter; CJK is handled separately).
-_TOKENIZE_RE = re.compile(r'[^a-z0-9_]+')
-
-# Contiguous runs of CJK characters: unified ideographs + extension-A
-# (mirrors lib/text_lang._CJK_RE) plus Japanese kana, so Chinese/Japanese
-# memories are searchable. Latin tokenization above strips these out, so
-# without dedicated handling every CJK-only description was invisible to BM25.
-_CJK_RUN_RE = re.compile(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+')
+def _utf8_safe(text: str) -> str:
+    try:
+        text.encode('utf-8')
+        return text
+    except UnicodeEncodeError:
+        return text.encode('utf-8', 'replace').decode('utf-8')
 
 
-# ═══════════════════════════════════════════════════════
-#  Tokenizer
-# ═══════════════════════════════════════════════════════
-
-def _python_cjk_tokens(text: str) -> list[str]:
-    """Tokenize CJK text into overlapping bigrams (segmenter-free).
-
-    Chinese/Japanese has no word boundaries, so a pure word-split yields
-    nothing. Overlapping character bigrams are the standard lightweight
-    substitute for a segmenter: ``中文海报`` → ``中文 文海 海报``. Applied
-    symmetrically to query and documents, this gives robust partial-match
-    recall. Isolated single CJK chars fall back to a unigram.
-    """
-    tokens: list[str] = []
-    for run in _CJK_RUN_RE.findall(text):
-        if len(run) == 1:
-            tokens.append(run)
-        else:
-            tokens.extend(run[i:i + 2] for i in range(len(run) - 1))
-    return tokens
+def _memory_payload(mem: dict[str, Any], include_body: bool = False) -> dict[str, Any]:
+    if not isinstance(mem, dict):
+        raise TypeError('memory must be a dict')
+    payload: dict[str, Any] = {}
+    for key in ('name', 'description', 'trigger', 'tags'):
+        if key in mem:
+            payload[key] = mem[key]
+    if include_body and 'body' in mem:
+        payload['body'] = mem['body']
+    return payload
 
 
 def _cjk_tokens(text: str) -> list[str]:
-    """Native CJK bigram tokenizer, with the Python oracle as fallback."""
-    if _native is not None and isinstance(text, str):
-        try:
-            return _native.cjk_tokens(text)
-        except UnicodeEncodeError:  # Lone surrogates: Python accepts them.
-            pass
-    return _python_cjk_tokens(text)
-
-
-def _python_tokenize(text: str) -> list[str]:
-    """Tokenize text into lowercase tokens, removing stop words.
-
-    Splits on whitespace and punctuation. Also splits snake_case and
-    kebab-case identifiers into sub-tokens (e.g. 'flask_migration' →
-    ['flask', 'migration']). CJK runs are tokenized into overlapping
-    bigrams via :func:`_cjk_tokens` so Chinese/Japanese is searchable.
-    """
-    lowered = text.lower()
-    # Replace hyphens and underscores with spaces for sub-token splitting
-    lowered = lowered.replace('-', ' ').replace('_', ' ')
-    tokens = _TOKENIZE_RE.split(lowered)
-    out = [t for t in tokens if t and t not in _STOP_WORDS and len(t) > 1]
-    out.extend(_python_cjk_tokens(lowered))
-    return out
+    """Rust CJK bigram tokenizer (PyO3 fast path or `tofu-memory-cli`)."""
+    if not isinstance(text, str):
+        raise TypeError('text must be a string')
+    safe = _utf8_safe(text)
+    if _native is not None:
+        return _native.cjk_tokens(safe)
+    return _rb.call('tokenize', {'action': 'cjk_tokens', 'text': safe})
 
 
 def _tokenize(text: str) -> list[str]:
-    """Native tokenizer, with the Python oracle as fallback."""
-    if _native is not None and isinstance(text, str):
-        try:
-            return _native.tokenize(text)
-        except UnicodeEncodeError:  # Lone surrogates: Python accepts them.
-            pass
-    return _python_tokenize(text)
-
-
-def _python_build_memory_doc(
-        mem: dict[str, Any], include_body: bool = False) -> list[str]:
-    """The pure-Python token document used by the oracle paths."""
-    return _python_tokenize(_memory_document_text(mem, include_body=include_body))
-
-
-def _build_memory_doc(mem: dict[str, Any], include_body: bool = False) -> list[str]:
-    """Build a token list from a memory's metadata (name + description + tags).
-
-    Args:
-        mem: Memory dict.
-        include_body: If True, also tokenize the memory body for deeper matching.
-    """
-    return _tokenize(_memory_document_text(mem, include_body=include_body))
+    """Rust Latin + CJK bigram tokenizer (PyO3 fast path or `tofu-memory-cli`)."""
+    if not isinstance(text, str):
+        raise TypeError('text must be a string')
+    safe = _utf8_safe(text)
+    if _native is not None:
+        return _native.tokenize(safe)
+    return _rb.call('tokenize', {'action': 'tokenize', 'text': safe})
 
 
 def _memory_document_text(mem: dict[str, Any], include_body: bool = False) -> str:
-    """Return the exact text :func:`_build_memory_doc` tokenizes."""
-    parts = [
-        mem.get('name', ''),
-        mem.get('description', ''),
-        mem.get('trigger', ''),
-    ]
-    tags = mem.get('tags', [])
-    if isinstance(tags, list):
-        parts.extend(tags)
-    if include_body:
-        body = mem.get('body', '')
-        if body:
-            # Search storage reads this same prefix lazily; keep one authority
-            # for ranking semantics and the per-record tokenization ceiling.
-            parts.append(body[:MEMORY_SEARCH_BODY_MAX_CHARS])
-    return ' '.join(parts)
+    """Return the exact document text ranked by Rust BM25."""
+    return _rb.call('tokenize', {
+        'action': 'memory_document_text',
+        'memory': _memory_payload(mem, include_body=include_body),
+        'include_body': bool(include_body),
+        'body_max_chars': MEMORY_SEARCH_BODY_MAX_CHARS,
+    })
+
+
+def _build_memory_doc(mem: dict[str, Any], include_body: bool = False) -> list[str]:
+    """Build a token list from a memory's metadata (and optional bounded body)."""
+    return _rb.call('tokenize', {
+        'action': 'build_memory_doc',
+        'memory': _memory_payload(mem, include_body=include_body),
+        'include_body': bool(include_body),
+        'body_max_chars': MEMORY_SEARCH_BODY_MAX_CHARS,
+    })

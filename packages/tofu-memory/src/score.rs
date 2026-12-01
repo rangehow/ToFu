@@ -114,12 +114,11 @@ fn score_stats(
             }
             let frequency = frequency as f64;
             let frequency_in_documents = document_frequency[term];
-            let inverse_document_frequency = ((document_count as f64
-                - frequency_in_documents as f64
-                + 0.5)
-                / (frequency_in_documents as f64 + 0.5)
-                + 1.0)
-                .ln();
+            let inverse_document_frequency =
+                ((document_count as f64 - frequency_in_documents as f64 + 0.5)
+                    / (frequency_in_documents as f64 + 0.5)
+                    + 1.0)
+                    .ln();
             let numerator = frequency * (k1 + 1.0);
             let denominator =
                 frequency + k1 * (1.0 - b + b * stat.length as f64 / average_document_length);
@@ -162,12 +161,7 @@ pub fn score_texts_for_query_tokens<I>(
 where
     I: Iterator<Item = String>,
 {
-    score_token_documents(
-        query_tokens,
-        texts.map(|text| tokenize(&text)),
-        k1,
-        b,
-    )
+    score_token_documents(query_tokens, texts.map(|text| tokenize(&text)), k1, b)
 }
 
 /// `sorted(scores, key=lambda row: (-row.score, row.index))`, best first.
@@ -279,29 +273,20 @@ mod tests {
 
     #[test]
     fn empty_query_keeps_no_scores() {
-        assert!(
-            score_token_documents(
-                &tokenize("the and"),
-                std::iter::empty::<Vec<String>>(),
-                1.5,
-                0.75
-            )
-            .is_empty()
-        );
+        assert!(score_token_documents(
+            &tokenize("the and"),
+            std::iter::empty::<Vec<String>>(),
+            1.5,
+            0.75
+        )
+        .is_empty());
     }
 
     #[test]
     fn every_document_is_scored_including_zero_scores() {
-        let documents = vec![
-            vec!["needle".to_string()],
-            vec!["haystack".to_string()],
-        ];
-        let scores = score_token_documents(
-            &["needle".to_string()],
-            documents.into_iter(),
-            1.5,
-            0.75,
-        );
+        let documents = vec![vec!["needle".to_string()], vec!["haystack".to_string()]];
+        let scores =
+            score_token_documents(&["needle".to_string()], documents.into_iter(), 1.5, 0.75);
         assert_eq!(scores.len(), 2);
         assert_eq!(scores[0].0, 0);
         assert!(scores[0].1 > 0.0);
@@ -323,12 +308,8 @@ mod tests {
         for document in &tokens {
             index.push(document);
         }
-        let streamed = score_token_documents(
-            &tokenize("memory lock"),
-            tokens.into_iter(),
-            1.5,
-            0.75,
-        );
+        let streamed =
+            score_token_documents(&tokenize("memory lock"), tokens.into_iter(), 1.5, 0.75);
         assert_eq!(index.score("memory lock", 1.5, 0.75), streamed);
     }
 }

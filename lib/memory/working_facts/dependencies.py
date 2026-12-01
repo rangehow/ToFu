@@ -1,17 +1,16 @@
 """Common current-source assessment for task consumers and owner review evidence.
 
-Pure projection over the working-fact graph. Readers supply their observed
-revision range; current provenance never establishes correctness or authority.
+Thin wrapper over the pure-Rust `tofu-memory-cli` working-facts engine.
 """
+
+from lib.memory import _rust_bridge as _rb
 
 
 def assess_dependency(fact, first_revision, last_revision):
-    if fact is None or fact['status'] == 'unavailable':
-        return 'unavailable', ['source_unavailable']
-    if (first_revision, last_revision) != (fact['revision'], fact['revision']):
-        return 'changed', ['fact_revision_changed']
-    if fact['status'] in {'stale', 'withdrawn'}:
-        return 'changed', ['source_dependency_changed']
-    if fact['status'] == 'needs_review':
-        return 'needs_review', ['source_needs_review']
-    return 'current', []
+    status, reasons = _rb.call('working-facts', {
+        'action': 'assess_dependency',
+        'fact': fact,
+        'first_revision': first_revision,
+        'last_revision': last_revision,
+    })
+    return status, reasons

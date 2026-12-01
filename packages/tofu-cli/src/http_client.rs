@@ -1,0 +1,324 @@
+//! Bounded loopback HTTP/1.1 client for supervisor and health probes.
+//!
+//! Talks directly over TCP without consulting ambient HTTP proxy variables,
+//! matching the loopback-isolation invariant of `tofu_db._loopback` and
+//! `tofu_manager::probe`.
+
+use serde_json::{json, Value};
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HEADER_OVERHEAD: usize = 32 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub json: Value,
+    pub raw_body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpError {
+    Connect(String),
+    Io(String),
+    Protocol(String),
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HttpError::Connect(msg) => write!(f, "connection failed: {msg}"),
+            HttpError::Io(msg) => write!(f, "I/O error: {msg}"),
+            HttpError::Protocol(msg) => write!(f, "HTTP protocol error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+/// RFC 3986 percent-encoding for URL query values.
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, HttpError> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = body
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| HttpError::Protocol("malformed chunked body".into()))?;
+        let size_text = String::from_utf8_lossy(&body[..line_end]);
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| HttpError::Protocol("malformed chunk size".into()))?;
+        body = &body[line_end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if body.len() < size {
+            return Err(HttpError::Protocol("truncated chunked body".into()));
+        }
+        if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
+            return Err(HttpError::Protocol(format!(
+                "response exceeds {MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+        out.extend_from_slice(&body[..size]);
+        body = body.get(size + 2..).unwrap_or(&[]);
+    }
+}
+
+fn connect_host(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, HttpError> {
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| HttpError::Connect(format!("{host}:{port}: {err}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(HttpError::Connect(format!(
+            "{host}:{port}: resolved to no addresses"
+        )));
+    }
+    let mut last_err = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = format!("{addr}: {err}"),
+        }
+    }
+    Err(HttpError::Connect(last_err))
+}
+
+/// Perform one bounded HTTP/1.1 request and parse a JSON payload.
+pub fn request_json(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout_secs: f64,
+) -> Result<HttpResponse, HttpError> {
+    let duration = Duration::from_secs_f64(timeout_secs.clamp(0.05, 3600.0));
+    let mut stream = connect_host(host, port, duration)?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .set_read_timeout(Some(duration))
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+    stream
+        .set_write_timeout(Some(duration))
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+
+    let host_header = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let encoded_body = body.map(|value| value.to_string().into_bytes());
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if let Some(bytes) = &encoded_body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            bytes.len()
+        ));
+    }
+    request.push_str("\r\n");
+
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+    if let Some(bytes) = &encoded_body {
+        stream
+            .write_all(bytes)
+            .map_err(|err| HttpError::Io(err.to_string()))?;
+    }
+    stream
+        .flush()
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                raw.extend_from_slice(&buf[..read]);
+                if raw.len() > MAX_RESPONSE_BYTES + MAX_HEADER_OVERHEAD {
+                    return Err(HttpError::Protocol(format!(
+                        "response exceeds {MAX_RESPONSE_BYTES} bytes"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
+                break;
+            }
+            Err(err) => return Err(HttpError::Io(err.to_string())),
+        }
+    }
+
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| HttpError::Protocol("response missing header terminator".into()))?;
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| HttpError::Protocol("response missing HTTP status code".into()))?;
+
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
+            }
+        }
+    }
+
+    let mut body_bytes = raw[header_end + 4..].to_vec();
+    if chunked {
+        body_bytes = decode_chunked(&body_bytes)?;
+    } else if let Some(expected_len) = content_length {
+        if body_bytes.len() > expected_len {
+            body_bytes.truncate(expected_len);
+        }
+    }
+    if body_bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(HttpError::Protocol(format!(
+            "response body exceeds {MAX_RESPONSE_BYTES} bytes"
+        )));
+    }
+
+    let raw_body = String::from_utf8_lossy(&body_bytes).into_owned();
+    let trimmed = raw_body.trim();
+    let json = if trimmed.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(mut map)) => {
+                if !(200..300).contains(&status) {
+                    map.entry("httpStatus".to_owned())
+                        .or_insert_with(|| json!(status));
+                }
+                Value::Object(map)
+            }
+            Ok(other) => json!({
+                "ok": (200..300).contains(&status),
+                "httpStatus": status,
+                "value": other,
+            }),
+            Err(err) => json!({
+                "ok": false,
+                "httpStatus": status,
+                "message": format!("HTTP {status} returned non-JSON body: {err}"),
+            }),
+        }
+    };
+
+    Ok(HttpResponse {
+        status,
+        json,
+        raw_body,
+    })
+}
+
+pub fn get_json(
+    host: &str,
+    port: u16,
+    path: &str,
+    timeout_secs: f64,
+) -> Result<HttpResponse, HttpError> {
+    request_json(host, port, "GET", path, None, timeout_secs)
+}
+
+pub fn post_json(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: &Value,
+    timeout_secs: f64,
+) -> Result<HttpResponse, HttpError> {
+    request_json(host, port, "POST", path, Some(body), timeout_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn percent_encode_preserves_unreserved_and_escapes_paths() {
+        assert_eq!(
+            percent_encode("/mnt/a b/ToFu+1"),
+            "%2Fmnt%2Fa%20b%2FToFu%2B1"
+        );
+        assert_eq!(percent_encode("abc-123_4.5~"), "abc-123_4.5~");
+    }
+
+    #[test]
+    fn decodes_chunked_json_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                         b\r\n{\"ok\":true,\r\n\
+                         b\r\n\"count\":42}\r\n\
+                         0\r\n\r\n";
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let resp = get_json("127.0.0.1", port, "/status", 2.0).unwrap();
+        handle.join().unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.json["ok"], json!(true));
+        assert_eq!(resp.json["count"], json!(42));
+    }
+
+    #[test]
+    fn preserves_http_status_on_error_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let body = r#"{"ok":false,"error":"projectPath not in allow-list"}"#;
+            let reply = format!(
+                "HTTP/1.0 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let resp = get_json("127.0.0.1", port, "/status", 2.0).unwrap();
+        handle.join().unwrap();
+        assert_eq!(resp.status, 403);
+        assert_eq!(resp.json["ok"], json!(false));
+        assert_eq!(resp.json["httpStatus"], json!(403));
+        assert_eq!(resp.json["error"], json!("projectPath not in allow-list"));
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "tofu-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified single `tofu` CLI binary: in-process lifecycle manager, native `tofu ctl` / `tofu doctor`, and subcommand dispatcher for Tofu Rust binaries"
+
+[lib]
+name = "tofu_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tofu"
+path = "src/main.rs"
+
+[dependencies]
+tofu-manager = { path = "../tofu-manager" }
+serde_json = { version = "=1.0.151" }
+libc = "0.2"

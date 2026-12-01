@@ -234,6 +234,7 @@ see [SDK project retirement](DEVELOPER_RUNTIME.md) for the lifetime boundary.
 | `packages/tofu-runtime/` | `tofu-native` archive | transient native GNU/Linux agent/stdin composition | root `VERSION`; member crate `Cargo.toml` |
 | `packages/tofu-agent-runtime/` | `tofu-agent-runtime` | external vendor agent runtime contracts, context handoff and Codex app-server / ACP adapters; no conversation or storage authority | member `Cargo.toml`; [`AGENTS.md`](../packages/tofu-agent-runtime/AGENTS.md) |
 | `packages/tofu-resource-fabric/` | `tofu-fabric` binary | Resource Fabric 2.0 Rust authority: 7-dimension manifest & delta sync, Network Fabric reachability/exports, Resource Graph projection, 5D joint placement, `tofu://` workspace resolution, SSH execution/discovery, service topology, file-version checks and execution receipts; no second registry or task authority | member `Cargo.toml`; [resource fabric](modules/resource_fabric.md) |
+| `packages/tofu-cli/` | `tofu` binary | unified single Rust CLI binary: in-process `tofu manager` lifecycle supervisor, native `tofu ctl` (`serverctl.py` replacement) & `tofu doctor` (`healthcheck.py` replacement), `tofu version`, and fail-closed `exec` dispatcher for standalone Rust subsystem binaries | root `VERSION`; member `Cargo.toml`; [`AGENTS.md`](../packages/tofu-cli/AGENTS.md) |
 | `packages/tofu-overleaf-mcp/` | `tofu-overleaf-mcp` | optional isolated Overleaf artifact producer | package `pyproject.toml` |
 | `packages/tofu-environments/` | `tofu-environments` | optional generic image/workspace SDK and native plugin | package `pyproject.toml` |
 | `plugins/tofu-trading/` | `tofu-trading` | optional application plugin discovered through entry points | member `pyproject.toml` |
@@ -265,7 +266,8 @@ copy under `tools/`.
 
 The root Cargo workspace owns `packages/tofu-runtime/` and the native
 `tofu-native` entry point, plus `packages/tofu-manager/`,
-`packages/tofu-agent-runtime/` and `packages/tofu-resource-fabric/`.
+`packages/tofu-agent-runtime/`, `packages/tofu-resource-fabric/` and
+`packages/tofu-cli/` (the unified `tofu` binary).
 `cargo test --workspace` verifies this runtime boundary. Existing Tofu-DB and experimental native crates remain explicitly
 excluded so their manifests, lockfiles and certification sources stay separate.
 Problem: Cargo can skip an excluding workspace and discover an older cached

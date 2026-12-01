@@ -137,7 +137,7 @@
         "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_an_engine_failure_retains_the_ready_storage_host_and_replaces_the_application",
         "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_an_unknown_holder_of_the_storage_lease_is_never_duplicated"
       ],
-      "note": "Composition, dependency order, explicit topology, storage-upgrade join order, execution-only upgrade, failed-close retirement, departed-executor recovery charged to the failure budget, changed-code refusal and storage retention on engine failure, against both managers. Source-drift re-preparation policy is serverctl_pkg.execution_plan (reached through manager_bridge source-only-change)."
+      "note": "Composition, dependency order, explicit topology, storage-upgrade join order, execution-only upgrade, failed-close retirement, departed-executor recovery charged to the failure budget, changed-code refusal and storage retention on engine failure, against both managers. Source-drift re-preparation policy is ported natively in packages/tofu-manager/src/execution_plan.rs."
     },
     "tests/server/test_execution_drain_during_storage_boot.py": {
       "category": "python-owner-retained",
@@ -155,9 +155,12 @@
       "rust": []
     },
     "tests/server/test_execution_plan.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl_pkg/execution_plan.py; the Rust manager calls source_only_change through manager_bridge.",
-      "rust": []
+      "category": "rust-unit",
+      "note": "source_only_change is ported natively in packages/tofu-manager/src/execution_plan.rs; plan preparation runs in the Python execution host child.",
+      "rust": [
+        "packages/tofu-manager/src/execution_plan.rs::tests::distinguishes_source_only_drift_from_launch_policy_changes",
+        "packages/tofu-manager/src/execution_plan.rs::tests::rejects_incomplete_extra_wrong_format_or_non_object_plans"
+      ]
     },
     "tests/server/test_execution_plane_qualification.py": {
       "category": "python-owner-retained",
@@ -173,16 +176,17 @@
       "note": "The installed-environment marker (.tofu_env.json) selects the interpreter that prepares and then runs the execution host; an unusable marker keeps the manager interpreter. Both managers, black-box."
     },
     "tests/server/test_execution_service.py": {
-      "category": "parity-black-box",
+      "category": "parity-and-rust-unit",
       "rust": [
         "tests/server/rust_manager_parity/test_execution_parity.py::test_start_composes_storage_then_execution_and_an_api_role_worker",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_an_api_restart_keeps_unchanged_hosts_and_a_new_plan_replaces_only_execution",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_a_departed_executor_is_recovered_without_retiring_the_api",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_stop_joins_execution_then_storage_and_the_hosts_exit",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_the_installed_interpreter_prepares_and_runs_the_execution_host",
-        "tests/server/rust_manager_parity/test_reload_parity.py::test_reload_reexecs_in_place_and_keeps_the_worker_and_storage_host"
+        "tests/server/rust_manager_parity/test_reload_parity.py::test_reload_reexecs_in_place_and_keeps_the_worker_and_storage_host",
+        "packages/tofu-manager/src/process_owner.rs::tests::records_exit_only_after_kernel_proves_death_with_private_modes"
       ],
-      "note": "Manager side of the resident execution service (exact pipe control verified by the host double, retention across API restarts and manager exec, joined stop, failed-close handling, prepared interpreter) black-box against both managers. Exit-record kernel proof stays in lib.process_owner, reached through manager_bridge record-exit."
+      "note": "Manager side of the resident execution service (exact pipe control verified by the host double, retention across API restarts and manager exec, joined stop, failed-close handling, prepared interpreter) black-box against both managers. Exit-record kernel proof is ported natively in packages/tofu-manager/src/process_owner.rs."
     },
     "tests/server/test_execution_shards.py": {
       "category": "python-owner-retained",
@@ -354,9 +358,13 @@
       "rust": []
     },
     "tests/server/test_logging_retention_bounds.py": {
-      "category": "python-owner-retained",
-      "note": "lib.logging_pkg log retention; the Rust manager reaches it through manager_bridge maintain-logs.",
-      "rust": []
+      "category": "rust-unit",
+      "note": "Manager log retention (0700 dir, 0600 files, copytruncate with today-backup preservation) is ported natively in packages/tofu-manager/src/log_retention.rs; application handlers keep lib.logging_pkg.",
+      "rust": [
+        "packages/tofu-manager/src/log_retention.rs::tests::copytruncate_preserves_descriptor_tail_boundaries_and_private_mode",
+        "packages/tofu-manager/src/log_retention.rs::tests::numbered_copytruncate_grows_instead_of_dropping_todays_backup",
+        "packages/tofu-manager/src/log_retention.rs::tests::maintain_manager_logs_secures_streams_and_reports_nonfatal_failures"
+      ]
     },
     "tests/server/test_logging_shared_rotation.py": {
       "category": "application-owner",
@@ -846,7 +854,7 @@
         "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_health_reports_the_manager_identity",
         "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_foreign_projects_and_unknown_routes_are_refused"
       ],
-      "note": "HTTP door black-box against both managers, including the real /reload re-exec in place (same PID, new generation fingerprint, worker and storage host kept and still controlled) from a private copy of the generation closure. supervisor.sh under TOFU_MANAGER_BINARY is exercised by isolated_instance.py; the refresh client cases are serverctl client-side (client-unchanged)."
+      "note": "HTTP door black-box against both managers, including the real /reload re-exec in place (same PID, new generation fingerprint, worker and storage host kept and still controlled) from a private copy of the generation closure. supervisor.sh auto-selects a compiled tofu-manager binary by default (TOFU_MANAGER_BINARY=python forces supervisor.py) and is exercised by both test_supervisor.py and isolated_instance.py; the refresh client cases are serverctl client-side (client-unchanged)."
     },
     "tests/server/test_supervisor_conf.py": {
       "category": "client-unchanged",

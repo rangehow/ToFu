@@ -1168,6 +1168,7 @@ def test_daemon_checkout_alias_preserves_lifecycle_ownership(
         TOFU_SUPERVISOR_PROJECTS=str(proj),
         TOFU_SUPERVISOR_PYTHON=sys.executable,
         TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+        TOFU_MANAGER_BINARY='python',
     )
 
     def invoke(path, command):
@@ -1211,6 +1212,7 @@ def test_daemon_watchdog_retires_after_explicit_owner_exits(tmp_path):
         os.environ,
         TOFU_SUPERVISOR_PROJECTS=str(proj),
         TOFU_SUPERVISOR_OWNER_PID=str(owner.pid),
+        TOFU_MANAGER_BINARY='python',
     )
     watchdog_pid = None
     try:
@@ -1288,6 +1290,7 @@ def test_isolated_supervisor_from_the_same_checkout_never_overwrites_the_other_p
     base_env.update(TOFU_SUPERVISOR_PROJECTS=str(proj), TOFU_SUPERVISOR_HOST='127.0.0.1',
                     TOFU_SUPERVISOR_PYTHON=sys.executable,
                     TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+                    TOFU_MANAGER_BINARY='python',
                     TOFU_DATA_DIR=str(tmp_path / 'storage'),
                     TOFU_HEARTBEAT_DIR=str(tmp_path / 'heartbeat'))
 
@@ -1356,7 +1359,8 @@ def test_the_default_supervisor_port_keeps_its_established_pid_entry(tmp_path, s
     sh = str(proj / 'supervisor.sh')
     env = {key: value for key, value in os.environ.items() if key != 'TOFU_SUPERVISOR_PORT'}
     env.update(TOFU_SUPERVISOR_PROJECTS=str(proj), TOFU_SUPERVISOR_PYTHON=sys.executable,
-               TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease)
+               TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+               TOFU_MANAGER_BINARY='python')
     isolated_env = {**env, 'TOFU_SUPERVISOR_PORT': '17412'}
     default_pid = isolated_pid = None
     try:
@@ -1400,6 +1404,7 @@ def test_daemon_watchdog_retires_when_its_owner_exits_unreaped(tmp_path):
         os.environ,
         TOFU_SUPERVISOR_PROJECTS=str(proj),
         TOFU_SUPERVISOR_OWNER_PID=str(owner.pid),
+        TOFU_MANAGER_BINARY='python',
     )
     watchdog_pid = None
     try:
@@ -1442,6 +1447,7 @@ def test_daemon_launches_detached_session_leader_with_pidfile(
         os.environ,
         TOFU_SUPERVISOR_PROJECTS=str(proj),
         TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+        TOFU_MANAGER_BINARY='python',
     )
     pid = None
     inherited_read_fd, inherited_write_fd = os.pipe()
@@ -1508,6 +1514,7 @@ def test_daemon_identity_ignores_the_callers_terminal_width(
         COLUMNS='80',
         TOFU_SUPERVISOR_PROJECTS=str(proj),
         TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+        TOFU_MANAGER_BINARY='python',
     )
 
     def invoke(command):
@@ -1552,6 +1559,7 @@ def test_setsid_is_load_bearing_neuter(tmp_path, supervisor_owner_lease):
         os.environ,
         TOFU_SUPERVISOR_PROJECTS=str(proj),
         TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+        TOFU_MANAGER_BINARY='python',
     )
     pid = None
     try:
@@ -1623,6 +1631,7 @@ sleep() {
         TOFU_SUPERVISOR_PROJECTS=str(proj),
         TOFU_SUPERVISOR_PYTHON=sys.executable,
         TOFU_SUPERVISOR_OWNER_PID=owner_pid,
+        TOFU_MANAGER_BINARY='python',
     )
     # The watchdog closes inherited fds >2; the handshake deliberately uses
     # only stdin/stdout. No timer releases a producer before it reaches sleep.
@@ -1775,3 +1784,136 @@ def test_worker_quiescence_requires_boolean_evidence(monkeypatch, tmp_path, quie
     monkeypatch.setattr(supervisor, '_read_probe_json',
                         lambda *a, **kw: (200, {'quiet': quiet}))
     assert supervisor._worker_quiescence(manager) is None
+
+
+def _write_fake_rust_manager(path, tag):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\nprintf "%s|%s\\n" "{tag}" "$*"\n', encoding='utf-8')
+    os.chmod(path, 0o755)
+
+
+@_needs_bash_setsid
+def test_supervisor_sh_auto_discovers_rust_manager_and_honors_overrides(tmp_path):
+    """supervisor.sh defaults to a compiled tofu-manager binary when present,
+    honors explicit TOFU_MANAGER_BINARY overrides, and lets TOFU_MANAGER_BINARY=python
+    or an unbuilt checkout run supervisor.py."""
+    proj = _make_sh_project(tmp_path)
+    sh = str(proj / 'supervisor.sh')
+    resolved = str(proj.resolve())
+    (proj / 'supervisor.py').write_text('print("python-manager")\n', encoding='utf-8')
+
+    # Clean PATH without any host tofu-manager so fallback is deterministic.
+    safe_path = os.pathsep.join(
+        entry for entry in os.environ.get('PATH', '').split(os.pathsep)
+        if not (entry and os.path.isfile(os.path.join(entry, 'tofu-manager')))
+    )
+    base_env = {
+        key: value for key, value in os.environ.items()
+        if key != 'TOFU_MANAGER_BINARY'
+    }
+    base_env['TOFU_SUPERVISOR_PROJECTS'] = resolved
+    base_env['TOFU_SUPERVISOR_PYTHON'] = sys.executable
+    base_env['PATH'] = safe_path
+
+    def run_manager(extra_env=None):
+        env = dict(base_env)
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run(
+            ['bash', sh, 'run'], cwd=proj, env=env,
+            capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+        return res.stdout.strip()
+
+    # 1. Fresh unbuilt checkout (no binary on disk or PATH) -> Python fallback.
+    assert run_manager() == 'python-manager'
+
+    # 2. Installed tofu-manager on PATH -> auto-discovered.
+    path_bin_dir = tmp_path / 'path-bin'
+    _write_fake_rust_manager(path_bin_dir / 'tofu-manager', 'path-rust')
+    path_with_rust = f'{path_bin_dir}{os.pathsep}{safe_path}'
+    assert run_manager({'PATH': path_with_rust}) == f'path-rust|manager --source-root {resolved}'
+
+    # 3. Crate-local target/release/tofu-manager takes precedence over PATH.
+    crate_bin = proj / 'packages' / 'tofu-manager' / 'target' / 'release' / 'tofu-manager'
+    _write_fake_rust_manager(crate_bin, 'crate-release-rust')
+    assert run_manager({'PATH': path_with_rust}) == (
+        f'crate-release-rust|manager --source-root {resolved}'
+    )
+
+    # 4. Workspace target/release/tofu-manager takes precedence over crate-local and PATH.
+    workspace_bin = proj / 'target' / 'release' / 'tofu-manager'
+    _write_fake_rust_manager(workspace_bin, 'workspace-release-rust')
+    assert run_manager({'PATH': path_with_rust}) == (
+        f'workspace-release-rust|manager --source-root {resolved}'
+    )
+
+    # 5. Explicit TOFU_MANAGER_BINARY=<path> overrides auto-discovery.
+    custom_bin = tmp_path / 'custom-manager'
+    _write_fake_rust_manager(custom_bin, 'explicit-rust')
+    assert run_manager({'PATH': path_with_rust, 'TOFU_MANAGER_BINARY': str(custom_bin)}) == (
+        f'explicit-rust|manager --source-root {resolved}'
+    )
+
+    # 6. TOFU_MANAGER_BINARY=python explicitly selects Python supervisor.py even
+    #    when compiled Rust binaries exist everywhere.
+    assert run_manager({'PATH': path_with_rust, 'TOFU_MANAGER_BINARY': 'python'}) == (
+        'python-manager'
+    )
+
+
+@_needs_bash_setsid
+@pytest.mark.serial
+def test_supervisor_sh_watchdog_retires_rust_manager_when_checkout_sentinel_disappears(
+        tmp_path, supervisor_owner_lease):
+    """Watchdog checkout-ownership retirement still fires when running Rust tofu-manager."""
+    proj = _make_sh_project(tmp_path)
+    sh = str(proj / 'supervisor.sh')
+    rust_bin = proj / 'target' / 'release' / 'tofu-manager'
+    marker = proj / 'rust-argv.txt'
+    rust_bin.parent.mkdir(parents=True, exist_ok=True)
+    rust_bin.write_text(
+        '#!/bin/sh\n'
+        f'printf "%s\\n" "$*" > "{marker}"\n'
+        f'while [ -f "{proj / "supervisor.py"}" ]; do sleep 0.05; done\n'
+        'exit 0\n',
+        encoding='utf-8',
+    )
+    os.chmod(rust_bin, 0o755)
+    env = {
+        key: value for key, value in os.environ.items()
+        if key != 'TOFU_MANAGER_BINARY'
+    }
+    env.update(
+        TOFU_SUPERVISOR_PROJECTS=str(proj),
+        TOFU_SUPERVISOR_PYTHON=sys.executable,
+        TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+    )
+    pid = None
+    try:
+        res = subprocess.run(
+            ['bash', sh, 'daemon'], cwd=proj, env=env,
+            capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+        pid = _read_pid(proj)
+        assert pid is not None
+        deadline = time.monotonic() + 5.0
+        while not marker.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.read_text(encoding='utf-8').strip() == (
+            f'manager --source-root {proj.resolve()}'
+        )
+
+        (proj / 'supervisor.py').unlink()
+        deadline = time.monotonic() + 10.0
+        while server_manager.pid_is_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not server_manager.pid_is_alive(pid)
+        assert not (proj / 'data' / 'supervisor.pid').exists()
+        assert 'source checkout disappeared' in (
+            proj / 'logs' / 'server-manager.log').read_text(encoding='utf-8')
+        pid = None
+    finally:
+        subprocess.run(['bash', sh, 'stop'], cwd=proj, env=env,
+                       capture_output=True, text=True, timeout=20)
+        _kill_group(pid)

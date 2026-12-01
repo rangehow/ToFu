@@ -42,8 +42,9 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
                if _RUST_SKIP_MARKER in str(report.longrepr)]
     if not skipped:
         return
-    binary = Path(os.environ.get('TOFU_MANAGER_BINARY')
-                  or REPO / 'target' / 'debug' / 'tofu-manager')
+    configured = os.environ.get('TOFU_MANAGER_BINARY')
+    binary = Path(configured if configured and configured != 'python'
+                  else REPO / 'target' / 'debug' / 'tofu-manager')
     terminalreporter.write_sep('=', 'Rust parity coverage: UNVERIFIED')
     terminalreporter.write_line(
         f'{len(skipped)} Rust-backed parity cases were skipped: the Rust manager binary '
@@ -265,7 +266,9 @@ def manager_impl(request) -> str:
 def _launch_argv(impl: str, source_root: Path = REPO) -> list[str]:
     if impl == 'python':
         return [sys.executable, str(source_root / 'supervisor.py')]
-    binary = Path(os.environ.get('TOFU_MANAGER_BINARY') or REPO / 'target' / 'debug' / 'tofu-manager')
+    configured = os.environ.get('TOFU_MANAGER_BINARY')
+    binary = Path(configured if configured and configured != 'python'
+                  else REPO / 'target' / 'debug' / 'tofu-manager')
     if not (binary.is_file() and os.access(binary, os.X_OK)):
         pytest.skip(f'Rust manager binary not found at {binary}: build packages/tofu-manager '
                     '(cargo build) or set TOFU_MANAGER_BINARY')

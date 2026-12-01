@@ -436,12 +436,75 @@ pub fn attachments() -> Result<Vec<Map<String, Value>>, String> {
 
 /// Insert or replace one attachment of this host by `id`.
 pub fn save_attachment(record: Map<String, Value>) -> Result<(), String> {
-    let id = record.get("id").cloned();
-    attachment_transaction(move |rows| {
+    save_attachment_renew(record, false).map(|_| ())
+}
+
+fn route_list(row: &Map<String, Value>) -> Vec<String> {
+    let mut routes = Vec::new();
+    if let Some(url) = row
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+    {
+        routes.push(url.to_string());
+    }
+    if let Some(candidates) = row.get("candidates").and_then(Value::as_array) {
+        for cand in candidates {
+            if let Some(url) = cand.as_str().filter(|u| !u.is_empty()) {
+                routes.push(url.to_string());
+            }
+        }
+    }
+    routes
+}
+
+/// Insert or replace one attachment, optionally renewing an existing attachment
+/// that already owns `record["url"]` (matching `lib/desktop_agent/config.py`).
+pub fn save_attachment_renew(
+    mut record: Map<String, Value>,
+    renew_route: bool,
+) -> Result<Map<String, Value>, String> {
+    let outcome = attachment_transaction(move |rows| {
+        if renew_route {
+            let target_url = record
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let matches: Vec<Map<String, Value>> = rows
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|row| route_list(row).iter().any(|r| r == &target_url))
+                .cloned()
+                .collect();
+            if matches.len() > 1 {
+                return (
+                    Err("Pairing route belongs to multiple saved attachments".to_string()),
+                    false,
+                );
+            }
+            if let Some(previous) = matches.first() {
+                if let Some(prev_id) = previous.get("id").cloned() {
+                    record.insert("id".into(), prev_id);
+                }
+                let mut merged: Vec<String> = Vec::new();
+                for route in route_list(previous)
+                    .into_iter()
+                    .chain(route_list(&record).into_iter())
+                {
+                    if route != target_url && !merged.contains(&route) {
+                        merged.push(route);
+                    }
+                }
+                record.insert("candidates".into(), json!(merged));
+            }
+        }
+        let id = record.get("id").cloned();
         rows.retain(|r| r.is_object() && r.get("id") != id.as_ref());
-        rows.push(Value::Object(record));
-        ((), true)
-    })
+        rows.push(Value::Object(record.clone()));
+        (Ok(record), true)
+    })?;
+    outcome
 }
 
 /// Change fields of one attachment; returns it, or None when absent.
@@ -600,5 +663,16 @@ mod tests {
             ]
         );
         assert!(merge_cli_roots(&json!([]), &["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn route_list_collects_url_and_candidates() {
+        let mut row = Map::new();
+        row.insert("url".into(), json!("https://a.example"));
+        row.insert("candidates".into(), json!(["http://10.0.0.1:15000"]));
+        assert_eq!(
+            route_list(&row),
+            vec!["https://a.example", "http://10.0.0.1:15000"]
+        );
     }
 }

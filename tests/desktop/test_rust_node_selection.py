@@ -242,6 +242,18 @@ def test_launcher_prefers_rust_node_links_and_restarts_on_permission_sync(tmp_pa
         f"""#!{sys.executable}
 import json, os, signal, sys, time
 
+if len(sys.argv) > 1 and sys.argv[1] == "host-identity":
+    key = "b" * 32
+    print(json.dumps({{
+        "host_key": key,
+        "phase0_host_key": key,
+        "host_facts": {{"machine": "m" * 32, "hostname": "h" * 32, "container": ""}},
+        "fingerprint": "BBBB-BBBB",
+        "hostname": "stub-host",
+        "platform": "linux",
+    }}))
+    sys.exit(0)
+
 record = {{
     "argv": sys.argv[1:],
     "token": os.environ.get("TOFU_DESKTOP_AGENT_TOKEN", ""),
@@ -366,3 +378,101 @@ def test_tofu_spec_bundles_rust_tofu_node_when_present():
     spec_text = (Path(__file__).resolve().parents[2] / 'tofu.spec').read_text(encoding='utf-8')
     assert "'packages', 'tofu-node', 'target', 'release', _tofunode_name" in spec_text
     assert '_bundled_binaries.append((_tofunode_binary, \'.\'))' in spec_text
+
+
+# ── 5. Native Rust tofu-node CLI subcommands (config / attach / host-identity) ──
+
+
+def test_rust_node_config_and_attach_subcommands_round_trip(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from tests.support.tofu_node import node_command as built_node_command
+
+    cfg_path = tmp_path / 'desktop_agent.json'
+    env = dict(os.environ, TOFU_DESKTOP_CONFIG=str(cfg_path), NO_PROXY='*', no_proxy='*')
+
+    # 1. config show on empty config
+    show0 = subprocess.run(
+        built_node_command('config', 'show', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    data0 = json.loads(show0.stdout)
+    assert data0['path'] == str(cfg_path)
+    assert data0['computer_control']['enabled'] is False
+
+    # 2. config set-permissions persists computer_control toggles
+    set_p = subprocess.run(
+        built_node_command(
+            'config', 'set-permissions', '--enable', '--allow-write', '--allow-exec', '--json',
+        ),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    pdata = json.loads(set_p.stdout)
+    assert pdata['enabled'] is True
+    assert pdata['perms']['allow_write'] is True
+    assert pdata['perms']['allow_exec'] is True
+    assert pdata['perms']['allow_gui'] is False
+
+    deny_p = subprocess.run(
+        built_node_command('config', 'set-permissions', '--deny-exec', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    ddata = json.loads(deny_p.stdout)
+    assert ddata['enabled'] is True
+    assert ddata['perms']['allow_write'] is True
+    assert ddata['perms']['allow_exec'] is False
+
+    # 3. attach <pair_code> --server URL --json redeems and persists
+    class _PairHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+            assert self.path == '/api/desktop/pair'
+            assert body['code'] == '123456'
+            payload = json.dumps({'id': 'cred-9', 'token': 'secret-bridge-token'}).encode()
+            self.send_response(201)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), _PairHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    server_url = f'http://127.0.0.1:{srv.server_port}'
+    try:
+        attached = subprocess.run(
+            built_node_command('attach', '123456', '--server', server_url, '--no-browser', '--json'),
+            env=env, capture_output=True, text=True, check=True, timeout=15,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    record = json.loads(attached.stdout)
+    assert record['url'] == server_url
+    assert record['secret'] == 'secret-bridge-token'
+    assert record['fingerprint']
+
+    # 4. config list-services omits raw secret and lists the attached service
+    listed = subprocess.run(
+        built_node_command('config', 'list-services', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert 'secret-bridge-token' not in listed.stdout
+    services = json.loads(listed.stdout)['services']
+    assert len(services) == 1
+    assert services[0]['id'] == record['id']
+    assert services[0]['has_secret'] is True
+
+    # 5. config remove-service drops it cleanly
+    removed = subprocess.run(
+        built_node_command('config', 'remove-service', record['id'], '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert json.loads(removed.stdout) == {'id': record['id'], 'removed': True}
+    listed2 = subprocess.run(
+        built_node_command('config', 'list-services', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert json.loads(listed2.stdout)['services'] == []

@@ -1,104 +1,81 @@
-"""Per-user login startup of the Tofu desktop app (the node) on Windows, Linux, macOS.
+"""Per-user login startup of the Tofu desktop app, delegated to Rust ``tofu-node``.
 
-No GUI/server imports or service process ownership. Entries launch the desktop
-launcher, which restores its joined servers and explicit permission choice.
+No GUI/server imports or service process ownership. All OS-specific autostart
+handling (Linux XDG `.desktop`, macOS LaunchAgent `.plist`, Windows registry
+`Run` key) lives in ``packages/tofu-node/src/autostart.rs`` and is invoked via
+``tofu-node autostart``.
 """
-import os
+from __future__ import annotations
+
+import json
 from pathlib import Path
-import plistlib
 import subprocess
 import sys
-import tempfile
+
+from lib.desktop_wire.node_protocol import RustNodeBinaryError, node_command
 
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
-# Stable registry identity: an entry written by the retired agent-only app is
-# replaced in place, never duplicated.
 RUN_VALUE = 'TofuAgent'
 LABEL = 'com.tofu.agent'
 
 
-def supported():
+def supported() -> bool:
     return sys.platform.startswith(('win', 'linux')) or sys.platform == 'darwin'
 
 
-def _entry_path():
-    if sys.platform == 'darwin':
-        return Path.home() / 'Library/LaunchAgents' / (LABEL + '.plist')
-    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
-    if not config.is_absolute():
-        raise ValueError('XDG_CONFIG_HOME must be absolute')
-    return config / 'autostart/tofu-agent.desktop'
-
-
-def _argv():
+def _argv() -> list[str]:
     if getattr(sys, 'frozen', False):
         return [sys.executable]
     return [sys.executable, '-m', 'desktop.launcher']
 
 
-def enabled():
+def _run_autostart(*flags: str) -> dict:
+    cmd = node_command('autostart', *flags, '--json')
+    if cmd is None:
+        raise RustNodeBinaryError(
+            'Rust tofu-node binary not found; build packages/tofu-node '
+            'or place tofu-node on PATH.'
+        )
+    kwargs = dict(
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=15,
+        check=False,
+    )
+    if sys.platform.startswith('win'):
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    proc = subprocess.run(cmd, **kwargs)
+    try:
+        payload = json.loads(proc.stdout.strip()) if proc.stdout.strip() else {}
+    except ValueError:
+        payload = {}
+    if proc.returncode != 0:
+        message = str(payload.get('error') or proc.stderr.strip() or f'exit {proc.returncode}')
+        if payload.get('error_kind') == 'value':
+            raise ValueError(message)
+        raise OSError(message)
+    return payload
+
+
+def enabled() -> bool:
     if not supported():
         return False
-    if sys.platform.startswith('win'):
-        import winreg
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-                winreg.QueryValueEx(key, RUN_VALUE)
-            return True
-        except FileNotFoundError:
-            return False
-    return _entry_path().is_file()
+    return bool(_run_autostart('--status').get('enabled'))
 
 
-def _desktop_quote(value):
-    if '\n' in value or '\r' in value:
-        raise ValueError('Autostart path contains a newline')
-    value = value.replace('\\', '\\\\\\\\').replace('"', '\\\\"')
-    value = value.replace('`', '\\\\`').replace('$', '\\\\$').replace('%', '%%')
-    return '"' + value + '"'
-
-
-def apply(choice):
-    """Publish atomically; failures preserve the previous entry and propagate."""
+def apply(choice: bool) -> None:
+    """Publish or remove login startup atomically via Rust ``tofu-node autostart``."""
     if not supported():
         raise ValueError('Login startup is unsupported on this platform')
-    if sys.platform.startswith('win'):
-        import winreg
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            if choice:
-                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ,
-                                  subprocess.list2cmdline(_argv()))
-            else:
-                try:
-                    winreg.DeleteValue(key, RUN_VALUE)
-                except FileNotFoundError:
-                    return  # An absent owned value already satisfies disable.
-        return
-    target = _entry_path()
-    if target.is_symlink():
-        raise ValueError('Autostart entry must not be a symlink')
     if not choice:
-        target.unlink(missing_ok=True)
+        _run_autostart('--disable')
         return
+    argv = _argv()
     cwd = str(Path(__file__).resolve().parents[1])
-    if sys.platform == 'darwin':
-        data = plistlib.dumps({'Label': LABEL, 'ProgramArguments': _argv(),
-                              'RunAtLoad': True, 'WorkingDirectory': cwd})
-    else:
-        command = ' '.join(_desktop_quote(arg) for arg in _argv())
-        if '\n' in cwd or '\r' in cwd:
-            raise ValueError('Autostart working directory contains a newline')
-        cwd = cwd.replace('\\', '\\\\')
-        data = ('[Desktop Entry]\nType=Application\nName=Tofu\n'
-                'Exec=' + command + '\nPath=' + cwd + '\nTerminal=false\n'
-                'X-GNOME-Autostart-enabled=true\n').encode('utf-8')
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, candidate = tempfile.mkstemp(prefix='.tofu-agent-', dir=target.parent)
-    try:
-        with os.fdopen(fd, 'wb') as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(candidate, target)
-    finally:
-        Path(candidate).unlink(missing_ok=True)
+    flags = ['--enable', '--app-path', argv[0]]
+    for arg in argv[1:]:
+        flags.extend(['--arg', arg])
+    flags.extend(['--cwd', cwd])
+    _run_autostart(*flags)

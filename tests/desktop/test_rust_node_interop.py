@@ -205,18 +205,15 @@ def test_every_frame_the_rust_node_sends_matches_the_contracts(tmp_path):
     assert attachment['fingerprint'] == home.fingerprint(home.node_id, 'cred-1')
 
 
-def test_rust_and_python_nodes_derive_the_same_host_slot(monkeypatch):
+def test_rust_and_python_nodes_derive_the_same_host_slot():
     from lib.desktop_agent import host_identity
+    from tests.support.tofu_node import node_binary as built_node_binary
 
     host = ('image-machine', 'shared-host', 'c' * 64)
     rust = subprocess.run(node_command('--simulate-host', *host, '--host-key'), capture_output=True,
                           text=True, check=True).stdout.strip()
-    monkeypatch.setattr(host_identity, '_machine_id', lambda: host[0])
-    monkeypatch.setattr(host_identity, '_container_id', lambda: host[2])
-    monkeypatch.setattr(host_identity, '_hostname_scoped', lambda: True)
-    monkeypatch.setattr(host_identity.socket, 'gethostname', lambda: host[1])
-    python = host_identity.host_key()
-    assert rust == python
+    delegated = host_identity.identity(binary=built_node_binary(), simulate_host=host)['host_key']
+    assert rust == delegated
     twin = subprocess.run(node_command('--simulate-host', host[0], host[1], 'd' * 64, '--host-key'),
                           capture_output=True, text=True, check=True).stdout.strip()
     assert twin != rust  # containers sharing machine id, hostname and $HOME differ

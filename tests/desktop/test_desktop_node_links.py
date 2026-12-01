@@ -23,7 +23,37 @@ def _make_stub_node(tmp_path: Path, record_file: Path) -> Path:
     stub = tmp_path / 'tofu-node'
     stub.write_text(
         f"""#!{sys.executable}
-import json, os, signal, sys, time
+import hashlib, json, os, signal, sys, time
+
+if len(sys.argv) > 1 and sys.argv[1] == "host-identity":
+    key = "a" * 32
+    print(json.dumps({{
+        "host_key": key,
+        "phase0_host_key": key,
+        "host_facts": {{"machine": "m" * 32, "hostname": "h" * 32, "container": ""}},
+        "fingerprint": "AAAA-AAAA",
+        "hostname": "stub-host",
+        "platform": "linux",
+    }}))
+    sys.exit(0)
+
+if len(sys.argv) > 1 and sys.argv[1] == "attach":
+    spec = json.loads(sys.stdin.read() or "{{}}")
+    raw = str(spec.get("input") or "")
+    base = raw.split("#", 1)[0].rstrip("/")
+    tok = os.environ.get("STUB_ATTACH_TOKEN", "tok-new")
+    att_id = hashlib.sha256(base.encode()).hexdigest()[:12]
+    print(json.dumps({{
+        "id": att_id,
+        "url": base,
+        "secret": tok,
+        "candidates": [],
+        "label": base,
+        "paired_at": time.time(),
+        "state": "active",
+        "fingerprint": "ABCD-1234",
+    }}))
+    sys.exit(0)
 
 cfg_path = os.environ.get("TOFU_DESKTOP_CONFIG", "")
 attachments = []
@@ -157,14 +187,9 @@ def test_revoked_status_line_marks_attachment_revoked(node):
 
 def test_join_reloads_rust_node_and_leave_stops_it(node, monkeypatch):
     links, stub, invocations = node
-    import lib.desktop_agent.attachments as attachments_mod
     from lib.desktop_agent.config import attachments
 
-    monkeypatch.setattr(
-        attachments_mod,
-        '_redeem',
-        lambda url, body, timeout: ({'token': 'tok-new', 'id': 'k1'}, ''),
-    )
+    monkeypatch.setenv('STUB_ATTACH_TOKEN', 'tok-new')
     runtime = links.RustNodeLinks(stub, {}, lambda _msg: None)
     try:
         # No attachments and no local server yet → running flag set, nothing spawned.
@@ -186,16 +211,11 @@ def test_join_reloads_rust_node_and_leave_stops_it(node, monkeypatch):
 
 def test_rejoining_one_attachment_renews_only_that_attachment(node, monkeypatch):
     links, stub, invocations = node
-    import lib.desktop_agent.attachments as attachments_mod
     from lib.desktop_agent.config import attachments
 
     a = _attach('https://a.example', 'tok-a')
     b = _attach('https://b.example', 'tok-b')
-    monkeypatch.setattr(
-        attachments_mod,
-        '_redeem',
-        lambda *args, **kwargs: ({'token': 'tok-renewed', 'id': 'k2'}, ''),
-    )
+    monkeypatch.setenv('STUB_ATTACH_TOKEN', 'tok-renewed')
     runtime = links.RustNodeLinks(stub, {'allow_exec': False}, lambda _msg: None)
     try:
         runtime.start()

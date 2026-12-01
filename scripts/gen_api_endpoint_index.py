@@ -62,7 +62,7 @@ def _runtime_public(path: str) -> bool:
 def generate(app=None) -> dict:
     from lib.api_v4 import NativeContractBlueprint
     from lib.generated_api_v4_constants import API_MAJOR
-    from routes.api_v1.auth import _PUBLIC_EXACT, _PUBLIC_PREFIXES, _is_bridge_path
+    from routes.api_v1.auth import _is_bridge_path
 
     app = route_app() if app is None else app
     endpoints = []

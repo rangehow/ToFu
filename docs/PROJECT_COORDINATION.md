@@ -598,7 +598,8 @@ The loop:
 1. waits for the author's completed result; a cancelled/failed author is an
    impasse, not a pass.
 2. starts **one new Worker per role** for that round through the ordinary
-   delegation owner. Its brief is the subject, the exact delivery inspection pin
+   delegation owner with explicit `board_task_keys=[]` so internal reviewers never
+   append or linger as `in_progress` rows on the human task board. Its brief is the subject, the exact delivery inspection pin
    `delivery.checkpointSha` (inspect its exact tree and the subject's affected
    paths with `git show`; without a checkpoint, the named files), the role's
    checklist and focus, and the previous round's findings on a re-audit. A diff
@@ -2547,11 +2548,7 @@ only when `progressEvidence` or a work receipt positively links a conversation;
 a task without one draws no per-task line, so bounded coverage is never repeated
 as an availability claim. The disclosure's summary carries the linked receipt's
 phase and count; its closed body holds last-evidence time, exact identities and
-the open-worker action. Authored board status remains separate. An ended receipt
-uses the conservative unknown display label while retaining its exact
-`phase=ended` field, never an outcome-completed label. This source-only
-presentation requires no pending locale additions or translation fallback to
-pass committed generator validation.
+the open-worker action. Authored board status remains separate. An ended receipt uses the dedicated `Ended` display label (`projectCoordination.graph.status.ended`) while retaining its exact `phase=ended` field, never an outcome-completed label. When per-task `progressEvidence` positively proves `in_progress` rows stalled (`ready_to_dispatch`, `ended`, or `delivered`), the sidebar and board tally split stalled counts from active `in_progress` counts (never subtracting `unverified` or `unknown`), live `in_progress` rows sort above neutral and stalled rows, and positively stalled rows carry a compact `Stalled` cue (`data-stalled="true"`) while keeping `data-status="in_progress"`.
 
 Problem: a bounded work-evidence page names only some board tasks, so marking
 every task it does not name with the worker-conversation label repeated an
@@ -2655,9 +2652,11 @@ can start now, `waiting` for a dependency/external-resource/owner-question
 wait, `limit` when an external resource is explicitly unavailable, `idle` for a
 parked pending row, and `unverified` for an in-progress row that names no wait
 and links no Worker. `stalledTaskKeys` lists the in-progress
-`ready_to_dispatch` keys; `unverifiedTaskKeys` lists the in-progress
-`unverified` keys. They and every phase are read-time facts: no status, blocker
-or assignment is changed, and no row is deleted or restatused.
+`ready_to_dispatch`, `ended`, and `delivered` keys (computed from finalized rows
+after recheck downgrades; `unknown` and `unverified` stay excluded);
+`unverifiedTaskKeys` lists the in-progress `unverified` keys. They and every phase
+are read-time facts: no status, blocker or assignment is changed, and no row is
+deleted or restatused.
 
 The board head is already in hand and only open linked rows hydrate assignment,
 Attempt and Turn metadata, never full transcript bodies. Those Attempt, Turn and
@@ -3639,14 +3638,43 @@ Decision:
   with its plain-language text, or a concrete next action) and the assignment
   IDs the dispatch record links to the row. An unavailable resource is rendered
   as `- [pending, limit]` with what stays unverified, never as a wait. A row
-  whose `active_dispatch` is not running, or that has no running link and no
-  typed dependency/external/owner wait, is marked `idle: dispatch or cancel`. The same line states whether any assignment
-  was ever dispatched for the row and how many continuation turns it has been
-  open without one, so the lead cannot restate an invented condition as fact.
+  whose `active_dispatch` is not running states that exact Worker's non-running
+  phase (never `Worker <id> is running`), marks `idle: dispatch or cancel`, and
+  reports `dispatched: ended; idle N continuation turn(s) since last Worker ended`
+  instead of claiming `0 continuation turns without a dispatch`. Positively dead
+  `in_progress` rows (`ended`, `interrupted`, `settled`, `cancelled`, or missing
+  `active_dispatch`) are also surfaced in a dedicated `Stale in_progress board tasks`
+  section with their task keys. When delegating with `board_task_keys`,
+  `assign_delegation_task` matches open rows by key (falling back to unique title)
+  and promotes unblocked, `next_action`, or dead `active_dispatch` /
+  `blocked_by_dependency` rows to `in_progress` + `active_dispatch` while keeping
+  live dispatches and explicit owner/external waits untouched. `COORDINATOR_ROLE_GUIDANCE`
+  and `continuation_instruction` require fanning out all independent ready or stale
+  tasks in parallel (passing `board_task_keys`) before polling/yielding.
   Free text is not copied as evidence; legacy rows without a typed blocker keep
   their title, status, due time and task key and read as idle.
 - A wake that ended normally with unchanged evidence and nothing actionable is
   not repeated (see the stall rule above).
+
+**Stale `in_progress` / low-parallelism root-cause fix (2026-12-01,
+`coordinator-3f091eb94b730416c294a8dd2f7a3abe`):** Problem: a live Coordinator board
+showed 36 `in_progress` rows while only 2 Workers ran (20 leaked internal review-loop
+reviewers lacking `board_task_keys=[]`; 12+ dead business rows rendered as
+`Worker <id> is running` with `open 0 continuation turns`; `assign_delegation_task`
+refusing `next_action` and dead `active_dispatch` blockers; `stalledTaskKeys` omitting
+`ended`/`delivered`; and ambiguous yield wording stopping fan-out at 1–2 Workers).
+Decision: the six coordinated fixes documented across Review loops, Progress evidence,
+Continuation context, and Router R7 above. Alternatives rejected: auto-mutating board
+task statuses on read (violates authored-board ownership); flagging `unverified` or
+`unknown` rows as stalled (false positives on legacy/unlinked rows); adding a timeout
+or concurrency cap (violates standing constraints 3 and 5).
+Verification: `tests/project_mod/test_review_loops.py`,
+`tests/project_mod/test_coordinator_board_attribution.py`,
+`tests/project_mod/test_coordinator_continuation_context.py`,
+`tests/project_mod/test_coordinator_progress_evidence.py`,
+`tests/project_mod/test_project_coordination.py`,
+`frontend/src/features/coordinator-progress.test.ts`,
+`frontend/src/features/project-coordination-surface.test.ts`.
 
 Authority is unchanged: the wake is admitted from the original request's grant
 before its input is built, the source line names that request, and the input

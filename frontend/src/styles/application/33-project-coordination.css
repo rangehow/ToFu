@@ -329,6 +329,9 @@
 .coordinator-progress-task:is([data-status="waiting"], [data-status="dropped"]) .coordinator-progress-task-status { background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning-text); }
 .coordinator-progress-task[data-status="completed"] .coordinator-progress-task-status { background: var(--success-bg); border-color: var(--success-border); color: var(--success-text); }
 .coordinator-progress-task[data-status="cancelled"] .coordinator-progress-task-status { color: var(--text-tertiary); }
+.coordinator-progress-task-stalled { flex: none; padding: 0 var(--space-2); border: 1px solid var(--warning-border); border-radius: var(--radius-pill); background: var(--warning-bg); color: var(--warning-text); font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.7; white-space: nowrap; }
+.coordinator-progress-task[data-stalled="true"] .coordinator-progress-glyph { color: var(--warning-text); }
+.coordinator-progress-task[data-stalled="true"] .coordinator-progress-task-title { color: var(--text-secondary); }
 .coordinator-progress-task:is([data-status="waiting"], [data-status="dropped"]) .coordinator-progress-glyph { color: var(--warning-text); }
 .coordinator-progress-task[data-status="in_progress"] .coordinator-progress-task-title { font-weight: var(--weight-medium); }
 .coordinator-progress-task[data-status="completed"] .coordinator-progress-task-title { color: var(--text-secondary); }

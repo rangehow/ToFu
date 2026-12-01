@@ -1248,13 +1248,49 @@ def _open_task_key(progress, scope, title):
     return matches[0] if len(matches) == 1 else None
 
 
-def assign_delegation_task(task, scope, title, assignment_id, *, client=None, bindings=None, dispatch=None):
-    """Bind the delegation's row to its Worker through the typed ``active_dispatch`` blocker.
+def _replaceable_delegation_blocker(progress, scope, blocker):
+    """Whether starting a Worker for a row may replace its existing blocker.
 
-    Best effort after the grant exists. A failure leaves the row linked by the
-    assignment's ``boardTaskKeys`` (still visible while the request is read) but
-    without the durable task-history link, so the delegation itself is never
-    failed for it. A row that already carries a blocker is left as written.
+    Unblocked rows, ``next_action`` rows, and rows pointing at a dead
+    ``active_dispatch`` or dead ``blocked_by_dependency`` are bound to the new
+    Worker. A live ``active_dispatch``/dependency or an explicit owner/external
+    wait is preserved untouched.
+    """
+    if not isinstance(blocker, dict) or not blocker:
+        return True
+    kind = blocker.get('kind')
+    if kind == 'next_action':
+        return True
+    if kind == 'active_dispatch':
+        old_id = blocker.get('assignmentId')
+        if not isinstance(old_id, str) or not old_id:
+            return True
+        try:
+            return progress._assignment_problem(scope, old_id) is not None
+        except ValueError:
+            return False
+    if kind == 'blocked_by_dependency':
+        old_id, revision = blocker.get('assignmentId'), blocker.get('revision')
+        if not isinstance(old_id, str) or not old_id:
+            return True
+        try:
+            return progress._assignment_problem(scope, old_id, revision=revision) is not None
+        except ValueError:
+            return False
+    return False
+
+
+def assign_delegation_task(task, scope, title, assignment_id, *, task_keys=None,
+                           client=None, bindings=None, dispatch=None):
+    """Bind the delegation's row(s) to its Worker through the typed ``active_dispatch`` blocker.
+
+    Best effort after the grant exists. Matches open board rows by exact
+    ``task_keys`` when supplied (falling back to unique ``title``), promoting
+    eligible rows to ``in_progress`` with ``active_dispatch``. A failure leaves
+    the row linked by the assignment's ``boardTaskKeys`` (still visible while
+    the request is read) so the delegation itself is never failed for it. Rows
+    with a live ``active_dispatch``/dependency or explicit owner/external wait
+    are left as written.
     """
     from lib.tools.todo import adopt_todo_projection, todo_lock
     starting = _starting_assignment_ids(task, scope)
@@ -1264,15 +1300,32 @@ def assign_delegation_task(task, scope, title, assignment_id, *, client=None, bi
         current, _, head = progress.current()
         if current != scope or head is None:
             return False
-        matches = [row for row in head['board']['tasks']
-                   if row['title'] == title and row['status'] in _OPEN_TASK_STATUSES]
-        if len(matches) != 1 or matches[0].get('blocker'):
+        tasks = head['board']['tasks']
+        title_counts = {}
+        for row in tasks:
+            title_counts[row['title']] = title_counts.get(row['title'], 0) + 1
+        pairs = list(zip(tasks, board_task_keys(head)))
+        if task_keys:
+            wanted = set(task_keys)
+            candidates = [row for row, key in pairs if key in wanted and row['status'] in _OPEN_TASK_STATUSES]
+        else:
+            matches = [row for row, _ in pairs if row['title'] == title and row['status'] in _OPEN_TASK_STATUSES]
+            candidates = matches if len(matches) == 1 else []
+        target_blocker = {'kind': 'active_dispatch', 'assignmentId': assignment_id}
+        changes = []
+        for row in candidates:
+            if title_counts.get(row['title']) != 1:
+                continue
+            if row['status'] == 'in_progress' and row.get('blocker') == target_blocker:
+                continue
+            if not _replaceable_delegation_blocker(progress, scope, row.get('blocker')):
+                continue
+            changes.append({'title': row['title'], 'status': 'in_progress', 'blocker': target_blocker})
+        if not changes:
             return False
         with todo_lock(task):
-            published = _translate(task, scope, lambda target: progress.publish(scope, {
-                'changes': [{'title': title, 'blocker': {'kind': 'active_dispatch',
-                                                        'assignmentId': assignment_id}}]},
-                translation_target=target))
+            published = _translate(task, scope, lambda target: progress.publish(
+                scope, {'changes': changes}, translation_target=target))
             if published['changed']:
                 plan = plan_from_board(published['board'])
                 adopt_todo_projection(task, plan['todos'], plan['explanation'],

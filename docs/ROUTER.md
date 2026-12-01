@@ -1110,6 +1110,24 @@ or re-delegate Workers itself (it would hold Worker authority; waking the
 lead keeps judgment with the lead under the owner's existing grant); steering
 the notice into a busy lane (a running lead is not stalled).
 
+**Board-backlog stall detection (2026-12-01):** Problem: the Watchdog only
+inspected Workers settling after the lead's newest Turn (`_workers`), so an idle
+lead with `running_workers == 0` whose task board still held positively stalled
+`in_progress` rows (`ready_to_dispatch`, `ended`, or `delivered`) or
+`ready_to_dispatch` `pending` rows sat idle indefinitely. Decision: `_router`
+adds a bounded `board_progress` summary (read through `CoordinatorTaskProgress.read`
+with the owner's `chat`-scoped principal, capping `actionable_tasks` at the
+existing `PAGE_ROWS` bound) and marks an idle lead `stalled` when actionable board
+tasks either settled after the lead's newest Turn or remain stranded with
+`running_workers == 0` and the lead's newest settled Turn was not already a
+Watchdog `peer` notice (preventing wake storms with no time threshold or knob).
+`resume_stalled_continuation` includes `board_progress` in its audit evidence and
+names the actionable board tasks and keys in `_stall_notice`. Alternatives
+rejected: waking on `unverified`/`unknown` board rows or owner/external waits
+(false wakes on honest waits or legacy boards); waking on a timer regardless of
+the last Turn's origin (wake storms); adding a configurable threshold (constraint
+5). Verification: `tests/router/test_watchdog_authority.py`.
+
 Every periodic review that ran writes `logs/watchdog-heartbeat-<owner>.json`
 last (`heartbeat.py`, on disk, never TofuDB). The file records when the next
 review must have ended: the next cron run plus the due-claim interval and the

@@ -7174,5 +7174,8 @@
   "devicesPage.fabric.sshRootPath": "授权工作区根目录",
   "devicesPage.fabric.sshSave": "保存 SSH 主机",
   "devicesPage.fabric.sshMissingFields": "请完整填写节点 ID、主机、用户名、known_hosts、主机指纹与根目录。",
-  "devicesPage.fabric.sshSaved": "已保存 SSH 主机 {name}。"
+  "devicesPage.fabric.sshSaved": "已保存 SSH 主机 {name}。",
+  "coordinatorProgress.sidebar.stalled": "{count} 项已停滞",
+  "coordinatorProgress.status.stalled": "已停滞",
+  "projectCoordination.graph.status.ended": "已结束"
 }

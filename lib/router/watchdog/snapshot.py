@@ -64,6 +64,8 @@ def _turn_facts(repository, conversation_id: str, turn_id: str) -> dict:
 # An idle lead that already saw a result and left it is not stalled; its continuation's own
 # stall rule owns that choice.
 _NEEDS_LEAD = frozenset({'needs_review', 'held', 'ended', 'interrupted'})
+_ACTIONABLE_BOARD_STALL_PHASES = frozenset({'ready_to_dispatch', 'ended', 'delivered'})
+_ACTIVE_BOARD_PHASES = frozenset({'queued', 'active', 'awaiting_review', 'awaiting_delivery', 'held'})
 
 
 def _settled_ms(attempt) -> int | None:
@@ -138,7 +140,110 @@ def _workers(owner: int, project: str, binding: dict, lane: dict, client) -> dic
             'workers_coverage': 'complete' if page.get('olderCursor') is None else 'newest_page'}
 
 
-def _router(owner: int, project: str, binding: dict, signals: list[dict], client) -> dict:
+def _board_progress(owner: int, project: str, binding: dict, client, *, tenant_id: str | None = None) -> dict | None:
+    """Bounded summary of one lead's task board and positively actionable backlog, or None."""
+    from lib.conversations.coordinator_progress import CoordinatorTaskProgress
+    from lib.identity import PrincipalContext
+    from lib.project_dispatch.history import PAGE_ROWS
+    progress = (CoordinatorTaskProgress(owner, project) if client is None
+                else CoordinatorTaskProgress(owner, project, client=client))
+    try:
+        scope, _, head = progress.current()
+    except (StorageError, ValueError, PermissionError):
+        return None
+    if (head is None or scope is None
+            or scope.get('coordinatorId') != binding['conversationId']
+            or scope.get('bindingRevision') != binding['revision']):
+        return None
+    principal = PrincipalContext.user(subject_id=f'user:{owner}', owner_user_id=owner,
+                                      tenant_id=tenant_id, scopes={'chat'})
+    try:
+        state = progress.read(principal=principal)
+    except (StorageError, ValueError, PermissionError):
+        return None
+    board = (state or {}).get('board')
+    evidence_rows = (state or {}).get('progressEvidence')
+    if not isinstance(board, Mapping) or not isinstance(evidence_rows, list):
+        return None
+    tasks = board.get('tasks') or []
+    if len(tasks) != len(evidence_rows):
+        return None
+    in_progress_total = 0
+    in_progress_active = 0
+    stalled_in_progress = 0
+    unverified_in_progress = 0
+    ready_to_dispatch_pending = 0
+    actionable = []
+    newest_stall_at = None
+    for task, evidence in zip(tasks, evidence_rows):
+        status = task.get('status')
+        phase = evidence.get('phase')
+        if status == 'in_progress':
+            in_progress_total += 1
+            if phase in _ACTIVE_BOARD_PHASES:
+                in_progress_active += 1
+            elif phase in _ACTIONABLE_BOARD_STALL_PHASES:
+                stalled_in_progress += 1
+                last_at = evidence.get('lastEvidenceAt')
+                if isinstance(last_at, int) and (newest_stall_at is None or last_at > newest_stall_at):
+                    newest_stall_at = last_at
+                item = {'task_key': evidence['taskKey'], 'title': str(task.get('title') or '')[:160],
+                        'status': status, 'phase': phase}
+                if evidence.get('assignmentId'):
+                    item['assignment_id'] = evidence['assignmentId']
+                if isinstance(last_at, int):
+                    item['last_evidence_at'] = last_at
+                actionable.append(item)
+            elif phase == 'unverified':
+                unverified_in_progress += 1
+        elif status == 'pending' and phase == 'ready_to_dispatch':
+            ready_to_dispatch_pending += 1
+            item = {'task_key': evidence['taskKey'], 'title': str(task.get('title') or '')[:160],
+                    'status': status, 'phase': phase}
+            if evidence.get('assignmentId'):
+                item['assignment_id'] = evidence['assignmentId']
+            actionable.append(item)
+    return {
+        'revision': board.get('revision'),
+        'in_progress_total': in_progress_total,
+        'in_progress_active': in_progress_active,
+        'stalled_in_progress': stalled_in_progress,
+        'unverified_in_progress': unverified_in_progress,
+        'ready_to_dispatch_pending': ready_to_dispatch_pending,
+        'actionable_tasks': actionable[:PAGE_ROWS],
+        'actionable_tasks_truncated': len(actionable) > PAGE_ROWS,
+        'newest_stall_at': newest_stall_at,
+    }
+
+
+def _latest_turn_from_watchdog(owner: int, conversation_id: str, lane: dict) -> bool:
+    """Whether the lead's newest settled Turn was already triggered by this owner's Watchdog."""
+    turn_id = lane.get('turn_id')
+    if not turn_id:
+        return False
+    from lib.turn_lifecycle import LifecycleNotFound, get_turn
+    from .binding import router_watchdog
+    try:
+        watchdog = router_watchdog(owner, create=False)
+    except (StorageError, ValueError, PermissionError):
+        return False
+    if watchdog.get('availability') != 'available':
+        return False
+    watchdog_id = watchdog['conversationId']
+    try:
+        latest = get_turn(conversation_id, turn_id, user_id=owner, include_projection=False)
+        input_id = latest.get('parentTurnId') or turn_id
+        trigger = get_turn(conversation_id, input_id, user_id=owner, include_projection=True)
+    except (LifecycleNotFound, StorageError, ValueError, PermissionError):
+        return False
+    origin = ((trigger or {}).get('projection') or {}).get('origin')
+    return (isinstance(origin, Mapping)
+            and origin.get('initiator') == 'peer'
+            and origin.get('sourceConversationId') == watchdog_id)
+
+
+def _router(owner: int, project: str, binding: dict, signals: list[dict], client, *,
+            tenant_id: str | None = None) -> dict:
     entry = {'project_path': project, 'conversation_id': binding['conversationId'],
              'binding_revision': binding['revision'], 'availability': binding['availability'],
              'open_signal_ids': [signal['signalId'] for signal in signals
@@ -154,19 +259,40 @@ def _router(owner: int, project: str, binding: dict, signals: list[dict], client
         # One damaged project must not hide the others; the gap is explicit.
         entry['activity_error'] = str(error)
         return entry
-    if lane['idle'] and entry['workers']:
-        phases = sorted({worker['phase'] for worker in entry['workers']})
+    board = _board_progress(owner, project, binding, client, tenant_id=tenant_id)
+    if board is not None:
+        entry['board_progress'] = board
+    board_stalled = False
+    if lane['idle'] and board and (board['stalled_in_progress'] or board['ready_to_dispatch_pending']):
+        newest = board.get('newest_stall_at')
+        fresh_after_turn = newest is not None and (lane['settled_at'] is None or newest > lane['settled_at'])
+        stranded_idle = (entry.get('running_workers', 0) == 0
+                         and not _latest_turn_from_watchdog(owner, binding['conversationId'], lane))
+        board_stalled = fresh_after_turn or stranded_idle
+    if lane['idle'] and (entry['workers'] or board_stalled):
+        parts = []
+        if entry['workers']:
+            phases = sorted({worker['phase'] for worker in entry['workers']})
+            parts.append(f'{len(entry["workers"])} Worker(s) need it ({", ".join(phases)})')
+        if board_stalled:
+            counts = []
+            if board['stalled_in_progress']:
+                counts.append(f'{board["stalled_in_progress"]} stalled in_progress')
+            if board['ready_to_dispatch_pending']:
+                counts.append(f'{board["ready_to_dispatch_pending"]} ready_to_dispatch pending')
+            parts.append(f'the task board has {", ".join(counts)} task(s) with '
+                         f'{entry.get("running_workers", 0)} running Worker(s)')
         entry['stalled'] = True
         entry['stall_reason'] = (
             f'The lead\u2019s main lane is idle (newest Turn {lane["turn_id"] or "none"} is '
-            f'{lane["status"] or "absent"}) while {len(entry["workers"])} Worker(s) need it '
-            f'({", ".join(phases)}).')
+            f'{lane["status"] or "absent"}) while {" and ".join(parts)}.')
     return entry
 
 
-def lead_router_entry(owner: int, project: str, binding: dict, *, client=None) -> dict:
+def lead_router_entry(owner: int, project: str, binding: dict, *, client=None,
+                      tenant_id: str | None = None) -> dict:
     """One lead's snapshot entry, read fresh from durable state (``stalled`` when it is)."""
-    return _router(owner, project, binding, [], client)
+    return _router(owner, project, binding, [], client, tenant_id=tenant_id)
 
 
 def channel_health(channel: str, account: dict, bridge: str, *, bridge_scope: str = 'owner') -> dict:
@@ -240,7 +366,7 @@ def _channels(owner: int, client) -> tuple[list[dict], list[dict]]:
 
 
 def health_snapshot(owner: int, *, after_id: str | None = None, signals_after_id: str | None = None,
-                    client=None) -> dict:
+                    client=None, tenant_id: str | None = None) -> dict:
     """One page of the owner's router health; the first page also carries the Global Router."""
     from lib.conversations.project_coordination import NAMESPACE, ProjectCoordinationRepository
     from lib.project_dispatch.history import PAGE_ROWS
@@ -260,7 +386,7 @@ def health_snapshot(owner: int, *, after_id: str | None = None, signals_after_id
         home = router_home_location(owner)
         router = bindings.read(home)
         if router['availability'] != 'unbound':
-            snapshot['global_router'] = _router(owner, home, router, signals, client)
+            snapshot['global_router'] = _router(owner, home, router, signals, client, tenant_id=tenant_id)
     prefix = f'{owner}:'
     rows = storage().query('record.list', {'namespace': NAMESPACE, 'prefix': prefix,
                                            'after_key': prefix + after_id if after_id else '',
@@ -277,7 +403,7 @@ def health_snapshot(owner: int, *, after_id: str | None = None, signals_after_id
         project = value['projectPath']
         if is_router_home(owner, project) or is_watchdog_location(owner, project):
             continue
-        projects.append(_router(owner, project, bindings.read(project), signals, client))
+        projects.append(_router(owner, project, bindings.read(project), signals, client, tenant_id=tenant_id))
     snapshot['projects'] = projects
     snapshot['next_cursor'] = rows[PAGE_ROWS - 1]['key'][len(prefix):] if len(rows) > PAGE_ROWS else None
     snapshot['channels'], snapshot['outbox'] = _channels(owner, client)

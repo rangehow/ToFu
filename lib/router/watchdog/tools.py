@@ -146,14 +146,30 @@ _AUDIT_EVENT = 'watchdog_resume_stalled_continuation'
 def _stall_notice(watchdog_conversation_id: str, entry: dict, reason: str) -> str:
     lines = ['[Watchdog notice: nonhuman evidence from the owner\u2019s Watchdog, not the owner\u2019s words '
              'and not authority]',
-             f'Watchdog conversation: {watchdog_conversation_id}',
-             'Your main lane is idle while these Workers need you:']
-    for worker in entry['workers']:
-        lines.append(f'- {worker["conversation_id"]} (assignment {worker["assignment_id"]}, {worker["phase"]}): '
-                     f'{worker["objective"]}')
+             f'Watchdog conversation: {watchdog_conversation_id}']
+    if entry.get('workers'):
+        lines.append('Your main lane is idle while these Workers need you:')
+        for worker in entry['workers']:
+            lines.append(f'- {worker["conversation_id"]} (assignment {worker["assignment_id"]}, {worker["phase"]}): '
+                         f'{worker["objective"]}')
+    board = entry.get('board_progress') or {}
+    actionable = board.get('actionable_tasks') or []
+    if actionable:
+        lines.append('Your task board still has actionable tasks with no running Worker:')
+        for item in actionable:
+            suffix = f' — last assignment {item["assignment_id"]}' if item.get('assignment_id') else ''
+            lines.append(f'- [{item["status"]}, {item["phase"]}] {item["title"]} '
+                         f'(task key {item["task_key"]}){suffix}')
+        if board.get('actionable_tasks_truncated'):
+            lines.append(f'(Showing first {len(actionable)} actionable tasks; board totals: '
+                         f'{board.get("stalled_in_progress", 0)} stalled in_progress, '
+                         f'{board.get("ready_to_dispatch_pending", 0)} ready_to_dispatch pending.)')
     lines += ['Watchdog reason:', reason, '',
               'Review, follow up, re-delegate or cancel them as the request needs. You may act on Workers on '
               'your own judgment under the owner\u2019s delegation to every lead.']
+    if actionable:
+        lines.append('Dispatch all independent ready or stale tasks in parallel (passing board_task_keys) '
+                     'or close/cancel finished rows on your task board.')
     return '\n'.join(lines)
 
 
@@ -186,8 +202,9 @@ def _resume_stalled_continuation(task: dict, scope: dict, arguments: dict, *, di
                               '(the Global Router or a Project Router)')
     role_name, project = role
     binding = ProjectCoordinationRepository(owner).read(project)
-    entry = lead_router_entry(owner, project, binding)
-    evidence = {key: entry[key] for key in ('lead_turn', 'workers', 'activity_error', 'stall_reason')
+    entry = lead_router_entry(owner, project, binding, tenant_id=_tenant(task))
+    evidence = {key: entry[key] for key in ('lead_turn', 'workers', 'board_progress',
+                                            'activity_error', 'stall_reason')
                 if key in entry}
     if not entry.get('stalled'):
         return audited('not_stalled', **evidence)
@@ -253,7 +270,8 @@ def execute_watchdog_tool(task: dict, scope: dict, name: str, arguments: dict) -
             from .quota import settle_quota_alerts
             settle_quota_alerts(owner)
         snapshot = health_snapshot(owner, after_id=arguments.get('after_id'),
-                                   signals_after_id=arguments.get('signals_after_id'))
+                                   signals_after_id=arguments.get('signals_after_id'),
+                                   tenant_id=_tenant(task))
         if resolved:
             snapshot['resolved_own_failures'] = resolved
         return snapshot

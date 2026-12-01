@@ -463,7 +463,7 @@ export function createProjectCoordinationSurface(ports: {
         if (available) {
           meta.textContent = detailsPending ? t('common.loading')
             : progressUnavailable ? t('projectCoordination.boardUnavailable')
-            : coordinatorProgressHeadline(progressBoard) ?? t('projectCoordination.sidebarIdle');
+            : coordinatorProgressHeadline(progressBoard, progressEvidence) ?? t('projectCoordination.sidebarIdle');
           if (progressBoard) row.title = `${t('projectCoordination.openCoordinator')} · ${coordinatorProgressText(translation, progressBoard.summary)}`;
         } else {
           meta.textContent = t(!binding ? 'projectCoordination.error' : binding.availability === 'unbound'

@@ -1477,10 +1477,11 @@ class _DiagnosticAPI:
             missing_candidate = response.status == 404 and missing_ok
 
             conflict_candidate = response.status == 409 and snapshot_read
+            storage_candidate = response.status == 422
             unavailable = ('Diagnostic endpoint unavailable or incompatible (HTTP 404); '
                            'update the running application and storage service before retrying. '
                            'This does not establish that the conversation is missing.')
-            if response.status != 200 and not (missing_candidate or conflict_candidate):
+            if response.status != 200 and not (missing_candidate or conflict_candidate or storage_candidate):
                 if 500 <= response.status <= 599:
                     raise DiagnosticAPIError(
                         f'API read failed with HTTP {response.status}: a server-side application '
@@ -1489,9 +1490,13 @@ class _DiagnosticAPI:
             if response.getheader('Content-Encoding', 'identity').lower() != 'identity':
                 raise DiagnosticAPIError('API returned unsupported compressed content')
             media_type = response.getheader('Content-Type', '').split(';', 1)[0].strip().lower()
-            expected_type = ('application/problem+json' if missing_candidate or conflict_candidate
+            expected_type = ('application/problem+json'
+                             if missing_candidate or conflict_candidate or storage_candidate
                              else 'application/json')
             if media_type != expected_type:
+                if storage_candidate:
+                    raise DiagnosticAPIError(
+                        'API refused read (HTTP 422); verify endpoint and conversation-scoped authorization')
                 raise DiagnosticAPIError(unavailable if missing_candidate
                                          else 'API returned a non-JSON response')
             declared = response.getheader('Content-Length')
@@ -1534,6 +1539,21 @@ class _DiagnosticAPI:
                         and envelope.get('code') == 'diagnostic_conversation_not_found'):
                     return None
                 raise DiagnosticAPIError(unavailable)
+            if storage_candidate:
+                # v4 _db_safe maps StorageError to HTTP 422 code=storage_unavailable
+                # with the storage code as detail; only allowlisted codes are reported.
+                if (isinstance(envelope, dict) and envelope.get('status') == 422
+                        and envelope.get('code') == 'storage_unavailable'):
+                    if envelope.get('detail') == 'database_unsupported':
+                        raise DiagnosticAPIError(
+                            'Diagnostic endpoint is unsupported by the running storage engine '
+                            '(HTTP 422 storage_unavailable / database_unsupported); '
+                            'rebuild or restart the storage engine so it matches the application source.')
+                    raise DiagnosticAPIError(
+                        'API diagnostic read failed because storage is unavailable '
+                        '(HTTP 422 storage_unavailable); check storage service health and logs/error.log.')
+                raise DiagnosticAPIError(
+                    'API refused read (HTTP 422); verify endpoint and conversation-scoped authorization')
             if not isinstance(envelope, dict) or not isinstance(envelope.get('data'), dict):
                 raise DiagnosticAPIError('API returned an invalid v4 success envelope')
             return envelope['data']

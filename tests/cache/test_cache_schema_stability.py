@@ -6,6 +6,11 @@ current request so conversation toggles take effect on the next model round.
 
 from __future__ import annotations
 
+import json
+import os
+import sys
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -74,38 +79,83 @@ class TestLiveMultirootSchema(unittest.TestCase):
         self.assertNotIn('rootname:', _edit_file_desc(tools))
 
 
-class TestMCPDeterministicOrdering(unittest.TestCase):
-    def _client_with(self, names):
-        from lib.mcp.client import MCPBridge
+_ORDERING_MCP_SERVER = textwrap.dedent(r'''
+    import json
+    import sys
 
-        client = MCPBridge()
-        for name in names:
-            client._tool_index[name] = {
-                'server_name': name.split('__')[1] if '__' in name else 's',
-                'tool_name': name,
-                'namespaced_name': name,
-                'description': '',
-                'input_schema': {'type': 'object', 'properties': {}},
-                'openai_def': {
-                    'type': 'function', 'function': {'name': name}},
-                'read_only_hint': True,
-            }
+    tools = json.loads(sys.argv[1])
+
+    def send(request_id, **body):
+        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': request_id, **body}) + '\n')
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        request = json.loads(line)
+        method, request_id = request.get('method', ''), request.get('id')
+        if request_id is None:
+            continue
+        if method == 'initialize':
+            send(request_id, result={'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}},
+                                     'serverInfo': {'name': 'ordering-probe', 'version': '1.0'}})
+        elif method == 'tools/list':
+            send(request_id, result={'tools': [{
+                'name': name, 'description': '',
+                'inputSchema': {'type': 'object', 'properties': {}},
+                'annotations': {'readOnlyHint': True}} for name in tools]})
+        else:
+            send(request_id, error={'code': -32601, 'message': 'Method not found: ' + method})
+''')
+
+
+class TestMCPDeterministicOrdering(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._script = Path(self._tmpdir.name) / 'ordering_mcp.py'
+        self._script.write_text(_ORDERING_MCP_SERVER, encoding='utf-8')
+        self._prev_cache = os.environ.get('TOFU_MCP_CACHE_DIR')
+        os.environ['TOFU_MCP_CACHE_DIR'] = str(Path(self._tmpdir.name) / 'mcp-cache')
+        from lib.mcp.client import disconnect_all_bridges
+        disconnect_all_bridges()
+
+    def tearDown(self):
+        from lib.mcp.client import disconnect_all_bridges
+        disconnect_all_bridges()
+        if self._prev_cache is None:
+            os.environ.pop('TOFU_MCP_CACHE_DIR', None)
+        else:
+            os.environ['TOFU_MCP_CACHE_DIR'] = self._prev_cache
+        self._tmpdir.cleanup()
+
+    def _client_with(self, owner_user_id, servers):
+        from lib.mcp import get_bridge
+
+        client = get_bridge(owner_user_id)
+        for server_name, tool_names in servers:
+            client.connect_server(server_name, {
+                'transport': 'stdio',
+                'command': sys.executable,
+                'args': [str(self._script), json.dumps(list(tool_names))],
+                'enabled': True,
+            })
         return client
 
     def test_ordering_is_sorted_not_insertion_order(self):
-        client = self._client_with(['mcp__z__t', 'mcp__a__t', 'mcp__m__t'])
+        client = self._client_with(91001, [('z', ['t']), ('a', ['t']), ('m', ['t'])])
         self.assertEqual(
             _names(client.get_openai_tool_defs()),
             ['mcp__a__t', 'mcp__m__t', 'mcp__z__t'])
 
     def test_reconnect_order_does_not_change_sequence(self):
         first = self._client_with(
-            ['mcp__hope__a', 'mcp__hope__b', 'mcp__x__c'])
+            91001, [('hope', ['a', 'b']), ('x', ['c'])])
         second = self._client_with(
-            ['mcp__x__c', 'mcp__hope__b', 'mcp__hope__a'])
+            91002, [('x', ['c']), ('hope', ['b', 'a'])])
         self.assertEqual(
             _names(first.get_openai_tool_defs()),
             _names(second.get_openai_tool_defs()))
+        self.assertEqual(
+            _names(first.get_openai_tool_defs()),
+            ['mcp__hope__a', 'mcp__hope__b', 'mcp__x__c'])
 
 
 class TestLiveToolAvailability(unittest.TestCase):

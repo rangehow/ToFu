@@ -224,46 +224,70 @@ def test_diagnostic_uses_exact_command_environment_and_hides_credentials(tmp_pat
 
 
 def test_mcp_owner_resolves_configured_child_path_before_stdio_launch(tmp_path, isolated_environment, monkeypatch):
-    import asyncio
-    from contextlib import asynccontextmanager
-    import mcp
-    import mcp.client.stdio
-    from lib.mcp.client._bridge import MCPBridge, _MCPServerHandle
-    from lib.mcp.client._errors import MCPConnectError
+    import textwrap
     import lib.mcp.client as facade
-    from lib.runtime.work_process_priority import work_process_argv
+    from lib.mcp.client import disconnect_all_bridges, get_bridge
+    from lib.mcp.rust_host import host_binary
+    from lib.runtime.work_process_priority import OOM_SCORE_ADJ_MAX
 
-    binary = executable(tmp_path / 'configured/owner-mcp')
-    captured = {}
+    if not host_binary():
+        pytest.importorskip('mcp')
 
-    @asynccontextmanager
-    async def capture_transport(params, **kwargs):
-        captured['argv'] = [params.command, *params.args]
-        captured['env'] = params.env
-        raise RuntimeError('transport stopped after capturing launch')
-        yield  # An async transport boundary, intentionally fails before I/O.
+    probe = tmp_path / 'launch_probe_mcp.py'
+    probe.write_text(textwrap.dedent(r'''
+        import json
+        import os
+        import sys
 
-    monkeypatch.setattr(mcp, 'Client', None, raising=False)
-    monkeypatch.setattr(mcp.client.stdio, 'stdio_client', capture_transport)
+        def send(request_id, **body):
+            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': request_id, **body}) + '\n')
+            sys.stdout.flush()
+
+        for line in sys.stdin:
+            request = json.loads(line)
+            method, request_id = request.get('method', ''), request.get('id')
+            if request_id is None:
+                continue
+            if method == 'initialize':
+                send(request_id, result={'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}},
+                                         'serverInfo': {'name': 'launch-probe', 'version': '1.0'}})
+            elif method == 'tools/list':
+                send(request_id, result={'tools': [{
+                    'name': 'launch_info', 'description': 'Report resolved argv0 and PATH.',
+                    'inputSchema': {'type': 'object', 'properties': {}}}]})
+            elif method == 'tools/call':
+                oom = None
+                if os.path.exists('/proc/self/oom_score_adj'):
+                    with open('/proc/self/oom_score_adj', encoding='ascii') as handle:
+                        oom = handle.read().strip()
+                payload = {'argv0': sys.argv[1], 'path': os.environ.get('PATH', ''), 'oom_score_adj': oom}
+                send(request_id, result={'content': [{'type': 'text', 'text': json.dumps(payload)}], 'isError': False})
+            else:
+                send(request_id, error={'code': -32601, 'message': 'Method not found: ' + method})
+    '''), encoding='utf-8')
+    binary = executable(
+        tmp_path / 'configured/owner-mcp',
+        body=f'exec {shlex.quote(sys.executable)} {shlex.quote(str(probe))} "$0"',
+    )
     monkeypatch.setattr(facade, 'vendored_launch_argv', lambda command: None)
 
-    async def run():
-        bridge = MCPBridge(owner_user_id=31)
-        handle = _MCPServerHandle('configured', {'command': 'owner-mcp', 'env': {'PATH': str(binary.parent)}})
-        loop = asyncio.get_running_loop()
-        handle._ready_future = loop.create_future()
-        handle._closed_future = loop.create_future()
-        handle._shutdown_event = asyncio.Event()
-        await bridge._server_owner(handle)
-        with pytest.raises(MCPConnectError, match='transport stopped'):
-            await handle._ready_future
-        assert handle._closed_future.done()
-        assert handle._stderr_file is None
-
-    asyncio.run(run())
-    # The transport execs the resolved absolute binary through the shared work launch.
-    assert captured['argv'] == work_process_argv([str(binary)])
-    assert captured['env']['PATH'] == str(binary.parent)
+    disconnect_all_bridges()
+    bridge = get_bridge(31)
+    try:
+        bridge.connect_server('configured', {
+            'transport': 'stdio',
+            'command': 'owner-mcp',
+            'env': {'PATH': str(binary.parent)},
+            'enabled': True,
+        })
+        captured = json.loads(str(bridge.call_tool('mcp__configured__launch_info', {})))
+    finally:
+        disconnect_all_bridges()
+    # The transport execs the resolved absolute binary with the configured child PATH.
+    assert captured['argv0'] == str(binary)
+    assert captured['path'] == str(binary.parent)
+    if os.path.exists('/proc/self/oom_score_adj'):
+        assert captured['oom_score_adj'] == str(OOM_SCORE_ADJ_MAX)
 
 
 def test_curl_pipe_installer_uses_native_streaming_shell(tmp_path, isolated_environment):

@@ -86,8 +86,10 @@ def _assert_withholds_handles_and_keeps_configuration(seen: dict) -> None:
 
 
 def test_stdio_mcp_server(server_environment, tmp_path, monkeypatch):
-    pytest.importorskip('mcp')
-    from lib.mcp.client import MCPBridge
+    from lib.mcp.client import disconnect_all_bridges, get_bridge
+    from lib.mcp.rust_host import host_binary
+    if not host_binary():
+        pytest.importorskip('mcp')
     (tmp_path / 'home').mkdir()
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     monkeypatch.setenv('TOFU_MCP_CACHE_DIR', str(tmp_path / 'cache'))
@@ -95,14 +97,15 @@ def test_stdio_mcp_server(server_environment, tmp_path, monkeypatch):
     monkeypatch.setattr('lib.mcp.client._vendor._propagate_pool_proxy_env', lambda env: None)
     server = tmp_path / 'environment_mcp.py'
     server.write_text(_ENVIRONMENT_MCP_SERVER, encoding='utf-8')
-    bridge = MCPBridge()
+    disconnect_all_bridges()
+    bridge = get_bridge(1)
     try:
         bridge.connect_server('envprobe', {'transport': 'stdio', 'command': sys.executable,
                                            'args': [str(server), json.dumps(REPORTED)],
                                            'enabled': True})
         seen = _child_environment(bridge.call_tool('mcp__envprobe__environment', {}))
     finally:
-        bridge.disconnect_all()
+        disconnect_all_bridges()
     _assert_withholds_handles_and_keeps_configuration(seen)
 
 

@@ -105,11 +105,21 @@ from lib.mcp.client._install import (  # noqa: E402,F401
     _launcher_install_hint,
 )
 
-# ── The bridge (server handles + MCPBridge orchestrator) ─────────────────────
-from lib.mcp.client._bridge import (  # noqa: E402,F401
-    _MCPServerHandle,
-    MCPBridge,
-)
+# ── Retained Python bridge (lazy; never imported on the Rust host path) ──────
+_LAZY_BRIDGE_EXPORTS = frozenset({'MCPBridge', '_MCPServerHandle'})
+
+
+def __getattr__(name: str):
+    if name in _LAZY_BRIDGE_EXPORTS:
+        from lib.mcp.client import _bridge
+        value = getattr(_bridge, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 __all__ = [
     'MCPConnectError',

@@ -126,19 +126,3 @@ def test_a_server_stamps_the_heartbeat_of_its_own_data_root(tmp_path):
         cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60)
     assert completed.returncode == 0, completed.stderr[-2000:]
     assert completed.stdout.strip().splitlines()[-1] == runtime_path_policy.instance_heartbeat_path(data, {})
-
-
-def test_the_manager_reads_the_heartbeat_its_worker_writes(monkeypatch, tmp_path):
-    project = _project(tmp_path)
-    worker_data = tmp_path / 'worker-root' / 'data'
-    monkeypatch.delenv('TOFU_HEARTBEAT_DIR', raising=False)
-    monkeypatch.delenv('TOFU_DATA_DIR', raising=False)
-    heartbeat = Path(runtime_path_policy.instance_heartbeat_path(worker_data, {}))
-    manager = sm.LifecycleManager.__new__(sm.LifecycleManager)
-    manager.project = str(project)
-    manager._state = {'serverEnv': {'TOFU_DATA_DIR': str(worker_data)}}
-    read = []
-    monkeypatch.setattr(sm, '_read_json', lambda path: read.append(Path(path)) or {'pid': 7, 'ts': 1.0})
-
-    assert manager._heartbeat_state(7) == {'pid': 7, 'ts': 1.0}
-    assert read == [heartbeat]

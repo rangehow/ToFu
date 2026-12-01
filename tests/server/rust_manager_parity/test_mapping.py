@@ -1,13 +1,12 @@
 """Phase 2 test-to-implementation mapping stays complete and names real tests.
 
 ``mapping.json`` classifies every tracked ``tests/server`` and
-``tests/lifecycle_approval`` test file against the Rust lifecycle manager
-(``packages/tofu-manager``): which Rust unit tests or parity-harness tests
-re-specify it, or which Python owner it still tests. There is no ``gap``
-category: every manager behaviour has a parity or Rust equivalent before the
-Python manager can be retired. ``parity-harness`` names files that specify the
-harness itself rather than a manager behaviour, so they need no parity or Rust
-case of their own.
+``tests/lifecycle_approval`` test file against the sole Rust lifecycle manager
+(``packages/tofu-manager``) after Phase 2 retirement of the Python supervisor
+daemon: which Rust unit tests or black-box suite tests specify it, or which
+Python owner it still tests. There is no ``gap`` category. ``parity-harness``
+names files that specify the harness itself rather than a manager behaviour,
+so they need no parity or Rust case of their own.
 """
 from __future__ import annotations
 

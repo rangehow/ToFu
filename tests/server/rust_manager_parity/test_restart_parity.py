@@ -1,11 +1,11 @@
-"""Restart and ownership parity beyond the happy path, for both managers.
+"""Restart and ownership contracts beyond the happy path for Rust ``tofu-manager``.
 
 - A replacement that dies after the commit point is retried until a worker serves.
 - Deferred restarts acknowledge first and admit one pending request per project.
 - ``/reload`` refuses a fingerprint that is not on disk and is a no-op when current.
 - A manager whose declared owner exits retires its worker and itself.
-- A worker survives its manager: a successor manager of EITHER implementation
-  adopts it from the shared state file (the cutover in both directions).
+- A worker survives its manager: a successor Rust manager adopts it from the
+  shared state file.
 """
 from __future__ import annotations
 
@@ -116,13 +116,10 @@ def test_a_manager_whose_owner_exits_retires_its_worker_and_itself(manager_impl,
         assert retire_processes_under(tmp_path) == []
 
 
-@pytest.mark.parametrize('successor', ['python', 'rust'])
-def test_a_successor_manager_adopts_the_live_worker(manager_impl, successor, tmp_path):
-    # Resolve both implementations before starting anything: a skip after the
-    # first launch would strand its live worker, which an exiting manager
-    # deliberately keeps running.
+def test_a_successor_manager_adopts_the_live_worker(manager_impl, tmp_path):
+    # Resolve the manager binary before starting anything so a skip never
+    # strands a live worker.
     _launch_argv(manager_impl)
-    _launch_argv(successor)
     project = build_project(tmp_path)
     port, worker_port = free_port(), free_port()
     first = second = None
@@ -133,7 +130,7 @@ def test_a_successor_manager_adopts_the_live_worker(manager_impl, successor, tmp
         first.process.wait(timeout=60)
         assert pid_alive(serving['pid']), 'a manager exit never stops its worker'
 
-        second = _launch(successor, project, port, worker_port, os.getpid(), tmp_path)
+        second = _launch(manager_impl, project, port, worker_port, os.getpid(), tmp_path)
         adopted = second.wait_serving()
 
         assert adopted['pid'] == serving['pid']

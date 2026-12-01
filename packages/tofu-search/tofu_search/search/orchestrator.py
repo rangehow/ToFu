@@ -198,6 +198,10 @@ def _expire_engine_futures(engine_futs, processed, consume, unavailable, errors,
             errors[name] = 'Timed out after %.1fs' % wait
             error_facts[name] = {'kind': 'timeout'}
             timings[name] = wait
+            # Record wave timeout immediately so the next search runs this
+            # hanging engine as a non-blocking recovery probe instead of
+            # waiting another full 20s while its socket lingers.
+            _common.engine_circuit.record_failure(name)
     return timed_out
 
 

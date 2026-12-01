@@ -67,7 +67,10 @@ def test_unreachable_recovery_probe_does_not_delay_search(probing_circuit, engin
         release.wait(5)
         raise ConnectionError('name resolution failed')
 
-    rows = [_row(f'https://docs{i}.example/a', f'Quasar latency guide {i}') for i in range(3)]
+    rows = [
+        _row('https://docs0.example/a', 'Quasar latency benchmark alpha'),
+        _row('https://docs1.example/b', 'Quasar latency architecture beta'),
+    ]
     engines(search_ddg_html=lambda q, n=6, freshness='': rows,
             search_marginalia=unreachable)
     probing_circuit('Marginalia')
@@ -123,7 +126,10 @@ def test_engine_that_failed_once_is_not_awaited_before_it_trips(monkeypatch, eng
         release.wait(5)
         raise ConnectionError('name resolution failed')
 
-    rows = [_row(f'https://docs{i}.example/a', f'Quasar latency guide {i}') for i in range(3)]
+    rows = [
+        _row('https://docs0.example/a', 'Quasar latency benchmark alpha'),
+        _row('https://docs1.example/b', 'Quasar latency architecture beta'),
+    ]
     engines(search_ddg_html=lambda q, n=6, freshness='': rows,
             search_marginalia=unreachable)
     circuit.record_failure('Marginalia')  # the first search found it unreachable
@@ -137,3 +143,42 @@ def test_engine_that_failed_once_is_not_awaited_before_it_trips(monkeypatch, eng
 
     assert len(out) == 2
     assert elapsed < 2.0, f'search waited for an engine whose last call failed: {elapsed:.2f}s'
+
+
+def test_wave_timeout_marks_hanging_engine_as_probe_for_next_search(monkeypatch, engines):
+    """An engine that hangs past the wave timeout must not stall the NEXT search."""
+    circuit = _EngineCircuit()
+    monkeypatch.setattr(common, 'engine_circuit', circuit)
+    release = threading.Event()
+
+    def hanging(q, n=6, freshness=''):
+        release.wait(10)
+        return []
+
+    rows = [
+        _row('https://docs0.example/a', 'Quasar latency benchmark alpha'),
+        _row('https://docs1.example/b', 'Quasar latency architecture beta'),
+    ]
+    engines(search_ddg_html=lambda q, n=6, freshness='': rows,
+            search_brave=hanging)
+    try:
+        # First search times out on the hanging engine at 0.3s deadline.
+        cfg1 = get_config().copy(prefetch_gate_enabled=False, search_deadline_secs=0.3)
+        orchestrator.perform_web_search(
+            'quasar latency', max_results=2, fetch_pages=False,
+            filter_pages=False, rerank=False, config=cfg1)
+        assert circuit.last_call_failed('Brave') is True
+
+        # Second search has a generous deadline yet finishes immediately without
+        # waiting for the still-hanging engine.
+        started = time.monotonic()
+        cfg2 = get_config().copy(prefetch_gate_enabled=False, search_deadline_secs=10)
+        out = orchestrator.perform_web_search(
+            'quasar latency', max_results=2, fetch_pages=False,
+            filter_pages=False, rerank=False, config=cfg2)
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert len(out) == 2
+    assert elapsed < 2.0, f'second search waited for previously timed-out engine: {elapsed:.2f}s'

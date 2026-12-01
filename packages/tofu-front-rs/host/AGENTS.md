@@ -3,18 +3,20 @@
 ## Scope
 
 `packages/tofu-front-rs/host/` owns the Rust front-door host foundation:
-listener bind, local `/healthz`, checkout static assets, streaming reverse proxy
-to the retained application, the optional native `/api/push` path, signed
-client-peer proxy claims, credential transport selection (`credential.rs`) and
+listener bind, local `/healthz`, checkout static assets (`GET`/`HEAD`,
+contract `Cache-Control`, public root static routes, non-blocking `tokio::fs`,
+and fail-closed `no-store` errors), streaming reverse proxy to the retained
+application, the optional native `/api/push` path, signed client-peer and
+principal proxy claims, credential transport selection (`credential.rs`) and
 resolved auth state / scope vocabulary (`auth.rs`).
 
 `packages/tofu-front-rs/push/` owns the standalone push socket library.
 
 ## Boundaries
 
-- This is not a selected production front door. Credential lookup, authority
-  validation, conversation SSE ownership and the WS push multiplex remain with
-  their Python owners until their Phase 1 parity gates pass.
+- This is not a selected production front door. Conversation SSE ownership
+  (`/api/v4/conversation-events`) and the default WS push multiplex selection
+  remain with their Python owners until their Phase 1 parity gates pass.
 - `auth.rs` owns identity/scope state only. It does not authenticate a token,
   read storage, allocate owners or coerce an account subject into a repository
   owner. `owner_user_id` is the only repository identity. Owner ids accept
@@ -27,13 +29,20 @@ resolved auth state / scope vocabulary (`auth.rs`).
   `agents:trading`, `conversation.execute`, `skills:read` and `skills:install`
   are capability/below-route scopes, not HTTP route scopes.
 - `storage_auth.rs` is the enforcing credential path: it validates through the
-  storage client's `credential.validate` and treats `credential.touch` as a
-  best-effort audit write that never rejects a validated principal. The host
-  connects as `TOFUDB_OWNER_ID` (default personal id `1`) through the loopback
-  storage connection; that is an authority identity, not a request principal.
+  storage client's `credential.validate`, returns `GateDecision::Allow(Option<AuthContext>)`,
+  and treats `credential.touch` as a best-effort audit write that never rejects
+  a validated principal. The host connects as `TOFUDB_OWNER_ID` (default
+  personal id `1`) through the loopback storage connection; that is an
+  authority identity, not a request principal.
 - `credential.rs` selects a transport candidate; it never validates it.
-- `proxy_identity.rs` signs the real client peer for a trusted proxy; Python
-  verifies the claim behind `TOFU_BEHIND_TRUSTED_PROXY` and fails closed.
+- `proxy_identity.rs` strips all client-supplied peer/principal claim headers
+  before proxying and signs both the real client peer (`x-tofu-proxy-peer*`)
+  and storage-validated principals (`x-tofu-proxy-principal*`, domain-separated
+  HMAC-SHA256 over unpadded base64url canonical JSON) when
+  `TOFU_FRONT_PROXY_SECRET` is set. Python (`lib/trusted_proxy.py`,
+  `routes/api_v1/auth.py`) verifies both behind `TOFU_BEHIND_TRUSTED_PROXY`,
+  adopts valid principal claims without repeating `credential.validate`, and
+  fails closed on any invalid/expired/tampered/malformed claim.
 - Keep the host streaming: do not buffer SSE, uploads or proxied responses.
 
 ## Verification

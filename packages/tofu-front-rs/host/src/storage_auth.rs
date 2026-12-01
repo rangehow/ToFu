@@ -6,7 +6,9 @@
 //! The audit touch is `credential.touch`, best-effort only: a failed touch never
 //! rejects an already validated credential.
 
-use crate::auth::{local_admin_context, AuthContext, ADMIN_SCOPE, PERSONAL_USER_ID};
+use crate::auth::{
+    local_admin_context, normalise_scopes, AuthContext, ADMIN_SCOPE, PERSONAL_USER_ID,
+};
 use crate::auth_mode::{
     address_is_loopback, browser_request_is_cross_site, is_safe_method, open_mode_allows_remote,
     AuthMode,
@@ -16,7 +18,7 @@ use crate::credential::{select_credential, Source};
 use http::HeaderMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -246,11 +248,12 @@ impl CredentialValidator for StorageAuth {
     }
 }
 
-/// The auth decision returned to the host. `Allow` continues to the proxy;
-/// every other variant is rendered before any upstream request.
+/// The auth decision returned to the host. `Allow` continues to the proxy,
+/// carrying the resolved [`AuthContext`] when one was authenticated; every
+/// other variant is rendered before any upstream request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GateDecision {
-    Allow,
+    Allow(Option<AuthContext>),
     Unauthorized,
     Forbidden { missing_scope: String },
     ForbiddenCrossSite,
@@ -261,7 +264,7 @@ pub enum GateDecision {
 impl GateDecision {
     pub fn status(&self) -> http::StatusCode {
         match self {
-            Self::Allow => http::StatusCode::OK,
+            Self::Allow(_) => http::StatusCode::OK,
             Self::Unauthorized => http::StatusCode::UNAUTHORIZED,
             Self::Forbidden { .. } | Self::ForbiddenCrossSite => http::StatusCode::FORBIDDEN,
             Self::NotFound => http::StatusCode::NOT_FOUND,
@@ -271,7 +274,7 @@ impl GateDecision {
 
     pub fn body(&self) -> Value {
         match self {
-            Self::Allow => Value::Null,
+            Self::Allow(_) => Value::Null,
             Self::Unauthorized => {
                 serde_json::json!({"error": "Authentication required"})
             }
@@ -407,7 +410,7 @@ impl AuthGate {
             if has_token && context.is_none() {
                 return GateDecision::Unauthorized;
             }
-            return GateDecision::Allow;
+            return GateDecision::Allow(context);
         }
         let Some(context) = context else {
             return GateDecision::Unauthorized;
@@ -418,7 +421,7 @@ impl AuthGate {
 
 fn decide_scopes(method: &str, path: &str, context: &AuthContext) -> GateDecision {
     match authz::decide(method, path, Some(context)) {
-        AuthDecision::Allow => GateDecision::Allow,
+        AuthDecision::Allow => GateDecision::Allow(Some(context.clone())),
         AuthDecision::Unauthorized => GateDecision::Unauthorized,
         AuthDecision::Forbidden { missing_scope } => GateDecision::Forbidden { missing_scope },
         AuthDecision::NotFound => GateDecision::NotFound,
@@ -445,13 +448,7 @@ fn context_from_row(row: &Value) -> Result<AuthContext, AuthError> {
     let scopes = row
         .get("scopes")
         .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<BTreeSet<_>>()
-        })
+        .map(|values| normalise_scopes(values))
         .unwrap_or_default();
     let owner = row
         .get("owner_user_id")
@@ -572,7 +569,8 @@ mod tests {
 
     #[tokio::test]
     async fn protected_route_requires_a_credential() {
-        let gate = make_gate(Ok(Some(context_with(&["usage"]))));
+        let usage = context_with(&["usage"]);
+        let gate = make_gate(Ok(Some(usage.clone())));
         assert_eq!(
             gate.authorize(
                 &HeaderMap::new(),
@@ -607,7 +605,7 @@ mod tests {
                 "front"
             )
             .await,
-            GateDecision::Allow
+            GateDecision::Allow(Some(usage))
         );
     }
 
@@ -628,7 +626,8 @@ mod tests {
                 missing_scope: "usage".to_string()
             }
         );
-        let gate = make_gate(Ok(Some(local_admin_context())));
+        let admin = local_admin_context();
+        let gate = make_gate(Ok(Some(admin.clone())));
         assert_eq!(
             gate.authorize(
                 &header("Bearer tofu_live_valid"),
@@ -639,7 +638,7 @@ mod tests {
                 "front"
             )
             .await,
-            GateDecision::Allow
+            GateDecision::Allow(Some(admin))
         );
     }
 
@@ -662,7 +661,7 @@ mod tests {
                 "front"
             )
             .await,
-            GateDecision::Allow
+            GateDecision::Allow(Some(local_admin_context()))
         );
         assert_eq!(
             open.authorize(
@@ -688,7 +687,7 @@ mod tests {
                     "front"
                 )
                 .await,
-            GateDecision::Allow
+            GateDecision::Allow(Some(local_admin_context()))
         );
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -711,10 +710,11 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_paths_require_the_header_even_in_open_mode() {
+        let bridge = context_with(&["agents:bridge"]);
         let open = AuthGate::with_policy(
             Arc::new(FakeValidator {
                 token: "tofu_live_bridge".to_string(),
-                result: Ok(Some(context_with(&["agents:bridge"]))),
+                result: Ok(Some(bridge.clone())),
             }),
             AuthMode::Open,
             true,
@@ -747,7 +747,7 @@ mod tests {
                 "front"
             )
             .await,
-            GateDecision::Allow
+            GateDecision::Allow(Some(bridge))
         );
         let mut wrong = HeaderMap::new();
         wrong.insert(
@@ -763,12 +763,25 @@ mod tests {
 
     #[tokio::test]
     async fn private_public_paths_accept_no_token_but_reject_a_bad_token() {
-        let gate = make_gate(Ok(Some(context_with(&["usage"]))));
+        let usage = context_with(&["usage"]);
+        let gate = make_gate(Ok(Some(usage.clone())));
         let peer = peer();
         assert_eq!(
             gate.authorize(&HeaderMap::new(), "GET", "/api/health", None, peer, "front")
                 .await,
-            GateDecision::Allow
+            GateDecision::Allow(None)
+        );
+        assert_eq!(
+            gate.authorize(
+                &header("Bearer tofu_live_valid"),
+                "GET",
+                "/api/health",
+                None,
+                peer,
+                "front"
+            )
+            .await,
+            GateDecision::Allow(Some(usage))
         );
         assert_eq!(
             gate.authorize(
@@ -823,7 +836,7 @@ mod tests {
                 "front"
             )
             .await,
-            GateDecision::Allow
+            GateDecision::Allow(None)
         );
     }
 

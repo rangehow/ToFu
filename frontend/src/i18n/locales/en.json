@@ -7177,5 +7177,18 @@
   "devicesPage.fabric.sshSaved": "Saved SSH host {name}.",
   "coordinatorProgress.sidebar.stalled": "{count} stalled",
   "coordinatorProgress.status.stalled": "Stalled",
-  "projectCoordination.graph.status.ended": "Ended"
+  "projectCoordination.graph.status.ended": "Ended",
+  "world.empty.activateOffice": "Activate AI Office",
+  "world.empty.activating": "Starting…",
+  "world.empty.openPaper": "Paper & Research Studio",
+  "world.empty.connectSubs": "Connect AI Subscriptions",
+  "welcome.studio.officeTitle": "AI Virtual Office",
+  "welcome.studio.officeDesc": "Watch your AI team work and command via WeChat or Feishu",
+  "welcome.studio.paperTitle": "Paper & Research Studio",
+  "welcome.studio.paperDesc": "Verified review, citation audit, bilingual PDF, podcast & video",
+  "welcome.studio.deliverableTitle": "Verified Deliverables",
+  "welcome.studio.deliverableDesc": "Start CCF-A paper polishing, Morph PPTX, or explainer video",
+  "welcome.studio.deliverablePrompt": "Start a verified deliverable (CCF-A paper review & citation audit / Morph PPTX / explainer video / research report):\nTopic & goal:",
+  "welcome.studio.subsTitle": "Subscriptions & Devices",
+  "welcome.studio.subsDesc": "Unify ChatGPT, Claude, Gemini & Kimi credits across devices"
 }

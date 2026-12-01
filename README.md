@@ -1,22 +1,52 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-welcome.svg" width="140" height="160" alt="Tofu logo" /><br/>
   <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-brand-title.svg" width="280" height="78" alt="Tofu" /><br/>
-  <sub>One production agent kernel. Embed it, serve it, or run the full workspace.</sub>
+  <sub>Your 24/7 Local AI Office &amp; Zero-Hallucination Research Studio — plus one production agent kernel you can embed anywhere.</sub>
 </p>
 
 <p align="center">
   <a href="https://github.com/rangehow/ToFu/blob/main/README_CN.md">中文</a> ·
+  <a href="https://github.com/rangehow/ToFu/blob/main/site/index.html">Landing Page</a> ·
+  <a href="https://github.com/rangehow/ToFu/blob/main/docs/COMMERCIALIZATION.md">Editions &amp; Licensing</a> ·
   <a href="https://github.com/rangehow/ToFu/blob/main/docs/DEVELOPER_RUNTIME.md">Developer runtime</a> ·
   <a href="https://github.com/rangehow/ToFu/blob/main/docs/README.md">Documentation</a> ·
   <a href="https://github.com/rangehow/ToFu/blob/main/CONTRIBUTING.md">Development</a>
 </p>
 
-# Tofu
+# Tofu Studio
 
-Tofu is a complete agent runtime with model routing, streaming, web search and
-fetch, MCP, code/project tools, document and media tooling, retries,
-compaction, cancellation, and typed events. You no longer need to clone this
-repository to use that runtime in another product.
+**Turn your computer and every AI subscription you already pay for into a live 24/7 AI Office and a hard-gated deliverable studio — 100% local-first.**
+
+Most AI tools stop at a chat box that invents citations, hallucinates numbers, and leaves you copy-pasting across vendor subscriptions. **Tofu** combines an always-on **2D AI Virtual Office** you command from WeChat, Feishu, QQ, or desktop with **deterministic, machine-gated production pipelines** for papers, bilingual PDFs, Morph slides, and explainer videos.
+
+## Flagship capabilities
+
+| Engine | What it does | Why it matters |
+|---|---|---|
+| **Live 2D AI Virtual Office (`#/world`)** | Global Router (Chief of Staff) → Project Leads → isolated Git-worktree Workers + Watchdog, visualized on a live 2D studio floor | Assign work from WeChat / Feishu / QQ / GitHub and review decisions & deliverables instead of babysitting chat logs |
+| **Zero-Hallucination Paper & Research Studio** | 11-stage checkpointed pipeline for ACL / EMNLP / ICLR / NeurIPS / ICML (`docs/DOCUMENT_PIPELINE.md`) | Machine gates enforce **zero invented numbers** (traced to source files), **PID-verified OpenAlex/Crossref citations**, official annual LaTeX templates, and **blind A/B** revision adoption |
+| **Verified Deliverable Recipes** | Column-preserving bilingual PDF translation, editable Morph PPTX, Paper Podcasts, and narrated Motion explainer videos | Drop one PDF or brief and ship publication-ready deliverables across every format |
+| **Multi-Subscription Overflow Routing** | Unifies ChatGPT Codex, Claude, Gemini/Antigravity, Kimi, and Coding Plans with companion API credits ("API 增金") | Deterministic tier routing (`primary → companion API credits → BYO`) squeezes full value out of subscriptions you already own |
+| **Logged-in Browser Bridge & Multi-Device Fabric** | Chrome/Edge extension operates inside your real logged-in tabs; Resource Fabric pairs laptops, workstations, and lab GPU servers | Reach intranet/paywalled pages and route heavy runs across machines with zero-trust `tofu://` workspaces |
+
+## Editions (Open Core + Commercial)
+
+| Edition | Best for | Highlights |
+|---|---|---|
+| **Community (MIT Open Core)** | Personal exploration & developers | Full local workspace, `tofu-agent` runtime & SDKs, `tofu-search`, standard 2D Office view, full paper audit summaries & preview exports |
+| **Studio Pro** | Researchers, PhDs, indie builders & solo founders | Watermark-free LaTeX/PDF/PPTX/HD video exports, multi-subscription overflow routing, zero-config WeChat/Feishu/Telegram cloud relay, up to 5 Resource Fabric devices (BYOK — no token markup; offline Ed25519 license) |
+| **Research Lab & Team** | University labs & R&D teams (10–50 seats) | Air-gapped / intranet deployment on lab GPU clusters, multi-user PostgreSQL authority, unlimited nodes, shared venue templates & private overlays |
+
+See [Commercialization & Licensing](docs/COMMERCIALIZATION.md) and the bilingual product landing page at [`site/index.html`](site/index.html). Offline license minting & verification live in the Rust crate [`packages/tofu-licensing/`](packages/tofu-licensing/).
+
+---
+
+## Choose your integration boundary (Workspace or Developer Runtime)
+
+Tofu is also a complete, embeddable agent runtime with model routing, streaming,
+web search and fetch, MCP, code/project tools, document and media tooling,
+retries, compaction, cancellation, and typed events. You do not need to clone
+this repository to use that runtime in another product.
 
 Choose the boundary that matches your product:
 

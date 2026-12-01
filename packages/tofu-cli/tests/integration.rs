@@ -1591,3 +1591,259 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     let leak_json: Value = serde_json::from_slice(&leak.stdout).unwrap();
     assert_eq!(leak_json["cdnLeaks"]["ok"], json!(false));
 }
+
+#[test]
+fn bootstrap_cli_help_version_validation_and_busy_port_refusal() {
+    let dir = TempDir::new("boot-cli");
+    fs::write(dir.path().join("VERSION"), "0.20.0-test\n").unwrap();
+
+    // --help exits 0 quickly
+    let help = Command::new(tofu_bin())
+        .args(["bootstrap", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("normal managed startup"));
+
+    // --version prints Tofu <VERSION>
+    let ver = Command::new(tofu_bin())
+        .args([
+            "bootstrap",
+            "--project",
+            &dir.path().to_string_lossy(),
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        "Tofu 0.20.0-test"
+    );
+
+    // Server CLI options rejected with exit 2
+    let bad_opt = Command::new(tofu_bin())
+        .args(["bootstrap", "--port", "16000"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_opt.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_opt.stderr)
+        .contains("server command-line options are not supported"));
+
+    // Invalid PORT rejected with exit 2
+    let bad_port = Command::new(tofu_bin())
+        .args(["bootstrap", "--project", &dir.path().to_string_lossy()])
+        .env("PORT", "not-a-port")
+        .output()
+        .unwrap();
+    assert_eq!(bad_port.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_port.stderr).contains("Invalid startup configuration"));
+
+    // Corrupt .env rejected with exit 2 without traceback
+    fs::write(dir.path().join(".env"), b"PORT=15000\n\xff").unwrap();
+    let bad_env = Command::new(tofu_bin())
+        .args(["bootstrap", "--project", &dir.path().to_string_lossy()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_env.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_env.stderr).contains("Invalid project .env"));
+
+    // Busy configured port refuses implicit shift (exit 1)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = listener.local_addr().unwrap().port();
+    fs::write(
+        dir.path().join(".env"),
+        format!("BIND_HOST=127.0.0.1\nPORT={busy}\n"),
+    )
+    .unwrap();
+    let busy_res = Command::new(tofu_bin())
+        .args(["bootstrap", "--project", &dir.path().to_string_lossy()])
+        .env_remove("PORT")
+        .env_remove("BIND_HOST")
+        .output()
+        .unwrap();
+    assert_eq!(busy_res.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&busy_res.stderr).contains("Refusing to switch ports implicitly")
+    );
+    drop(listener);
+}
+
+#[test]
+fn install_exec_tx_and_validate_pkgs_end_to_end() {
+    let dir = TempDir::new("install-e2e");
+    fs::write(
+        dir.path().join("requirements.txt"),
+        "requests>=2.31\nlxml>=5.3\n",
+    )
+    .unwrap();
+
+    // validate-pkgs accepts declared and rejects blocklisted/undeclared
+    let ok = Command::new(tofu_bin())
+        .args([
+            "install",
+            "validate-pkgs",
+            "--project",
+            &dir.path().to_string_lossy(),
+            "requests>=2.31",
+            "charset-normalizer",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+
+    let bad = Command::new(tofu_bin())
+        .args([
+            "install",
+            "validate-pkgs",
+            "--project",
+            &dir.path().to_string_lossy(),
+            "requests",
+            "conda:postgresql",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+
+    // install exec redacts secrets and enforces wall-clock timeout
+    let redacted = Command::new(tofu_bin())
+        .args([
+            "install",
+            "exec",
+            "--timeout",
+            "5",
+            "--",
+            "sh",
+            "-c",
+            "echo https://u:pass@example.test/?token=tok123 && echo $LLM_API_KEY",
+        ])
+        .env("LLM_API_KEY", "super-secret-xyz")
+        .output()
+        .unwrap();
+    assert!(redacted.status.success());
+    let out = String::from_utf8_lossy(&redacted.stdout);
+    assert!(!out.contains("pass"));
+    assert!(!out.contains("tok123"));
+    assert!(!out.contains("super-secret-xyz"));
+    assert!(out.contains("[redacted]"));
+
+    // install tx commit + discard
+    let prefix = dir.path().join(".tofu-envs/cand1");
+    fs::create_dir_all(&prefix).unwrap();
+    let py = prefix.join("python");
+    fs::write(&py, "#!/bin/sh\n").unwrap();
+    fs::write(dir.path().join(".env"), "OLD=1\n").unwrap();
+    fs::write(dir.path().join(".tofu-env.pending"), "NEW=2\n").unwrap();
+    fs::write(
+        dir.path().join(".tofu_env.pending.json"),
+        json!({"env_prefix": prefix.to_string_lossy(), "python": py.to_string_lossy()}).to_string(),
+    )
+    .unwrap();
+
+    let commit = Command::new(tofu_bin())
+        .args([
+            "install",
+            "tx",
+            "commit",
+            "--root",
+            &dir.path().to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".env")).unwrap(),
+        "NEW=2\n"
+    );
+
+    let stale = dir.path().join(".tofu-envs/cand2");
+    fs::create_dir_all(&stale).unwrap();
+    let discard = Command::new(tofu_bin())
+        .args([
+            "install",
+            "tx",
+            "discard",
+            "--root",
+            &dir.path().to_string_lossy(),
+            &stale.to_string_lossy(),
+            &prefix.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        discard.status.success(),
+        "{}",
+        String::from_utf8_lossy(&discard.stderr)
+    );
+    assert!(!stale.exists());
+    assert!(prefix.is_dir());
+}
+
+#[test]
+fn status_page_cli_enforces_security_and_writes_private_dotenv() {
+    let dir = TempDir::new("status-page-cli");
+    let mut child = Command::new(tofu_bin())
+        .args([
+            "status-page",
+            "--project",
+            &dir.path().to_string_lossy(),
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--skip-discovery",
+            "--empty-templates",
+            "--print-ready",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    assert_eq!(ready["host"], json!("127.0.0.1"));
+    let port = ready["port"].as_u64().unwrap() as u16;
+
+    // Cross-origin POST denied (403)
+    let mut s1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let req1 = format!(
+        "POST /bootstrap/save-config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.test\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{{\"api_key\":\"ok\"}}"
+    );
+    s1.write_all(req1.as_bytes()).unwrap();
+    let mut r1 = String::new();
+    let _ = s1.read_to_string(&mut r1);
+    assert!(r1.starts_with("HTTP/1.1 403"), "{r1}");
+
+    // Same-origin valid POST writes 0600 .env
+    let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let body = r#"{"api_key":"rust-key","model":"gpt-test"}"#;
+    let req2 = format!(
+        "POST /bootstrap/save-config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s2.write_all(req2.as_bytes()).unwrap();
+    let mut r2 = String::new();
+    let _ = s2.read_to_string(&mut r2);
+    assert!(r2.starts_with("HTTP/1.1 200"), "{r2}");
+    let env_path = dir.path().join(".env");
+    assert_eq!(
+        fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let content = fs::read_to_string(&env_path).unwrap();
+    assert!(content.contains("LLM_API_KEYS=rust-key"));
+    assert!(content.contains("LLM_MODEL=gpt-test"));
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

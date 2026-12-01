@@ -76,6 +76,8 @@ def main(argv: list[str] | None = None) -> int:
         'healthcheck',
         '--project',
         str(ROOT),
+        '--python',
+        sys.executable,
         '--strict-runtime-flags',
         *args,
     ]

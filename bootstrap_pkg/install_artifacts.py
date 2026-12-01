@@ -1,270 +1,57 @@
-"""Installer artifact admission before environment creation.
+"""Thin shim delegating search & Python wheelhouse admission to Rust
+``tofu install artifacts``.
 
-Entrypoints: prepare_search_wheel(root, python, runtime=None), build_search_wheel
-and CLI. Dependencies: stdlib; the target interpreter's pip supplies wheel tags.
-The search cache is keyed by target interpreter/platform, and a declared or
-bundled wheel whose tags do not match that target is refused before staging.
-Content-addressed caches live beside the checkout and survive HOME changes.
+Wave 7A retired the 287-line Python artifact admission implementation into
+``packages/tofu-cli/src/python_wheels.rs``.
 """
 from __future__ import annotations
 
 import argparse
-from email.parser import BytesParser
-import hashlib
 import json
-import os
 from pathlib import Path
-import re
-import subprocess
 import sys
-import shutil
 import tempfile
-from urllib.parse import unquote, urlsplit
-import zipfile
 
 from . import python_wheels
+from .runtime import run_tofu
 
 
 def wheel_version(wheel: Path) -> str:
-    with zipfile.ZipFile(wheel) as archive:
-        names = [name for name in archive.namelist() if name.endswith('.dist-info/METADATA')]
-        if len(names) != 1:
-            raise ValueError(f'Invalid wheel metadata: {wheel.name}')
-        metadata = BytesParser().parsebytes(archive.read(names[0]))
-        if metadata['Name'].lower().replace('_', '-') != 'tofu-search':
-            raise ValueError(f'Unexpected package in {wheel.name}')
-        return metadata['Version']
-
-
-def _version(value: str) -> tuple[int, ...]:
-    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', value):
-        raise ValueError(f'Unsupported release version: {value}')
-    return tuple(map(int, value.split('.')))
+    res = run_tofu(['install', 'artifacts', 'wheel-version', str(wheel)])
+    if res.returncode != 0:
+        raise ValueError((res.stderr or res.stdout).strip())
+    return res.stdout.strip()
 
 
 def prepare_search_wheel(root: Path, python: str, *, runtime: dict | None = None) -> Path:
-    root = root.resolve()
-    requirement = re.search(r'^tofu-search>=([0-9.]+)', (root / 'requirements.txt').read_text(), re.M)
-    if requirement is None:
-        raise ValueError('No tofu-search compatibility floor declared')
-    floor = requirement[1]
-    runtime = runtime or python_wheels.identity(python)
-    target = python_wheels.target(runtime)
-
-    def require_compatible(wheel: Path) -> None:
-        if not python_wheels.compatible(wheel.name, runtime):
-            raise ValueError(
-                f'Search artifact {wheel.name} is incompatible with target '
-                f"{target['python']}/{target['platform']}/{target['machine']}; "
-                'refusing a foreign-platform wheel')
-
-    member = root / 'packages/tofu-search'
-    # Hash only retained package/build inputs, never dist or container caches.
-    files = [member / name for name in ('pyproject.toml', 'README.md')]
-    files += sorted((member / 'tofu_search').rglob('*.py'))
-    source = hashlib.sha256()
-    if (member / 'pyproject.toml').is_file():
-        for path in files:
-            source.update(path.relative_to(member).as_posix().encode() + b'\0')
-            source.update(path.read_bytes())
-    else:
-        source.update((root / 'requirements.txt').read_bytes())
-        for bundled in sorted((root / 'vendor').glob('tofu_search-*.whl')):
-            source.update(bundled.read_bytes())
-    release_manifest = root / 'vendor/install-manifest.json'
-    if release_manifest.is_file():
-        release = json.loads(release_manifest.read_text())
-        if release.get('schema') != 1:
-            raise ValueError('Unsupported release artifact manifest')
-        declared = release['artifacts']['tofu_search']
-        filename = declared['filename']
-        if Path(filename).name != filename:
-            raise ValueError('Unsafe release artifact filename')
-        artifact = root / 'vendor' / filename
-        if (wheel_version(artifact) != declared['version']
-                or hashlib.sha256(artifact.read_bytes()).hexdigest() != declared['sha256']):
-            raise ValueError('Release search artifact hash/version mismatch; refusing installation')
-        if _version(declared['version']) < _version(floor):
-            raise ValueError('Release manifest search version is below application floor')
-        require_compatible(artifact)
-        source.update(release_manifest.read_bytes())
-    for bundled in sorted((root / 'vendor').glob('tofu_search-*.whl')):
-        source.update(bundled.read_bytes())
-    # The cache is a platform slot: a wheel admitted for one target must never
-    # be returned for another. Hash the target identity into its key.
-    source.update(json.dumps(target, sort_keys=True).encode())
-    cache = root / '.tofu-install-cache/search' / source.hexdigest()
-    cache.mkdir(parents=True, exist_ok=True)
-    receipt = cache / 'manifest.json'
-    if receipt.is_file():
-        record = json.loads(receipt.read_text())
-        filename = record['filename']
-        if Path(filename).name != filename:
-            raise ValueError('Unsafe artifact cache filename')
-        wheel = cache / filename
-        if hashlib.sha256(wheel.read_bytes()).hexdigest() != record['sha256']:
-            raise ValueError('Artifact hash mismatch; refusing installation. Remove the corrupt search cache and retry.')
-        if _version(wheel_version(wheel)) < _version(floor):
-            raise ValueError('Cached search wheel is below the required floor')
-        require_compatible(wheel)
-        return wheel
-    with tempfile.TemporaryDirectory(prefix='.build-', dir=cache) as temporary:
-        staging = Path(temporary)
-        bundled = sorted((root / 'vendor').glob('tofu_search-*.whl'),
-                         key=lambda path: _version(wheel_version(path)))
-        suitable = ([artifact] if release_manifest.is_file() else
-                    [wheel for wheel in bundled
-                     if _version(wheel_version(wheel)) >= _version(floor)
-                     and python_wheels.compatible(wheel.name, runtime)])
-        if suitable:
-            candidate = suitable[-1]
-        elif (member / 'pyproject.toml').is_file():
-            candidate = build_search_wheel(member, staging, python)
-        else:
-            raise ValueError(
-                f'RELEASE CONSISTENCY ERROR: requires tofu-search>={floor} for target '
-                f"{target['python']}/{target['platform']}/{target['machine']}; "
-                'no compatible bundled wheel or retained source. '
-                'Changing mirrors or retrying cannot repair a missing release artifact.')
-        require_compatible(candidate)
-        version = wheel_version(candidate)
-        if _version(version) < _version(floor):
-            raise ValueError(f'Search artifact {version} is below required {floor}')
-        content = candidate.read_bytes()
-        wheel = cache / candidate.name
-        # No pointer is published until the complete wheel is durable.
-        temporary_wheel = staging / ('verified-' + candidate.name)
-        temporary_wheel.write_bytes(content)
-        temporary_wheel.replace(wheel)
-        record = {'schema': 1, 'version': version, 'filename': wheel.name,
-                  'sha256': hashlib.sha256(content).hexdigest(), 'input_sha256': source.hexdigest(),
-                  'target': target}
-        pending = staging / 'manifest.json'
-        pending.write_text(json.dumps(record, indent=2) + '\n')
-        pending.replace(receipt)
-    return wheel
+    cmd = ['install', 'artifacts', 'prepare-search', '--root', str(root), '--python', str(python)]
+    input_text = None
+    if runtime is not None:
+        cmd.append('--runtime-stdin')
+        input_text = json.dumps(runtime)
+    res = run_tofu(cmd, base_dir=root, input_text=input_text)
+    if res.returncode != 0:
+        raise ValueError((res.stderr or res.stdout).strip())
+    return Path(res.stdout.strip())
 
 
 def build_search_wheel(member: Path, out_dir: Path, python: str) -> Path:
-    """Build exactly one tofu-search wheel from ``member`` into ``out_dir``.
-
-    Shared by installer admission and export bundling so both produce the
-    artifact with the same builder (uv when present, else pip in ``python``).
-    """
-    uv = shutil.which('uv')
-    command = ([uv, 'build', str(member), '--wheel', '--out-dir', str(out_dir)] if uv else
-               [python, '-m', 'pip', 'wheel', '--no-deps', '--wheel-dir', str(out_dir), str(member)])
-    subprocess.run(command, check=True, timeout=300, stdout=sys.stderr)
-    candidates = list(out_dir.glob('tofu_search-*.whl'))
-    if len(candidates) != 1:
-        raise ValueError('Search build did not produce exactly one wheel')
-    return candidates[0]
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--root', required=True, type=Path)
-    parser.add_argument('--python', required=True)
-    args = parser.parse_args()
-    print(prepare_search_wheel(args.root, args.python))
-
-
-def _compiled_versions(lock: Path) -> dict[str, str]:
-    """Require every resolved package, including local first-party wheels."""
-    expected = {}
-    for raw in lock.read_text().splitlines():
-        line = raw.strip().rstrip('\\').strip()
-        if not line or line.startswith(('#', '--')):
-            continue
-        match = re.match(r'([A-Za-z0-9._-]+)==([^\s;]+)', line)
-        if match:
-            name, version = match.groups()
-        else:
-            url = line.split(' @ ', 1)[-1]
-            path = Path(unquote(urlsplit(url).path)) if url.startswith('file:') else Path(url)
-            if not path.is_file() or path.suffix != '.whl':
-                raise ValueError('Resolved Python artifact is not exact-pinned or a local wheel')
-            with zipfile.ZipFile(path) as archive:
-                names = [entry for entry in archive.namelist() if entry.endswith('.dist-info/METADATA')]
-                if len(names) != 1:
-                    raise ValueError('Invalid resolved wheel metadata')
-                metadata = BytesParser().parsebytes(archive.read(names[0]))
-                name, version = metadata['Name'], metadata['Version']
-        package = name.lower().replace('_', '-')
-        if package in expected and expected[package] != version:
-            raise ValueError('Conflicting resolved Python artifacts')
-        expected[package] = version
-    return expected
+    res = run_tofu(['install', 'artifacts', 'build-search', str(member), str(out_dir), str(python)])
+    if res.returncode != 0:
+        raise ValueError((res.stderr or res.stdout).strip())
+    return Path(res.stdout.strip())
 
 
 def _acquire_python_wheels(python: str, requirements: Path, wheelhouse: Path) -> Path:
-    """Resolve against staging, build/download everything, then lock wheel hashes.
-
-    No package installs happen here. The real installation consumes only the
-    returned exact, hashed lock and this local wheelhouse with no index access.
-    """
-    wheelhouse.mkdir(parents=True, exist_ok=True)
-    report = wheelhouse / 'resolution.json'
-    environment = dict(os.environ, PIP_CONFIG_FILE=os.devnull, PIP_DISABLE_PIP_VERSION_CHECK='1')
-    environment.pop('PIP_USER', None)
-    environment.pop('PYTHONUSERBASE', None)
-    acquisition = wheelhouse / 'acquisition.lock'
-    uv = shutil.which('uv')
-    expected = None
-    constraints = requirements.parent / 'install-constraints.txt'
-    constraint_args = ['--constraint', str(constraints)] if constraints.is_file() else []
-    if uv:
-        # Resolve once using uv; no pip dry-run download before wheel acquisition.
-        subprocess.run([uv, 'pip', 'compile', '--no-config', '--python', python,
-                        '--generate-hashes', '--output-file', str(acquisition),
-                        *constraint_args, str(requirements)], check=True, timeout=900,
-                       env=environment, stdout=sys.stderr)
-        expected = _compiled_versions(acquisition)
-    else:
-        subprocess.run([python, '-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--upgrade', '--no-user',
-                        '--report', str(report), *constraint_args, '-r', str(requirements)],
-                       check=True, timeout=900, env=environment, stdout=sys.stderr)
-        records = json.loads(report.read_text())['install']
-        if not records:
-            lock = wheelhouse / 'install.lock'
-            lock.write_text('')
-            return lock
-        acquisition = wheelhouse / 'acquisition.lock'
-        lines = []
-        for record in records:
-            info = record['download_info']
-            digest = info['archive_info']['hashes']['sha256']
-            # Local first-party wheels need no index entry. Preserve their URI.
-            spec = (info['url'] if info['url'].startswith('file:') else
-                    record['metadata']['name'] + '==' + record['metadata']['version'])
-            lines.append(spec + ' --hash=sha256:' + digest)
-        acquisition.write_text('\n'.join(lines) + '\n')
-        expected = {record['metadata']['name'].lower().replace('_', '-'):
-                    record['metadata']['version'] for record in records}
-    subprocess.run([python, '-m', 'pip', 'wheel', '--no-deps', '--require-hashes',
-                    '--wheel-dir', str(wheelhouse), '-r', str(acquisition)],
-                   check=True, timeout=900, env=environment, stdout=sys.stderr)
-    admitted = {}
-    for wheel in wheelhouse.glob('*.whl'):
-        with zipfile.ZipFile(wheel) as archive:
-            name = next(name for name in archive.namelist() if name.endswith('.dist-info/METADATA'))
-            metadata = BytesParser().parsebytes(archive.read(name))
-        package = metadata['Name'].lower().replace('_', '-')
-        if package in admitted:
-            raise ValueError('Duplicate package in Python wheelhouse')
-        if expected is None or expected.get(package) == metadata['Version']:
-            admitted[package] = (f"{package}=={metadata['Version']} --hash=sha256:"
-                                 + hashlib.sha256(wheel.read_bytes()).hexdigest())
-    if expected is not None and set(admitted) != set(expected):
-        raise ValueError('Required Python artifacts are incomplete; no environment commit permitted')
-    lock = wheelhouse / 'install.lock'
-    lock.write_text('\n'.join(admitted[key] for key in sorted(admitted)) + '\n')
-    return lock
+    payload = {'python': str(python), 'requirements': str(requirements), 'wheelhouse': str(wheelhouse)}
+    res = run_tofu(['install', 'artifacts', 'acquire-wheels'], input_text=json.dumps(payload))
+    if res.returncode != 0:
+        raise ValueError((res.stderr or res.stdout).strip())
+    return Path(res.stdout.strip())
 
 
 def prepare_python_wheels(python: str, requirements: Path, wheelhouse: Path) -> Path:
     """Reuse verified artifacts or stage a complete wheelhouse before publication."""
-    from . import python_wheels
     if wheelhouse.is_symlink():
         raise ValueError('Refusing a symlinked Python artifact cache')
     wheelhouse.parent.mkdir(parents=True, exist_ok=True)
@@ -281,6 +68,14 @@ def prepare_python_wheels(python: str, requirements: Path, wheelhouse: Path) -> 
         stage = Path(temporary) / 'wheelhouse'
         _acquire_python_wheels(python, requirements, stage)
         return python_wheels.publish(stage, wheelhouse, requirements, runtime)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--root', required=True, type=Path)
+    parser.add_argument('--python', required=True)
+    args = parser.parse_args()
+    print(prepare_search_wheel(args.root, args.python))
 
 
 if __name__ == '__main__':

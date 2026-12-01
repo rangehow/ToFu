@@ -102,37 +102,109 @@ impl Framer {
     }
 }
 
+/// Incremental SSE byte framer (`lib/llm/_sse_framer.py` `SSEFramer`) that
+/// emits complete `Frame`s as chunks arrive, preserving multi-byte UTF-8
+/// characters, initial BOM stripping, and CRLF pairs across chunk boundaries.
+#[derive(Default)]
+pub(crate) struct IncrementalFramer {
+    framer: Framer,
+    utf8_pending: Vec<u8>,
+    started: bool,
+    swallow_lf: bool,
+}
+
+impl IncrementalFramer {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn feed_bytes(&mut self, bytes: &[u8]) -> Flow<Vec<Frame>> {
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut combined;
+        let slice = if self.utf8_pending.is_empty() {
+            bytes
+        } else {
+            combined = std::mem::take(&mut self.utf8_pending);
+            combined.extend_from_slice(bytes);
+            &combined
+        };
+        let mut cursor = slice;
+        while !cursor.is_empty() {
+            match std::str::from_utf8(cursor) {
+                Ok(text) => {
+                    self.feed_str(text);
+                    cursor = &[];
+                }
+                Err(error) => {
+                    let valid_len = error.valid_up_to();
+                    if valid_len > 0 {
+                        let valid =
+                            std::str::from_utf8(&cursor[..valid_len]).expect("valid UTF-8 prefix");
+                        self.feed_str(valid);
+                    }
+                    match error.error_len() {
+                        Some(_) => return unsupported("invalid UTF-8 framing recovery"),
+                        None => {
+                            self.utf8_pending.extend_from_slice(&cursor[valid_len..]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(std::mem::take(&mut self.framer.frames))
+    }
+
+    fn feed_str(&mut self, mut text: &str) {
+        if !self.started {
+            if text.is_empty() {
+                return;
+            }
+            self.started = true;
+            text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        }
+        let mut segment_start = 0;
+        for (index, ch) in text.char_indices() {
+            if self.swallow_lf {
+                self.swallow_lf = false;
+                if ch == '\n' {
+                    segment_start = index + 1;
+                    continue;
+                }
+            }
+            if ch != '\r' && ch != '\n' {
+                continue;
+            }
+            self.framer.append(&text[segment_start..index]);
+            self.framer.finish_line();
+            segment_start = index + 1;
+            self.swallow_lf = ch == '\r';
+        }
+        self.framer.append(&text[segment_start..]);
+    }
+
+    pub(crate) fn finish(mut self) -> Flow<(Vec<Frame>, bool)> {
+        if !self.utf8_pending.is_empty() {
+            return unsupported("invalid UTF-8 framing recovery");
+        }
+        let pending_field = self.framer.line.split(':').next().unwrap_or("");
+        let truncated =
+            self.framer.discard_event || self.framer.saw_data_field || pending_field == "data";
+        Ok((std::mem::take(&mut self.framer.frames), truncated))
+    }
+}
+
 /// Frame `body`; the flag reports EOF inside unfinished event data
 /// (`SSEFramer.finalize`'s `truncated_event`), relevant only when the consumer
 /// never stopped.
 pub(crate) fn frame(body: &[u8]) -> Flow<(Vec<Frame>, bool)> {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return unsupported("invalid UTF-8 framing recovery");
-    };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut framer = Framer::default();
-    let mut segment_start = 0;
-    let mut swallow_lf = false;
-    for (index, ch) in text.char_indices() {
-        if swallow_lf {
-            swallow_lf = false;
-            if ch == '\n' {
-                segment_start = index + 1;
-                continue;
-            }
-        }
-        if ch != '\r' && ch != '\n' {
-            continue;
-        }
-        framer.append(&text[segment_start..index]);
-        framer.finish_line();
-        segment_start = index + 1;
-        swallow_lf = ch == '\r';
-    }
-    framer.append(&text[segment_start..]);
-    let pending_field = framer.line.split(':').next().unwrap_or("");
-    let truncated = framer.discard_event || framer.saw_data_field || pending_field == "data";
-    Ok((framer.frames, truncated))
+    let mut incremental = IncrementalFramer::new();
+    let mut frames = incremental.feed_bytes(body)?;
+    let (tail, truncated) = incremental.finish()?;
+    frames.extend(tail);
+    Ok((frames, truncated))
 }
 
 #[cfg(test)]
@@ -146,6 +218,23 @@ mod tests {
         assert_eq!(
             frames,
             vec![Frame::Event("a\nb".into()), Frame::Event("c".into())]
+        );
+        assert!(truncated);
+    }
+
+    #[test]
+    fn incremental_framing_splits_bom_crlf_and_multibyte_utf8() {
+        let raw = "\u{feff}data: 你好\r\n\r\ndata: 世界\n\ndata".as_bytes();
+        let mut inc = IncrementalFramer::new();
+        let mut got = Vec::new();
+        for byte in raw {
+            got.extend(inc.feed_bytes(std::slice::from_ref(byte)).unwrap());
+        }
+        let (tail, truncated) = inc.finish().unwrap();
+        got.extend(tail);
+        assert_eq!(
+            got,
+            vec![Frame::Event("你好".into()), Frame::Event("世界".into())]
         );
         assert!(truncated);
     }

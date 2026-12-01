@@ -193,7 +193,7 @@ def search_by_query(identity_terms, domain_terms=None, *, field='ti',
     for attempt in range(1, _SEARCH_RETRIES + 1):
         try:
             resp = base.http_get(
-                'http://export.arxiv.org/api/query',
+                'https://export.arxiv.org/api/query',
                 params={'search_query': query, 'start': '0',
                         'max_results': str(n), 'sortBy': 'relevance',
                         'sortOrder': 'descending'},
@@ -238,7 +238,7 @@ def search(identifier, params):
     """Query arXiv API for paper details."""
     try:
         resp = base.http_get(
-            'http://export.arxiv.org/api/query',
+            'https://export.arxiv.org/api/query',
             params={'id_list': identifier, 'max_results': '1'},
             headers=_HEADERS, timeout=_TIMEOUT,
         )

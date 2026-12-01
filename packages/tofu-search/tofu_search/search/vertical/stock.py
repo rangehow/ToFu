@@ -112,19 +112,42 @@ def _search_fallback(identifier):
         return None
 
 
+_YAHOO_CHART_HOSTS = (
+    'query1.finance.yahoo.com',
+    'query2.finance.yahoo.com',
+)
+
+
+def _fetch_yahoo_chart(identifier):
+    """Try Yahoo Finance's query1 and query2 chart endpoints in order."""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+        'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+    }
+    params = {'range': '5d', 'interval': '1d', 'includePrePost': 'false'}
+    for host in _YAHOO_CHART_HOSTS:
+        try:
+            resp = base.http_get(
+                f'https://{host}/v8/finance/chart/{identifier}',
+                params=params, headers=headers, timeout=_TIMEOUT,
+            )
+            if resp.ok:
+                return resp
+            logger.debug('[Vertical] Yahoo Finance %s HTTP %d for %s',
+                         host, resp.status_code, identifier)
+        except Exception as e:
+            logger.debug('[Vertical] Yahoo Finance %s error for %s: %s',
+                         host, identifier, e)
+    return None
+
+
 def search(identifier, params):
     """Look up stock data via Yahoo Finance (with Google Finance fallback)."""
     try:
-        resp = base.http_get(
-            f'https://query1.finance.yahoo.com/v8/finance/chart/{identifier}',
-            params={'range': '5d', 'interval': '1d', 'includePrePost': 'false'},
-            headers={'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
-                     'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36'},
-            timeout=_TIMEOUT,
-        )
-        if not resp.ok:
-            logger.debug('[Vertical] Yahoo Finance HTTP %d for %s, trying fallback',
-                         resp.status_code, identifier)
+        resp = _fetch_yahoo_chart(identifier)
+        if resp is None:
+            logger.debug('[Vertical] Yahoo Finance unavailable for %s, trying fallback',
+                         identifier)
             return _search_fallback(identifier)
         chart_result = (resp.json().get('chart') or {}).get('result', [])
         if not chart_result:

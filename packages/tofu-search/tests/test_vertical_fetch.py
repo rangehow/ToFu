@@ -133,3 +133,62 @@ def test_filter_batch_legacy_idle_hint(monkeypatch):
     items = [(f"https://e{i}.com", "x" * 5000) for i in range(25)]
     cf.filter_web_contents_batch(items, query="q")
     assert captured["max_workers"] == 8  # reuse hint, no active-call ceiling
+
+
+def test_stock_falls_over_from_query1_to_query2(monkeypatch):
+    from tofu_search.search.vertical import stock as stock_mod
+    seen_urls = []
+
+    def fake_get(url, **kw):
+        seen_urls.append(url)
+        if 'query1.finance.yahoo.com' in url:
+            return FakeResp(429)
+        return FakeResp(200, {
+            'chart': {'result': [{
+                'meta': {
+                    'symbol': 'AAPL', 'currency': 'USD', 'exchangeName': 'NMS',
+                    'longName': 'Apple Inc.', 'regularMarketPrice': 225.5,
+                    'previousClose': 220.0,
+                },
+                'indicators': {'quote': [{'close': [225.5]}]},
+                'timestamp': [1733011200],
+            }]},
+        })
+
+    monkeypatch.setattr(base, "http_get", fake_get)
+    out = stock_mod.search('AAPL', {})
+    assert out is not None
+    assert out['source'] == 'Yahoo Finance'
+    assert 'Apple Inc.' in out['content']
+    assert len(seen_urls) == 2
+    assert 'query1.finance.yahoo.com' in seen_urls[0]
+    assert 'query2.finance.yahoo.com' in seen_urls[1]
+
+
+def test_arxiv_uses_https_endpoint(monkeypatch):
+    from tofu_search.search.vertical import arxiv as arxiv_mod
+    seen_urls = []
+
+    class _AtomResp:
+        ok = True
+        status_code = 200
+        text = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<feed xmlns="http://www.w3.org/2005/Atom">'
+            '<entry>'
+            '<id>http://arxiv.org/abs/1706.03762v7</id>'
+            '<title>Attention Is All You Need</title>'
+            '<summary>Transformer architecture.</summary>'
+            '<published>2017-06-12T00:00:00Z</published>'
+            '<author><name>Ashish Vaswani</name></author>'
+            '</entry></feed>'
+        )
+
+    def fake_get(url, **kw):
+        seen_urls.append(url)
+        return _AtomResp()
+
+    monkeypatch.setattr(base, "http_get", fake_get)
+    out = arxiv_mod.search('1706.03762', {})
+    assert out is not None
+    assert seen_urls == ['https://export.arxiv.org/api/query']

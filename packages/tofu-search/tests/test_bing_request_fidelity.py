@@ -64,3 +64,38 @@ def test_technical_identifiers_are_not_rewritten(monkeypatch, query):
     monkeypatch.setattr(bing, 'http_search_get', fake_get)
     bing.search_bing(query, max_results=10)
     assert captured['params']['q'] == query
+
+
+def test_zh_market_sends_international_ensearch_flag(monkeypatch):
+    """Bing's domestic zh-CN index truncates multi-token queries without ensearch=1."""
+    captured = {}
+
+    def fake_get(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(bing, 'http_search_get', fake_get)
+    with bind_call_config(SearchConfig(search_language='zh')):
+        bing.search_bing('大模型 推理加速 vLLM 原理', max_results=6)
+
+    assert captured['params'] == {
+        'q': '大模型 推理加速 vLLM 原理',
+        'mkt': 'zh-CN',
+        'setlang': 'zh-hans',
+        'ensearch': '1',
+    }
+
+
+def test_parse_bing_html_text_respects_source_and_limit():
+    html = (
+        '<ol id="b_results">'
+        '<li class="b_algo"><h2><a href="https://docs.python.org/3/">Python Docs</a></h2>'
+        '<p>Official Python documentation</p></li>'
+        '<li class="b_algo"><h2><a href="https://peps.python.org/">PEPs</a></h2>'
+        '<p>Enhancement proposals</p></li>'
+        '</ol>'
+    )
+    rows = bing.parse_bing_html_text(html, max_results=1, source='Bing (via browser)')
+    assert len(rows) == 1
+    assert rows[0]['url'] == 'https://docs.python.org/3/'
+    assert rows[0]['source'] == 'Bing (via browser)'

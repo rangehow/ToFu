@@ -65,6 +65,38 @@ def test_host_is_safe_resolves_to_public(monkeypatch):
     assert utils._host_is_safe("example.com") is True
 
 
+def test_host_is_safe_tolerates_teredo_dns_poison_but_blocks_literal_and_mixed(monkeypatch):
+    # Literal RFC 4380 Teredo IP remains blocked.
+    assert utils._host_is_safe("2001::82d3:f96") is False
+    # DNS-poisoned Teredo AAAA record on a hostname is ignored.
+    monkeypatch.setattr(socket, "getaddrinfo",
+                        lambda *a, **k: [(10, 1, 6, "", ("2001::82d3:f96", 0, 0, 0))])
+    assert utils._host_is_safe("news.ycombinator.com") is True
+    # Any real private IP alongside Teredo is still blocked.
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+        (10, 1, 6, "", ("2001::82d3:f96", 0, 0, 0)),
+        (2, 1, 6, "", ("10.0.0.5", 0)),
+    ])
+    assert utils._host_is_safe("evil.example.com") is False
+
+
+def test_verified_host_scope_avoids_duplicate_dns_for_same_host_but_checks_redirects(monkeypatch):
+    calls = []
+
+    def fake_getaddrinfo(host, port):
+        calls.append(host)
+        if host == "evil.internal":
+            return [(2, 1, 6, "", ("10.0.0.8", 0))]
+        return [(2, 1, 6, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    with utils.verified_host_scope():
+        assert utils._host_is_safe("example.com") is True
+        assert utils._host_is_safe("example.com") is True
+        assert utils._host_is_safe("evil.internal") is False
+    assert calls == ["example.com", "evil.internal"]
+
+
 # ── #1 SSRF guard: _should_fetch chokepoint ──
 
 def test_should_fetch_blocks_metadata_endpoint():

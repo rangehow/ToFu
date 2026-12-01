@@ -19,6 +19,7 @@ from lib.network_routes import ProbeResult, Route
 from lib.http_transport.proxy_rotation import (
     LocalController,
     MihomoController,
+    MihomoError,
     NodeProbe,
     RotationError,
     _normalize_controller_url,
@@ -442,6 +443,8 @@ class _ControllerHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         state = self.state
         if path == '/rules':
+            if state.get('rules_payload') is not None:
+                return self._json(200, state['rules_payload'])
             return self._json(200, {'rules': [
                 {'type': 'DomainSuffix', 'payload': 'chatgpt.com', 'proxy': 'G'}]})
         if path == '/proxies':
@@ -527,3 +530,30 @@ def test_report_round_trips_as_json():
     assert decoded['group'] == GROUP
     assert decoded['chosen'] == members[1]
     assert decoded['dry_run'] is True
+
+
+def test_real_http_controller_reads_large_rules_table_over_one_mib():
+    """Real mihomo /rules tables routinely exceed 2 MiB (~10k rules).
+
+    Regression for the 1 MiB response truncation that broke MachineEgress
+    auto-repair with 'GET /rules returned non-JSON'.
+    """
+    server, state = _serve_controller()
+    large_rules = [
+        {'type': 'DomainSuffix', 'payload': f'example-rule-{i:05d}.example.com', 'proxy': 'G'}
+        for i in range(18_000)
+    ]
+    payload = {'rules': large_rules}
+    assert len(json.dumps(payload).encode('utf-8')) > 1_048_576
+    state['rules_payload'] = payload
+    try:
+        controller = MihomoController(
+            f'http://127.0.0.1:{server.server_address[1]}')
+        rules = controller.rules()
+        assert len(rules) == 18_000
+        assert rules[-1]['payload'] == 'example-rule-17999.example.com'
+        with pytest.raises(MihomoError, match='exceeded 1024 byte limit'):
+            controller._request('GET', '/rules', max_bytes=1024)
+    finally:
+        server.shutdown()
+        server.server_close()

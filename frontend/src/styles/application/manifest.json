@@ -577,6 +577,10 @@
     },
     {
       "path": "30-ui-kit.css"
+    },
+    {
+      "path": "39-shell-polish.css",
+      "responsibility": "Calm editorial shell chrome: topbar status popover, cohesive sidebar, focused welcome, idle composer collapse, and Paper button coherence"
     }
   ],
   "deferredSections": [

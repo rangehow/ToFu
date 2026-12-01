@@ -51,9 +51,10 @@
   document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
   document.documentElement.dataset.labScene = scene;
 
-  const [shellHtml, paperHtml, locale] = await Promise.all([
+  const [shellHtml, paperHtml, generalSettingsHtml, locale] = await Promise.all([
     fetch('/index.html').then(r => r.text()),
     fetch('/frontend/src/application-shell/fragments/paper_workspace.html').then(r => r.text()),
+    fetch('/static/settings_panels/general.html').then(r => r.text()),
     fetch(`/frontend/src/i18n/locales/${lang === 'en' ? 'en' : 'zh'}.json`).then(r => r.json()),
   ]);
 
@@ -90,15 +91,21 @@
     if (window.innerWidth <= 768) {
       document.getElementById('sidebar')?.classList.add('collapsed');
     }
-    // Insert Paper fragment in place of comment placeholder if needed
+    // Insert fragments & settings panels in place of server comment placeholders
+    const comments = [];
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT);
     let node;
-    while ((node = walker.nextNode())) {
-      if (node.nodeValue && node.nodeValue.includes('APPLICATION_SHELL_FRAGMENT:paper_workspace')) {
+    while ((node = walker.nextNode())) comments.push(node);
+    for (const c of comments) {
+      const val = c.nodeValue || '';
+      if (val.includes('APPLICATION_SHELL_FRAGMENT:paper_workspace')) {
         const tmp = document.createElement('div');
         tmp.innerHTML = paperHtml;
-        node.replaceWith(...tmp.childNodes);
-        break;
+        c.replaceWith(...tmp.childNodes);
+      } else if (val.includes('SETTINGS_PANEL:general')) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = generalSettingsHtml;
+        c.replaceWith(...tmp.childNodes);
       }
     }
     hydrateI18n(document.body);
@@ -133,7 +140,7 @@
     if (!strip || !nav) return;
     if (active) {
       strip.dataset.hasTurns = 'true';
-      strip.dataset.empty = 'false';
+      nav.dataset.empty = 'false';
       nav.innerHTML = `
         <button type="button" class="ctx-health-bar" id="contextHealthBar" data-zone="ok">
           <span class="ctx-meter-label">${tr('conversationBar.context', '上下文')}</span>
@@ -149,7 +156,7 @@
       `;
     } else {
       strip.dataset.hasTurns = 'false';
-      strip.dataset.empty = 'true';
+      nav.dataset.empty = 'true';
       nav.innerHTML = `
         <button type="button" class="ctx-health-bar" id="contextHealthBar" data-zone="unknown">
           <span class="ctx-meter-label">${tr('conversationBar.context', '上下文')}</span>

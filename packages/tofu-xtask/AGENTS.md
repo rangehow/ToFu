@@ -5,24 +5,31 @@ The repository's contract generators in Rust (Rust rewrite Phase 7,
 every artefact derived from `contracts/api_v1.yaml`, `contracts/events_v1.json`,
 `contracts/storage_operations_v1.json`, `contracts/storage_v2.json`,
 `contracts/api_v4.yaml`, `contracts/api_v1_model_routing.yaml`,
-`contracts/conversation_sync_v3.yaml`, and `contracts/tofudb_ir_v1.json` (the
-table in `src/main.rs`); `make contracts` writes, `make contracts-check` fails
-on a stale output. Focused subcommands (`tofu-xtask storage-v2`,
-`tofu-xtask api-v4`, `tofu-xtask api-v1-model-routing`,
-`tofu-xtask conversation-sync`, `tofu-xtask tofudb-ir`) render a single
-contract family so callers holding just that contract (the delivery conflict
-resolver and `scripts/gen_storage_v2_contract.py`, `scripts/gen_api_v4_contract.py`,
-`scripts/gen_api_v1_model_routing_contract.py`,
-`scripts/gen_conversation_sync_contract.py`, `scripts/gen_tofudb_ir_contract.py`,
-which keep their contract validation) can delegate rendering.
+`contracts/conversation_sync_v3.yaml`, `contracts/tofudb_ir_v1.json`, and the
+23 standalone JSON/JSON-Schema contract families (TofuSQL catalog, automation,
+OAuth accounts/usage, project dispatch/continuity/dispatch-storage, channels,
+artifact review, working facts, paper build, model-context projection,
+task-event delivery, worker control, request inspector projection, native
+checkpoint control, resource policy, tool result surfaces/query, command
+control, execution account frontier, and native token-count/flow ABIs — 73
+generated files total; see the table in `src/main.rs`). `make contracts`
+writes, `make contracts-check` fails on a stale output. Focused subcommands
+render a single contract family so callers holding just that contract (the
+delivery conflict resolver and thin `scripts/gen_*.py` / `scripts/generate_*.py`
+wrappers) can delegate rendering.
 
-- One module per contract (`src/api_v1.rs`, `src/events.rs`,
+- Contract modules: `src/api_v1.rs`, `src/events.rs`,
   `src/storage_operations.rs`, `src/storage_v2.rs`, `src/api_v4.rs`,
-  `src/api_v1_model_routing.rs`, `src/conversation_sync.rs`, `src/tofudb_ir.rs`);
-  shared spelling in `src/names.rs`, Python-style value reads in `src/json.rs`,
-  Python literal/`pprint` formatting and duplicate-key-rejecting YAML loading in
-  `src/python.rs`, rustfmt and atomic publication in `src/output.rs`. A renderer
-  reads only its contract, never Python or the outputs of another renderer.
+  `src/api_v1_model_routing.rs`, `src/conversation_sync.rs`, `src/tofudb_ir.rs`,
+  `src/tofusql_catalog.rs`, `src/automation.rs`, `src/oauth.rs`,
+  `src/project_contracts.rs`, `src/schema_ts.rs`, `src/storage_and_replay.rs`,
+  `src/policy_and_abi.rs`; shared spelling in `src/names.rs`, Python-style value
+  reads in `src/json.rs`, JSON-Schema TypeScript projection in
+  `src/json_schema_ts.rs`, Python literal/`pprint`/JSON formatting and
+  duplicate-key-rejecting YAML loading in `src/python.rs`, rustfmt (including
+  `edition.workspace = true` lookup) and atomic publication in `src/output.rs`.
+  A renderer reads only its contract, never Python or the outputs of another
+  renderer.
 - Generated Rust passes through rustfmt in its crate (`RUSTFMT` overrides the
   binary), so `cargo fmt --check` of `tofu-contracts` agrees with `--check`.
 - The storage outputs' bytes, header included, are part of the storage

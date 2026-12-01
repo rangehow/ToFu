@@ -22,6 +22,16 @@
       "owner": "",
       "status": "legacy"
     },
+    "BOCHA_API_KEY": {
+      "description": "Optional BYOK API key for the Bocha web search provider in standalone tofu-search (SearchConfig.bocha_api_key, excluded from repr). Inactive when empty; active providers appear as API:bocha engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
+    "BRAVE_API_KEY": {
+      "description": "Optional BYOK API key for the Brave Search API provider in standalone tofu-search (SearchConfig.brave_api_key, excluded from repr). Inactive when empty; active providers appear as API:brave engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
     "CACHE_ACCEPT_MIN_SAMPLES": {
       "description": "",
       "owner": "",
@@ -202,6 +212,11 @@
       "owner": "evaluations/edit_file/forced_operation/scripts/run_bench.py",
       "status": "documented"
     },
+    "EXA_API_KEY": {
+      "description": "Optional BYOK API key for the Exa neural search API provider in standalone tofu-search (SearchConfig.exa_api_key, excluded from repr). Inactive when empty; active providers appear as API:exa engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
     "FALLBACK_MODEL": {
       "description": "Existing fallback model environment override, read through the local configuration adapter in lib/__init__.py; defaults and validation remain owned there.",
       "owner": "lib/__init__.py",
@@ -307,6 +322,11 @@
       "owner": "",
       "status": "legacy"
     },
+    "GH_TOKEN": {
+      "description": "Optional fallback GitHub personal access token read after GITHUB_TOKEN by tofu-search GitHub API reader (fetch/readers.py) and GitHub code vertical (search/vertical/github.py) to authenticate api.github.com requests and raise rate limits.",
+      "owner": "packages/tofu-search/tofu_search/fetch/readers.py",
+      "status": "documented"
+    },
     "GITHUB_EVENT_NAME": {
       "description": "GitHub Actions-provided event name used by the existing CI qualification selector; schedule, manual and tag events require full qualification. Set by the runner, never by the application; not a product tuning setting.",
       "owner": ".github/scripts/verification_scope.py",
@@ -320,6 +340,11 @@
     "GITHUB_OUTPUT": {
       "description": "GitHub Actions-provided step-output file receiving the existing qualification profile and comparison revision identifiers. Set by the runner, never by the application; contains no repository credential values.",
       "owner": ".github/scripts/verification_scope.py",
+      "status": "documented"
+    },
+    "GITHUB_TOKEN": {
+      "description": "Optional GitHub personal access token read before GH_TOKEN by tofu-search GitHub API reader (fetch/readers.py) and GitHub code vertical (search/vertical/github.py) to authenticate api.github.com requests and raise rate limits.",
+      "owner": "packages/tofu-search/tofu_search/fetch/readers.py",
       "status": "documented"
     },
     "GIT_CONFIG_COUNT": {
@@ -667,6 +692,11 @@
       "owner": "",
       "status": "legacy"
     },
+    "SERPER_API_KEY": {
+      "description": "Optional BYOK API key for the Serper (Google SERP) API provider in standalone tofu-search (SearchConfig.serper_api_key, excluded from repr). Inactive when empty; active providers appear as API:serper engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
     "SHELL_PREFIX": {
       "description": "",
       "owner": "",
@@ -685,6 +715,11 @@
     "SystemRoot": {
       "description": "External, not a tuning knob: the Windows installation directory the operating system sets. It locates Windows PowerShell (System32\\WindowsPowerShell\\v1.0) when neither pwsh nor powershell is on PATH; unset means C:\\Windows.",
       "owner": "lib/compat/_platform.py",
+      "status": "documented"
+    },
+    "TAVILY_API_KEY": {
+      "description": "Optional BYOK API key for the Tavily search API provider in standalone tofu-search (SearchConfig.tavily_api_key, excluded from repr). Inactive when empty; active providers appear as API:tavily engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
       "status": "documented"
     },
     "TB_NATIVE_PI_RUNTIME": {
@@ -3325,6 +3360,11 @@
     "TOFU_SEARCH_GATEWAY_URL": {
       "description": "Keyed search-gateway endpoint (universal-search v1 wire format); with a key and sources set, each source id becomes an API:<id> engine. The Tofu host passes gateway settings explicitly from Settings > Search > Search API, so this variable only configures standalone tofu-search.",
       "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
+    "TOFU_SEARCH_MARGINALIA_API_KEY": {
+      "description": "Optional personal API key for Marginalia Search JSON API v2 (https://api2.marginalia-search.com/search, API-Key header); falls back to the rate-limited shared public key when unset or blank.",
+      "owner": "packages/tofu-search/tofu_search/search/engines/marginalia.py",
       "status": "documented"
     },
     "TOFU_SEARCH_MCP_MAX_CONCURRENCY": {

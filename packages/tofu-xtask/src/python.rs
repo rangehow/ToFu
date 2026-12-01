@@ -460,6 +460,77 @@ pub fn python_json_pretty_sorted(value: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(&sorted).map_err(|error| format!("json encode: {error}"))
 }
 
+/// Exact mirror of Python `json.dumps(value, ensure_ascii=True)` (default separators `(', ', ': ')`).
+pub fn python_json_ascii_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x7f => out.push(c),
+            c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Exact mirror of Python `json.dumps(value)` (`ensure_ascii=True`, `separators=(', ', ': ')`).
+pub fn python_json_ascii(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            serde_json::to_string(value).map_err(|error| format!("json encode: {error}"))
+        }
+        Value::String(text) => Ok(python_json_ascii_string(text)),
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(python_json_ascii(item)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Value::Object(map) => {
+            let mut parts = Vec::with_capacity(map.len());
+            for (key, val) in map {
+                parts.push(format!(
+                    "{}: {}",
+                    python_json_ascii_string(key),
+                    python_json_ascii(val)?
+                ));
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+    }
+}
+
+/// Exact mirror of Python `json.dumps(value, ensure_ascii=False, indent=2)` (preserving key order).
+pub fn python_json_pretty(value: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|error| format!("json encode: {error}"))
+}
+
+/// Exact mirror of Python `repr(float)` for finite non-huge numbers (e.g. `2.0` -> `"2.0"`).
+pub fn python_float_repr(value: f64) -> String {
+    let text = value.to_string();
+    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+        format!("{text}.0")
+    } else {
+        text
+    }
+}
+
 /// Exact mirror of Python `json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))`.
 pub fn python_json_compact_sorted(value: &Value) -> Result<String, String> {
     let sorted = sort_json_keys(value);

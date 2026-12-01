@@ -25,6 +25,13 @@ from lib import translate_refusal
 from lib.log import get_logger
 
 from lib.llm.diagnostic_timing import timed_call, timed_stage
+from lib.llm.llm_errors import (
+    AbortedError,
+    BadRequestError,
+    LocalRequestPreparationError,
+    ProviderInputPolicyError,
+    RequestScopedError,
+)
 from ..observability import observed_engine
 
 from ..dedup import _dedup_repetition_loop
@@ -42,6 +49,17 @@ from ._quality_checks import (
 )
 
 logger = get_logger(__name__)
+
+
+# Dispatch rejections that no replay of the same chunk can repair. A local
+# preparation failure never reached the provider; the HTTP statuses are
+# request-scoped verdicts. Retrying any of them only parks optional work.
+_DETERMINISTIC_DISPATCH_ERRORS = (
+    BadRequestError,
+    RequestScopedError,
+    ProviderInputPolicyError,
+    LocalRequestPreparationError,
+)
 
 
 # ── Over-generation guard thresholds (symmetric to the truncation floors) ──
@@ -549,7 +567,6 @@ def _translate_one_chunk(chunk, system_prompt, chunk_label='',
     from lib.agent_core.execution_budget import ModelBudgetAdmissionDenied
     if model_budget_admit is not None and not callable(model_budget_admit):
         raise ValueError('model_budget_admit must be callable')
-    from lib.llm.llm_errors import AbortedError, ProviderInputPolicyError
 
     def _abort_requested():
         return bool(abort_check and abort_check())
@@ -576,7 +593,7 @@ def _translate_one_chunk(chunk, system_prompt, chunk_label='',
         DispatchSharedContentionDeferred,
     )
     from lib.llm_dispatch.factory import get_dispatcher
-    from lib.llm import BadRequestError, RateLimitError, RequestScopedError
+    from lib.llm import RateLimitError
 
     clen = len(chunk)
     _target_is_chinese = _targets_chinese(target)
@@ -758,7 +775,7 @@ def _translate_one_chunk(chunk, system_prompt, chunk_label='',
                 f'({budget_error.attempts}/{budget_error.limit})',
             )
             raise
-        except (BadRequestError, RequestScopedError, ProviderInputPolicyError) as deterministic_error:
+        except _DETERMINISTIC_DISPATCH_ERRORS as deterministic_error:
             # A read timeout is a TRANSPORT failure that the error taxonomy
             # explicitly marks retryable (``ResponseReadTimeoutError`` mixes in
             # ``RetryableAPIError``), and no payload is at fault. Treating it as

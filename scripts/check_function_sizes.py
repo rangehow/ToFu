@@ -48,7 +48,7 @@ FUNCTION_LINE_BUDGETS = _unique_budgets(
     ('lib/tasks_pkg/cache_tracking/_detect.py', 'detect_cache_break', 375),
     ('lib/tasks_pkg/orchestrator/_finalize.py', '_finalize_and_emit_done', 313),
     ('lib/tasks_pkg/stream_handler/_analyse.py', 'analyse_stream_result', 236),
-    ('lib/translate/engine/_engine.py', '_translate_one_chunk', 425),
+    ('lib/translate/engine/_engine.py', '_translate_one_chunk', 424),
     ('evaluations/long_agent_release/tofu_projection.py', 'project_tofu_trial', 630),
     ('lib/cost_experiments/cost_experiments.py', 'aggregate_cost_experiment_rows', 634),
     ('lib/paper/report_engine/worker.py', 'run_report_task', 408),

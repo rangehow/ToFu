@@ -232,6 +232,96 @@ def test_unknown_wire_protocol_is_rejected_locally(protocol):
     assert raised.value.provider_reached is False
 
 
+@pytest.mark.parametrize('protocol, canonical', [
+    ('openai_chat', 'openai'),
+    ('chat', 'openai'),
+    ('openai_responses', 'responses'),
+    ('anthropic_messages', 'anthropic'),
+    (' OpenAI_Chat ', 'openai'),
+])
+def test_provider_face_protocol_projects_to_canonical_wire(protocol, canonical):
+    from lib.llm.request import require_wire_protocol
+
+    assert require_wire_protocol(protocol) == canonical
+
+
+def test_openai_face_protocol_prepares_chat_completions_endpoint():
+    plan = prepare_request(
+        {'model': 'test-model',
+         'messages': [{'role': 'user', 'content': 'hello'}]},
+        base_url=URL, api_key='synthetic', api_protocol='openai_chat')
+
+    assert plan.url.endswith('/chat/completions')
+
+
+def test_dispatch_slot_face_protocol_runs_openai_wire(monkeypatch, dispatch_fixture):
+    from lib.llm_dispatch.slot import Slot
+
+    api, dispatcher, _sleep = dispatch_fixture
+    slot = Slot(
+        key_name='synthetic', api_key='synthetic', model='synthetic-model',
+        capabilities={'text', 'cheap'}, protocol='openai_chat',
+        base_url=URL, provider_id='synthetic', thinking_format='none')
+    assert slot.protocol == 'openai'
+    dispatcher.slots = [slot]
+
+    chat_module = importlib.import_module('lib.llm.chat')
+
+    class Response:
+        status_code = 200
+        headers = {}
+
+        def json(self):
+            return {
+                'choices': [{'message': {'content': 'translated'},
+                             'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 3, 'completion_tokens': 2},
+            }
+
+    monkeypatch.setattr(chat_module, 'http_post',
+                        lambda *_args, **_kwargs: Response())
+
+    text, _usage = api.dispatch_chat(
+        [{'role': 'user', 'content': 'hello'}], max_tokens=64,
+        max_retries=1, owner_user_id=987654)
+
+    assert text == 'translated'
+    assert slot.last_success_time > 0
+    assert slot.inflight == 0
+
+
+def test_openai_face_protocol_sends_openai_chat_wire(monkeypatch):
+    chat_module = importlib.import_module('lib.llm.chat')
+    observed = {}
+
+    class Response:
+        status_code = 200
+        headers = {}
+
+        def json(self):
+            return {
+                'choices': [{'message': {'content': 'Hello world'},
+                             'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 10, 'completion_tokens': 2},
+            }
+
+    def post(url, **kwargs):
+        observed['url'] = url
+        observed['body'] = json.loads(
+            kwargs.get('content', kwargs.get('data')))
+        return Response()
+
+    monkeypatch.setattr(chat_module, 'http_post', post)
+    text, _ = chat_module.chat(
+        [{'role': 'user', 'content': 'hello'}], 'test-model',
+        max_tokens=64, max_retries=0, base_url=URL, api_key='synthetic',
+        api_protocol='openai_chat')
+
+    assert text == 'Hello world'
+    assert observed['url'].endswith('/chat/completions')
+    assert observed['body']['messages'][0]['content'] == 'hello'
+
+
 def _invoke_preparation(entry, protocol):
     messages = [{'role': 'user', 'content': 'synthetic input'}]
     kwargs = dict(base_url=URL, api_key='synthetic', api_protocol=protocol)

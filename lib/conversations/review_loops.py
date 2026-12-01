@@ -485,8 +485,8 @@ def pending_for_scope(scope: dict, *, client=None) -> list[dict]:
     The loop record namespace is keyed by owner and project hash, so a restart
     or a compaction that lost the handle is recovered without a new index:
     this is the same durable record a poll advances, listed by its own prefix.
-    A loop whose binding or tenant no longer matches is returned as stale
-    evidence; it grants no authority and a poll still refuses it.
+    A loop whose binding no longer matches is returned as stale evidence (a
+    poll still refuses it); a record of another tenant is not listed.
     """
     client = client or _client
     owner, project = scope['user_id'], scope['project_path']

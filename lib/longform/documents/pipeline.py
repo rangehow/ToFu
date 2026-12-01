@@ -535,8 +535,7 @@ def _gate_intake(ctx: dict, art: dict) -> list:
             previous = Path(ctx['paper_dir']) / prev_spec
             if not prev_spec or not previous.is_file():
                 errors.append(f'previous version {brief.get("previous_pdf")!r} not found; '
-                              'the blind A/B needs it (or set "previous_pdf": "initial_draft" '
-                              'for a brand-new paper)')
+                              'the blind A/B needs it')
     if doc_type.needs_venue and kit.get('refused'):
         return errors + [f'paper brief field {field!r} is missing' for field in _PAPER_FIELDS
                          if not brief.get(field)] + [f'paper.official-template: '

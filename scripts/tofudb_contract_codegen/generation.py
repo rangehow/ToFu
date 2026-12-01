@@ -15,11 +15,11 @@ OUTPUT_PATHS = {
     'receipts': 'lib/storage_authority_sql/generated_storage_receipts.py',
     'paper': 'packages/tofu-db/src/generated_paper_build.rs',
     'ir': 'packages/tofu-db/src/generated_tofudb_ir.rs',
-    'migration': 'lib/storage_authority_sql/migration/generated_tofudb_migration.py',
+    'migration': 'lib/storage/generated_tofudb_migration.py',
     'search': 'packages/tofu-db/src/generated_conversation_search.rs',
     'worker': 'lib/storage/generated_worker_job_contract.py',
     'clock': 'lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h',
-    'billing': 'lib/storage_authority_sql/generated_billing_contract.py',
+    'billing': 'lib/billing/generated_billing_contract.py',
 }
 
 

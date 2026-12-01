@@ -323,3 +323,130 @@ fn retire_fastpath_prefers_verified_local_front_tail() {
     let value: String = conn.query_row("SELECT value FROM items", [], |r| r.get(0)).unwrap();
     assert_eq!(value, "local-tail");
 }
+
+#[test]
+fn integration_status_reads_readonly_snapshot_and_fails_closed_without_creating_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // Missing authority must fail closed with FileNotFoundError and leave directory untouched.
+    let missing = parse_stderr_error(&run(
+        &[
+            "integration-status",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--project-root",
+            "/project/a",
+            "--user-id",
+            "1",
+            "--json",
+        ],
+        &[],
+    ));
+    assert_eq!(missing["ok"], false);
+    assert_eq!(missing["error"], "FileNotFoundError");
+    assert_eq!(fs::read_dir(&data_dir).unwrap().count(), 0);
+
+    let db_path = data_dir.join("tofu.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE integration_workspaces (
+                id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, project_root TEXT NOT NULL,
+                task_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', workspace_path TEXT NOT NULL,
+                managed INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'running',
+                base_sha TEXT NOT NULL DEFAULT '', checkpoint_sha TEXT NOT NULL DEFAULT '',
+                candidate_sha TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                UNIQUE(user_id, project_root, task_id));
+             CREATE TABLE integration_workspace_meta (
+                user_id INTEGER NOT NULL, project_root TEXT NOT NULL, task_id TEXT NOT NULL,
+                origin_json TEXT NOT NULL DEFAULT '{}', updated_at REAL NOT NULL,
+                PRIMARY KEY (user_id, project_root, task_id));
+             CREATE TABLE integration_events (
+                id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, project_root TEXT NOT NULL,
+                task_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+             INSERT INTO integration_workspaces VALUES
+                (1, 1, '/project/a', 'task-a', 'A', '/work/a', 1, 'discarded',
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '', '', 1.0, 2.0),
+                (2, 1, '/project/a', 'task-b', 'B', '/work/b', 0, 'running', '', '', '', '', 1.0, 1.0),
+                (3, 1, '/project/other', 'task-c', 'C', '/work/c', 0, 'running', '', '', '', '', 1.0, 1.0);
+             INSERT INTO integration_workspace_meta VALUES
+                (1, '/project/a', 'task-a',
+                 '{\"sourceHead\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"delivery\":{\"state\":\"blocked\",\"taskOutcome\":\"cancelled\"}}',
+                 1.0);
+             INSERT INTO integration_events VALUES
+                (1, 1, '/project/a', 'task-a', 'checkpointed', 'saved', '', 1.0);",
+        )
+        .unwrap();
+    }
+
+    let status = parse_stdout(&run(
+        &[
+            "integration-status",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--project-root",
+            "/project/a",
+            "--user-id",
+            "1",
+            "--json",
+        ],
+        &[],
+    ));
+    assert_eq!(status["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(status["rows"][0]["task_id"], "task-a");
+    assert_eq!(status["rows"][0]["managed"], 1);
+    assert_eq!(status["rows"][0]["origin"]["delivery"]["taskOutcome"], "cancelled");
+    assert_eq!(status["rows"][1]["task_id"], "task-b");
+    assert_eq!(status["events"].as_array().unwrap().len(), 1);
+    assert_eq!(status["events"][0]["kind"], "checkpointed");
+
+    // Also supports `--root <authority_root> --user-id N` directly when project_root == root.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO integration_workspaces VALUES (4, 2, ?, 'task-root', 'R', '/work/r', 0, 'running', '', '', '', '', 3.0, 4.0)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let by_root =
+        parse_stdout(&run(&["integration-status", "--root", root.to_str().unwrap(), "--user-id", "2", "--json"], &[]));
+    assert_eq!(by_root["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(by_root["rows"][0]["task_id"], "task-root");
+    assert_eq!(by_root["events"], json!([]));
+
+    // Confirm read-only: no schema_meta / storage_meta tables or lease files were created.
+    assert!(!data_dir.join(".storage-sidecar.lock").exists());
+    let conn = Connection::open(&db_path).unwrap();
+    let table_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(table_count, 3);
+
+    // Unprovable fastpath shadow refuses to read classic data/tofu.db.
+    let shadow_dir = data_dir.join("fastpath-shadow");
+    fs::create_dir_all(&shadow_dir).unwrap();
+    fs::write(shadow_dir.join("manifest.json"), b"{\"generation\":1,\"authority_uuid\":\"abc\"}").unwrap();
+    let shadowed = parse_stderr_error(&run(
+        &[
+            "integration-status",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--project-root",
+            "/project/a",
+            "--user-id",
+            "1",
+            "--json",
+        ],
+        &[],
+    ));
+    assert_eq!(shadowed["ok"], false);
+    assert!(shadowed["message"].as_str().unwrap().contains("fastpath shadow"));
+}

@@ -126,7 +126,7 @@ def test_explicit_sql_authority_command_overrides_default_rust_binary(tmp_path, 
     assert supervisor._resolve_sql_authority_command('sqlite') == list(python_oracle)
 
 
-def test_postgres_and_configured_native_checkpoint_route_to_python_authority(tmp_path, monkeypatch):
+def test_postgres_routes_to_python_while_sqlite_with_native_checkpoint_uses_rust(tmp_path, monkeypatch):
     checkout = tmp_path / 'checkout'
     release_binary = _make_executable(
         checkout / 'packages/tofu-sql-authority/target/release'
@@ -146,9 +146,10 @@ def test_postgres_and_configured_native_checkpoint_route_to_python_authority(tmp
         str(release_binary.resolve()), '--root', str(tmp_path.resolve()),
     ]
 
+    # Native checkpoint control is ported to Rust; configured SQLite launches stay on tofu-sql-authority.
     monkeypatch.setenv('TOFU_STORAGE_NATIVE_CHECKPOINT', '{}')
     assert sqlite_supervisor._resolve_sql_authority_command('sqlite') == [
-        sys.executable, '-m', 'lib.storage_authority_sql',
+        str(release_binary.resolve()), '--root', str(tmp_path.resolve()),
     ]
 
     monkeypatch.setenv('TOFU_STORAGE_NATIVE_CHECKPOINT', '')

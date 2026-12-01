@@ -36,7 +36,7 @@ fn run_status(payload: &Payload, optional: bool) -> OpResult<String> {
 }
 
 /// `_decode_run_error`: undecodable text is preserved as `str(value)`.
-fn decode_run_error(value: &SqlValue) -> OpResult<Value> {
+pub(crate) fn decode_run_error(value: &SqlValue) -> OpResult<Value> {
     let bytes = match value {
         SqlValue::Null => return Ok(Value::Null),
         SqlValue::Text(text) if text.is_empty() => return Ok(Value::Null),
@@ -437,7 +437,7 @@ fn append_event(session: &Session<'_>, payload: &Payload) -> OpResult<bool> {
     Ok(inserted > 0)
 }
 
-pub(super) fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let inserted = append_event(session, payload)?;
     Ok(json!({"inserted": inserted, "accepted": true}))
 }

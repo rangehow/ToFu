@@ -42,6 +42,7 @@ pub struct Config {
     pub turn_search_projection_dir: PathBuf,
     pub turn_search_backfill_delay_s: f64,
     pub turn_projection_cache_mib: i64,
+    pub native_checkpoint: Option<crate::native_checkpoint::NativeCheckpointConfiguration>,
 }
 
 const RESOURCE_POLICY: &str = include_str!("../../../contracts/resource_policy_v1.json");
@@ -116,6 +117,7 @@ impl Config {
             read_pool_size: launch_setting("TOFU_STORAGE_SQLITE_READ_POOL", 1, 64)? as usize,
             rpc_capacity: launch_setting("TOFU_STORAGE_RPC_CAPACITY", 2, 256)?,
             turn_projection_cache_mib: launch_setting("TOFU_STORAGE_TURN_PROJECTION_CACHE_MIB", 8, 1024)?,
+            native_checkpoint: crate::native_checkpoint::NativeCheckpointConfiguration::from_environment()?,
         })
     }
 
@@ -130,6 +132,7 @@ impl Config {
             read_pool_size: 16,
             rpc_capacity: 64,
             turn_projection_cache_mib: 16,
+            native_checkpoint: None,
         }
     }
 }

@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 
 use rusqlite::types::{ToSqlOutput, Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, ToSql};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::control::WorkerLeaseClock;
 use crate::error::{fail, internal, OpResult, StorageError};
@@ -299,6 +300,70 @@ pub struct Session<'c> {
     /// (absent during bootstrap, like Python's cache-less startup session).
     pub turn_projection_cache: Option<&'c TurnProjectionCache>,
     logical_mutations: RefCell<Option<Vec<Value>>>,
+    checkpoint_steps: RefCell<Option<Vec<Value>>>,
+}
+
+fn wire_sql_value(value: &SqlValue) -> OpResult<Value> {
+    match value {
+        SqlValue::Blob(bytes) => Ok(crate::codec::wire_bytes(bytes)),
+        other => other.to_json(),
+    }
+}
+
+fn wire_params(params: &[SqlValue]) -> OpResult<Vec<Value>> {
+    params.iter().map(wire_sql_value).collect()
+}
+
+fn normalize_observation_row(row: &Row, params: &[SqlValue]) -> OpResult<Value> {
+    const HEADERS_NS: &str = "native_sql_checkpoint_headers_v1";
+    const CALLBACK_FORMAT: &str = "tofu.native-checkpoint-storage/v1";
+    const PASSIVE_ENVELOPE_FORMAT: &str = "tofu.native-checkpoint-storage-passive/v1";
+    const PASSIVE_COLUMN: &str = "native_replay_passive";
+    const JSON_COLUMNS: [&str; 4] = ["value_json", "header_json", "snapshot_json", "config_json"];
+
+    let headers_in_params = params.iter().any(|param| param.as_str() == Some(HEADERS_NS));
+    let mut map = Map::new();
+    for (key, item) in &row.columns {
+        if key == PASSIVE_COLUMN {
+            continue;
+        }
+        let value = if JSON_COLUMNS.contains(&key.as_str()) && !item.is_null() {
+            let mut decoded = crate::codec::load(item)?;
+            if matches!(key.as_str(), "value_json" | "header_json") && headers_in_params {
+                if let Value::Object(obj) = &decoded {
+                    if obj.get("format").and_then(Value::as_str) == Some(PASSIVE_ENVELOPE_FORMAT) {
+                        if obj.len() != 5
+                            || !["format", "tenant_id", "owner_user_id", "task_id", "value"]
+                                .iter()
+                                .all(|k| obj.contains_key(*k))
+                        {
+                            return fail("database_conflict", "Native checkpoint replay passive envelope is invalid");
+                        }
+                        let key_json = crate::json::dumps(&serde_json::json!([
+                            obj["tenant_id"],
+                            obj["owner_user_id"],
+                            obj["task_id"]
+                        ]));
+                        let digest = hex::encode(Sha256::digest(&key_json));
+                        if params.iter().any(|param| param.as_str() == Some(digest.as_str())) {
+                            let mut patched = obj.clone();
+                            patched.insert("format".into(), Value::String(CALLBACK_FORMAT.into()));
+                            decoded = Value::Object(patched);
+                        }
+                    }
+                }
+            }
+            decoded
+        } else {
+            wire_sql_value(item)?
+        };
+        map.insert(key.clone(), value);
+    }
+    Ok(Value::Object(map))
+}
+
+fn observation_digest_value(normalized: &Value) -> String {
+    hex::encode(Sha256::digest(crate::json::dumps_sorted(normalized)))
 }
 
 impl<'c> Session<'c> {
@@ -317,6 +382,7 @@ impl<'c> Session<'c> {
             writable,
             turn_projection_cache: None,
             logical_mutations: RefCell::new(None),
+            checkpoint_steps: RefCell::new(None),
         }
     }
 
@@ -331,6 +397,36 @@ impl<'c> Session<'c> {
 
     pub fn finish_logical_capture(&self) -> Vec<Value> {
         self.logical_mutations.borrow_mut().take().unwrap_or_default()
+    }
+
+    pub fn begin_checkpoint_capture(&self) {
+        *self.logical_mutations.borrow_mut() = Some(Vec::new());
+        *self.checkpoint_steps.borrow_mut() = Some(Vec::new());
+    }
+
+    pub fn is_checkpoint_capturing(&self) -> bool {
+        self.checkpoint_steps.borrow().is_some()
+    }
+
+    pub fn finish_checkpoint_capture(&self) -> (Vec<Value>, Vec<Value>) {
+        let mutations = self.logical_mutations.borrow_mut().take().unwrap_or_default();
+        let steps = self.checkpoint_steps.borrow_mut().take().unwrap_or_default();
+        (mutations, steps)
+    }
+
+    fn record_checkpoint_read(&self, method: &str, sql: &str, params: &[SqlValue], normalized: &Value) -> OpResult<()> {
+        if let Some(steps) = self.checkpoint_steps.borrow_mut().as_mut() {
+            let encoded_params = wire_params(params)?;
+            let digest = observation_digest_value(normalized);
+            steps.push(serde_json::json!({
+                "kind": "read",
+                "method": method,
+                "sql": sql,
+                "params": encoded_params,
+                "digest": digest,
+            }));
+        }
+        Ok(())
     }
 
     fn validate_logical_statement(&self, sql: &str) -> OpResult<()> {
@@ -348,15 +444,16 @@ impl<'c> Session<'c> {
     }
 
     fn record_logical_mutation(&self, sql: &str, params: &[SqlValue], rowcount: usize) -> OpResult<()> {
+        let mut recorded_index = None;
         if let Some(mutations) = self.logical_mutations.borrow_mut().as_mut() {
-            let params: Vec<Value> = params
-                .iter()
-                .map(|value| match value {
-                    SqlValue::Blob(bytes) => Ok(crate::codec::wire_bytes(bytes)),
-                    value => value.to_json(),
-                })
-                .collect::<OpResult<_>>()?;
+            let params = wire_params(params)?;
             mutations.push(serde_json::json!({"params": params, "rowcount": rowcount, "sql": sql}));
+            recorded_index = Some(mutations.len() - 1);
+        }
+        if let Some(index) = recorded_index {
+            if let Some(steps) = self.checkpoint_steps.borrow_mut().as_mut() {
+                steps.push(serde_json::json!({"kind": "mutation", "index": index}));
+            }
         }
         Ok(())
     }
@@ -375,7 +472,11 @@ impl<'c> Session<'c> {
     }
 
     /// The single physical writer already serializes every key.
-    pub fn lock_key(&self, _namespace: &str, _key: &str) {}
+    pub fn lock_key(&self, namespace: &str, key: &str) {
+        if let Some(steps) = self.checkpoint_steps.borrow_mut().as_mut() {
+            steps.push(serde_json::json!({"kind": "lock", "namespace": namespace, "key": key}));
+        }
+    }
 
     pub fn index_exists(&self, index_name: &str) -> OpResult<bool> {
         Ok(self
@@ -434,7 +535,7 @@ impl<'c> Session<'c> {
         Ok(affected)
     }
 
-    pub fn fetch_all(&self, sql: &str, params: &[SqlValue]) -> OpResult<Vec<Row>> {
+    fn fetch_all_raw(&self, sql: &str, params: &[SqlValue]) -> OpResult<Vec<Row>> {
         let mut statement = self.connection.prepare_cached(sql)?;
         let names: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
         let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
@@ -449,7 +550,7 @@ impl<'c> Session<'c> {
         Ok(result)
     }
 
-    pub fn fetch_one(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
+    fn fetch_one_raw(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
         let mut statement = self.connection.prepare_cached(sql)?;
         let names: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
         let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
@@ -463,13 +564,40 @@ impl<'c> Session<'c> {
         Ok(Some(Row { columns }))
     }
 
+    fn fetch_one_recorded(&self, method: &str, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
+        let result = self.fetch_one_raw(sql, params)?;
+        if self.is_checkpoint_capturing() {
+            let normalized = match &result {
+                Some(row) => normalize_observation_row(row, params)?,
+                None => Value::Null,
+            };
+            self.record_checkpoint_read(method, sql, params, &normalized)?;
+        }
+        Ok(result)
+    }
+
+    pub fn fetch_all(&self, sql: &str, params: &[SqlValue]) -> OpResult<Vec<Row>> {
+        let result = self.fetch_all_raw(sql, params)?;
+        if self.is_checkpoint_capturing() {
+            let normalized = Value::Array(
+                result.iter().map(|row| normalize_observation_row(row, params)).collect::<OpResult<Vec<_>>>()?,
+            );
+            self.record_checkpoint_read("fetch_all", sql, params, &normalized)?;
+        }
+        Ok(result)
+    }
+
+    pub fn fetch_one(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
+        self.fetch_one_recorded("fetch_one", sql, params)
+    }
+
     /// The enclosing `BEGIN IMMEDIATE` already serializes this decision.
     pub fn fetch_one_for_update(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
-        self.fetch_one(sql, params)
+        self.fetch_one_recorded("fetch_one_for_update", sql, params)
     }
 
     pub fn fetch_one_for_update_skip_locked(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
-        self.fetch_one(sql, params)
+        self.fetch_one_recorded("fetch_one_for_update_skip_locked", sql, params)
     }
 
     /// `session.worker_hints.queue_changed = True`.

@@ -13,7 +13,7 @@ operational bounds in `docs/STORAGE_OPERATIONS.md`.
 
 - Tofu-DB migration source/checkpoint/target/import helpers are offline-only.
   The target helper owns the exclusive native child and bounded pipe deadlines. Their generated
-  limits live in `generated_tofudb_migration.py`; edit `contracts/tofudb_ir_v1.json`
+  limits live in `lib/storage/generated_tofudb_migration.py`; edit `contracts/tofudb_ir_v1.json`
   and run `scripts/gen_tofudb_ir_contract.py`, never edit the generated module.
 - `tofudb_migration_source.blob_size/blob_chunks` own constant-memory metadata
   and bounded incremental TEXT/BLOB reads by exact primary key. Callers supply

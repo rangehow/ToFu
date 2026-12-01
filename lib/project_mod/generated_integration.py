@@ -80,11 +80,11 @@ CONFLICT_OUTPUT_PATTERNS = {
         'lib/storage_authority_sql/generated_storage_receipts.py',
         'packages/tofu-db/src/generated_paper_build.rs',
         'packages/tofu-db/src/generated_tofudb_ir.rs',
-        'lib/storage_authority_sql/migration/generated_tofudb_migration.py',
+        'lib/storage/generated_tofudb_migration.py',
         'packages/tofu-db/src/generated_conversation_search.rs',
         'lib/storage/generated_worker_job_contract.py',
         'lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h',
-        'lib/storage_authority_sql/generated_billing_contract.py',
+        'lib/billing/generated_billing_contract.py',
     ),
     'storage_v2': (
         'packages/tofu-db/src/generated_storage_v2.rs',

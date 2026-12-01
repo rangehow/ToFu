@@ -13,7 +13,7 @@ from lib.storage.errors import StorageError
 import time
 
 from lib.storage_authority_sql.adapters.base import Session
-from lib.storage_authority_sql.generated_billing_contract import (
+from lib.billing.generated_billing_contract import (
     LEDGER_KINDS, NATIVE_ADMISSION_KIND, REQUEST_ADMISSION_KIND, REQUEST_INVOICE_KIND,
 )
 from ._billing_values import _integer, _text

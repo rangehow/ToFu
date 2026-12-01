@@ -8,7 +8,7 @@ import json
 
 from lib.log import get_logger
 
-from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+from lib.storage.generated_tofudb_migration import (
     MAX_SOURCE_ROW_BYTES, MAX_SOURCE_CHUNK_BYTES, MAX_TURN_SNAPSHOT_SOURCE_BYTES,
     MAX_TURN_SNAPSHOT_BYTES,
 )

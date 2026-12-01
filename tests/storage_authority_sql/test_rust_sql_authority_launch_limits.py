@@ -21,7 +21,7 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize('setting,value,diagnostic', [
     ('TOFU_STORAGE_TEST_BACKEND', 'postgres', 'only the SQLite backend'),
     ('TOFU_STORAGE_CONNECTION_FILE', '/unimplemented-handoff.json', 'connection-file mode'),
-    ('TOFU_STORAGE_NATIVE_CHECKPOINT', '{}', 'configured native checkpoint control'),
+    ('TOFU_STORAGE_NATIVE_CHECKPOINT', '{}', 'invalid explicit SQL checkpoint configuration'),
 ])
 def test_unported_launch_requirement_cannot_be_silently_ignored(tmp_path, setting, value, diagnostic):
     root = tmp_path / 'must-not-open'

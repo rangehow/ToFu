@@ -8,7 +8,7 @@ import uuid
 import pytest
 
 from lib.billing.request_settlement import RequestSettlement, IncompleteRequestUsage, recover
-from lib.storage_authority_sql.generated_billing_contract import REQUEST_ADMISSION_KIND, REQUEST_INVOICE_KIND
+from lib.billing.generated_billing_contract import REQUEST_ADMISSION_KIND, REQUEST_INVOICE_KIND
 from tests.storage import test_storage_application_contract as storage_contract
 
 pytestmark = pytest.mark.api

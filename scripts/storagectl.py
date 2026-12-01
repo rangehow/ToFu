@@ -164,16 +164,12 @@ def main(argv: list[str] | None = None) -> int:
         except BaseException as exc:
             return _emit_error(exc)
         if backend == 'sqlite':
-            from lib.storage.supervisor import (
-                _native_checkpoint_configured,
-                _resolve_sql_authority_binary,
-            )
+            from lib.storage.supervisor import _resolve_sql_authority_binary
 
             external_sidecar = bool(
                 os.environ.get('TOFU_STORAGE_CONNECTION_FILE', '').strip())
             can_delegate = not (
-                args.command in _ONLINE_COMMANDS
-                and (external_sidecar or _native_checkpoint_configured())
+                args.command in _ONLINE_COMMANDS and external_sidecar
             )
             if can_delegate:
                 rust_binary = _resolve_sql_authority_binary()

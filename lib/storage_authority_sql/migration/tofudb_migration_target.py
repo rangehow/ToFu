@@ -16,7 +16,7 @@ import time
 from typing import Any
 from uuid import UUID
 
-from lib.storage_authority_sql.migration.generated_tofudb_migration import OPERATOR_SESSION
+from lib.storage.generated_tofudb_migration import OPERATOR_SESSION
 from tofu_db.wire import StorageV2Error
 
 

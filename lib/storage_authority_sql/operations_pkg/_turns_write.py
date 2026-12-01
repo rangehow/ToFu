@@ -15,7 +15,7 @@ from lib.storage_authority_sql.operations_pkg._common import (
     _required_text,
 )
 from lib.storage_authority_sql.turn_projection_head import projection_from_turn_row
-from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+from lib.storage.generated_tofudb_migration import (
     MAX_TURN_PRESENTATION_ID_CHARACTERS,
 )
 from lib.storage_authority_sql.turn_projection_write import (

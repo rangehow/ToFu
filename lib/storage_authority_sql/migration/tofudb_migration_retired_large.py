@@ -11,8 +11,8 @@ import hashlib
 import json
 from contextlib import closing
 
-from lib.storage_authority_sql.migration.generated_tofudb_migration import RETIRED_LARGE_ARCHIVE as LIMITS
-from lib.storage_authority_sql.migration.generated_tofudb_migration import MAX_SOURCE_CHUNK_BYTES
+from lib.storage.generated_tofudb_migration import RETIRED_LARGE_ARCHIVE as LIMITS
+from lib.storage.generated_tofudb_migration import MAX_SOURCE_CHUNK_BYTES
 from lib.storage_authority_sql.migration.tofudb_migration_retired import _cell, _value
 
 NAMESPACE = 'migration.retired_sqlite_parts.v1'

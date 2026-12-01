@@ -1058,24 +1058,6 @@ def _resolve_sql_authority_binary() -> str | None:
     return None
 
 
-def _native_checkpoint_configured(
-    environ: dict[str, str] | os._Environ[str] | None = None,
-) -> bool:
-    """Whether explicit SQL native-checkpoint control is configured in the launch env.
-
-    Reads the contract-declared environment key from
-    ``generated_checkpoint_storage_contract`` rather than duplicating the name.
-    ``tofu-sql-authority`` refuses configured native-checkpoint control
-    fail-closed, so configured launches continue routing through the Python
-    SQL authority until native checkpoint control is ported.
-    """
-    from lib.native_binary.generated_checkpoint_storage_contract import SPEC
-
-    env_map = os.environ if environ is None else environ
-    key = SPEC['application']['environment']
-    return bool(env_map.get(key, ''))
-
-
 def _tofudb_scope_ids() -> tuple[int, int | None]:
     """Resolve personal composition identity; scopes remain explicit on RPCs."""
     from lib.identity import PERSONAL_USER_ID
@@ -1511,15 +1493,15 @@ class StorageSupervisor:
 
         Explicit ``sql_authority_command`` always wins (preserving exact
         Python-vs-Rust identity isolation in differential tests). Otherwise,
-        SQLite launches without configured native-checkpoint control select the
-        compiled Rust ``tofu-sql-authority`` binary when present, falling back
-        to Python ``lib.storage_authority_sql`` when absent or when PostgreSQL
-        or native-checkpoint mode is selected.
+        all SQLite launches (including configured native-checkpoint control)
+        select the compiled Rust ``tofu-sql-authority`` binary when present,
+        falling back to Python ``lib.storage_authority_sql`` when absent or
+        when PostgreSQL is selected.
         """
+        del environ
         if self._sql_authority_command is not None:
             return list(self._sql_authority_command)
-        if (expected_backend == 'sqlite'
-                and not _native_checkpoint_configured(environ)):
+        if expected_backend == 'sqlite':
             rust_binary = _resolve_sql_authority_binary()
             if rust_binary is not None:
                 root = (

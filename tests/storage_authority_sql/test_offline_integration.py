@@ -110,3 +110,36 @@ def test_persisted_read_fails_closed_without_a_provable_authority(tmp_path):
     with pytest.raises(FileNotFoundError):
         readonly_status('/project/a', user_id=1, data_dir=empty)
     assert sorted(path.name for path in empty.iterdir()) == []
+
+
+def test_persisted_read_delegates_to_rust_cli_when_present_with_exact_parity(tmp_path, monkeypatch):
+    import lib.storage.supervisor as supervisor_mod
+
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir()
+    writer = sqlite3.connect(data_dir / 'tofu.db')
+    writer.row_factory = sqlite3.Row
+    populate(writer)
+    live = _status(_Session(writer), {'user_id': 1, 'project_root': '/project/a'})
+    writer.close()
+
+    # Python fallback path when Rust binary is absent.
+    monkeypatch.setattr(supervisor_mod, '_resolve_sql_authority_binary', lambda: None)
+    python_result = readonly_status('/project/a', user_id=1, data_dir=data_dir)
+    assert python_result == live
+
+    # Rust binary path when present (via checkout build or PATH).
+    monkeypatch.undo()
+    rust_binary = supervisor_mod._resolve_sql_authority_binary()
+    if rust_binary is None:
+        pytest.skip('tofu-sql-authority binary not built or on PATH')
+    rust_result = readonly_status('/project/a', user_id=1, data_dir=data_dir)
+    assert rust_result == live
+    assert rust_result == python_result
+
+    # Missing authority via Rust CLI raises FileNotFoundError and creates nothing.
+    empty = tmp_path / 'empty-data'
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError):
+        readonly_status('/project/a', user_id=1, data_dir=empty)
+    assert sorted(path.name for path in empty.iterdir()) == []

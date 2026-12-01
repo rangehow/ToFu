@@ -26,7 +26,7 @@ import time
 from typing import Any
 import uuid
 
-from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+from lib.storage.generated_tofudb_migration import (
     MAX_ENTITY_KEY_BYTES, MAX_MIGRATION_COMPACTION_DECODED_BYTES,
     MAX_MIGRATION_TASK_RESULT_DOCUMENT_BYTES,
     MAX_SOURCE_BATCH_ROWS, MAX_SOURCE_ROW_BYTES, MAX_SOURCE_CHUNK_BYTES,

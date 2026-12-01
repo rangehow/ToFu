@@ -8,7 +8,7 @@ nor a quote; exact terminal settlement remains native_settlement's responsibilit
 import threading
 
 from lib.identity import require_user_id
-from lib.storage_authority_sql.generated_billing_contract import NATIVE_ADMISSION_KIND
+from lib.billing.generated_billing_contract import NATIVE_ADMISSION_KIND
 
 
 def is_protected(client, *, wallet_user_id, task_id):

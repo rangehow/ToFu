@@ -14,43 +14,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::backend::Backend;
 use crate::control::{CONVERSATION_WATCH_OPERATION, WORKER_WATCH_OPERATION};
 use crate::error::StorageError;
 use crate::json;
+use crate::native_checkpoint::NativeCheckpointService;
 use crate::ops::{self, Kind};
 
 pub const PROTOCOL_VERSION: &str = "storage.v1";
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_LIFETIME: Duration = Duration::from_secs(3600);
-/// `tofu_db.generated_checkpoint_control.OPERATIONS`.
-const NATIVE_CHECKPOINT_OPERATIONS: &[&str] = &[
-    "begin",
-    "complete",
-    "create",
-    "finish",
-    "forget",
-    "frontier",
-    "goal_claim",
-    "goal_handoff",
-    "handoff",
-    "invoice",
-    "load",
-    "pending",
-    "recover",
-    "release",
-    "seal",
-];
 
 pub struct Server {
     pub backend: Arc<Backend>,
     token: String,
     read_only_preview: bool,
-    native_checkpoint_runtime_id: String,
+    pub native_checkpoint: NativeCheckpointService,
     active: AtomicU64,
     peak_active: AtomicU64,
     rejected: AtomicU64,
@@ -156,11 +139,13 @@ fn failure_response(request_id: &str, mut error: StorageError) -> Value {
 
 impl Server {
     pub fn new(backend: Arc<Backend>, token: String, read_only_preview: bool) -> Arc<Self> {
+        let native_config = backend.config.native_checkpoint.clone();
+        let native_checkpoint = NativeCheckpointService::new(Arc::clone(&backend), native_config, read_only_preview);
         Arc::new(Self {
             backend,
             token,
             read_only_preview,
-            native_checkpoint_runtime_id: uuid::Uuid::new_v4().to_string(),
+            native_checkpoint,
             active: AtomicU64::new(0),
             peak_active: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -191,6 +176,7 @@ impl Server {
 
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.native_checkpoint.close();
     }
 
     fn handle(&self, mut stream: TcpStream) {
@@ -311,7 +297,7 @@ impl Server {
             if request.get("command_id").is_some_and(|value| !value.is_null()) {
                 return Err(StorageError::protocol("Native checkpoint controls cannot use command receipts"));
             }
-            return self.native_checkpoint(&kind, &operation, &payload_value);
+            return self.native_checkpoint.dispatch(&kind, &operation, &payload_value, deadline);
         }
         match (kind.as_str(), operation.as_str()) {
             ("health", "system.health") => {
@@ -471,46 +457,5 @@ impl Server {
         }
         let _ = Kind::Query;
         Err(StorageError::protocol("Unknown storage operation"))
-    }
-
-    /// `NativeCheckpointService.dispatch` with no configured controller: the
-    /// capability is advertised as unavailable and control is unsupported.
-    fn native_checkpoint(&self, kind: &str, operation: &str, payload: &Value) -> Result<Value, StorageError> {
-        // `_owner`: a positive 64-bit owner; no configuration pins one here.
-        let owner_ok =
-            matches!(payload.get("owner_user_id"), Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0));
-        if !owner_ok {
-            return Err(StorageError::new("database_forbidden", "native checkpoint owner differs"));
-        }
-        let payload = payload.as_object().expect("owner proved an object");
-        const MAXIMUM_RESPONSE: i64 = MAX_FRAME_BYTES as i64 - 4096;
-        if operation == "native_checkpoint.capabilities" {
-            if kind != "query" || payload.len() != 1 || !payload.contains_key("owner_user_id") {
-                return Err(StorageError::protocol("invalid checkpoint capability admission"));
-            }
-            let mut result = Map::new();
-            result.insert("format".into(), Value::String("tofu.native-checkpoint-transport/v1".into()));
-            result.insert("available".into(), Value::Bool(false));
-            result.insert("runtime_id".into(), Value::String(self.native_checkpoint_runtime_id.clone()));
-            result.insert("maximum_response_bytes".into(), Value::from(MAXIMUM_RESPONSE));
-            return Ok(Value::Object(result));
-        }
-        let keys: std::collections::BTreeSet<&str> = payload.keys().map(String::as_str).collect();
-        let expected: std::collections::BTreeSet<&str> =
-            ["owner_user_id", "format", "runtime_id", "operation", "payload", "response_bytes"].into_iter().collect();
-        let response_bytes_ok = matches!(&payload.get("response_bytes"), Some(Value::Number(n))
-            if n.as_i64().is_some_and(|v| 0 < v && v <= MAXIMUM_RESPONSE));
-        if operation != "native_checkpoint.control"
-            || kind != "command"
-            || keys != expected
-            || payload["format"] != Value::String("tofu.native-checkpoint-transport/v1".into())
-            || payload["runtime_id"] != Value::String(self.native_checkpoint_runtime_id.clone())
-            || !payload["operation"].as_str().is_some_and(|name| NATIVE_CHECKPOINT_OPERATIONS.contains(&name))
-            || !payload["payload"].is_object()
-            || !response_bytes_ok
-        {
-            return Err(StorageError::protocol("invalid or stale checkpoint control admission"));
-        }
-        Err(StorageError::new("database_unsupported", "selected authority lacks durable native checkpoint control"))
     }
 }

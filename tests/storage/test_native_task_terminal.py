@@ -951,7 +951,7 @@ def test_real_native_route_commits_application_terminal(application_storage, mon
         again=settle_task(task,user_id=wallet_owner,model='alpha',raise_on_error=True)
         assert first['cost_micro']==again['cost_micro']==62
         assert get_balance(wallet_owner)==938
-        from lib.storage_authority_sql.generated_billing_contract import NATIVE_ADMISSION_KIND
+        from lib.billing.generated_billing_contract import NATIVE_ADMISSION_KIND
         movements=[entry for entry in list_entries(wallet_owner) if entry.ref_id==task_id]
         assert sorted((entry.kind,entry.amount_micro) for entry in movements)==sorted([
             ('debit',-62),(NATIVE_ADMISSION_KIND,0),('reserve',-100),('reserve_release',100)])

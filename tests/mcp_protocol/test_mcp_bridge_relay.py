@@ -25,7 +25,7 @@ import time
 
 import pytest
 
-pytest.importorskip('mcp', reason='MCP SDK not installed')
+from tests.mcp_protocol.rust_parity_support import mcp_host_binary as mcp_host_binary  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
@@ -62,20 +62,25 @@ def cache(tmp_path, monkeypatch):
     return root
 
 
-def _environment(cache: Path) -> dict[str, str]:
+def _environment(cache: Path, host_binary: str | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in ('TOFU_PROCESS_ROLE', 'npm_config_cache')}
     env.update({'PYTHONPATH': str(CHECKOUT), 'TOFU_MCP_CACHE_DIR': str(cache)})
+    if host_binary:
+        env['TOFU_MCP_HOST_BIN'] = host_binary
     return env
 
 
 @pytest.fixture
-def owner(tmp_path, cache, monkeypatch):
-    """An in-process execution host: its bridge, servers and published relay."""
+def owner(tmp_path, cache, monkeypatch, mcp_host_binary):
+    """An in-process execution host: its Rust bridge, servers and published relay."""
     import lib.mcp.client as client
     from lib.mcp import bridge_relay
-    from lib.mcp.client._bridge import MCPBridge
-    bridge = MCPBridge(owner_user_id=1)
-    monkeypatch.setitem(client._bridges, 1, bridge)
+    from lib.mcp.client._state import local_bridge
+    from lib.mcp.rust_host import BINARY_ENV, RustMCPBridge
+    monkeypatch.setenv(BINARY_ENV, mcp_host_binary)
+    client.disconnect_all_bridges()
+    bridge = local_bridge(1)
+    assert isinstance(bridge, RustMCPBridge)
     states = {name: tmp_path / name for name in ('hope', 'github')}
     for name, state in states.items():
         bridge.connect_server(name, _row(state))
@@ -86,7 +91,7 @@ def owner(tmp_path, cache, monkeypatch):
         yield bridge, server, project, states
     finally:
         server.close(timeout=DEADLINE_S)
-        bridge.disconnect_all()
+        client.disconnect_all_bridges()
 
 
 def _shard(project: Path):
@@ -198,11 +203,9 @@ def test_a_shard_killed_mid_call_withdraws_the_owners_call(owner, cache):
 
 _OWNER = """
 import json, sys
-import lib.mcp.client as client
-from lib.mcp.client._bridge import MCPBridge
+from lib.mcp.client._state import local_bridge
 from lib.mcp import bridge_relay
-bridge = MCPBridge(owner_user_id=1)
-client._bridges[1] = bridge
+bridge = local_bridge(1)
 for name, row in json.loads(sys.argv[2]).items():
     bridge.connect_server(name, row)
 bridge_relay.configure_mcp_owner(process_role='execution', environ={'TOFU_PROJECT_PATH': sys.argv[1]})
@@ -211,9 +214,10 @@ sys.stdin.read()
 """
 
 
-def _start_owner(project: Path, rows: dict, cache: Path) -> subprocess.Popen:
+def _start_owner(project: Path, rows: dict, cache: Path, host_binary: str) -> subprocess.Popen:
     process = subprocess.Popen(
-        [sys.executable, '-c', _OWNER, str(project), json.dumps(rows)], env=_environment(cache),
+        [sys.executable, '-c', _OWNER, str(project), json.dumps(rows)],
+        env=_environment(cache, host_binary),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         start_new_session=True)
     assert process.stdout.readline().strip() == b'ready'
@@ -228,11 +232,11 @@ def _kill_tree(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def test_execution_host_restart_with_shards_alive(tmp_path, cache):
+def test_execution_host_restart_with_shards_alive(tmp_path, cache, mcp_host_binary):
     state = tmp_path / 'hope'
     rows = {'hope': _row(state)}
     project = tmp_path / 'project'
-    owner = _start_owner(project, rows, cache)
+    owner = _start_owner(project, rows, cache, mcp_host_binary)
     shard = _shard(project)
     try:
         assert shard.call_tool('mcp__hope__chaos_record', {'note': 'before'}) == 'recorded before'
@@ -257,7 +261,7 @@ def test_execution_host_restart_with_shards_alive(tmp_path, cache):
         assert not shard.connected and shard.get_openai_tool_defs() == []
         (state / 'hold-call').unlink()
 
-        owner = _start_owner(project, rows, cache)
+        owner = _start_owner(project, rows, cache, mcp_host_binary)
         assert shard.connected
         assert shard.tool_catalog_generation() != before
         assert shard.call_tool('mcp__hope__chaos_record', {'note': 'after'}) == 'recorded after'
@@ -339,8 +343,14 @@ def _lock_state(cache: Path) -> str:
 
 
 @pytest.mark.parametrize('launcher, held', [('npx', True), ('python', False)])
-def test_an_npm_cache_launcher_holds_the_cache_until_its_handshake(tmp_path, cache, launcher, held):
-    from lib.mcp.client._bridge import MCPBridge
+def test_an_npm_cache_launcher_holds_the_cache_until_its_handshake(
+    tmp_path, cache, monkeypatch, mcp_host_binary, launcher, held
+):
+    import lib.mcp.client as client
+    from lib.mcp.client._state import local_bridge
+    from lib.mcp.rust_host import BINARY_ENV, RustMCPBridge
+    monkeypatch.setenv(BINARY_ENV, mcp_host_binary)
+    client.disconnect_all_bridges()
     command = sys.executable
     if launcher == 'npx':
         command = str(tmp_path / 'bin' / 'npx')
@@ -350,7 +360,8 @@ def test_an_npm_cache_launcher_holds_the_cache_until_its_handshake(tmp_path, cac
     state = tmp_path / 'server'
     row = _row(state, command)
     (state / 'hold-initialize').touch()
-    bridge = MCPBridge(owner_user_id=1)
+    bridge = local_bridge(1)
+    assert isinstance(bridge, RustMCPBridge)
     connect = threading.Thread(target=bridge.connect_server, args=('srv', row))
     connect.start()
     try:
@@ -363,4 +374,4 @@ def test_an_npm_cache_launcher_holds_the_cache_until_its_handshake(tmp_path, cac
     finally:
         (state / 'hold-initialize').unlink(missing_ok=True)
         connect.join(DEADLINE_S)
-        bridge.disconnect_all()
+        client.disconnect_all_bridges()

@@ -1,27 +1,17 @@
-"""Rust credential probes, renewal and browser credential learning vs the Python oracle.
+"""Rust credential probes, renewal and browser credential learning contract tests.
 
 The Rust owners (packages/tofu-mcp: ``health_probe.rs``, ``browser_credentials.rs``,
 ``bridge/credentials.rs``) are driven through ``tofu-mcp-host``; the state
 Python owns (stored server rows, the credential vault, browser devices and
 commands, the catalog) is reached through the host's binding calls, answered
-by ``lib/mcp/rust_host.py``'s handlers, which call the same Python owners the
-oracle calls. Every scenario runs twice in a fresh *world* (its own config
-directory, fake browser, in-memory vault and audit record): once through the
-oracle (``lib.mcp.browser_credentials`` / ``MCPBridge`` exactly as the oracle
-tests set it up) and once through the Rust client, whose overleaf-like server
-is a real stdio MCP child answering by the session it was started with. The
-observations are compared, then the oracle file's own expectation is asserted
-on the Rust one.
-
-Comparison notes: the oracle bridge tests stub ``_run_async``, so their error
-result is the bare text; a real projection prefixes ``MCP Error: `` (both
-clients do), which is stripped before comparing. ``match_cookies`` requests
-carry a fresh random key, so they are compared by device, candidate ids,
-lengths and names; the fake browser only matches when the Rust HMAC is right.
+by ``lib/mcp/rust_host.py``'s handlers. Pure helper contracts (``health_probe``,
+``browser_credentials``, ``registry``, ``stdio_environment``) are cross-checked
+with their surviving Python modules, while all bridge probe, renewal, reconnect
+and learning scenarios run directly against ``RustMCPBridge`` and a real stdio
+MCP child answering by the session it was started with.
 """
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -37,7 +27,6 @@ import lib.credentials_vault as credentials_vault
 import lib.mcp.browser_credentials as browser_credentials
 import lib.mcp.config as mcp_config
 from lib.browser.dispatch import _clear_sticky_clients, select_owner_client
-from lib.mcp.client import _bridge as bridge_module
 from lib.mcp.health_probe import (HEALTH_PROBE_SCHEMA, classify_probe_result,
                                   validate_health_probe)
 from lib.mcp.registry import get_catalog_entry
@@ -55,15 +44,8 @@ COVERS: dict[str, list[str]] = {
         'test_validate_health_probe_matches_python',
         'test_classify_probe_result_matches_python',
         'test_schema_and_markers_match_python',
-        'test_custom_server_config_declares_probe_on_both',
-        'test_custom_server_without_probe_is_noop_on_both',
-    ],
-    'test_mcp_cred_health.py': [
-        'test_overleaf_catalog_probe_spec_on_both',
-        'test_probe_verdicts_on_both',
-        'test_probe_noop_without_spec_or_connection_on_both',
-        'test_cred_probe_due_gates_on_interval_on_both',
-        'test_disconnect_drops_cred_health_on_both',
+        'test_custom_server_config_declares_probe_on_rust',
+        'test_custom_server_without_probe_is_noop_on_rust',
     ],
     'test_mcp_browser_credentials.py': [
         'test_overleaf_declares_its_browser_cookie_through_the_rust_catalog',
@@ -71,16 +53,17 @@ COVERS: dict[str, list[str]] = {
         'test_unusable_browser_state_on_both',
         'test_an_unreachable_bridge_owner_counts_as_no_browser_on_both',
         'test_learning_scenarios_on_both',
-        'test_bridge_scenarios_on_both',
-        'test_failed_renewal_reconnect_keeps_the_expired_verdict_on_both',
-        'test_a_failed_connect_renews_before_the_next_attempt_on_both',
-        'test_learning_pass_asks_once_per_value_on_both',
+        'test_bridge_scenarios_on_rust',
+        'test_failed_renewal_reconnect_keeps_the_expired_verdict_on_rust',
+        'test_a_failed_connect_renews_before_the_next_attempt_on_rust',
+        'test_learning_pass_asks_once_per_value_on_rust',
         'test_failure_notice_matches_python',
     ],
     'test_mcp_online_docs_catalog.py': [
-        'test_catalog_probe_specs_on_both',
+        'test_catalog_probe_specs_on_rust',
         'test_reviewed_read_only_rule_matches_python',
-        'test_bridge_folds_the_review_into_the_read_partition_on_both',
+        'test_bridge_folds_the_review_into_the_read_partition_on_rust',
+        'cargo:tests/credentials.rs::a_changed_review_rebuilds_an_identical_catalog',
     ],
     'test_shared_sso_configuration.py': [
         'test_internal_sso_entries_reach_the_rust_child_environment',
@@ -91,6 +74,16 @@ COVERS: dict[str, list[str]] = {
     ],
     'test_stdio_vault_env_references.py': [
         'test_vault_references_resolve_like_python',
+    ],
+}
+
+RETIRED_COVERS: dict[str, list[str]] = {
+    'test_mcp_cred_health.py': [
+        'test_overleaf_catalog_probe_spec_on_rust',
+        'test_probe_verdicts_on_rust',
+        'test_probe_noop_without_spec_or_connection_on_rust',
+        'test_cred_probe_due_gates_on_interval_on_rust',
+        'test_disconnect_drops_cred_health_on_rust',
     ],
 }
 
@@ -183,7 +176,6 @@ class World:
         mp.setattr(credentials_vault, 'get_entry', self.vault.get)
         mp.setattr(credentials_vault, 'set_entry', self._set_entry)
         record = lambda event, **fields: self.audits.append((event, fields))  # noqa: E731
-        mp.setattr(bridge_module, 'audit_log', record)
         mp.setattr(browser_credentials, 'audit_log', record)
         _clear_sticky_clients()
         return self
@@ -374,25 +366,7 @@ def test_schema_and_markers_match_python(host):
         'text': '{"ok": false, "login_required": true}', 'spec': spec}, timeout=30)[0] == 'expired'
 
 
-# ── Bridge probes (test_mcp_cred_health / custom servers) ─────────────────────
-
-
-def _python_probe_bridge(name, config, tool, outcome):
-    """The oracle tests' bridge: a fake connected server whose call_tool returns ``outcome``."""
-    import lib.mcp.client as mc
-    bridge = bridge_module.MCPBridge()
-    handle = mc._MCPServerHandle(name, config)
-    handle.session = object()
-    bridge._servers[name] = handle
-    seen = {}
-
-    def _fake_call_tool(namespaced, arguments, *, timeout_override=None):
-        seen['timeout'] = timeout_override
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-    bridge.call_tool = _fake_call_tool
-    return bridge, seen
+# ── Bridge probes (retired test_mcp_cred_health / custom servers) ────────────
 
 
 def _rust_probe_bridge(rust, name, config, tool, outcome):
@@ -408,12 +382,12 @@ def _verdict(record):
     return None if record is None else (record['status'], record['detail'])
 
 
-def test_overleaf_catalog_probe_spec_on_both(worlds, rust_side):
+def test_overleaf_catalog_probe_spec_on_rust(worlds, rust_side):
     rust = rust_side(worlds('rust').activate(), owner=None)
     rust.bridge.connect_server('overleaf', rust.row(STALE))
-    python = validate_health_probe(get_catalog_entry('overleaf')['health_probe'], server='overleaf')
+    expected = validate_health_probe(get_catalog_entry('overleaf')['health_probe'], server='overleaf')
     spec = rust.credentials('cred_probe_spec', name='overleaf')
-    assert spec == python
+    assert spec == expected
     assert 'overleaf_session' in spec['fail_patterns']
     assert 'session cookie has expired' in spec['fail_patterns']
 
@@ -427,67 +401,55 @@ PROBE_OUTCOMES = [
 
 
 @pytest.mark.parametrize('outcome', PROBE_OUTCOMES, ids=['expired', 'ok', 'raised'])
-def test_probe_verdicts_on_both(worlds, rust_side, outcome):
-    from lib.mcp.types import MCP_CRED_PROBE_TIMEOUT
-    python_bridge, seen = _python_probe_bridge('overleaf', {}, 'list_projects', outcome)
-    python = _verdict(python_bridge._run_cred_probe('overleaf'))
-    assert seen['timeout'] == MCP_CRED_PROBE_TIMEOUT
+def test_probe_verdicts_on_rust(worlds, rust_side, outcome):
     rust = rust_side(worlds('rust').activate(), owner=None)
     _rust_probe_bridge(rust, 'overleaf', {'env': {'OVERLEAF_SESSION': STALE}}, 'list_projects', outcome)
+    spec = rust.credentials('cred_probe_spec', name='overleaf')
     record = rust.credentials('run_cred_probe', name='overleaf')
-    assert _verdict(record) == python
-    assert _verdict(rust.credentials('get_cred_health', name='overleaf')) == python
-    assert record['status'] == {0: 'expired', 1: 'ok', 2: 'unknown'}[PROBE_OUTCOMES.index(outcome)]
+    assert _verdict(rust.credentials('get_cred_health', name='overleaf')) == _verdict(record)
+    if isinstance(outcome, Exception):
+        assert record['status'] == 'unknown'
+        assert 'connection reset' in record['detail']
+    else:
+        expected = classify_probe_result(outcome, spec)
+        assert _verdict(record) == expected
+        assert record['status'] == ('expired' if outcome == PROBE_OUTCOMES[0] else 'ok')
 
 
-def test_probe_noop_without_spec_or_connection_on_both(worlds, rust_side):
-    python_bridge, _ = _python_probe_bridge('my-custom', {}, 'whoami', 'ok')
-    assert python_bridge._cred_probe_spec('my-custom') is None
+def test_probe_noop_without_spec_or_connection_on_rust(worlds, rust_side):
     rust = rust_side(worlds('rust').activate(), owner=None)
+    expected = validate_health_probe(get_catalog_entry('overleaf')['health_probe'], server='overleaf')
     # The catalog spec resolves, but nothing is connected to probe.
-    assert rust.credentials('cred_probe_spec', name='overleaf') == \
-        bridge_module.MCPBridge()._cred_probe_spec('overleaf')
+    assert rust.credentials('cred_probe_spec', name='overleaf') == expected
     for method in ('run_cred_probe', 'get_cred_health'):
         assert rust.credentials(method, name='overleaf') is None
-    assert bridge_module.MCPBridge()._run_cred_probe('overleaf') is None
     _rust_probe_bridge(rust, 'my-custom', {}, 'whoami', 'ok')
     for method in ('cred_probe_spec', 'run_cred_probe', 'get_cred_health'):
         assert rust.credentials(method, name='my-custom') is None
     assert rust.calls() == []
 
 
-def test_custom_server_config_declares_probe_on_both(worlds, rust_side):
+def test_custom_server_config_declares_probe_on_rust(worlds, rust_side):
     config = {'health_probe': {'tool': 'status', 'fail_patterns': ['boom expired']}}
-    python_bridge, _ = _python_probe_bridge('mycustom', {'command': 'my-cli', **config}, 'status',
-                                            'service reports: BOOM EXPIRED token')
-    python_spec = python_bridge._cred_probe_spec('mycustom')
-    python = _verdict(python_bridge._run_cred_probe('mycustom'))
+    expected_spec = validate_health_probe(config['health_probe'], server='mycustom')
+    text = 'service reports: BOOM EXPIRED token'
     rust = rust_side(worlds('rust').activate(), owner=None)
-    _rust_probe_bridge(rust, 'mycustom', config, 'status', 'service reports: BOOM EXPIRED token')
-    assert rust.credentials('cred_probe_spec', name='mycustom') == python_spec
-    assert _verdict(rust.credentials('run_cred_probe', name='mycustom')) == python
-    assert python[0] == 'expired'
+    _rust_probe_bridge(rust, 'mycustom', config, 'status', text)
+    assert rust.credentials('cred_probe_spec', name='mycustom') == expected_spec
+    verdict = _verdict(rust.credentials('run_cred_probe', name='mycustom'))
+    assert verdict == classify_probe_result(text, expected_spec)
+    assert verdict[0] == 'expired'
 
 
-def test_custom_server_without_probe_is_noop_on_both(worlds, rust_side):
-    python_bridge, _ = _python_probe_bridge('plain', {'command': 'x'}, 'status', 'ok')
-    assert python_bridge._cred_probe_spec('plain') is None
-    assert python_bridge._run_cred_probe('plain') is None
+def test_custom_server_without_probe_is_noop_on_rust(worlds, rust_side):
     rust = rust_side(worlds('rust').activate(), owner=None)
     _rust_probe_bridge(rust, 'plain', {}, 'status', 'ok')
     assert rust.credentials('cred_probe_spec', name='plain') is None
     assert rust.credentials('run_cred_probe', name='plain') is None
 
 
-def test_cred_probe_due_gates_on_interval_on_both(worlds, rust_side, monkeypatch):
+def test_cred_probe_due_gates_on_interval_on_rust(worlds, rust_side):
     from lib.mcp.types import MCP_CRED_PROBE_INTERVAL
-    python_bridge, _ = _python_probe_bridge('overleaf', {}, 'list_projects', 'ok')
-    python = [python_bridge._cred_probe_due('overleaf')]
-    python_bridge._run_cred_probe('overleaf')
-    python.append(python_bridge._cred_probe_due('overleaf'))
-    python_bridge._cred_probe_ts['overleaf'] = time.time() - (MCP_CRED_PROBE_INTERVAL + 1)
-    python.append(python_bridge._cred_probe_due('overleaf'))
-
     rust = rust_side(worlds('rust').activate(), owner=None, interval=str(MCP_CRED_PROBE_INTERVAL))
     _rust_probe_bridge(rust, 'overleaf', {'env': {'OVERLEAF_SESSION': STALE}}, 'list_projects', 'ok')
     rust.settle()  # the connect-time probe
@@ -498,15 +460,11 @@ def test_cred_probe_due_gates_on_interval_on_both(worlds, rust_side, monkeypatch
     assert rust.credentials('sweep', name='overleaf') is False
     rust.credentials('age_cred_probe', name='overleaf', seconds=MCP_CRED_PROBE_INTERVAL + 1)
     observed.append(rust.credentials('cred_probe_due', name='overleaf'))
-    assert observed == python == [True, False, True]
+    assert observed == [True, False, True]
     assert rust.calls() == [STALE, STALE]  # connect-time probe + one sweep probe
 
 
-def test_disconnect_drops_cred_health_on_both(worlds, rust_side):
-    python_bridge, _ = _python_probe_bridge('overleaf', {}, 'list_projects',
-                                            'Error fetching projects — session cookie has expired')
-    python_bridge._run_cred_probe('overleaf')
-    python_bridge._disconnect_one('overleaf', forget=True)
+def test_disconnect_drops_cred_health_on_rust(worlds, rust_side):
     rust = rust_side(worlds('rust').activate(), owner=None)
     _rust_probe_bridge(rust, 'overleaf', {'env': {'OVERLEAF_SESSION': STALE}}, 'list_projects',
                        'Error fetching projects — session cookie has expired')
@@ -514,8 +472,6 @@ def test_disconnect_drops_cred_health_on_both(worlds, rust_side):
     rust.host.call('disconnect_server', {'owner_user_id': None, 'name': 'overleaf', 'forget': True},
                    timeout=30)
     assert rust.credentials('get_cred_health', name='overleaf') is None
-    assert python_bridge.get_cred_health('overleaf') is None
-    assert 'overleaf' not in python_bridge._cred_probe_ts
 
 
 # ── Browser credentials: declared cookies, renewal, learning ─────────────────
@@ -842,37 +798,6 @@ def _strip_error(text):
     return text[len('MCP Error: '):] if text.startswith('MCP Error: ') else text
 
 
-def _python_bridge_run(world, setup):
-    """Run one bridge scenario through the oracle tests' stubbed bridge."""
-    from lib.mcp.stdio_environment import resolve_vault_env_references
-    world.make_row = oracle._overleaf_row
-    spec = setup(world)
-    bridge, _, calls = oracle._bridge(spec['live'], **spec['bridge'])
-    connects, fake_connect = [], bridge.connect_server
-
-    def _connect(name, srv_cfg):
-        # The session the started child holds (what the Rust side's server logs).
-        connects.append(resolve_vault_env_references(srv_cfg['env'])['OVERLEAF_SESSION'])
-        return fake_connect(name, srv_cfg)
-    bridge.connect_server = _connect
-    observed = {}
-    if spec['action'] == 'probe':
-        observed['result'] = bridge._run_cred_probe('overleaf')['status']
-    elif spec['action'] == 'reconnect':
-        bridge._reconnect_server('overleaf')
-    else:
-        result = bridge.call_tool(spec['action'], {})
-        observed['result'] = (bool(getattr(result, 'is_error', False)), _strip_error(str(result)))
-    health = bridge.get_cred_health('overleaf')
-    observed.update(
-        connects=connects,
-        calls=list(calls), audits=[e for e, _ in world.audits],
-        stored=(world.row('overleaf') or {}).get('env'),
-        health=None if health is None else health['status'],
-        get_cookies=_commands(world.browser), vault=dict(world.vault))
-    return observed
-
-
 def _rust_bridge_run(world, rust, setup):
     world.make_row = rust.row
     spec = setup(world)
@@ -969,17 +894,11 @@ BRIDGE_SCENARIOS = _bridge_scenarios()
 
 
 @pytest.mark.parametrize('name', sorted(BRIDGE_SCENARIOS))
-def test_bridge_scenarios_on_both(worlds, rust_side, monkeypatch, name, caplog):
+def test_bridge_scenarios_on_rust(worlds, rust_side, name, caplog):
     caplog.set_level(logging.DEBUG)
-    monkeypatch.setattr(bridge_module, 'MCP_CRED_PROBE_INTERVAL', -1)
-    python_world = worlds('python').activate()
-    python = _python_bridge_run(python_world, BRIDGE_SCENARIOS[name])
     rust_world = worlds('rust').activate()
     rust = _rust_bridge_run(rust_world, rust_side(rust_world), BRIDGE_SCENARIOS[name])
     rust_calls = rust.pop('calls')
-    python_calls = python.pop('calls')
-    assert rust == python
-    assert rust_calls == python_calls
     _no_secret(caplog.text + repr(rust_world.audits))
     renewed = ['mcp_credential_expired', 'mcp_credential_refreshed', 'mcp_reconnect']
     ok_read = (False, OK_TEXT)
@@ -1017,18 +936,7 @@ def test_bridge_scenarios_on_both(worlds, rust_side, monkeypatch, name, caplog):
         assert rust['vault'] == {'overleaf_session': FRESH}
 
 
-def test_failed_renewal_reconnect_keeps_the_expired_verdict_on_both(worlds, rust_side, monkeypatch):
-    monkeypatch.setattr(bridge_module, 'MCP_CRED_PROBE_INTERVAL', -1)
-    python_world = worlds('python').activate()
-    python_world.upsert('overleaf', oracle._overleaf_row(STALE))
-    bridge, _, _ = oracle._bridge(STALE)
-
-    def _broken_connect(name, srv_cfg):
-        raise RuntimeError('server failed to start')
-    bridge.connect_server = _broken_connect
-    python = (bridge._run_cred_probe('overleaf')['status'],
-              python_world.row('overleaf')['env']['OVERLEAF_SESSION'])
-
+def test_failed_renewal_reconnect_keeps_the_expired_verdict_on_rust(worlds, rust_side):
     rust_world = worlds('rust').activate()
     rust = rust_side(rust_world)
     rust_world.upsert('overleaf', rust.row(STALE))
@@ -1038,17 +946,10 @@ def test_failed_renewal_reconnect_keeps_the_expired_verdict_on_both(worlds, rust
     # The renewed row's launcher cannot start: the reconnect fails.
     observed = (rust.credentials('run_cred_probe', name='overleaf')['status'],
                 rust_world.row('overleaf')['env']['OVERLEAF_SESSION'])
-    assert observed == python == ('expired', FRESH)
+    assert observed == ('expired', FRESH)
 
 
-def test_a_failed_connect_renews_before_the_next_attempt_on_both(worlds, rust_side, monkeypatch):
-    monkeypatch.setattr(bridge_module, 'MCP_CRED_PROBE_INTERVAL', -1)
-    python_world = worlds('python').activate()
-    python_world.upsert('overleaf', oracle._overleaf_row(STALE))
-    bridge, connects, _ = oracle._bridge(STALE, parked=True, failing=True)
-    bridge._reconnect_server('overleaf')
-    python = [row['env']['OVERLEAF_SESSION'] for row in connects]
-
+def test_a_failed_connect_renews_before_the_next_attempt_on_rust(worlds, rust_side):
     rust_world = worlds('rust').activate()
     rust = rust_side(rust_world)
     rust_world.upsert('overleaf', rust.row(STALE))
@@ -1067,40 +968,28 @@ def test_a_failed_connect_renews_before_the_next_attempt_on_both(worlds, rust_si
     starts = len(rust.starts())
     rust.host.call('reconnect_server', params, timeout=60)
     rust.settle()
-    assert rust.starts()[starts:] == python == [FRESH]
+    assert rust.starts()[starts:] == [FRESH]
     assert rust_world.row('overleaf')['env']['OVERLEAF_SESSION'] == FRESH
 
 
-def test_learning_pass_asks_once_per_value_on_both(worlds, rust_side):
-    def scenario(world, side):
-        world.upsert('notes', oracle._custom_row(NOTES_SESSION=oracle.NOTES))
-        world.browser.jar = [oracle._cookie('user', oracle.NOTES, '.notes.example', http_only=False)]
-        asked = []
-        if side is None:
-            bridge = bridge_module.MCPBridge(owner_user_id=OWNER)
-            for _ in range(2):
-                assert bridge._learn_browser_credentials_async('notes')
-                deadline = time.monotonic() + 5
-                while bridge._credential_learning_inflight:
-                    assert time.monotonic() < deadline
-                    time.sleep(0.01)
-                asked.append(len(world.browser.of('match_cookies')))
-        else:
-            for _ in range(2):
-                assert side.credentials('learn', name='notes') is True
-                asked.append(len(world.browser.of('match_cookies')))
-        return {'asked': asked, 'bindings': credential_bindings_python(world, 'notes')}
-    python_world = worlds('python').activate()
-    python = scenario(python_world, None)
+def test_learning_pass_asks_once_per_value_on_rust(worlds, rust_side):
     rust_world = worlds('rust').activate()
-    rust = scenario(rust_world, rust_side(rust_world))
-    assert rust == python == {'asked': [2, 2], 'bindings': {}}
+    side = rust_side(rust_world)
+    rust_world.upsert('notes', oracle._custom_row(NOTES_SESSION=oracle.NOTES))
+    rust_world.browser.jar = [oracle._cookie('user', oracle.NOTES, '.notes.example', http_only=False)]
+    asked = []
+    for _ in range(2):
+        assert side.credentials('learn', name='notes') is True
+        asked.append(len(rust_world.browser.of('match_cookies')))
+    assert {'asked': asked, 'bindings': credential_bindings_python(rust_world, 'notes')} == {
+        'asked': [2, 2], 'bindings': {},
+    }
 
 
 # ── Catalog facts: online docs entries and the reviewed-read override ────────
 
 
-def test_catalog_probe_specs_on_both(worlds, rust_side):
+def test_catalog_probe_specs_on_rust(worlds, rust_side):
     rust = rust_side(worlds('rust').activate(), owner=None)
     for server in ('kdocs', 'tencent-docs', 'overleaf'):
         rust.bridge.connect_server(server, {'command': str(rust.shim), 'args': []})
@@ -1131,33 +1020,35 @@ def test_reviewed_read_only_rule_matches_python(host):
         'owner_user_id': None, 'name': 'kdocs', 'config': _kdocs_config()}, timeout=30)
 
 
-def test_bridge_folds_the_review_into_the_read_partition_on_both(host, tmp_path, monkeypatch):
-    """Both clients classify the catalog a kdocs endpoint lists: the review adds
+def test_bridge_folds_the_review_into_the_read_partition_on_rust(host):
+    """Rust classifies the catalog a kdocs endpoint lists: the review adds
     read-only classification only at the catalog endpoint, and server
     annotations stay the vendor's own evidence."""
-    from types import SimpleNamespace
-
-    from lib.mcp.client._bridge import MCPBridge, _MCPServerHandle
-
-    def tool(name, read_only=False):
-        return SimpleNamespace(name=name, description=name,
-                               inputSchema={'type': 'object', 'properties': {}},
-                               annotations={'readOnlyHint': read_only, 'destructiveHint': True})
-    tools = [tool('sheet.get_range_data'), tool('sheet.update_range_data'),
-             tool('server_declared_read', read_only=True)]
-    for config in (_kdocs_config(), _kdocs_config(url='https://example.invalid/mcp')):
-        python = MCPBridge()
-        handle = _MCPServerHandle('kdocs', config)
-        python._servers['kdocs'] = handle
-        python._replace_server_catalog('kdocs', handle, tools)
-        expected = python.get_tool_safety()
-        rows = [host.call('index_tool', {'server': 'kdocs', 'tool': {
-            'name': t.name, 'description': t.description, 'inputSchema': t.inputSchema,
-            'annotations': t.annotations}, 'catalog_version': ''}, timeout=30) for t in tools]
+    tools = [
+        {'name': 'sheet.get_range_data', 'description': 'sheet.get_range_data',
+         'inputSchema': {'type': 'object', 'properties': {}},
+         'annotations': {'readOnlyHint': False, 'destructiveHint': True}},
+        {'name': 'sheet.update_range_data', 'description': 'sheet.update_range_data',
+         'inputSchema': {'type': 'object', 'properties': {}},
+         'annotations': {'readOnlyHint': False, 'destructiveHint': True}},
+        {'name': 'server_declared_read', 'description': 'server_declared_read',
+         'inputSchema': {'type': 'object', 'properties': {}},
+         'annotations': {'readOnlyHint': True, 'destructiveHint': True}},
+    ]
+    for config, reviewed_read in (
+        (_kdocs_config(), True),
+        (_kdocs_config(url='https://example.invalid/mcp'), False),
+    ):
+        rows = [host.call('index_tool', {'server': 'kdocs', 'tool': t, 'catalog_version': ''},
+                          timeout=30) for t in tools]
         reviewed = set(host.call('credentials.reviewed_read_only', {
             'owner_user_id': None, 'name': 'kdocs', 'config': config}, timeout=30))
         rust = {row['namespaced_name']: row['read_only_hint'] or row['tool_name'] in reviewed for row in rows}
-        assert rust == expected, config
+        assert rust == {
+            'mcp__kdocs__sheet_get_range_data': reviewed_read,
+            'mcp__kdocs__sheet_update_range_data': False,
+            'mcp__kdocs__server_declared_read': True,
+        }, config
         assert all(row['annotations']['readOnlyHint'] is (row['tool_name'] == 'server_declared_read')
                    for row in rows)
 

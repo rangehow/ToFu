@@ -1,10 +1,10 @@
-"""Shared fixtures for the Rust MCP client parity suites (packages/tofu-mcp).
+"""Shared fixtures for the Rust MCP client suites (packages/tofu-mcp).
 
 The host binary comes from ``TOFU_MCP_HOST_BIN``, else Cargo builds it into a
 target directory under pytest's temporary root. Every server is the recorded
 session replay (tests/fixtures/mcp_sessions/replay_server.py) launched through
-a ``hope-mcp``-named shim, so the Hope queue guard applies to it, and both
-clients share the tool cache, runtime base and Hope policy location of the test.
+a ``hope-mcp``-named shim, so the Hope queue guard applies to it, and tests
+share the isolated tool cache, runtime base and Hope policy location.
 """
 from __future__ import annotations
 
@@ -116,13 +116,6 @@ def rust_host(mcp_host_binary, scene):
     host.call('configure', scene.host_settings(), timeout=30)
     yield host
     host.close()
-
-
-def python_bridge(monkeypatch, owner: int | None = 1):
-    from lib.mcp.client import MCPBridge
-    bridge = MCPBridge(owner_user_id=owner)
-    monkeypatch.setattr(bridge, '_stored_server_config', lambda name, refresh_browser=False: (None, None))
-    return bridge
 
 
 def outcome(call):

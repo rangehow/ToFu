@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from tests.mcp_protocol.rust_parity_support import mcp_host_binary, python_bridge, scene  # noqa: F401  (fixtures)
+from tests.mcp_protocol.rust_parity_support import mcp_host_binary, scene  # noqa: F401  (fixtures)
 from tests.mcp_protocol.test_mcp_remote_transport import (
     _SERVER_SRC, SECRET, _CN_LOCAL_IDS, _amap_cfg, _free_port, _remote_cfg, _vault_remote_cfg,
 )
@@ -302,7 +302,7 @@ def _connect_error(bridge, name, cfg) -> str:
 
 
 def _both(monkeypatch, rust):
-    return [('python', python_bridge(monkeypatch)), ('rust', rust)]
+    return [('rust', rust)]
 
 
 def _disconnect(bridge):
@@ -487,32 +487,26 @@ def test_network_get_follows_the_plan_and_reports(authority, net, rust):
 
 # ── test_mcp_remote_transport.py against the Rust client ─────────────
 
-def test_authenticated_remote_server_is_reachable_through_both_clients(auth_server, rust, monkeypatch):
-    results = {}
-    for client, bridge in _both(monkeypatch, rust):
-        try:
-            tools = bridge.connect_server('authcheck', _remote_cfg(auth_server))
-            assert {getattr(t, 'name', t) for t in tools} == TOOLS, client
-            results[client] = bridge.call_tool('mcp__authcheck__whoami', {})
-        finally:
-            _disconnect(bridge)
-    assert 'authenticated-ok' in str(results['rust'])
-    assert results['rust'] == results['python']
+def test_authenticated_remote_server_is_reachable_through_both_clients(auth_server, rust):
+    try:
+        tools = rust.connect_server('authcheck', _remote_cfg(auth_server))
+        assert set(tools) == TOOLS
+        result = rust.call_tool('mcp__authcheck__whoami', {})
+    finally:
+        _disconnect(rust)
+    assert 'authenticated-ok' in str(result)
 
 
-def test_application_document_and_cancellation_cross_real_http_mcp_in_rust(auth_server, rust, monkeypatch):
+def test_application_document_and_cancellation_cross_real_http_mcp_in_rust(auth_server, rust):
     from lib.mcp.documents import decode_document
 
-    results = {}
-    for client, bridge in _both(monkeypatch, rust):
-        try:
-            bridge.connect_server('papers', _remote_cfg(auth_server))
-            results[client] = bridge.call_tool('mcp__papers__paper_document', {})
-        finally:
-            _disconnect(bridge)
-    assert '[Truncated:' in results['rust']
-    assert decode_document(results['rust']) == {'build_id': 'a' * 32, 'chunk': 'x' * 201000}
-    assert results['rust'] == results['python']
+    try:
+        rust.connect_server('papers', _remote_cfg(auth_server))
+        result = rust.call_tool('mcp__papers__paper_document', {})
+    finally:
+        _disconnect(rust)
+    assert '[Truncated:' in result
+    assert decode_document(result) == {'build_id': 'a' * 32, 'chunk': 'x' * 201000}
 
     try:
         rust.connect_server('papers', _remote_cfg(auth_server))
@@ -568,21 +562,20 @@ def vault_host(mcp_host_binary, scene, monkeypatch):
         host.close()
 
 
-def test_a_vault_reference_fills_header_and_url_placeholders_in_rust(auth_server, vault_host, monkeypatch):
-    for client, bridge in [('python', python_bridge(monkeypatch)),
-                           ('rust', vault_host({'rollinggo_api_key': SECRET}))]:
-        cfg = {**_vault_remote_cfg(auth_server + '?key=${ROLLINGGO_API_KEY}'), 'headers': {}}
-        try:
-            bridge.connect_server('rollinggo', cfg)
-            assert 'authenticated-ok' in str(bridge.call_tool('mcp__rollinggo__whoami', {})), client
-        finally:
-            _disconnect(bridge)
-        bridge = bridge if client == 'python' else vault_host({'rollinggo_api_key': SECRET})
-        try:
-            bridge.connect_server('rollinggo', _vault_remote_cfg(auth_server))
-            assert 'authenticated-ok' in str(bridge.call_tool('mcp__rollinggo__whoami', {})), client
-        finally:
-            _disconnect(bridge)
+def test_a_vault_reference_fills_header_and_url_placeholders_in_rust(auth_server, vault_host):
+    bridge = vault_host({'rollinggo_api_key': SECRET})
+    cfg = {**_vault_remote_cfg(auth_server + '?key=${ROLLINGGO_API_KEY}'), 'headers': {}}
+    try:
+        bridge.connect_server('rollinggo', cfg)
+        assert 'authenticated-ok' in str(bridge.call_tool('mcp__rollinggo__whoami', {}))
+    finally:
+        _disconnect(bridge)
+    bridge = vault_host({'rollinggo_api_key': SECRET})
+    try:
+        bridge.connect_server('rollinggo', _vault_remote_cfg(auth_server))
+        assert 'authenticated-ok' in str(bridge.call_tool('mcp__rollinggo__whoami', {}))
+    finally:
+        _disconnect(bridge)
 
 
 def test_an_unset_vault_entry_names_the_key_and_sends_nothing_in_rust(vault_host, monkeypatch, net, authority):
@@ -590,21 +583,19 @@ def test_an_unset_vault_entry_names_the_key_and_sends_nothing_in_rust(vault_host
     authority.plan = [('pool:proxy', proxy.url)]
     import lib.credentials_vault as credentials_vault
     monkeypatch.setattr(credentials_vault, 'get_entry', {}.get)
-    for client, bridge in [('python', python_bridge(monkeypatch)), ('rust', vault_host({}))]:
-        message = _connect_error(bridge, 'rollinggo', _vault_remote_cfg('http://127.0.0.1:9/mcp'))
-        assert 'ROLLINGGO_API_KEY' in message and 'rollinggo_api_key' in message, (client, message)
+    message = _connect_error(vault_host({}), 'rollinggo', _vault_remote_cfg('http://127.0.0.1:9/mcp'))
+    assert 'ROLLINGGO_API_KEY' in message and 'rollinggo_api_key' in message, message
     assert proxy.heads == []
 
 
-def test_an_unreferenced_vault_entry_is_not_required_in_rust(auth_server, vault_host, monkeypatch):
+def test_an_unreferenced_vault_entry_is_not_required_in_rust(auth_server, vault_host):
     cfg = {**_remote_cfg(auth_server),
            'env': {'ROLLINGGO_API_KEY': 'vault:rollinggo_api_key', 'UNUSED': 'vault:not_configured'}}
-    for client, bridge in [('python', python_bridge(monkeypatch)),
-                           ('rust', vault_host({'rollinggo_api_key': SECRET}))]:
-        try:
-            assert {getattr(t, 'name', t) for t in bridge.connect_server('rollinggo', cfg)} == TOOLS, client
-        finally:
-            _disconnect(bridge)
+    bridge = vault_host({'rollinggo_api_key': SECRET})
+    try:
+        assert set(bridge.connect_server('rollinggo', cfg)) == TOOLS
+    finally:
+        _disconnect(bridge)
 
 
 def test_query_param_credential_reaches_the_server_through_rust(auth_server, rust, monkeypatch):

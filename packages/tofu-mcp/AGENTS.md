@@ -1,10 +1,12 @@
 # Rust MCP client
 
-This crate is Phase 5 of `docs/RUST_REWRITE_EVIDENCE.md`: Tofu's MCP client
-(`lib/mcp`) on rmcp. The product does not use it yet. The Python `lib/mcp`
-package is the oracle, and the parity status and known differences are listed
-in that document under "Phase 5 progress". When behaviour changes, change
-Python first, then port it and rerun the parity suites.
+This crate is Phase 5 of `docs/RUST_REWRITE_EVIDENCE.md`: Tofu's **sole** MCP
+client on rmcp (`tofu-mcp-host`). The legacy Python bridge
+(`lib/mcp/client/_bridge.py` and `lib/mcp/client/_coerce.py`) was deleted in
+the Phase 5 cutover — `lib/mcp/client/_state.py::local_bridge()` requires
+`tofu-mcp-host` and fails closed with `RustHostError` when no binary is built
+or installed. See `docs/RUST_REWRITE_EVIDENCE.md` ("Phase 5 progress") for
+cutover status and verification evidence.
 
 ## Modules
 
@@ -55,10 +57,12 @@ under `nice -n 19 ionice -c3` while the host is loaded.
 1. Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and
    `cargo fmt --check`. `tests/recorded_session.rs` needs `python3`, or set
    `REPLAY_PYTHON`.
-2. Run the Python parity suites, one file per process on a loaded host:
-   `TOFU_MCP_HOST_BIN=<target>/debug/tofu-mcp-host PYTHONPATH=<repo> <repo>/.venv/bin/python3 -m pytest -q tests/mcp_protocol/test_rust_<area>_parity.py`,
-   then `tests/mcp_protocol/test_rust_coverage_map.py`: every oracle file in
-   `tests/mcp_protocol` must be named in some suite's `COVERS`. Without the
+2. Run the Python contract suites, one file per process on a loaded host:
+   `TOFU_MCP_HOST_BIN=<target>/release/tofu-mcp-host PYTHONPATH=<repo> <repo>/.venv/bin/python3 -m pytest -q tests/mcp_protocol/test_rust_<area>_parity.py`,
+   then `tests/mcp_protocol/test_rust_coverage_map.py`: every surviving oracle
+   file in `tests/mcp_protocol` must be named in some suite's `COVERS` and
+   every retired Python-bridge oracle file in `RETIRED_COVERS`. Without the
    variable, the suites build the binary with Cargo.
-3. If the Python bridge's outcomes change on purpose, regenerate the golden
-   file with `.venv/bin/python3 packages/tofu-mcp/scripts/gen_session_golden.py`.
+3. If the Rust host's recorded-session outcomes change on purpose, regenerate
+   the golden file with
+   `TOFU_MCP_HOST_BIN=<target>/release/tofu-mcp-host .venv/bin/python3 packages/tofu-mcp/scripts/gen_session_golden.py`.

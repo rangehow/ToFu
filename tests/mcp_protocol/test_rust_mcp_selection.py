@@ -1,12 +1,11 @@
-"""The production owner-bridge factory selects the Rust host.
+"""The production owner-bridge factory requires the Rust ``tofu-mcp-host``.
 
 ``host_binary()`` resolves ``tofu-mcp-host`` in priority order:
 ``TOFU_MCP_HOST_BIN`` (fail-closed when set to a non-executable path) >
 ``PATH`` > ``packages/tofu-mcp/target/release/tofu-mcp-host``.
-``local_bridge()`` / ``get_bridge()`` selects ``RustMCPBridge`` automatically
-whenever ``host_binary()`` finds a binary — without importing
-``lib.mcp.client._bridge`` — and falls back to the retained Python bridge only
-when no compiled binary exists on disk.
+``local_bridge()`` / ``get_bridge()`` selects ``RustMCPBridge`` and fails closed
+with ``RustHostError`` naming ``packages/tofu-mcp`` when no binary exists —
+the retired Python MCP bridge has been deleted.
 """
 from __future__ import annotations
 
@@ -220,22 +219,23 @@ def test_local_bridge_fails_closed_on_invalid_explicit_env(compiled_host_binary,
     assert mcp_client._bridges == {}
 
 
-def test_local_bridge_keeps_python_without_a_selected_binary(monkeypatch, tmp_path):
+def test_local_bridge_fails_closed_when_no_host_binary_exists(monkeypatch, tmp_path):
     empty_path = tmp_path / 'empty-path'
     empty_path.mkdir()
     monkeypatch.delenv(BINARY_ENV, raising=False)
     monkeypatch.setenv('PATH', str(empty_path))
     monkeypatch.setattr(rust_host, '_RELEASE_BINARY', tmp_path / 'missing' / 'tofu-mcp-host')
 
-    bridge = mcp_client.get_bridge(1)
-    assert not isinstance(bridge, RustMCPBridge)
-    assert bridge.connect_all() == {}
+    with pytest.raises(RustHostError, match='packages/tofu-mcp') as caught:
+        mcp_client.get_bridge(1)
+    assert caught.value.kind == 'unavailable'
+    assert mcp_client._bridges == {}
 
 
-def test_local_bridge_and_relay_never_import_python_bridge_when_rust_host_is_present(
-    compiled_host_binary, tmp_path
-):
-    """Production Rust path must never load ``lib.mcp.client._bridge``."""
+def test_python_bridge_is_deleted_and_not_exported(compiled_host_binary, tmp_path):
+    """Zero dual MCP path: the Python bridge files are deleted and never exported."""
+    assert not (REPO / 'lib' / 'mcp' / 'client' / '_bridge.py').exists()
+    assert not (REPO / 'lib' / 'mcp' / 'client' / '_coerce.py').exists()
     env = {
         **os.environ,
         'PYTHONPATH': str(REPO),
@@ -243,13 +243,15 @@ def test_local_bridge_and_relay_never_import_python_bridge_when_rust_host_is_pre
         'TOFU_MCP_CACHE_DIR': str(tmp_path / 'mcp-cache'),
     }
     probe = (
-        'import sys\n'
         'import lib.mcp\n'
+        'import lib.mcp.client as client\n'
         'from lib.mcp import get_bridge\n'
         'from lib.mcp.bridge_relay import catalog_snapshot_row\n'
         'from lib.mcp.client import disconnect_all_bridges\n'
         'from lib.mcp.rust_host import RustMCPBridge\n'
-        'assert "lib.mcp.client._bridge" not in sys.modules, "imported eagerly"\n'
+        'assert not hasattr(lib.mcp, "MCP" + "Bridge")\n'
+        'assert not hasattr(client, "MCP" + "Bridge")\n'
+        'assert not hasattr(client, "_MCP" + "ServerHandle")\n'
         'row = catalog_snapshot_row({"server_name": "s", "tool_name": "t", '
         '"namespaced_name": "mcp__s__t", "openai_def": {}})\n'
         'assert row["server_id"] == "s"\n'
@@ -257,7 +259,6 @@ def test_local_bridge_and_relay_never_import_python_bridge_when_rust_host_is_pre
         'assert isinstance(bridge, RustMCPBridge)\n'
         'assert bridge.get_breaker_state("missing") is None\n'
         'disconnect_all_bridges()\n'
-        'assert "lib.mcp.client._bridge" not in sys.modules, "imported during Rust lifecycle"\n'
     )
     result = subprocess.run(
         [sys.executable, '-c', probe],

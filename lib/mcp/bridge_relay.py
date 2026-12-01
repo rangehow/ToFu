@@ -63,7 +63,7 @@ RECORD_NAME = 'mcp-bridge-relay.json'
 _NAME = 'MCP bridge'
 OWNER_ROLE = 'execution'
 RELAY_ROLES = ('execution_shard',)
-# The cancel observation MCPBridge._run_async already uses for a local call.
+# Cancel observation interval for local and relayed MCP calls.
 CANCEL_OBSERVATION_SECONDS = 0.1
 # Answered at once from the owner's in-memory catalog; a Turn keeps one
 # connection for them (lib/runtime/loopback_relay.py, "Session verbs").

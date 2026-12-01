@@ -5,14 +5,15 @@ tool system.  MCP tools are translated to OpenAI function-calling format so the
 LLM can discover and invoke them alongside native Tofu tools.
 
 Sub-modules:
-  client      — MCPBridge: manages MCP server lifecycles, tool discovery, call dispatch
+  client      — Owner bridge registry (``get_bridge``), launcher/install helpers, errors
+  rust_host   — Python binding to ``tofu-mcp-host`` (``packages/tofu-mcp``, sole MCP client)
   config      — Persistent config read/write for MCP server definitions
   types       — Shared type definitions and constants
 
 Architecture:
-  ClawHub MCP Tool (subprocess)
-       ↕  stdio / SSE  (JSON-RPC 2.0)
-  MCPBridge (lib/mcp/client.py)
+  MCP Server (stdio / Streamable HTTP)
+       ↕  JSON-RPC 2.0 (rmcp)
+  tofu-mcp-host (packages/tofu-mcp) ←→ RustMCPBridge (lib/mcp/rust_host.py)
        ↕  translate to OpenAI function-calling format
   ToolRegistry (lib/tasks_pkg/executor/_registry.py)
        ↕
@@ -30,16 +31,4 @@ Usage::
 
 from lib.mcp.client import get_bridge
 
-__all__ = ['MCPBridge', 'get_bridge']
-
-
-def __getattr__(name: str):
-    if name == 'MCPBridge':
-        from lib.mcp.client import MCPBridge
-        globals()[name] = MCPBridge
-        return MCPBridge
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+__all__ = ['get_bridge']

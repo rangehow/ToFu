@@ -65,6 +65,7 @@ pub(crate) struct ResponsesTranslator {
     output_index_slot: HashMap<i64, i64>,
     slot_arguments: HashMap<i64, String>,
     slot_identity: HashMap<i64, Identity>,
+    completed_slots: HashSet<i64>,
     function_position_slot: HashMap<Position, i64>,
     function_position_identity: HashMap<Position, Identity>,
     hidden_text_output_indices: HashSet<i64>,
@@ -133,6 +134,10 @@ fn text_or_null(value: Option<&Value>) -> Option<String> {
 }
 
 impl ResponsesTranslator {
+    pub(crate) fn is_slot_completed(&self, slot: i64) -> bool {
+        self.completed_slots.contains(&slot)
+    }
+
     fn chunk(
         &mut self,
         delta: Value,
@@ -749,7 +754,10 @@ impl ResponsesTranslator {
                     Ok(Some(slot)) => slot,
                 };
                 match self.complete_arguments(slot, event.get("arguments"), etype) {
-                    Ok(chunks) => Ok(chunks),
+                    Ok(chunks) => {
+                        self.completed_slots.insert(slot);
+                        Ok(chunks)
+                    }
                     Err(error) => Ok(protocol_error(&error)),
                 }
             }
@@ -761,7 +769,14 @@ impl ResponsesTranslator {
                     Some("function_call") => {
                         let indices = [event.get("output_index")];
                         match self.reconcile_function_calls(&[item], etype, Some(&indices))? {
-                            Ok(chunks) => Ok(chunks),
+                            Ok(chunks) => {
+                                if let Ok(Ok(Some(slot))) =
+                                    self.slot_for(item.get("id"), event.get("output_index"))
+                                {
+                                    self.completed_slots.insert(slot);
+                                }
+                                Ok(chunks)
+                            }
                             Err(error) => Ok(protocol_error(&error)),
                         }
                     }

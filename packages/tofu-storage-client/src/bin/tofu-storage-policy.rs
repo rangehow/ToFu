@@ -325,6 +325,15 @@ fn run_v2(case: &Value) -> Value {
     }
 }
 
+fn run_live_authority(case: &Value) -> Value {
+    let elapsed = optional_float(case, "elapsed").unwrap_or(f64::NAN);
+    let pause = optional_float(case, "pause").unwrap_or(f64::NAN);
+    json!({
+        "name": text(case, "name"),
+        "fits": policy::live_authority_retry_fits(elapsed, pause),
+    })
+}
+
 fn results(cases: &Value, section: &str, run: fn(&Value) -> Value) -> Vec<Value> {
     cases
         .get(section)
@@ -357,6 +366,10 @@ fn main() {
     output.insert(
         "v2_retry".to_owned(),
         Value::Array(results(&cases, "v2_retry", run_v2)),
+    );
+    output.insert(
+        "live_authority".to_owned(),
+        Value::Array(results(&cases, "live_authority", run_live_authority)),
     );
     output.insert(
         "deadline".to_owned(),

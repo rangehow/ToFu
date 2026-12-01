@@ -136,8 +136,8 @@ test('adding a compiled template preserves unprobed state and gives explicit set
       assert.equal(draft.credentials.length, 0);
       assert.equal('credential_secrets' in draft, false);
     }
-    assert.match(toasts[0], /optional matrix probes diagnose availability/);
-    assert.match(toasts[0], /[Rr]eview model access/);
+    assert.equal(toasts[0], copy[apiKey
+      ? 'providerCatalog.addedWithKey' : 'providerCatalog.addedWithoutKey']);
     assert.equal(toasts[0].includes('test-only-key'), false);
   }
 });

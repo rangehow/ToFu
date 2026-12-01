@@ -1,32 +1,33 @@
-//! Native Rust handlers for API v4 conversation & turn read routes:
+//! Native Rust handlers for API v4 conversation, compaction, queue & turn routes:
 //! - `GET` / `HEAD` `/api/v4/conversations` (mirrors `routes/conversations.py:list_convs`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}` (mirrors `routes/conversations.py:get_conv`)
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/preview`
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/messages/by-id/{msgId}/activity`
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/compactions`
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/compactions/{archiveId}`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/rounds`
-//!   (mirrors `routes/conversation_sync_v3.py:conversation_round_directory`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/history`
-//!   (mirrors `routes/conversation_sync_v3.py:conversation_turn_history_page`,
-//!   serving `segmentPayload=full` natively and proxying `segmentPayload=refs`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/{turnId}`
-//!   (mirrors `routes/conversation_sync_v3.py:conversation_turn_read`)
-//!
-//! Intentionally kept proxied to Python:
-//! - `DELETE /api/v4/conversations/{conversationId}`: aborts active tasks on
-//!   the resident execution host (`abort_running_tasks_for_conv`), publishes
-//!   push invalidations (`_notify_conv_changed`), and cancels desktop device
-//!   waits (`cancel_conversation_waits`) alongside `conversation.delete`.
-//! - Static single-segment conversation endpoints (`pending-resume`, `search`)
-//!   and sub-resource endpoints (`export`, `preview`, `sync`, `compact`, etc.).
-//! - `GET /api/v4/conversations/{conversationId}/turns`: not an HTTP GET route
-//!   in `contracts/api_v1.yaml` (only `POST` is declared, so `AuthGate` answers
-//!   `405 Method Not Allowed`).
+//! - `GET` / `HEAD` `/api/v4/chat/queue/{conversationId}`
+//! - `PATCH` `/api/v4/conversations/{conversationId}/title`
+//! - `PATCH` `/api/v4/conversations/{conversationId}/settings`
+//! - `DELETE` `/api/v4/conversations/{conversationId}` (falls through to Python
+//!   if an active durable worker job is running for the conversation)
+//! - `POST` `/api/v4/conversations/{conversationId}/restore`
+//! - `POST` `/api/v4/conversations/{conversationId}/clone`
+//! - `DELETE` `/api/v4/chat/queue/{conversationId}` (falls through if any row
+//!   carries a live `attemptId`)
+//! - `DELETE` `/api/v4/chat/queue/{conversationId}/{queueId}` (falls through if
+//!   the target row carries a live `attemptId`)
 
 use crate::auth::AuthContext;
 use crate::conversation_sse::{decode_cursor, encode_cursor, is_lineage_value, ReplayPosition};
 use crate::routes::{
-    if_none_match_matches, json_bytes_response, native_error_response,
-    native_storage_error_response, now_millis, percent_decode_segment, require_owner_id,
-    sort_json_value, v4_conditional_read_response, v4_envelope_json, v4_problem,
-    v4_storage_problem, NativeRoutes, RouteStorageError,
+    http_idempotency_command_id, if_none_match_matches, json_bytes_response, native_error_response,
+    native_storage_error_response, now_millis, parse_json_body, percent_decode_segment, random_hex,
+    require_owner_id, sort_json_value, v4_bad_request, v4_conditional_read_response, v4_conflict,
+    v4_envelope_json, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -175,19 +176,136 @@ fn settings_vocabulary() -> &'static SettingsVocabulary {
     })
 }
 
+const TITLE_MAX_CHARS: usize = 60;
+const PREVIEW_MAX_CHARS: usize = 280;
+const COMPACTION_ARCHIVE_LIST_LIMIT: i64 = 200;
+const DEVICE_WAIT_NAMESPACE: &str = "desktop.device_wait.v1";
+const DEVICE_WAIT_PENDING_NAMESPACE: &str = "desktop.device_wait.pending.v1";
+
+const MESSAGE_ACTIVITY_FIELDS: &[&str] = &[
+    "segments",
+    "toolRounds",
+    "apiRounds",
+    "_continueToolRounds",
+    "_continueApiRounds",
+    "toolSummary",
+];
+
+const QUEUE_PREVIEW_KEYS: &[&str] = &[
+    "queueId",
+    "position",
+    "kind",
+    "priority",
+    "text",
+    "sourceMessageId",
+    "hasImages",
+    "hasPdfs",
+    "hasAttachments",
+    "hasRefs",
+    "hasQuotes",
+    "timestamp",
+    "isPeerMessage",
+    "fromConv",
+    "isPeerHuman",
+    "inputTurnId",
+    "outputTurnId",
+    "attemptId",
+    "steerFallback",
+    "backgroundCommand",
+];
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix("/api/v4/conversations/") {
+        if rest.is_empty() {
+            return false;
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        return match parts.as_slice() {
+            [raw_id] => {
+                method == Method::DELETE
+                    && !RESERVED_CONVERSATION_SINGLE_SEGMENTS.contains(raw_id)
+                    && percent_decode_segment(raw_id).is_some()
+            }
+            [raw_id, "title"] | [raw_id, "settings"] => {
+                method == Method::PATCH && percent_decode_segment(raw_id).is_some()
+            }
+            [raw_id, "restore"] | [raw_id, "clone"] => {
+                method == Method::POST && percent_decode_segment(raw_id).is_some()
+            }
+            _ => false,
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/chat/queue/") {
+        if rest.is_empty() || method != Method::DELETE {
+            return false;
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        return match parts.as_slice() {
+            [raw_conv_id] => percent_decode_segment(raw_conv_id).is_some(),
+            [raw_conv_id, raw_queue_id] => {
+                percent_decode_segment(raw_conv_id).is_some()
+                    && percent_decode_segment(raw_queue_id).is_some()
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !matches!(method, &Method::GET | &Method::HEAD) {
-        return None;
+    if let Some(rest) = path.strip_prefix("/api/v4/chat/queue/") {
+        if rest.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        return match parts.as_slice() {
+            [raw_conv_id] => {
+                let conv_id = percent_decode_segment(raw_conv_id)?;
+                match *method {
+                    Method::GET | Method::HEAD => Some(
+                        handle_chat_queue_get(
+                            routes, &conv_id, method, path, headers, principal, request_id,
+                        )
+                        .await,
+                    ),
+                    Method::DELETE => {
+                        handle_chat_queue_clear(
+                            routes, &conv_id, method, path, principal, request_id,
+                        )
+                        .await
+                    }
+                    _ => None,
+                }
+            }
+            [raw_conv_id, raw_queue_id] => {
+                if method != Method::DELETE {
+                    return None;
+                }
+                let conv_id = percent_decode_segment(raw_conv_id)?;
+                let queue_id = percent_decode_segment(raw_queue_id)?;
+                handle_chat_queue_remove(
+                    routes, &conv_id, &queue_id, method, path, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        };
     }
+
     if path == "/api/v4/conversations" {
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
         return Some(
             handle_list_conversations(routes, method, path, query, headers, principal, request_id)
                 .await,
@@ -204,14 +322,130 @@ pub(crate) async fn handle(
                 return None;
             }
             let conv_id = percent_decode_segment(raw_conv_id)?;
+            match *method {
+                Method::GET | Method::HEAD => Some(
+                    handle_get_conversation(
+                        routes, &conv_id, method, path, query, headers, principal, request_id,
+                    )
+                    .await,
+                ),
+                Method::DELETE => {
+                    handle_delete_conversation(
+                        routes, &conv_id, method, path, headers, principal, request_id,
+                    )
+                    .await
+                }
+                _ => None,
+            }
+        }
+        [raw_conv_id, "preview"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
             Some(
-                handle_get_conversation(
-                    routes, &conv_id, method, path, query, headers, principal, request_id,
+                handle_conversation_preview(
+                    routes, &conv_id, method, path, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "messages", "by-id", raw_msg_id, "activity"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            let msg_id = percent_decode_segment(raw_msg_id)?;
+            Some(
+                handle_message_activity(
+                    routes, &conv_id, &msg_id, method, path, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "compactions"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            Some(
+                handle_list_compactions(
+                    routes, &conv_id, method, path, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "compactions", raw_archive_id] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            let archive_id = percent_decode_segment(raw_archive_id)?;
+            handle_get_compaction(
+                routes,
+                &conv_id,
+                &archive_id,
+                method,
+                path,
+                query,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        [raw_conv_id, "title"] => {
+            if method != Method::PATCH {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            Some(
+                handle_rename_conversation(
+                    routes, &conv_id, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "settings"] => {
+            if method != Method::PATCH {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            Some(
+                handle_patch_settings(
+                    routes, &conv_id, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "restore"] => {
+            if method != Method::POST {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            Some(
+                handle_restore_conversation(
+                    routes, &conv_id, method, path, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "clone"] => {
+            if method != Method::POST {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            Some(
+                handle_clone_conversation(
+                    routes, &conv_id, method, path, headers, body, principal, request_id,
                 )
                 .await,
             )
         }
         [raw_conv_id, "turns", "rounds"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             let conv_id = percent_decode_segment(raw_conv_id)?;
             Some(
                 handle_turn_round_directory(routes, &conv_id, method, query, principal, request_id)
@@ -219,10 +453,16 @@ pub(crate) async fn handle(
             )
         }
         [raw_conv_id, "turns", "history"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             let conv_id = percent_decode_segment(raw_conv_id)?;
             handle_turn_history_page(routes, &conv_id, method, query, principal, request_id).await
         }
         [raw_conv_id, "turns", raw_turn_id] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             let conv_id = percent_decode_segment(raw_conv_id)?;
             let turn_id = percent_decode_segment(raw_turn_id)?;
             handle_turn_read(routes, &conv_id, &turn_id, method, principal, request_id).await
@@ -2211,6 +2451,1036 @@ async fn handle_turn_history_page(
     )
     .into_bytes();
     Some(json_bytes_response(method, StatusCode::OK, body, None, &[]))
+}
+
+// ── Conversation preview, message activity, compaction archives ───────
+
+fn strip_notranslate_tags(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rem = &input[i..];
+            let matched_len = ["<notranslate>", "</notranslate>", "<nt>", "</nt>"]
+                .iter()
+                .find(|tag| {
+                    rem.len() >= tag.len()
+                        && rem.as_bytes()[..tag.len()].eq_ignore_ascii_case(tag.as_bytes())
+                })
+                .map(|tag| tag.len());
+            if let Some(len) = matched_len {
+                i += len;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_system_reminders(input: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + OPEN.len()..];
+        if let Some(end) = after_open.find(CLOSE) {
+            rest = &after_open[end + CLOSE.len()..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_msg_text(msg: &Map<String, Value>) -> String {
+    let mut content = msg.get("content");
+    if let Some(Value::String(orig)) = msg.get("originalContent") {
+        if !orig.trim().is_empty() {
+            content = msg.get("originalContent");
+        }
+    }
+    let raw = match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => {
+            let mut parts: Vec<String> = Vec::new();
+            for block in blocks {
+                match block {
+                    Value::String(s) => {
+                        if !s.is_empty() {
+                            parts.push(s.clone());
+                        }
+                    }
+                    Value::Object(obj) => {
+                        let ok_type = match obj.get("type") {
+                            None | Some(Value::Null) => true,
+                            Some(Value::String(t)) => t == "text" || t == "output_text",
+                            _ => false,
+                        };
+                        if ok_type {
+                            if let Some(Value::String(text)) = obj.get("text") {
+                                if !text.is_empty() {
+                                    parts.push(text.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            parts.join("\n")
+        }
+        _ => return String::new(),
+    };
+    let no_nt = strip_notranslate_tags(&raw);
+    let cleaned = strip_system_reminders(&no_nt);
+    cleaned.trim().to_owned()
+}
+
+fn first_user_text(messages: &[Value], max_chars: usize) -> String {
+    for msg in messages {
+        let Some(obj) = msg.as_object() else {
+            continue;
+        };
+        if obj.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let text = extract_msg_text(obj);
+        if !text.is_empty() {
+            if text.chars().count() > max_chars {
+                let mut truncated: String = text.chars().take(max_chars).collect();
+                truncated.push('\u{2026}');
+                return truncated;
+            }
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn py_truthy_str(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
+        Some(Value::Bool(true)) => "True".to_owned(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => {
+            if n.as_i64() == Some(0) || n.as_f64() == Some(0.0) {
+                String::new()
+            } else {
+                n.to_string()
+            }
+        }
+        Some(Value::Array(a)) if a.is_empty() => String::new(),
+        Some(Value::Object(o)) if o.is_empty() => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_conversation_preview(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let document = match get_document(routes, conv_id, owner_id, 0, None).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return v4_not_found(method, "Conversation not found", path, request_id),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let full = project_full_document(&document);
+    let messages = full
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let data = json!({
+        "id": full.get("id").cloned().unwrap_or_else(|| Value::String(String::new())),
+        "title": full.get("title").cloned().unwrap_or_else(|| Value::String(String::new())),
+        "firstUserMessage": first_user_text(messages, PREVIEW_MAX_CHARS),
+        "msgCount": messages.len(),
+    });
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_message_activity(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    msg_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let document = match get_document(routes, conv_id, owner_id, 0, None).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return v4_not_found(method, "Conversation not found", path, request_id),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let messages = document
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut matches: Vec<(usize, &Map<String, Value>)> = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        if let Some(obj) = msg.as_object() {
+            if obj.get("_msgId").and_then(Value::as_str) == Some(msg_id) {
+                matches.push((idx, obj));
+            }
+        }
+    }
+    if matches.is_empty() {
+        return v4_not_found(method, "Message not found", path, request_id);
+    }
+    if matches.len() != 1 {
+        return v4_conflict(method, "duplicate_message_id", path, request_id);
+    }
+    let (idx, message) = matches[0];
+    let mut activity = Map::new();
+    for field in MESSAGE_ACTIVITY_FIELDS {
+        if let Some(val) = message.get(*field) {
+            activity.insert((*field).to_owned(), val.clone());
+        }
+    }
+    let data = json!({
+        "msgId": msg_id,
+        "idx": idx,
+        "activity": Value::Object(activity),
+    });
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_list_compactions(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    payload.insert("archive_scope".to_owned(), Value::String(String::new()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert(
+        "limit".to_owned(),
+        Value::from(COMPACTION_ARCHIVE_LIST_LIMIT),
+    );
+    let result = match routes.query("compaction_archive.list", payload).await {
+        Ok(val) => val,
+        Err(error) if error.code == "database_not_found" => {
+            return v4_not_found(method, "Conversation not found", path, request_id);
+        }
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let rows = result
+        .as_object()
+        .and_then(|obj| obj.get("archives"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let count = rows.len();
+    let data = json!({
+        "compactions": rows,
+        "count": count,
+    });
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_get_compaction(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    archive_id: &str,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let params = parse_query_multi(query);
+    let include_arg = query_first(&params, "includeMessages")
+        .unwrap_or("true")
+        .to_ascii_lowercase();
+    if !matches!(include_arg.as_str(), "true" | "false" | "1" | "0") {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "invalid_include_messages",
+            "invalid_include_messages",
+            path,
+            request_id,
+        ));
+    }
+    let mut include_messages = matches!(include_arg.as_str(), "true" | "1");
+    let view = query_first(&params, "view")
+        .unwrap_or("pre")
+        .to_ascii_lowercase();
+    if !matches!(view.as_str(), "pre" | "post") {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "invalid_view",
+            "invalid_view",
+            path,
+            request_id,
+        ));
+    }
+    let include_post_messages = view == "post";
+    if include_post_messages {
+        include_messages = false;
+    }
+    let download = matches!(
+        query_first(&params, "download")
+            .unwrap_or("false")
+            .to_ascii_lowercase()
+            .as_str(),
+        "true" | "1"
+    );
+    if download {
+        // Explicit attachment download preserves raw insertion-ordered JSON
+        // bytes + Content-Disposition in Python.
+        return None;
+    }
+
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    payload.insert("archive_scope".to_owned(), Value::String(String::new()));
+    payload.insert(
+        "archive_id".to_owned(),
+        Value::String(archive_id.to_owned()),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("include_messages".to_owned(), Value::Bool(include_messages));
+    payload.insert(
+        "include_post_messages".to_owned(),
+        Value::Bool(include_post_messages),
+    );
+    let result = match routes.query("compaction_archive.get", payload).await {
+        Ok(Value::Null) => {
+            return Some(v4_not_found(method, "Archive not found", path, request_id))
+        }
+        Ok(Value::Object(doc)) => doc,
+        Ok(_) => return Some(v4_not_found(method, "Archive not found", path, request_id)),
+        Err(error) if error.code == "database_not_found" => {
+            return Some(v4_not_found(
+                method,
+                "Conversation not found",
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, true)),
+    };
+    let mut document = result;
+    if include_post_messages {
+        document.insert("view".to_owned(), Value::String("post".to_owned()));
+        let captured = document.get("postMessages").is_some_and(Value::is_array);
+        if !captured {
+            document.insert("postMessages".to_owned(), Value::Null);
+        }
+        document.insert(
+            "postSnapshot".to_owned(),
+            json!({
+                "stage": "compaction_result",
+                "status": if captured { "captured" } else { "unavailable" },
+                "includesRuntimeRecomposition": false,
+                "includesProviderAdaptation": false,
+            }),
+        );
+    }
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &Value::Object(document),
+        request_id,
+    ))
+}
+
+// ── Conversation metadata, settings, delete, restore, clone mutations ─
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_rename_conversation(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["title"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let raw_title = py_truthy_str(parsed.get("title"));
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return v4_bad_request(method, "title is empty", path, request_id);
+    }
+    let title: String = trimmed
+        .chars()
+        .take(TITLE_MAX_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_owned();
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("updates".to_owned(), json!({"title": title}));
+    let cmd_id = http_idempotency_command_id(
+        "conversation.metadata.update",
+        owner_id,
+        conv_id,
+        headers,
+        request_id,
+    );
+    let result = match routes
+        .command("conversation.metadata.update", payload, Some(cmd_id))
+        .await
+    {
+        Ok(val) => val,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let applied = result.as_object().is_some_and(|obj| {
+        obj.get("applied").and_then(Value::as_bool) == Some(true)
+            && obj.get("missing").and_then(Value::as_bool) != Some(true)
+    });
+    if !applied {
+        return v4_not_found(method, "Conversation not found", path, request_id);
+    }
+    routes.notify_conv_changed(owner_id, conv_id, None, false);
+    v4_json_response(method, StatusCode::OK, &json!({"title": title}), request_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_patch_settings(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let updates = match parse_json_body(body, headers, false, false, None) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    if updates.is_empty() {
+        return v4_bad_request(method, "No settings provided", path, request_id);
+    }
+    if updates.contains_key("touchUpdatedAt") {
+        return v4_bad_request(
+            method,
+            "Browsing cannot mutate conversation recency",
+            path,
+            request_id,
+        );
+    }
+    let filtered = public_settings(Some(&Value::Object(updates)), false);
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("updates".to_owned(), filtered);
+    let cmd_id = http_idempotency_command_id(
+        "conversation.settings.update",
+        owner_id,
+        conv_id,
+        headers,
+        request_id,
+    );
+    let result = match routes
+        .command("conversation.settings.update", payload, Some(cmd_id))
+        .await
+    {
+        Ok(val) => val,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let Some(obj) = result.as_object() else {
+        return v4_not_found(method, "Conversation not found", path, request_id);
+    };
+    if obj.get("missing").and_then(Value::as_bool) == Some(true) {
+        return v4_not_found(method, "Conversation not found", path, request_id);
+    }
+    if obj.get("applied").and_then(Value::as_bool) != Some(true) {
+        return v4_conflict(method, "conversation_changed", path, request_id);
+    }
+    routes.notify_conv_changed(owner_id, conv_id, None, false);
+    v4_json_response(method, StatusCode::OK, &json!({}), request_id)
+}
+
+async fn conversation_has_active_worker_job(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    conv_id: &str,
+) -> bool {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        let Some(obj) = row.as_object() else {
+            return false;
+        };
+        if let Some(uid) = obj.get("userId").and_then(Value::as_i64) {
+            if uid != owner_id {
+                return false;
+            }
+        }
+        obj.get("conversationId")
+            .or_else(|| obj.get("convId"))
+            .and_then(Value::as_str)
+            == Some(conv_id)
+    })
+}
+
+async fn cancel_conversation_device_waits(routes: &NativeRoutes, owner_id: i64, conv_id: &str) {
+    let prefix = format!("{owner_id}:");
+    let mut after_key = String::new();
+    let mut matching_pointers: Vec<(String, i64, String)> = Vec::new();
+    loop {
+        let mut list_payload = Map::new();
+        list_payload.insert(
+            "namespace".to_owned(),
+            Value::String(DEVICE_WAIT_PENDING_NAMESPACE.to_owned()),
+        );
+        list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        list_payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
+        list_payload.insert("limit".to_owned(), Value::from(1000));
+        list_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        let Ok(Value::Array(rows)) = routes.query("record.list", list_payload).await else {
+            return;
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let mut last_key = String::new();
+        for row in &rows {
+            let Some(obj) = row.as_object() else {
+                continue;
+            };
+            let Some(key) = obj.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            last_key = key.to_owned();
+            let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+            let Some(val) = obj.get("value").and_then(Value::as_object) else {
+                continue;
+            };
+            if val.get("conversationId").and_then(Value::as_str) == Some(conv_id) {
+                if let Some(wait_id) = val.get("waitId").and_then(Value::as_str) {
+                    matching_pointers.push((key.to_owned(), version, wait_id.to_owned()));
+                }
+            }
+        }
+        if rows.len() < 1000 || last_key.is_empty() || last_key == after_key {
+            break;
+        }
+        after_key = last_key;
+    }
+
+    for (pointer_key, pointer_version, wait_id) in matching_pointers {
+        let wait_key = format!("{owner_id}:{wait_id}");
+        for _ in 0..4 {
+            let mut get_payload = Map::new();
+            get_payload.insert(
+                "namespace".to_owned(),
+                Value::String(DEVICE_WAIT_NAMESPACE.to_owned()),
+            );
+            get_payload.insert("key".to_owned(), Value::String(wait_key.clone()));
+            get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+            match routes.query("record.get", get_payload).await {
+                Ok(Value::Null) => {
+                    let mut del_payload = Map::new();
+                    del_payload.insert(
+                        "namespace".to_owned(),
+                        Value::String(DEVICE_WAIT_PENDING_NAMESPACE.to_owned()),
+                    );
+                    del_payload.insert("key".to_owned(), Value::String(pointer_key.clone()));
+                    del_payload.insert("expected_version".to_owned(), Value::from(pointer_version));
+                    del_payload.insert("user_id".to_owned(), Value::from(owner_id));
+                    let cmd_id = random_hex(12).ok().map(|h| format!("device-wait-del:{h}"));
+                    let _ = routes.command("record.delete", del_payload, cmd_id).await;
+                    break;
+                }
+                Ok(Value::Object(row)) => {
+                    let ver = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+                    let Some(mut val) = row.get("value").and_then(Value::as_object).cloned() else {
+                        break;
+                    };
+                    if val.get("state").and_then(Value::as_str) != Some("pending") {
+                        break;
+                    }
+                    val.insert("state".to_owned(), Value::String("cancelled".to_owned()));
+                    val.insert("closedAt".to_owned(), Value::from(now_millis()));
+                    val.insert(
+                        "closeReason".to_owned(),
+                        Value::String("conversation_deleted".to_owned()),
+                    );
+                    val.insert("delivery".to_owned(), Value::Null);
+                    let mut put_payload = Map::new();
+                    put_payload.insert(
+                        "namespace".to_owned(),
+                        Value::String(DEVICE_WAIT_NAMESPACE.to_owned()),
+                    );
+                    put_payload.insert("key".to_owned(), Value::String(wait_key.clone()));
+                    put_payload.insert("value".to_owned(), Value::Object(val));
+                    put_payload.insert("expected_version".to_owned(), Value::from(ver));
+                    put_payload.insert("user_id".to_owned(), Value::from(owner_id));
+                    let cmd_id = random_hex(12)
+                        .ok()
+                        .map(|h| format!("device-wait-cancel:{h}"));
+                    match routes.command("record.put", put_payload, cmd_id).await {
+                        Ok(_) => {
+                            let mut del_payload = Map::new();
+                            del_payload.insert(
+                                "namespace".to_owned(),
+                                Value::String(DEVICE_WAIT_PENDING_NAMESPACE.to_owned()),
+                            );
+                            del_payload
+                                .insert("key".to_owned(), Value::String(pointer_key.clone()));
+                            del_payload.insert(
+                                "expected_version".to_owned(),
+                                Value::from(pointer_version),
+                            );
+                            del_payload.insert("user_id".to_owned(), Value::from(owner_id));
+                            let del_cmd =
+                                random_hex(12).ok().map(|h| format!("device-wait-del:{h}"));
+                            let _ = routes.command("record.delete", del_payload, del_cmd).await;
+                            break;
+                        }
+                        Err(err) if err.code == "database_conflict" => continue,
+                        Err(_) => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_delete_conversation(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if conversation_has_active_worker_job(routes, owner_id, conv_id).await {
+        // Fall through to Python so `abort_running_tasks_for_conv` cancels the
+        // live resident task before deleting the conversation.
+        return None;
+    }
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let cmd_id = http_idempotency_command_id(
+        "conversation.delete",
+        owner_id,
+        conv_id,
+        headers,
+        request_id,
+    );
+    let result = match routes
+        .command("conversation.delete", payload, Some(cmd_id))
+        .await
+    {
+        Ok(val) => val,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, true)),
+    };
+    let Some(obj) = result.as_object() else {
+        return Some(v4_not_found(
+            method,
+            "Conversation not found",
+            path,
+            request_id,
+        ));
+    };
+    if obj.get("deleted").and_then(Value::as_bool) != Some(true) {
+        return Some(v4_not_found(
+            method,
+            "Conversation not found",
+            path,
+            request_id,
+        ));
+    }
+    routes.notify_conv_changed(owner_id, conv_id, None, true);
+    cancel_conversation_device_waits(routes, owner_id, conv_id).await;
+    let deleted_at = obj.get("deletedAt").cloned().unwrap_or(Value::Null);
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "recoverable": true,
+            "deletedAt": deleted_at,
+        }),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_restore_conversation(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let cmd_id = http_idempotency_command_id(
+        "conversation.restore",
+        owner_id,
+        conv_id,
+        headers,
+        request_id,
+    );
+    let result = match routes
+        .command("conversation.restore", payload, Some(cmd_id))
+        .await
+    {
+        Ok(val) => val,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let Some(obj) = result.as_object() else {
+        return v4_not_found(method, "Deleted conversation not found", path, request_id);
+    };
+    if obj.get("missing").and_then(Value::as_bool) == Some(true) {
+        return v4_not_found(method, "Deleted conversation not found", path, request_id);
+    }
+    if obj.get("conflict").and_then(Value::as_bool) == Some(true)
+        || obj.get("restored").and_then(Value::as_bool) != Some(true)
+    {
+        return v4_conflict(method, "conversation_id_conflict", path, request_id);
+    }
+    let rev = int_field(obj, "rev");
+    let turn_count = int_field(obj, "turnCount");
+    routes.notify_conv_changed(owner_id, conv_id, Some(rev), false);
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "restored": true,
+            "rev": rev,
+            "turnCount": turn_count,
+        }),
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_clone_conversation(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["conversationId", "title"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let dest_id = py_truthy_str(parsed.get("conversationId"))
+        .trim()
+        .to_owned();
+    if dest_id.is_empty() || dest_id.chars().count() > 256 {
+        return v4_bad_request(
+            method,
+            "A destination conversationId is required",
+            path,
+            request_id,
+        );
+    }
+    let custom_title = match parsed.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        _ => {
+            return v4_bad_request(method, "title must be a non-empty string", path, request_id);
+        }
+    };
+
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert(
+        "destination_conv_id".to_owned(),
+        Value::String(dest_id.clone()),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    if let Some(title) = custom_title {
+        payload.insert("title".to_owned(), Value::String(title));
+    }
+    let cmd_id =
+        http_idempotency_command_id("conversation.clone", owner_id, conv_id, headers, request_id);
+    let result = match routes
+        .command("conversation.clone", payload, Some(cmd_id))
+        .await
+    {
+        Ok(val) => val,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let Some(obj) = result.as_object() else {
+        return v4_not_found(method, "Source conversation not found", path, request_id);
+    };
+    if obj.get("missing").and_then(Value::as_bool) == Some(true) {
+        return v4_not_found(method, "Source conversation not found", path, request_id);
+    }
+    if obj.get("busy").and_then(Value::as_bool) == Some(true) {
+        return v4_conflict(method, "conversation_active", path, request_id);
+    }
+    if obj.get("cloned").and_then(Value::as_bool) != Some(true) {
+        return v4_conflict(method, "conversation_clone_failed", path, request_id);
+    }
+    let turn_count = int_field(obj, "turnCount");
+    let archive_count = int_field(obj, "archiveCount");
+    routes.notify_conv_changed(owner_id, &dest_id, Some(0), false);
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "conversationId": dest_id,
+            "turnCount": turn_count,
+            "archiveCount": archive_count,
+            "rev": 0,
+        }),
+        request_id,
+    )
+}
+
+// ── Chat queue read & delete routes (mirrors routes/chat_queue.py) ────
+
+fn project_queue_preview(rows: &[Value]) -> Vec<Value> {
+    rows.iter()
+        .filter_map(|row| {
+            let obj = row.as_object()?;
+            let mut out = Map::new();
+            for key in QUEUE_PREVIEW_KEYS {
+                if let Some(val) = obj.get(*key) {
+                    out.insert((*key).to_owned(), val.clone());
+                }
+            }
+            Some(Value::Object(out))
+        })
+        .collect()
+}
+
+fn value_is_truthy_str(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::String(s)) if !s.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_chat_queue_get(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("mode".to_owned(), Value::String("preview".to_owned()));
+    let items = match routes.query("queue.list", payload).await {
+        Ok(Value::Array(rows)) => project_queue_preview(&rows),
+        Ok(_) => Vec::new(),
+        Err(_) => Vec::new(), // Mirrors chat_queue_get degraded empty-list fallback.
+    };
+    v4_conditional_read_response(method, headers, &json!({"items": items}), request_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_chat_queue_remove(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    queue_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let mut list_payload = Map::new();
+    list_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    list_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    list_payload.insert("mode".to_owned(), Value::String("preview".to_owned()));
+    let rows = match routes.query("queue.list", list_payload).await {
+        Ok(Value::Array(rows)) => rows,
+        Ok(_) => Vec::new(),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let matching = rows.iter().find(|row| {
+        row.as_object()
+            .and_then(|o| o.get("queueId"))
+            .and_then(Value::as_str)
+            == Some(queue_id)
+    });
+    let Some(row) = matching else {
+        return Some(v4_not_found(method, "Not found", path, request_id));
+    };
+    if value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId"))) {
+        // Materialized turn pairs need Python's `turn.queue.cancel` path.
+        return None;
+    }
+    let mut cmd_payload = Map::new();
+    cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    cmd_payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
+    cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let cmd_id = Some(format!("queue-remove:{conv_id}:{queue_id}"));
+    let result = match routes.command("queue.remove", cmd_payload, cmd_id).await {
+        Ok(val) => val,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let removed = result
+        .as_object()
+        .and_then(|o| o.get("removed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !removed {
+        return Some(v4_not_found(method, "Not found", path, request_id));
+    }
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({}),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_chat_queue_clear(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let mut list_payload = Map::new();
+    list_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    list_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    list_payload.insert("mode".to_owned(), Value::String("preview".to_owned()));
+    let rows = match routes.query("queue.list", list_payload).await {
+        Ok(Value::Array(rows)) => rows,
+        Ok(_) => Vec::new(),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    if rows.is_empty() {
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"cleared": 0}),
+            request_id,
+        ));
+    }
+    if rows
+        .iter()
+        .any(|row| value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId"))))
+    {
+        return None;
+    }
+    let queue_ids: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| {
+            row.as_object()
+                .and_then(|o| o.get("queueId"))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    let mut cmd_payload = Map::new();
+    cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let cmd_id = Some(format!("queue-clear:{conv_id}:{}", queue_ids.join(",")));
+    let result = match routes.command("queue.clear", cmd_payload, cmd_id).await {
+        Ok(val) => val,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let cleared = result
+        .as_object()
+        .map(|o| int_field(o, "cleared"))
+        .unwrap_or(0);
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"cleared": cleared}),
+        request_id,
+    ))
 }
 
 #[cfg(test)]

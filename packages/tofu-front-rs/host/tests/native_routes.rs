@@ -1635,8 +1635,8 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     for (method, path) in [
         ("GET", "/api/v4/conversations/pending-resume"),
         ("GET", "/api/v4/conversations/search?q=hi"),
-        ("DELETE", "/api/v4/conversations/conv-1"),
-        ("GET", "/api/v4/conversations/conv-1/preview"),
+        ("GET", "/api/v4/conversations/conv-1/export"),
+        ("POST", "/api/v4/conversations/conv-1/generate-title"),
         (
             "GET",
             "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=5&segmentPayload=refs",
@@ -2323,12 +2323,20 @@ async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
     assert_eq!(items2[0]["id"], "f_owner2");
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Folder mutations proxy to Python (ProjectLifecycle + PushHub).
-    for (method, path) in [
-        ("POST", "/api/v4/folders"),
-        ("PUT", "/api/v4/folders/f_owner1"),
-        ("DELETE", "/api/v4/folders/f_owner1"),
-        ("POST", "/api/v4/folders/reorder"),
+    // Folder mutations with non-empty projectPath fall through to Python
+    // (`ProjectLifecycle._ensure_project_router`); plain folder mutations are
+    // handled natively in Wave 6D (see `tests/native_routes_wave3.rs`).
+    for (method, path, payload) in [
+        (
+            "POST",
+            "/api/v4/folders",
+            br#"{"name":"Proj","projectPath":"/tmp/proj-a"}"#.as_slice(),
+        ),
+        (
+            "PUT",
+            "/api/v4/folders/f_owner1",
+            br#"{"projectPath":"/tmp/proj-b"}"#.as_slice(),
+        ),
     ] {
         let resp = send_body(
             server.addr,
@@ -2338,7 +2346,7 @@ async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
                 ("Authorization", "Bearer tofu_live_owner1"),
                 ("Content-Type", "application/json"),
             ],
-            b"{}",
+            payload,
         )
         .await;
         assert_eq!(resp.status, 200, "{method} {path}");
@@ -2347,7 +2355,7 @@ async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
             Some("upstream")
         );
     }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 4);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -2978,7 +2986,7 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
         ("GET", "/api/v4/model-routing"),
         ("GET", "/api/v4/providers/templates"),
         ("PUT", "/api/v4/model-routing"),
-        ("PATCH", "/api/v4/conversations/conv-diag/settings"),
+        ("PATCH", "/api/v4/conversations/conv-diag/settings/resolve"),
     ] {
         let resp = send_body(
             server.addr,

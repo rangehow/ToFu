@@ -24,14 +24,17 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
 use super::cancel::CancelToken;
+use super::steer::{INJECTION_PREVIEW_CHARS, MAX_STEER_TEXT_CHARS, STEER_BLOCK_PREFIX};
+use crate::pyjson::py_prefix;
 
 /// Contract format string (`contracts/command_control_v1.json`).
 pub const FORMAT: &str = "tofu.execution-command-control/v1";
@@ -75,6 +78,11 @@ pub const OWNER_METHODS: [&str; 7] = [
     "channel_outbox_wake",
     "channel_outbox_state",
 ];
+
+/// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
+pub const RESIDENT_OWNER_METHODS: [&str; 2] = ["health", "active_turns"];
+/// Resident `tofu-engine serve` task-scoped control methods (non-empty `taskId`).
+pub const RESIDENT_TASK_METHODS: [&str; 2] = ["steer", "abort"];
 
 const REQUEST_FIELDS: [&str; 9] = [
     "format",
@@ -159,6 +167,54 @@ impl ControlEndpoint {
             "host": self.host,
             "port": self.port,
         })
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "control endpoint must be a JSON object".to_owned())?;
+        let format = obj
+            .get("format")
+            .or_else(|| obj.get("protocol"))
+            .and_then(Value::as_str)
+            .filter(|f| *f == FORMAT)
+            .ok_or_else(|| format!("control endpoint format/protocol must be {FORMAT:?}"))?;
+        let service_id = obj
+            .get("serviceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "control endpoint missing non-empty serviceId".to_owned())?;
+        let token = obj
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| "control endpoint missing non-empty token".to_owned())?;
+        let host = obj
+            .get("host")
+            .and_then(Value::as_str)
+            .filter(|h| *h == "127.0.0.1")
+            .ok_or_else(|| "control endpoint host must be 127.0.0.1".to_owned())?;
+        let port = obj
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "control endpoint requires positive port".to_owned())?;
+        Ok(Self {
+            format: format.to_owned(),
+            service_id: service_id.to_owned(),
+            token: token.to_owned(),
+            host: host.to_owned(),
+            port,
+        })
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed reading control file {}: {err}", path.display()))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid control file JSON {}: {err}", path.display()))?;
+        Self::from_json(&parsed)
     }
 }
 
@@ -450,6 +506,34 @@ impl ActiveTurnRegistry {
             None => Vec::new(),
         }
     }
+
+    /// Cancel a single active Turn by `task_id` (used for storage-propagated
+    /// durable cancellation signals). Drops the registry lock before invoking
+    /// `CancelToken::cancel` hooks.
+    pub fn cancel_task(&self, task_id: &str, reason: &str) -> bool {
+        let token = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(task_id).map(|entry| entry.cancel.clone())
+        };
+        token.is_some_and(|cancel| cancel.cancel(reason))
+    }
+
+    /// Cancel every currently registered active Turn with `reason` (used on
+    /// graceful `SIGTERM`/`SIGINT` drain). Drops the registry lock before
+    /// invoking `CancelToken::cancel` hooks.
+    pub fn cancel_all(&self, reason: &str) -> usize {
+        let tokens: Vec<CancelToken> = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().map(|entry| entry.cancel.clone()).collect()
+        };
+        let mut newly_cancelled = 0usize;
+        for token in tokens {
+            if token.cancel(reason) {
+                newly_cancelled += 1;
+            }
+        }
+        newly_cancelled
+    }
 }
 
 /// Authenticated, contract-validated `command_control_v1` request.
@@ -481,6 +565,9 @@ pub struct ResidentControlHandler {
     pub source_fingerprint: Option<RetainedSourceFingerprint>,
     pub hosted_channels: Mutex<Vec<String>>,
     pub device_policy_invalidations: AtomicUsize,
+    endpoint: OnceLock<ControlEndpoint>,
+    started_at_ms: u64,
+    steer_seq: AtomicU64,
 }
 
 impl ResidentControlHandler {
@@ -490,6 +577,9 @@ impl ResidentControlHandler {
             source_fingerprint: None,
             hosted_channels: Mutex::new(Vec::new()),
             device_policy_invalidations: AtomicUsize::new(0),
+            endpoint: OnceLock::new(),
+            started_at_ms: now_unix_ms(),
+            steer_seq: AtomicU64::new(1),
         })
     }
 
@@ -502,13 +592,91 @@ impl ResidentControlHandler {
             source_fingerprint: Some(fingerprint),
             hosted_channels: Mutex::new(Vec::new()),
             device_policy_invalidations: AtomicUsize::new(0),
+            endpoint: OnceLock::new(),
+            started_at_ms: now_unix_ms(),
+            steer_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Bind the listening loopback endpoint after `CommandControlServer::start`
+    /// so `health` RPCs report exact `serviceId`, `host`, and `port`.
+    pub fn bind_endpoint(&self, endpoint: ControlEndpoint) {
+        let _ = self.endpoint.set(endpoint);
     }
 }
 
 impl ControlHandler for ResidentControlHandler {
     fn handle(&self, request: &ControlRequest, closing: bool) -> Result<Value, String> {
         match request.method.as_str() {
+            "health" => {
+                let (service_id, host, port) = match self.endpoint.get() {
+                    Some(ep) => (ep.service_id.as_str(), ep.host.as_str(), ep.port),
+                    None => ("", "127.0.0.1", 0),
+                };
+                Ok(json!({
+                    "state": if closing { "closing" } else { "ready" },
+                    "serviceId": service_id,
+                    "host": host,
+                    "port": port,
+                    "pid": std::process::id(),
+                    "activeTurns": self.registry.active_count(),
+                    "startedAtMs": self.started_at_ms,
+                }))
+            }
+            "active_turns" => Ok(json!({
+                "turns": self.registry.list_owned(request.owner_id),
+            })),
+            "abort" => {
+                let reason = request
+                    .params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user_abort");
+                Ok(self
+                    .registry
+                    .abort_owned(request.owner_id, &request.task_id, reason)
+                    .unwrap_or(Value::Null))
+            }
+            "steer" => {
+                let text = request
+                    .params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "control_refused".to_owned())?;
+                let command_id = request
+                    .params
+                    .get("commandId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "ctrl-{}-{}",
+                            std::process::id(),
+                            self.steer_seq.fetch_add(1, Ordering::Relaxed)
+                        )
+                    });
+                let block_id = format!("{STEER_BLOCK_PREFIX}{command_id}");
+                let record = json!({
+                    "blockId": block_id,
+                    "commandId": command_id,
+                    "count": 1,
+                    "previews": [{"text": py_prefix(text, INJECTION_PREVIEW_CHARS)}],
+                    "author": {"actor": "human", "text": text},
+                    "deliveryState": "pending",
+                });
+                match self
+                    .registry
+                    .enqueue_steer(request.owner_id, &request.task_id, record)
+                {
+                    Ok(pending) => Ok(json!({
+                        "steered": true,
+                        "pending": pending,
+                        "blockId": block_id,
+                        "commandId": command_id,
+                    })),
+                    Err(_) => Ok(Value::Null),
+                }
+            }
             "task_view" => Ok(self
                 .registry
                 .task_view_owned(request.owner_id, &request.task_id)
@@ -633,11 +801,33 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .and_then(Value::as_str)
                     .is_some_and(|a| matches!(a, "connect" | "disconnect" | "tools"))
         }
+        "abort" => {
+            params.is_empty()
+                || (params.len() == 1
+                    && params
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| !r.is_empty() && r.chars().count() <= 128))
+        }
+        "steer" => {
+            params
+                .keys()
+                .all(|key| matches!(key.as_str(), "text" | "commandId"))
+                && params.get("text").and_then(Value::as_str).is_some_and(|t| {
+                    !t.trim().is_empty() && t.chars().count() <= MAX_STEER_TEXT_CHARS
+                })
+                && params.get("commandId").is_none_or(|v| {
+                    v.as_str()
+                        .is_some_and(|id| !id.is_empty() && id.chars().count() <= 256)
+                })
+        }
         _ => params.is_empty(),
     }
 }
 
-/// Strictly validate a parsed JSON frame against `contracts/command_control_v1.json`.
+/// Strictly validate a parsed JSON frame against `contracts/command_control_v1.json`
+/// plus the resident `tofu-engine serve` control extensions (`health`, `active_turns`,
+/// `steer`, `abort`).
 pub fn validate_request(
     raw: &Value,
     expected_service_id: &str,
@@ -678,13 +868,18 @@ pub fn validate_request(
     let method = obj
         .get("method")
         .and_then(Value::as_str)
-        .filter(|m| METHODS.contains(m))
+        .filter(|m| {
+            METHODS.contains(m)
+                || RESIDENT_OWNER_METHODS.contains(m)
+                || RESIDENT_TASK_METHODS.contains(m)
+        })
         .ok_or("control_refused")?;
     let task_id = obj
         .get("taskId")
         .and_then(Value::as_str)
         .ok_or("control_refused")?;
-    let is_owner_method = OWNER_METHODS.contains(&method);
+    let is_owner_method =
+        OWNER_METHODS.contains(&method) || RESIDENT_OWNER_METHODS.contains(&method);
     if task_id.is_empty() != is_owner_method {
         return Err("control_refused");
     }
@@ -1456,5 +1651,93 @@ mod tests {
             slow_client.join().unwrap().unwrap(),
             json!({"scheduled": true})
         );
+    }
+
+    #[test]
+    fn resident_rpc_extensions_support_health_active_turns_steer_and_abort_with_owner_isolation() {
+        let registry = ActiveTurnRegistry::new();
+        let handler = ResidentControlHandler::new(Arc::clone(&registry));
+        let server =
+            CommandControlServer::start("svc-ext-1", handler.clone(), Some(Arc::clone(&registry)))
+                .unwrap();
+        handler.bind_endpoint(server.endpoint().clone());
+        let ep = server.endpoint().clone();
+
+        // ControlEndpoint round-trip via protocol/format field.
+        let parsed = ControlEndpoint::from_json(&json!({
+            "protocol": FORMAT,
+            "serviceId": ep.service_id,
+            "token": ep.token,
+            "host": ep.host,
+            "port": ep.port,
+            "pid": std::process::id(),
+        }))
+        .unwrap();
+        assert_eq!(parsed, ep);
+
+        let (cancel_7, _guard_7) = register_turn(&registry, 7, "task-7", None);
+        let (cancel_9, _guard_9) = register_turn(&registry, 9, "task-9", None);
+
+        let health = CommandControlClient::call(&ep, "health", "", 7, json!({}), None).unwrap();
+        assert_eq!(health["state"], "ready");
+        assert_eq!(health["serviceId"], "svc-ext-1");
+        assert_eq!(health["port"], ep.port);
+        assert_eq!(health["activeTurns"], 2);
+
+        let turns_7 =
+            CommandControlClient::call(&ep, "active_turns", "", 7, json!({}), None).unwrap();
+        assert_eq!(turns_7["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(turns_7["turns"][0]["id"], "task-7");
+
+        // Owner 7 steers task-7; foreign owner 9 receives null.
+        let foreign_steer =
+            CommandControlClient::call(&ep, "steer", "task-7", 9, json!({"text": "hijack"}), None)
+                .unwrap();
+        assert_eq!(foreign_steer, Value::Null);
+
+        let steer_ack = CommandControlClient::call(
+            &ep,
+            "steer",
+            "task-7",
+            7,
+            json!({"text": "switch plan", "commandId": "cmd-steer-1"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(steer_ack["steered"], true);
+        assert_eq!(steer_ack["pending"], 1);
+        assert_eq!(steer_ack["blockId"], "injection:user-steer:cmd-steer-1");
+
+        let drained = registry.drain_steers("task-7");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0]["blockId"], "injection:user-steer:cmd-steer-1");
+        assert_eq!(drained[0]["previews"][0]["text"], "switch plan");
+
+        // Empty steer text or extra params fail closed.
+        let bad_steer =
+            CommandControlClient::call(&ep, "steer", "task-7", 7, json!({"text": "  "}), None)
+                .unwrap_err();
+        assert_eq!(bad_steer.code, "control_refused");
+
+        // Owner 7 aborts task-7 via `abort` RPC; task-9 remains active.
+        let aborted = CommandControlClient::call(
+            &ep,
+            "abort",
+            "task-7",
+            7,
+            json!({"reason": "user_abort"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(aborted["aborting"], true);
+        assert!(cancel_7.is_cancelled());
+        assert!(!cancel_9.is_cancelled());
+
+        // cancel_all cancels remaining active turns cleanly.
+        assert_eq!(registry.cancel_all("server_shutdown"), 1);
+        assert!(cancel_9.is_cancelled());
+        assert_eq!(cancel_9.reason().as_deref(), Some("server_shutdown"));
+
+        server.close();
     }
 }

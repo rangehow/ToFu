@@ -25,7 +25,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-RUST_GATED_PACKAGES = ('packages/tofu-db', 'packages/tofu-contracts', 'packages/tofu-front-rs/push',
+RUST_GATED_PACKAGES = ('packages/tofu-agent-runtime', 'packages/tofu-db', 'packages/tofu-contracts', 'packages/tofu-front-rs/host', 'packages/tofu-front-rs/push',
                        'packages/tofu-mcp', 'packages/tofu-channel-stdio',
                        'packages/tofu-manager', 'packages/tofu-search/rust',
                        'packages/tofu-xtask', 'packages/tofu-storage-client', 'packages/tofu-node',

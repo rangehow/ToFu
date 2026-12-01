@@ -763,6 +763,8 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
             "    pub scope: Option<&'static str>,",
             "    pub public: Option<bool>,",
             "    pub required_scopes: Option<&'static [&'static str]>,",
+            "    /// Bridge endpoints authenticate with `X-Bridge-Secret`, never peer address.",
+            "    pub bridge: bool,",
             "    pub documented: bool,",
             "    pub owner: &'static str,",
             "    pub handler: &'static str,",
@@ -831,6 +833,10 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
             ),
             format!("        public: {public},"),
             format!("        required_scopes: {scopes},"),
+            format!(
+                "        bridge: {},",
+                record.get("bridge").is_some_and(truthy)
+            ),
             format!(
                 "        documented: {},",
                 boolean(field(record, "documented", ROUTE_KEY)?, "documented")?

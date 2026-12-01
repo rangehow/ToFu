@@ -123,7 +123,37 @@ mod tests {
 
     #[test]
     fn public_route_allows_without_a_credential() {
-        assert_eq!(decide("GET", "/admin", None), AuthDecision::Allow);
+        assert_eq!(decide("GET", "/api/health", None), AuthDecision::Allow);
+    }
+
+    #[test]
+    fn health_meta_and_pairing_are_public_from_the_generated_table() {
+        for (method, path) in [
+            ("GET", "/api/health"),
+            ("GET", "/health/live"),
+            ("GET", "/health/ready"),
+            ("GET", "/health/startup"),
+            ("GET", "/api/v4/meta"),
+            ("GET", "/api/v4/openapi.json"),
+            ("POST", "/api/desktop/pair"),
+        ] {
+            assert_eq!(decide(method, path, None), AuthDecision::Allow, "{path}");
+        }
+    }
+
+    #[test]
+    fn v1_and_metrics_are_not_public() {
+        assert_eq!(
+            decide("POST", "/v1/chat/completions", None),
+            AuthDecision::Unauthorized
+        );
+        assert_eq!(decide("GET", "/metrics", None), AuthDecision::Unauthorized);
+        assert_eq!(
+            decide("GET", "/metrics", Some(&context(&["chat"]))),
+            AuthDecision::Forbidden {
+                missing_scope: "admin".to_string()
+            }
+        );
     }
 
     #[test]

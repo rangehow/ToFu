@@ -17,6 +17,7 @@
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 pub mod auth;
+pub mod auth_mode;
 pub mod authz;
 pub mod credential;
 pub mod proxy_identity;
@@ -160,14 +161,25 @@ impl FrontHost {
         }
         if let Some(auth) = &self.auth {
             let path = request.uri().path();
-            let upgrade = request.headers().get(http::header::UPGRADE).is_some();
-            if path.starts_with("/api/") && !upgrade {
+            // Match Python's `_API_PREFIXES`; an Upgrade header is not an
+            // authentication bypass. `/api/push` is handled above by the push
+            // door or by the upstream's own socket gate.
+            let gated = path.starts_with("/api/") || path.starts_with("/v1/") || path == "/metrics";
+            if gated && path != "/api/push" {
+                let host = request
+                    .headers()
+                    .get(http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
                 let decision = auth
                     .authorize(
                         request.headers(),
                         request.method().as_str(),
                         path,
                         request.uri().query(),
+                        peer,
+                        &host,
                     )
                     .await;
                 if decision != GateDecision::Allow {

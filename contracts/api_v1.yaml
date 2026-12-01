@@ -531,7 +531,7 @@ paths:
         summary: ''
         tags: &id003 []
         scope: ''
-        public: true
+        public: false
         requiredScopes: null
         documented: true
         owner: routes/common.py
@@ -603,7 +603,7 @@ paths:
         summary: ''
         tags: *id003
         scope: ''
-        public: true
+        public: false
         requiredScopes: null
         documented: true
         owner: routes/common.py
@@ -685,7 +685,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -760,7 +760,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: true
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -835,7 +835,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: true
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -910,7 +910,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: true
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -985,7 +985,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: true
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -1060,7 +1060,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -1135,7 +1135,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: true
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -1290,7 +1290,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -1451,7 +1451,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -1533,7 +1533,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -1615,7 +1615,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -1698,7 +1698,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - agents:translate
         documented: false
@@ -1865,7 +1865,8 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
+        bridge: true
         requiredScopes: null
         documented: false
         owner: routes/browser.py
@@ -1957,7 +1958,8 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
+        bridge: true
         requiredScopes: null
         documented: false
         owner: routes/browser.py
@@ -2044,7 +2046,8 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
+        bridge: true
         requiredScopes: null
         documented: false
         owner: routes/browser.py
@@ -2124,7 +2127,8 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
+        bridge: true
         requiredScopes: null
         documented: false
         owner: routes/browser.py
@@ -2206,7 +2210,8 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
+        bridge: true
         requiredScopes: null
         documented: false
         owner: routes/browser.py
@@ -2362,7 +2367,8 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
+        bridge: true
         requiredScopes: null
         documented: false
         owner: routes/desktop.py
@@ -2437,7 +2443,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/oauth.py
@@ -2518,7 +2524,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/oauth.py
@@ -2593,7 +2599,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/oauth.py
@@ -2674,7 +2680,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/oauth.py
@@ -2756,7 +2762,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/oauth.py
@@ -2831,7 +2837,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/oauth.py
@@ -2912,7 +2918,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/oauth.py
@@ -2994,7 +3000,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_library.py
@@ -4008,7 +4014,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/push.py
@@ -4090,7 +4096,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/push.py
@@ -4159,7 +4165,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/push.py
@@ -4659,7 +4665,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v4/bootstrap.py
@@ -4741,7 +4747,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v4/bootstrap.py
@@ -4771,7 +4777,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: true
         requiredScopes: null
         documented: false
         owner: routes/api_v4/bootstrap.py
@@ -4808,7 +4814,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: true
         requiredScopes: null
         documented: false
         owner: routes/api_v4/bootstrap.py
@@ -4946,7 +4952,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5010,7 +5016,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5121,7 +5127,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5153,7 +5159,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5190,7 +5196,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5234,7 +5240,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5288,7 +5294,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5373,7 +5379,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5470,7 +5476,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5540,7 +5546,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5579,7 +5585,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5612,7 +5618,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5650,7 +5656,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5688,7 +5694,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5728,7 +5734,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5760,7 +5766,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5800,7 +5806,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5839,7 +5845,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5878,7 +5884,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5921,7 +5927,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5959,7 +5965,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -5992,7 +5998,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -6029,7 +6035,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -6067,7 +6073,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -9912,7 +9918,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10008,7 +10014,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10110,7 +10116,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10209,7 +10215,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10308,7 +10314,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10407,7 +10413,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10499,7 +10505,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10598,7 +10604,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10697,7 +10703,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10801,7 +10807,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -10905,7 +10911,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -11009,7 +11015,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -11113,7 +11119,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -11328,7 +11334,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - chat
         documented: false
@@ -15249,7 +15255,7 @@ paths:
         tags:
         - capabilities
         scope: ''
-        public: true
+        public: false
         requiredScopes: null
         documented: true
         owner: routes/api_v1/capabilities.py
@@ -15342,7 +15348,7 @@ paths:
         tags:
         - capabilities
         scope: ''
-        public: true
+        public: false
         requiredScopes: null
         documented: true
         owner: routes/api_v1/capabilities.py
@@ -15434,7 +15440,7 @@ paths:
         tags:
         - keys
         scope: ''
-        public: false
+        public: true
         requiredScopes: null
         documented: true
         owner: routes/api_v1/keys.py
@@ -16109,7 +16115,7 @@ paths:
         tags:
         - auth
         scope: admin
-        public: false
+        public: true
         requiredScopes:
         - admin
         documented: true
@@ -16302,7 +16308,7 @@ paths:
         tags:
         - billing
         scope: admin
-        public: false
+        public: true
         requiredScopes:
         - admin
         documented: true
@@ -19039,7 +19045,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -19238,7 +19244,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -19335,7 +19341,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -19432,7 +19438,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -19621,7 +19627,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -19830,7 +19836,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -19934,7 +19940,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -20235,7 +20241,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/conversations_search.py
@@ -20331,7 +20337,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -20433,7 +20439,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - conversations
         documented: false
@@ -36998,7 +37004,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/desktop.py
@@ -37497,7 +37503,7 @@ paths:
         tags:
         - capabilities
         scope: ''
-        public: false
+        public: true
         requiredScopes: null
         documented: true
         owner: routes/api_v1/desktop.py
@@ -46732,7 +46738,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -46827,7 +46833,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -46929,7 +46935,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47223,7 +47229,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47320,7 +47326,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47417,7 +47423,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47507,7 +47513,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47603,7 +47609,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47698,7 +47704,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47795,7 +47801,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47884,7 +47890,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -47981,7 +47987,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -48076,7 +48082,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/daily_report.py
@@ -67989,7 +67995,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_library.py
@@ -68079,7 +68085,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_library.py
@@ -68174,7 +68180,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_library.py
@@ -68275,7 +68281,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_library.py
@@ -68369,7 +68375,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_library.py
@@ -68466,7 +68472,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_library.py
@@ -68563,7 +68569,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_arxiv.py
@@ -68660,7 +68666,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_assets_review.py
@@ -68757,7 +68763,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_assets_review.py
@@ -68854,7 +68860,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_deepen_notes.py
@@ -68944,7 +68950,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_deepen_notes.py
@@ -69040,7 +69046,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_deepen_notes.py
@@ -69142,7 +69148,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_deepen_notes.py
@@ -69236,7 +69242,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_deepen_notes.py
@@ -69333,7 +69339,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_pdf.py
@@ -69423,7 +69429,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_pdf_translation.py
@@ -69595,7 +69601,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_podcast.py
@@ -69692,7 +69698,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_podcast.py
@@ -69789,7 +69795,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_podcast.py
@@ -69879,7 +69885,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_podcast.py
@@ -69969,7 +69975,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_podcast.py
@@ -70066,7 +70072,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_podcast.py
@@ -70156,7 +70162,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_podcast.py
@@ -70266,7 +70272,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_podcast.py
@@ -70946,7 +70952,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_qa_translate.py
@@ -71036,7 +71042,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_qa_translate.py
@@ -71133,7 +71139,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_qa_translate.py
@@ -71223,7 +71229,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_qa_translate.py
@@ -71320,7 +71326,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_qa_translate.py
@@ -71417,7 +71423,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_qa_translate.py
@@ -71514,7 +71520,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_recommend.py
@@ -71611,7 +71617,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_recommend.py
@@ -71708,7 +71714,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_recommend.py
@@ -71798,7 +71804,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_recommend.py
@@ -71895,7 +71901,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_recommend.py
@@ -71992,7 +71998,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_report.py
@@ -72082,7 +72088,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_report.py
@@ -72172,7 +72178,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_report.py
@@ -72269,7 +72275,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_report.py
@@ -72443,7 +72449,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/paper_pkg/_report.py
@@ -77216,7 +77222,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/slides.py
@@ -77316,7 +77322,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/slides.py
@@ -77423,7 +77429,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/slides.py
@@ -77520,7 +77526,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/slides.py
@@ -77617,7 +77623,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -77707,7 +77713,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -77802,7 +77808,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -77896,7 +77902,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -77986,7 +77992,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/upload.py
@@ -78083,7 +78089,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/videos.py
@@ -78178,7 +78184,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/api_v1/videos.py
@@ -84332,7 +84338,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -84422,7 +84428,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -84512,7 +84518,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -84609,7 +84615,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -84699,7 +84705,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -84789,7 +84795,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -84879,7 +84885,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -84969,7 +84975,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -85066,7 +85072,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -85156,7 +85162,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/common.py
@@ -85253,7 +85259,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes:
         - admin
         documented: false
@@ -85344,7 +85350,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/config.py
@@ -85440,7 +85446,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/config.py
@@ -85530,7 +85536,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/config.py
@@ -85620,7 +85626,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/config.py
@@ -85710,7 +85716,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/config.py
@@ -85807,7 +85813,7 @@ paths:
         summary: ''
         tags: []
         scope: null
-        public: null
+        public: false
         requiredScopes: null
         documented: false
         owner: routes/config.py
@@ -98364,7 +98370,7 @@ x-tofu-unpublished-routes:
   summary: ''
   tags: []
   scope: null
-  public: null
+  public: false
   requiredScopes: null
   documented: false
   owner: routes/common.py
@@ -98377,7 +98383,7 @@ x-tofu-unpublished-routes:
   summary: ''
   tags: []
   scope: ''
-  public: false
+  public: true
   requiredScopes: null
   documented: true
   owner: routes/api_docs.py
@@ -98389,7 +98395,7 @@ x-tofu-unpublished-routes:
   summary: ''
   tags: []
   scope: null
-  public: null
+  public: true
   requiredScopes: null
   documented: false
   owner: routes/api_docs.py
@@ -98415,7 +98421,7 @@ x-tofu-unpublished-routes:
   summary: ''
   tags: []
   scope: ''
-  public: false
+  public: true
   requiredScopes: null
   documented: true
   owner: routes/api_docs.py
@@ -98428,7 +98434,7 @@ x-tofu-unpublished-routes:
   summary: ''
   tags: []
   scope: ''
-  public: false
+  public: true
   requiredScopes: null
   documented: true
   owner: routes/api_docs.py

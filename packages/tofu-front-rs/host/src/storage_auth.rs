@@ -6,13 +6,18 @@
 //! The audit touch is `credential.touch`, best-effort only: a failed touch never
 //! rejects an already validated credential.
 
-use crate::auth::{AuthContext, ADMIN_SCOPE, PERSONAL_USER_ID};
+use crate::auth::{local_admin_context, AuthContext, ADMIN_SCOPE, PERSONAL_USER_ID};
+use crate::auth_mode::{
+    address_is_loopback, browser_request_is_cross_site, is_safe_method, open_mode_allows_remote,
+    AuthMode,
+};
 use crate::authz::{self, AuthDecision};
 use crate::credential::{select_credential, Source};
 use http::HeaderMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -248,6 +253,7 @@ pub enum GateDecision {
     Allow,
     Unauthorized,
     Forbidden { missing_scope: String },
+    ForbiddenCrossSite,
     NotFound,
     Unavailable { code: String },
 }
@@ -257,7 +263,7 @@ impl GateDecision {
         match self {
             Self::Allow => http::StatusCode::OK,
             Self::Unauthorized => http::StatusCode::UNAUTHORIZED,
-            Self::Forbidden { .. } => http::StatusCode::FORBIDDEN,
+            Self::Forbidden { .. } | Self::ForbiddenCrossSite => http::StatusCode::FORBIDDEN,
             Self::NotFound => http::StatusCode::NOT_FOUND,
             Self::Unavailable { .. } => http::StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -273,6 +279,9 @@ impl GateDecision {
                 "error": format!("Missing required scope: {missing_scope}"),
                 "missing_scope": missing_scope,
             }),
+            Self::ForbiddenCrossSite => serde_json::json!({
+                "error": "Cross-site request refused",
+            }),
             Self::NotFound => serde_json::json!({"error": "Not found"}),
             Self::Unavailable { code } => serde_json::json!({
                 "error": "Storage authority unavailable",
@@ -284,52 +293,135 @@ impl GateDecision {
 
 pub struct AuthGate {
     validator: Arc<dyn CredentialValidator>,
+    mode: AuthMode,
+    open_allow_remote: bool,
 }
 
 impl AuthGate {
     pub fn new(validator: Arc<dyn CredentialValidator>) -> Self {
-        Self { validator }
+        Self {
+            validator,
+            mode: AuthMode::current(),
+            open_allow_remote: open_mode_allows_remote(),
+        }
     }
 
-    /// Decide one `/api/` request. The generated operation table decides
-    /// `public` / `required_scopes`; this method only selects a credential and
-    /// verifies it through the storage-backed port.
-    pub async fn authorize(
+    pub fn with_policy(
+        validator: Arc<dyn CredentialValidator>,
+        mode: AuthMode,
+        open_allow_remote: bool,
+    ) -> Self {
+        Self {
+            validator,
+            mode,
+            open_allow_remote,
+        }
+    }
+
+    async fn authorize_bridge(
         &self,
         headers: &HeaderMap,
         method: &str,
         path: &str,
-        query: Option<&str>,
     ) -> GateDecision {
-        let Some(operation) = authz::operation_for(method, path) else {
-            return GateDecision::NotFound;
-        };
-        if operation.public == Some(true) {
-            return GateDecision::Allow;
-        }
-        let candidate = select_credential(headers, query);
-        if candidate.source == Source::None || candidate.token.is_empty() {
+        let secret = headers
+            .get("x-bridge-secret")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Some(secret) = secret else {
             return GateDecision::Unauthorized;
-        }
+        };
         let validator = Arc::clone(&self.validator);
-        let token = candidate.token.clone();
-        let context = tokio::task::spawn_blocking(move || validator.validate(&token)).await;
-        match context {
-            Ok(Ok(Some(context))) => match authz::decide(method, path, Some(&context)) {
-                AuthDecision::Allow => GateDecision::Allow,
-                AuthDecision::Unauthorized => GateDecision::Unauthorized,
-                AuthDecision::Forbidden { missing_scope } => {
-                    GateDecision::Forbidden { missing_scope }
-                }
-                AuthDecision::NotFound => GateDecision::NotFound,
-            },
-            Ok(Ok(None)) => GateDecision::Unauthorized,
+        let token = secret.to_string();
+        match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
+            Ok(Ok(Some(context)))
+                if context.scopes.contains("agents:bridge") && context.owner_user_id.is_some() =>
+            {
+                decide_scopes(method, path, &context)
+            }
+            Ok(Ok(_)) => GateDecision::Unauthorized,
             Ok(Err(AuthError::Storage(code))) => GateDecision::Unavailable { code },
             Ok(Err(_)) => GateDecision::Unauthorized,
             Err(_) => GateDecision::Unavailable {
                 code: "validator_task_failed".to_string(),
             },
         }
+    }
+
+    /// Decide one API request. The generated operation table decides
+    /// `public` / `required_scopes`; this method selects a credential, verifies
+    /// it through the storage-backed port, and applies the auth mode's
+    /// open-mode/CSRF policy.
+    pub async fn authorize(
+        &self,
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        peer: SocketAddr,
+        host: &str,
+    ) -> GateDecision {
+        let Some(operation) = authz::operation_for(method, path) else {
+            return GateDecision::NotFound;
+        };
+        if operation.bridge {
+            return self.authorize_bridge(headers, method, path).await;
+        }
+        let public = operation.public == Some(true);
+        let candidate = select_credential(headers, query);
+        let has_token = candidate.source != Source::None && !candidate.token.is_empty();
+        let context = if has_token {
+            let validator = Arc::clone(&self.validator);
+            let token = candidate.token.clone();
+            match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
+                Ok(Ok(context)) => context,
+                Ok(Err(AuthError::Storage(code))) => return GateDecision::Unavailable { code },
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    return GateDecision::Unavailable {
+                        code: "validator_task_failed".to_string(),
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        if self.mode == AuthMode::Open {
+            if let Some(context) = &context {
+                return decide_scopes(method, path, context);
+            }
+            if !is_safe_method(method) && browser_request_is_cross_site(headers, host) {
+                return GateDecision::ForbiddenCrossSite;
+            }
+            if self.open_allow_remote || address_is_loopback(peer) {
+                let admin = local_admin_context();
+                return decide_scopes(method, path, &admin);
+            }
+        }
+
+        if public {
+            // Python validates a presented token before the public shortcut in
+            // private modes; an explicitly bad credential is a 401 even here.
+            if has_token && context.is_none() {
+                return GateDecision::Unauthorized;
+            }
+            return GateDecision::Allow;
+        }
+        let Some(context) = context else {
+            return GateDecision::Unauthorized;
+        };
+        decide_scopes(method, path, &context)
+    }
+}
+
+fn decide_scopes(method: &str, path: &str, context: &AuthContext) -> GateDecision {
+    match authz::decide(method, path, Some(context)) {
+        AuthDecision::Allow => GateDecision::Allow,
+        AuthDecision::Unauthorized => GateDecision::Unauthorized,
+        AuthDecision::Forbidden { missing_scope } => GateDecision::Forbidden { missing_scope },
+        AuthDecision::NotFound => GateDecision::NotFound,
     }
 }
 
@@ -463,19 +555,34 @@ mod tests {
         .unwrap()
     }
 
+    fn peer() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 50000))
+    }
+
     fn make_gate(result: Result<Option<AuthContext>, AuthError>) -> AuthGate {
-        AuthGate::new(Arc::new(FakeValidator {
-            token: "tofu_live_valid".to_string(),
-            result,
-        }))
+        AuthGate::with_policy(
+            Arc::new(FakeValidator {
+                token: "tofu_live_valid".to_string(),
+                result,
+            }),
+            AuthMode::Private,
+            false,
+        )
     }
 
     #[tokio::test]
     async fn protected_route_requires_a_credential() {
         let gate = make_gate(Ok(Some(context_with(&["usage"]))));
         assert_eq!(
-            gate.authorize(&HeaderMap::new(), "GET", "/api/v4/usage", None)
-                .await,
+            gate.authorize(
+                &HeaderMap::new(),
+                "GET",
+                "/api/v4/usage",
+                None,
+                peer(),
+                "front"
+            )
+            .await,
             GateDecision::Unauthorized
         );
         assert_eq!(
@@ -483,7 +590,9 @@ mod tests {
                 &header("Bearer tofu_live_unknown"),
                 "GET",
                 "/api/v4/usage",
-                None
+                None,
+                peer(),
+                "front"
             )
             .await,
             GateDecision::Unauthorized
@@ -493,7 +602,9 @@ mod tests {
                 &header("Bearer tofu_live_valid"),
                 "GET",
                 "/api/v4/usage",
-                None
+                None,
+                peer(),
+                "front"
             )
             .await,
             GateDecision::Allow
@@ -508,7 +619,9 @@ mod tests {
                 &header("Bearer tofu_live_valid"),
                 "GET",
                 "/api/v4/usage",
-                None
+                None,
+                peer(),
+                "front"
             )
             .await,
             GateDecision::Forbidden {
@@ -521,10 +634,153 @@ mod tests {
                 &header("Bearer tofu_live_valid"),
                 "GET",
                 "/api/v4/oauth/subscriptions",
-                None
+                None,
+                peer(),
+                "front"
             )
             .await,
             GateDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn open_mode_is_loopback_only_and_rejects_cross_site_writes() {
+        let validator: Arc<dyn CredentialValidator> = Arc::new(FakeValidator {
+            token: "tofu_live_valid".to_string(),
+            result: Ok(Some(context_with(&["usage"]))),
+        });
+        let open = AuthGate::with_policy(Arc::clone(&validator), AuthMode::Open, false);
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 50000));
+        let remote = SocketAddr::from(([192, 168, 1, 2], 50000));
+        assert_eq!(
+            open.authorize(
+                &HeaderMap::new(),
+                "GET",
+                "/api/v4/usage",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Allow
+        );
+        assert_eq!(
+            open.authorize(
+                &HeaderMap::new(),
+                "GET",
+                "/api/v4/usage",
+                None,
+                remote,
+                "front"
+            )
+            .await,
+            GateDecision::Unauthorized
+        );
+        let allow_remote = AuthGate::with_policy(Arc::clone(&validator), AuthMode::Open, true);
+        assert_eq!(
+            allow_remote
+                .authorize(
+                    &HeaderMap::new(),
+                    "GET",
+                    "/api/v4/usage",
+                    None,
+                    remote,
+                    "front"
+                )
+                .await,
+            GateDecision::Allow
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ORIGIN,
+            http::HeaderValue::from_static("http://evil.test"),
+        );
+        assert_eq!(
+            open.authorize(
+                &headers,
+                "POST",
+                "/v1/chat/completions",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::ForbiddenCrossSite
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_paths_require_the_header_even_in_open_mode() {
+        let open = AuthGate::with_policy(
+            Arc::new(FakeValidator {
+                token: "tofu_live_bridge".to_string(),
+                result: Ok(Some(context_with(&["agents:bridge"]))),
+            }),
+            AuthMode::Open,
+            true,
+        );
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 50000));
+        assert_eq!(
+            open.authorize(
+                &HeaderMap::new(),
+                "POST",
+                "/api/browser/poll",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Unauthorized
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-bridge-secret",
+            http::HeaderValue::from_static("tofu_live_bridge"),
+        );
+        assert_eq!(
+            open.authorize(
+                &headers,
+                "POST",
+                "/api/browser/poll",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Allow
+        );
+        let mut wrong = HeaderMap::new();
+        wrong.insert(
+            "x-bridge-secret",
+            http::HeaderValue::from_static("tofu_live_wrong"),
+        );
+        assert_eq!(
+            open.authorize(&wrong, "POST", "/api/browser/poll", None, loopback, "front")
+                .await,
+            GateDecision::Unauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn private_public_paths_accept_no_token_but_reject_a_bad_token() {
+        let gate = make_gate(Ok(Some(context_with(&["usage"]))));
+        let peer = peer();
+        assert_eq!(
+            gate.authorize(&HeaderMap::new(), "GET", "/api/health", None, peer, "front")
+                .await,
+            GateDecision::Allow
+        );
+        assert_eq!(
+            gate.authorize(
+                &header("Bearer tofu_live_bad"),
+                "GET",
+                "/api/health",
+                None,
+                peer,
+                "front"
+            )
+            .await,
+            GateDecision::Unauthorized
         );
     }
 
@@ -536,7 +792,9 @@ mod tests {
                 &header("Bearer tofu_live_valid"),
                 "GET",
                 "/api/v4/usage",
-                None
+                None,
+                peer(),
+                "front"
             )
             .await,
             GateDecision::Unavailable {
@@ -544,13 +802,27 @@ mod tests {
             }
         );
         assert_eq!(
-            gate.authorize(&HeaderMap::new(), "GET", "/api/v4/nope", None)
-                .await,
+            gate.authorize(
+                &HeaderMap::new(),
+                "GET",
+                "/api/v4/nope",
+                None,
+                peer(),
+                "front"
+            )
+            .await,
             GateDecision::NotFound
         );
         assert_eq!(
-            gate.authorize(&HeaderMap::new(), "GET", "/admin", None)
-                .await,
+            gate.authorize(
+                &HeaderMap::new(),
+                "GET",
+                "/api/health",
+                None,
+                peer(),
+                "front"
+            )
+            .await,
             GateDecision::Allow
         );
     }

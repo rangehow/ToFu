@@ -10,11 +10,15 @@ import re
 import time
 from concurrent.futures import as_completed
 from importlib import import_module
+from types import SimpleNamespace
+from urllib.parse import quote_plus
 
+from tofu_search._native_kernels import format_wikipedia_extract, parse_rss_feed
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.log import get_logger
 
 # Leaf imports, not via the package: see base.py.
+base = import_module('tofu_search.search.vertical.base')
 arxiv = import_module('tofu_search.search.vertical.arxiv')
 cve = import_module('tofu_search.search.vertical.cve')
 doi = import_module('tofu_search.search.vertical.doi')
@@ -30,9 +34,134 @@ travel_hotel = import_module('tofu_search.search.vertical.travel_hotel')
 
 logger = get_logger(__name__)
 
+_API_UA = 'TofuSearch/0.12 (+https://github.com/tofu-search)'
+
+
+def _is_cjk_query(query: str) -> bool:
+    cjk = sum(1 for ch in query if '\u4e00' <= ch <= '\u9fff')
+    return cjk >= 2
+
+
+def _search_news_rss(identifier, params):
+    """Keyless news search via Google News RSS + Bing News RSS (Rust XML parser)."""
+    q = (identifier or '').strip()
+    if not q:
+        return None
+    is_zh = _is_cjk_query(q)
+    g_params = {'q': q, 'hl': 'zh-CN', 'gl': 'CN', 'ceid': 'CN:zh-Hans'} if is_zh else {
+        'q': q, 'hl': 'en-US', 'gl': 'US', 'ceid': 'US:en'}
+    b_params = {'q': q, 'format': 'rss', 'mkt': 'zh-CN' if is_zh else 'en-US'}
+    feeds = [
+        ('Google News', 'https://news.google.com/rss/search', g_params),
+        ('Bing News', 'https://www.bing.com/news/search', b_params),
+    ]
+    rows = []
+    seen_urls = set()
+    headers = {'User-Agent': _API_UA, 'Accept': 'application/rss+xml, application/xml, text/xml'}
+    for label, url, fparams in feeds:
+        try:
+            resp = base.http_get(url, params=fparams, headers=headers, timeout=base._TIMEOUT)
+            if not resp.ok or not resp.text:
+                continue
+            for item in parse_rss_feed(resp.text, label, 10):
+                u = item.get('url', '')
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    rows.append(item)
+        except Exception as e:
+            logger.debug('[Vertical] %s RSS failed for %r: %s', label, q[:60], e)
+    if not rows:
+        return None
+    rows = rows[:15]
+    parts = [f'## Latest News: "{q}"', '']
+    structured = []
+    for item in rows:
+        pub = f" ({item['published_date']})" if item.get('published_date') else ''
+        line = f"- **{item['title']}** — {item['source']}{pub}\n  {item['url']}"
+        if item.get('snippet'):
+            line += f"\n  {item['snippet'][:220]}"
+        parts.append(line)
+        structured.append({
+            'title': item['title'],
+            'snippet': item.get('snippet', '')[:240],
+            'url': item['url'],
+            'published_date': item.get('published_date', ''),
+            'type': 'news',
+            'source': item['source'],
+        })
+    return {
+        'domain': 'news', 'type': 'news', 'identifier': q,
+        'content': '\n'.join(parts), 'source': 'News RSS (Google/Bing)',
+        'items': structured,
+    }
+
+
+def _search_reference_wikipedia(identifier, params):
+    """Keyless encyclopedia lookup via official MediaWiki API (Rust formatter)."""
+    q = (identifier or '').strip()
+    if not q:
+        return None
+    lang = 'zh' if _is_cjk_query(q) else 'en'
+    api_url = f'https://{lang}.wikipedia.org/w/api.php'
+    headers = {'User-Agent': _API_UA, 'Accept': 'application/json'}
+    search_data = base._fetch_json(
+        api_url,
+        params={'action': 'query', 'list': 'search', 'srsearch': q,
+                'srlimit': '5', 'format': 'json'},
+        headers=headers, label='Wikipedia Search',
+    )
+    if search_data is base._FETCH_FAILED or not isinstance(search_data, dict):
+        return None
+    hits = ((search_data.get('query') or {}).get('search')) or []
+    if not hits:
+        return None
+    top_title = str(hits[0].get('title') or '').strip()
+    top_url = f"https://{lang}.wikipedia.org/wiki/{quote_plus(top_title.replace(' ', '_'))}"
+    parts = []
+    try:
+        ext_resp = base.http_get(
+            api_url,
+            params={'action': 'query', 'prop': 'extracts', 'exintro': '1',
+                    'explaintext': '1', 'redirects': '1', 'format': 'json',
+                    'titles': top_title},
+            headers=headers, timeout=base._TIMEOUT,
+        )
+        if ext_resp.ok:
+            lead = format_wikipedia_extract(ext_resp.text, top_url)
+            if lead:
+                parts.append(lead[:3000])
+    except Exception as e:
+        logger.debug('[Vertical] Wikipedia extract failed for %r: %s', top_title, e)
+
+    structured = []
+    other_lines = []
+    for h in hits[:5]:
+        title = str(h.get('title') or '').strip()
+        if not title:
+            continue
+        url = f"https://{lang}.wikipedia.org/wiki/{quote_plus(title.replace(' ', '_'))}"
+        snip = re.sub(r'<[^>]+>', '', str(h.get('snippet') or '')).strip()
+        structured.append({
+            'title': title, 'snippet': snip[:240], 'url': url,
+            'type': 'wikipedia', 'source': f'Wikipedia ({lang})',
+        })
+        other_lines.append(f'- **{title}**: {snip[:200]}\n  {url}')
+    if other_lines:
+        parts.append('\n### Matching Wikipedia Articles\n' + '\n'.join(other_lines))
+    return {
+        'domain': 'reference', 'type': 'wikipedia', 'identifier': q,
+        'content': '\n\n'.join(parts) if parts else '\n'.join(other_lines),
+        'source': f'Wikipedia ({lang})',
+        'items': structured,
+    }
+
+
+news_rss = SimpleNamespace(TYPE='news', DOMAIN='news', search=_search_news_rss)
+wikipedia_ref = SimpleNamespace(TYPE='wikipedia', DOMAIN='reference', search=_search_reference_wikipedia)
+
 # All vertical modules.
 _MODULES = [cve, arxiv, doi, pypi, npm, github, stock, ip, hf_papers,
-            semantic_scholar, travel_flight, travel_hotel]
+            semantic_scholar, travel_flight, travel_hotel, news_rss, wikipedia_ref]
 
 # Type → search handler. Built from each module's TYPE + search().
 _VERTICAL_HANDLERS = {m.TYPE: m.search for m in _MODULES}
@@ -52,12 +181,14 @@ _DETECT_CHAIN = [cve, doi, arxiv, pypi, npm, github, ip, hf_papers,
 # Domain → list of types that belong to it. Used by the explicit-domain
 # parameter path (`vertical='academic'` etc.) — order matters for fan-out.
 _DOMAIN_TYPES = {
-    'academic': ['arxiv', 'doi', 'hf_papers', 'semantic_scholar'],
-    'code':     ['pypi', 'npm', 'github'],
-    'finance':  ['stock'],
-    'security': ['cve'],
-    'network':  ['ip'],
-    'travel':   ['flight', 'hotel'],
+    'academic':  ['arxiv', 'doi', 'hf_papers', 'semantic_scholar'],
+    'code':      ['pypi', 'npm', 'github'],
+    'news':      ['news'],
+    'reference': ['wikipedia'],
+    'finance':   ['stock'],
+    'security':  ['cve'],
+    'network':   ['ip'],
+    'travel':    ['flight', 'hotel'],
 }
 
 # Domain-level capability metadata. This is the SOURCE OF TRUTH a host renders
@@ -67,18 +198,34 @@ DOMAIN_META = {
     'academic': {
         'purpose': 'Papers, citations and related work.',
         'when_to_use': 'Any research/paper query. Works with FREE-TEXT topics: '
-                       'an arXiv ID → paper metadata + Semantic Scholar '
-                       'citations; a DOI → CrossRef; "trending/daily" phrasing '
-                       '→ Hugging Face Papers; otherwise free text → HF keyword '
-                       'search + S2 related work in parallel.',
+                       'an arXiv ID → arXiv + OpenAlex fallback + citations; '
+                       'a DOI → CrossRef + OpenAlex; "trending/daily" → Hugging '
+                       'Face Papers; otherwise free text → HF keyword search + '
+                       'Semantic Scholar / OpenAlex in parallel.',
         'examples': ['2301.07041', 'papers related to Mamba', 'hf daily papers'],
     },
     'code': {
-        'purpose': 'Package and repository metadata.',
-        'when_to_use': 'Needs a package/repo IDENTIFIER, not a free-text '
-                       'concept (tries PyPI + npm + GitHub for that exact '
-                       'name; "best react libraries" returns nothing).',
-        'examples': ['pypi:requests', 'npm:express', 'github:facebook/react'],
+        'purpose': 'Packages, repositories, and developer Q&A.',
+        'when_to_use': 'Works with BOTH exact package/repo identifiers '
+                       '(PyPI, npm, crates.io, GitHub owner/repo) AND free-text '
+                       'coding/library queries (searches GitHub repositories + '
+                       'Stack Overflow Q&A via official APIs).',
+        'examples': ['pypi:requests', 'crates:tokio', 'github:facebook/react',
+                     'Python asyncio TaskGroup cancellation'],
+    },
+    'news': {
+        'purpose': 'Breaking and recent news headlines with publication dates.',
+        'when_to_use': 'Any current-events, breaking-news, release, or recent '
+                       'development query (keyless Google News + Bing News RSS, '
+                       'auto EN/ZH locale).',
+        'examples': ['AI chip export controls', '2026年新能源汽车销量'],
+    },
+    'reference': {
+        'purpose': 'Encyclopedia definitions, concepts, history, and entities.',
+        'when_to_use': 'Background knowledge, definitions, biographies, or '
+                       'structured overview of an entity/concept via official '
+                       'Wikipedia EN/ZH API.',
+        'examples': ['Retrieval-augmented generation', '量化宽松'],
     },
     'finance': {
         'purpose': 'Live quote and recent price history.',
@@ -327,6 +474,18 @@ def _travel_subtypes_for(domain, query):
     return plans
 
 
+def _code_subtypes_for(domain, query):
+    """Plan code vertical fan-out: exact IDs -> package/repo lookup, free text -> search."""
+    q = (query or '').strip()
+    for mod in (pypi, npm, github):
+        hit = mod.detect(q)
+        if hit:
+            return [hit]
+    if ' ' not in q and '/' not in q:
+        return [('pypi', q, {}), ('npm', q, {}), ('github', q, {'registry': 'crates'})]
+    return [('github', q, {'mode': 'search'})]
+
+
 def _simple_subtypes_for(domain, query):
     """Default plan for non-academic domains: try every type in the domain."""
     return [(t, query, {}) for t in _DOMAIN_TYPES.get(domain, [])]
@@ -334,6 +493,7 @@ def _simple_subtypes_for(domain, query):
 
 _DOMAIN_PLANNERS = {
     'academic': _academic_subtypes_for,
+    'code': _code_subtypes_for,
     'travel': _travel_subtypes_for,
 }
 

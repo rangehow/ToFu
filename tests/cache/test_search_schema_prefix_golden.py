@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from tests.llm.test_responses_websocket import (
-    _CODEX_BASE, _ScriptedConnection, _codex_round_one, _install_connection,
-    _text_round, codex_identity,
+    _CODEX_BASE, _ScriptedConnection, _codex_round_one, _fresh_thread_state,
+    _install_connection, _text_round, codex_identity,
 )
-__all__ = ['codex_identity']
+__all__ = ['_fresh_thread_state', 'codex_identity']
 
 pytestmark = pytest.mark.unit
 
@@ -74,7 +74,7 @@ def _assert_head(frame):
     assert props['vertical']['enum'] == ['auto', 'academic', 'off']
     assert props['queries']['items']['properties']['vertical']['enum'] == props['vertical']['enum']
     assert hashlib.sha256(_compact_json(frame['tools'])).hexdigest() == (
-        '88258583621468e661f59c9d6898d19e61dc9fb9e1cc638c6047958f87403dbd')
+        '5e6f32ea6e7b8d70173ff65753c6c03274e8ac30c55eda729ebbb92d85b3c59f')
     assert frame['store'] is False
     assert frame['instructions'] == ''  # exact Codex dialect; policy is in input
     assert frame['prompt_cache_key'] == 'c2ebea05-4462-5e8a-a9dc-a4e737199602'
@@ -148,6 +148,7 @@ def _new_attempt_frames(monkeypatch, before, after):
     _install_connection(ws, monkeypatch, first, second)
     ws.stream_responses_websocket(_prepare(before))
     # Simulate a cold execution process resuming the same retained view.
+    ws._idle_checkpoints.clear()
     monkeypatch.delitem(sys.modules, 'tofu_search', raising=False)
     try:
         ws.stream_responses_websocket(_prepare(after, task='new-attempt'))

@@ -131,7 +131,8 @@ def resolve_vertical(query: str, vertical: str = 'auto'):
 
 
 def _web_search_one(query: str, user_question: str, freshness: str = '',
-                    vertical: str = 'auto', ui_language: str = ''):
+                    vertical: str = 'auto', ui_language: str = '',
+                    depth: str = 'standard'):
     """Return web results, diagnostics, engine breakdown and vertical results.
 
     Eligible vertical work overlaps the main search, retaining the same explicit
@@ -141,12 +142,21 @@ def _web_search_one(query: str, user_question: str, freshness: str = '',
     ``ui_language`` is the conversation's configured user language; engines
     that expose a market/UI-language parameter follow it instead of a fixed
     default. The query itself is passed through verbatim.
+
+    ``depth`` controls retrieval depth: ``'scan'`` skips page fetches for fast
+    cheap discovery, ``'standard'`` (default) fetches top pages, and ``'deep'``
+    enables 1-hop link-following deepening.
     """
     search_config = {}
     if ui_language:
         config = get_config()
         if 'search_language' in getattr(type(config), '__dataclass_fields__', {}):
             search_config['config'] = config.copy(search_language=str(ui_language))
+    depth_mode = str(depth or 'standard').strip().lower()
+    if depth_mode == 'scan':
+        search_config['fetch_pages'] = False
+    elif depth_mode == 'deep':
+        search_config['deepen'] = True
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack
 

@@ -27,18 +27,36 @@ from __future__ import annotations
 
 import collections
 import math
+import os
 import re
 import threading
 from typing import List, Optional
+from urllib.parse import parse_qs, unquote, urlparse
 
+from tofu_search._native_kernels import (
+    format_github_item,
+    format_hn_thread,
+    format_openalex_work,
+    format_stackexchange_qa,
+    format_wikipedia_extract,
+)
 from tofu_search.http_client import http_get
 from tofu_search.log import get_logger
 
 logger = get_logger(__name__)
 
+# Compliant User-Agent required by Wikimedia, OpenAlex polite pool, and GitHub API.
+_API_READER_UA = 'TofuSearch/0.12 (+https://github.com/tofu-search)'
+_API_HEADERS = {'User-Agent': _API_READER_UA, 'Accept': 'application/json'}
+
 __all__ = [
     'SiteReader',
     'TwitterReader',
+    'WikipediaReader',
+    'StackExchangeReader',
+    'HackerNewsReader',
+    'GitHubApiReader',
+    'OpenAlexPaperReader',
     'register_reader',
     'get_reader',
     'get_readers',
@@ -296,12 +314,335 @@ class TwitterReader(SiteReader):
         return text
 
 
+def _truncate_reader_text(text: str, max_chars: Optional[int]) -> str:
+    if max_chars and len(text) > max_chars:
+        return text[:max_chars] + '\n[…truncated]'
+    return text
+
+
+# ═══════════════════════════════════════════════════════
+#  Wikipedia official MediaWiki API reader
+# ═══════════════════════════════════════════════════════
+
+_WIKIPEDIA_RE = re.compile(
+    r'^https?://(?P<lang>[a-z]{2,12})(?:\.m)?\.wikipedia\.org/wiki/(?P<title>[^#?]+)',
+    re.IGNORECASE,
+)
+_WIKIPEDIA_SKIP_PREFIXES = (
+    'special:', 'file:', 'image:', 'category:', 'talk:', 'help:',
+    'wikipedia:', 'template:', 'user:', 'portal:', 'module:', 'mediawiki:',
+)
+
+
+class WikipediaReader(SiteReader):
+    """Read Wikipedia articles via the official MediaWiki extracts API.
+
+    Wikimedia rate-limits generic browser scraping UAs (HTTP 429) while serving
+    clean plaintext via ``/w/api.php`` to compliant User-Agents in ~1s.
+    """
+
+    name = 'wikipedia'
+
+    @staticmethod
+    def _parse_url(url: str) -> Optional[tuple[str, str]]:
+        m = _WIKIPEDIA_RE.match(url or '')
+        if not m:
+            return None
+        title = unquote(m.group('title')).strip()
+        if not title or title.lower().startswith(_WIKIPEDIA_SKIP_PREFIXES):
+            return None
+        return m.group('lang').lower(), title
+
+    def matches(self, url: str) -> bool:
+        return self._parse_url(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        parsed = self._parse_url(url)
+        if not parsed:
+            return None
+        lang, title = parsed
+        api_url = f'https://{lang}.wikipedia.org/w/api.php'
+        params = {
+            'action': 'query',
+            'prop': 'extracts',
+            'explaintext': '1',
+            'redirects': '1',
+            'format': 'json',
+            'titles': title.replace('_', ' '),
+        }
+        try:
+            resp = http_get(api_url, params=params, headers=_API_HEADERS, timeout=timeout)
+        except Exception as e:
+            logger.debug('[Reader:wikipedia] request failed %s: %s', url[:80], e)
+            return None
+        if not resp.ok:
+            logger.debug('[Reader:wikipedia] HTTP %d — %s', resp.status_code, url[:80])
+            return None
+        text = format_wikipedia_extract(resp.text, url)
+        if not text:
+            return None
+        logger.info('[Reader:wikipedia] HIT %s:%s (%d chars)', lang, title[:60], len(text))
+        return _truncate_reader_text(text, max_chars)
+
+
+# ═══════════════════════════════════════════════════════
+#  Stack Exchange official v2.3 API reader
+# ═══════════════════════════════════════════════════════
+
+_SE_HOST_SITE = {
+    'stackoverflow.com': 'stackoverflow',
+    'www.stackoverflow.com': 'stackoverflow',
+    'serverfault.com': 'serverfault',
+    'superuser.com': 'superuser',
+    'askubuntu.com': 'askubuntu',
+    'mathoverflow.net': 'mathoverflow',
+}
+_SE_QUESTION_RE = re.compile(r'^/questions/(?P<id>\d+)(?:/|$)')
+
+
+class StackExchangeReader(SiteReader):
+    """Read Stack Overflow / Stack Exchange Q&A via the official v2.3 API."""
+
+    name = 'stackexchange'
+
+    @staticmethod
+    def _parse_url(url: str) -> Optional[tuple[str, str]]:
+        p = urlparse(url or '')
+        if p.scheme not in ('http', 'https') or not p.hostname:
+            return None
+        host = p.hostname.lower()
+        site = _SE_HOST_SITE.get(host)
+        if site is None and host.endswith('.stackexchange.com'):
+            sub = host[:-len('.stackexchange.com')]
+            if sub and '.' not in sub:
+                site = sub
+        if not site:
+            return None
+        m = _SE_QUESTION_RE.match(p.path or '')
+        if not m:
+            return None
+        return site, m.group('id')
+
+    def matches(self, url: str) -> bool:
+        return self._parse_url(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        parsed = self._parse_url(url)
+        if not parsed:
+            return None
+        site, qid = parsed
+        base_url = f'https://api.stackexchange.com/2.3/questions/{qid}'
+        q_params = {'site': site, 'filter': 'withbody'}
+        a_params = {'site': site, 'order': 'desc', 'sort': 'votes',
+                    'pagesize': '5', 'filter': 'withbody'}
+        try:
+            q_resp = http_get(base_url, params=q_params, headers=_API_HEADERS, timeout=timeout)
+        except Exception as e:
+            logger.debug('[Reader:stackexchange] request failed %s: %s', url[:80], e)
+            return None
+        if not q_resp.ok:
+            return None
+        answers_text = ''
+        try:
+            a_resp = http_get(f'{base_url}/answers', params=a_params,
+                              headers=_API_HEADERS, timeout=timeout)
+            if a_resp.ok:
+                answers_text = a_resp.text
+        except Exception:
+            answers_text = ''
+        text = format_stackexchange_qa(q_resp.text, answers_text)
+        if not text:
+            return None
+        logger.info('[Reader:stackexchange] HIT %s/%s (%d chars)', site, qid, len(text))
+        return _truncate_reader_text(text, max_chars)
+
+
+# ═══════════════════════════════════════════════════════
+#  Hacker News official Algolia / Firebase API reader
+# ═══════════════════════════════════════════════════════
+
+class HackerNewsReader(SiteReader):
+    """Read Hacker News discussions via Algolia HN API (with Firebase fallback)."""
+
+    name = 'hackernews'
+
+    @staticmethod
+    def _extract_id(url: str) -> Optional[str]:
+        p = urlparse(url or '')
+        if p.scheme not in ('http', 'https') or (p.hostname or '').lower() != 'news.ycombinator.com':
+            return None
+        if p.path.rstrip('/') != '/item':
+            return None
+        vals = parse_qs(p.query).get('id') or []
+        return vals[0] if vals and vals[0].isdigit() else None
+
+    def matches(self, url: str) -> bool:
+        return self._extract_id(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        item_id = self._extract_id(url)
+        if not item_id:
+            return None
+        try:
+            resp = http_get(f'https://hn.algolia.com/api/v1/items/{item_id}',
+                            headers=_API_HEADERS, timeout=timeout)
+            if resp.ok:
+                text = format_hn_thread(resp.text, [])
+                if text:
+                    logger.info('[Reader:hackernews] HIT algolia id=%s (%d chars)',
+                                item_id, len(text))
+                    return _truncate_reader_text(text, max_chars)
+        except Exception as e:
+            logger.debug('[Reader:hackernews] algolia failed id=%s: %s', item_id, e)
+        try:
+            resp = http_get(f'https://hacker-news.firebaseio.com/v0/item/{item_id}.json',
+                            headers=_API_HEADERS, timeout=timeout)
+            if resp.ok:
+                text = format_hn_thread(resp.text, [])
+                if text:
+                    logger.info('[Reader:hackernews] HIT firebase id=%s (%d chars)',
+                                item_id, len(text))
+                    return _truncate_reader_text(text, max_chars)
+        except Exception as e:
+            logger.debug('[Reader:hackernews] firebase failed id=%s: %s', item_id, e)
+        return None
+
+
+# ═══════════════════════════════════════════════════════
+#  GitHub REST API reader (issues, pull requests, releases)
+# ═══════════════════════════════════════════════════════
+
+_GH_ITEM_RE = re.compile(
+    r'^https?://(?:www\.)?github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/'
+    r'(?:(?P<kind>issues|pull)/(?P<num>\d+)|releases/tag/(?P<tag>[^/?#]+))',
+    re.IGNORECASE,
+)
+
+
+class GitHubApiReader(SiteReader):
+    """Read GitHub issues, pull requests, and release notes via api.github.com."""
+
+    name = 'github_api'
+
+    @staticmethod
+    def _parse_url(url: str) -> Optional[tuple[str, str, str, str]]:
+        m = _GH_ITEM_RE.match(url or '')
+        if not m:
+            return None
+        owner, repo = m.group('owner'), m.group('repo')
+        if m.group('num'):
+            kind = 'pull' if m.group('kind').lower() == 'pull' else 'issue'
+            return owner, repo, kind, m.group('num')
+        return owner, repo, 'release', unquote(m.group('tag'))
+
+    def matches(self, url: str) -> bool:
+        return self._parse_url(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        parsed = self._parse_url(url)
+        if not parsed:
+            return None
+        owner, repo, kind, ref = parsed
+        headers = {**_API_HEADERS, 'Accept': 'application/vnd.github+json'}
+        token = (os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN') or '').strip()
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+        if kind == 'release':
+            api_url = f'https://api.github.com/repos/{owner}/{repo}/releases/tags/{ref}'
+            comments_url = ''
+        else:
+            api_url = f'https://api.github.com/repos/{owner}/{repo}/issues/{ref}'
+            comments_url = f'{api_url}/comments'
+        try:
+            resp = http_get(api_url, headers=headers, timeout=timeout)
+        except Exception as e:
+            logger.debug('[Reader:github_api] request failed %s: %s', url[:80], e)
+            return None
+        if not resp.ok:
+            return None
+        comments_text = ''
+        if comments_url:
+            try:
+                c_resp = http_get(comments_url, params={'per_page': '10'},
+                                  headers=headers, timeout=timeout)
+                if c_resp.ok:
+                    comments_text = c_resp.text
+            except Exception:
+                comments_text = ''
+        text = format_github_item(resp.text, comments_text, kind)
+        if not text:
+            return None
+        logger.info('[Reader:github_api] HIT %s/%s %s/%s (%d chars)',
+                    owner, repo, kind, ref, len(text))
+        return _truncate_reader_text(text, max_chars)
+
+
+# ═══════════════════════════════════════════════════════
+#  OpenAlex academic paper reader (doi.org / openalex.org)
+# ═══════════════════════════════════════════════════════
+
+_DOI_URL_RE = re.compile(r'^https?://(?:dx\.)?doi\.org/(?P<doi>10\.\d{4,}/[^\s#?]+)', re.IGNORECASE)
+_OPENALEX_URL_RE = re.compile(r'^https?://(?:www\.)?openalex\.org/(?P<wid>W\d+)(?:[/?#]|$)', re.IGNORECASE)
+
+
+class OpenAlexPaperReader(SiteReader):
+    """Read DOI and OpenAlex paper links via the keyless OpenAlex Works API."""
+
+    name = 'openalex'
+
+    @staticmethod
+    def _api_url(url: str) -> Optional[str]:
+        m = _DOI_URL_RE.match(url or '')
+        if m:
+            return f"https://api.openalex.org/works/https://doi.org/{m.group('doi')}"
+        m = _OPENALEX_URL_RE.match(url or '')
+        if m:
+            return f"https://api.openalex.org/works/{m.group('wid')}"
+        return None
+
+    def matches(self, url: str) -> bool:
+        return self._api_url(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        api_url = self._api_url(url)
+        if not api_url:
+            return None
+        try:
+            resp = http_get(api_url, headers=_API_HEADERS, timeout=timeout)
+        except Exception as e:
+            logger.debug('[Reader:openalex] request failed %s: %s', url[:80], e)
+            return None
+        if not resp.ok:
+            return None
+        text = format_openalex_work(resp.text)
+        if not text:
+            return None
+        logger.info('[Reader:openalex] HIT %s (%d chars)', url[:80], len(text))
+        return _truncate_reader_text(text, max_chars)
+
+
+_DEFAULT_READER_CLASSES = (
+    TwitterReader,
+    WikipediaReader,
+    StackExchangeReader,
+    HackerNewsReader,
+    GitHubApiReader,
+    OpenAlexPaperReader,
+)
+
+
 def install_default_readers() -> None:
     """Register the built-in readers exactly once (idempotent)."""
     with _lock:
-        if any(isinstance(r, TwitterReader) for r in _readers):
-            return
-    register_reader(TwitterReader())
+        existing = {type(r) for r in _readers}
+        missing = [cls for cls in _DEFAULT_READER_CLASSES if cls not in existing]
+    for cls in missing:
+        register_reader(cls())
 
 
 # Register built-ins on import — a bare `import tofu_search` unlocks the

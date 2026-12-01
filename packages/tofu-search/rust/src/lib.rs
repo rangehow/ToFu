@@ -19,13 +19,16 @@ pub mod chars;
 pub mod citations;
 pub mod dedup;
 pub mod html;
+pub mod json_lite;
 pub mod lexical;
 pub mod passages;
+pub mod providers_api;
 #[rustfmt::skip]
 pub mod py_tables;
 pub mod pyre;
 pub mod pyurl;
 pub mod rerank;
+pub mod structured;
 #[rustfmt::skip]
 pub mod unicode_tables;
 pub mod urlkey;
@@ -36,3 +39,5 @@ mod python;
 mod python_layers;
 #[cfg(feature = "python")]
 mod python_rerank;
+#[cfg(feature = "python")]
+mod python_structured;

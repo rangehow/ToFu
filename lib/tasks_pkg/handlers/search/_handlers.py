@@ -27,8 +27,8 @@ from lib.tasks_pkg.handlers.search._display import (
 
 from lib.tasks_pkg.handlers.search._presentation import (
     failed_search_observation, fetch_failure_text, fetch_result_with_images,
-    format_search_observations, join_fetch_results, oversized_query_refusal,
-    retain_fetch_sources, search_observation,
+    format_focused_fetch_passages, format_search_observations, join_fetch_results,
+    oversized_query_refusal, retain_fetch_sources, search_observation,
 )
 
 logger = get_logger(__name__)
@@ -169,7 +169,12 @@ def _search_batch_progress_reporter(task, rn, round_entry, total):
     return report
 
 
-def _prepare_web_search_batch(queries, freshness, batch_vertical):
+def _normalize_search_depth(value) -> str:
+    mode = str(value or '').strip().lower()
+    return mode if mode in ('scan', 'deep') else 'standard'
+
+
+def _prepare_web_search_batch(queries, freshness, batch_vertical, batch_depth='standard'):
     """Keep every admitted input position, including explicit refusals."""
     specs = []
     for index, spec in enumerate(queries):
@@ -177,10 +182,12 @@ def _prepare_web_search_batch(queries, freshness, batch_vertical):
             query = spec.get('query')
             item_freshness = spec.get('freshness', '') or freshness
             vertical = spec.get('vertical') or batch_vertical
+            item_depth = _normalize_search_depth(spec.get('depth') or batch_depth)
         else:
             query = spec
             item_freshness = freshness
             vertical = batch_vertical
+            item_depth = _normalize_search_depth(batch_depth)
         original_query = query if isinstance(query, str) else ''
         if not isinstance(query, str):
             query, code = '', 'invalid_query'
@@ -191,7 +198,7 @@ def _prepare_web_search_batch(queries, freshness, batch_vertical):
                    oversized_query_refusal(query))
         if refusal and not code:
             code = 'query_too_long'
-        specs.append((index, query, item_freshness, vertical, code, refusal, original_query))
+        specs.append((index, query, item_freshness, vertical, code, refusal, original_query, item_depth))
     return specs
 
 
@@ -212,6 +219,7 @@ def _handle_web_search(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
     query = fn_args.get('query', '')
     freshness = fn_args.get('freshness', '')
     vertical_param = fn_args.get('vertical', 'auto')
+    depth_param = _normalize_search_depth(fn_args.get('depth'))
     user_question = task.get('lastUserQuery', '')
     ui_language = str(cfg.get('uiLang') or '')
 
@@ -243,6 +251,8 @@ def _handle_web_search(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
         search_kwargs = {'vertical': vertical_param}
         if ui_language:
             search_kwargs['ui_language'] = ui_language
+        if depth_param != 'standard':
+            search_kwargs['depth'] = depth_param
         results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
             query, user_question, freshness, **search_kwargs)
     display_results = _format_search_display_for_results(results)
@@ -298,13 +308,14 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
     user_question = task.get('lastUserQuery', '')
     freshness = fn_args.get('freshness', '')
     batch_vertical = fn_args.get('vertical', 'auto')
+    batch_depth = _normalize_search_depth(fn_args.get('depth'))
     ui_language = str(cfg.get('uiLang') or '')
 
-    query_specs = _prepare_web_search_batch(queries, freshness, batch_vertical)
-    query_list = [q for _, q, _, _, _, _, _ in query_specs]
+    query_specs = _prepare_web_search_batch(queries, freshness, batch_vertical, batch_depth)
+    query_list = [q for _, q, _, _, _, _, _, _ in query_specs]
     n = len(query_specs)
     report = _search_batch_progress_reporter(task, rn, round_entry, n)
-    for index, _query, _f, _v, code, refusal, label in query_specs:
+    for index, _query, _f, _v, code, refusal, label, _d in query_specs:
         if refusal:
             report(index, label, False, refusal=code)
     if not any(query for query in query_list):
@@ -316,7 +327,7 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
     runnable = [spec for spec in query_specs if not spec[5]]
 
     def _worker(spec):
-        _index, q, f, v, _code, _refusal, _label = spec
+        _index, q, f, v, _code, _refusal, _label, d = spec
         from lib.search.search_bridge import bind_search_browser
         from lib.site_doctor.ownership import search_knowledge_scope
         with bind_search_browser(
@@ -328,12 +339,14 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
             search_kwargs = {'vertical': v}
             if ui_language:
                 search_kwargs['ui_language'] = ui_language
+            if d != 'standard':
+                search_kwargs['depth'] = d
             results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
                 q, user_question, f, **search_kwargs)
         return (q, results, search_diag, engine_breakdown, vertical_result)
 
     def _on_item(_idx, spec, result, ok):
-        index, _query, _f, _v, _code, _refusal, label = spec
+        index, _query, _f, _v, _code, _refusal, label, _d = spec
         diagnostic = result[2] if result is not None else None
         report(index, label, ok, diagnostic)
 
@@ -345,7 +358,7 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
     all_search_diags = []
     search_observations = []
     all_verticals = []
-    for _index, q, _f, _v, _code, refusal, _label in query_specs:
+    for _index, q, _f, _v, _code, refusal, _label, _d in query_specs:
         if refusal:
             search_observations.append(failed_search_observation(q, refusal))
             continue
@@ -553,6 +566,18 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
                 f"Content from {target_url} ({filtered_chars:,} chars):\n\n"
                 f"{page_content}{unknown_note}")
             return tc_id, _retain_fetched_source(tool_content), True
+
+    focus_q = str(fn_args.get('query') or '').strip()
+    if page_content and focus_q:
+        raw_source = item.get('fetched_source') or page_content
+        tool_content, trimmed = format_focused_fetch_passages(
+            target_url, focus_q, raw_source, unknown_note=unknown_note)
+        if trimmed:
+            from lib.tools.result_projection import TOOL_RESULT_PRODUCER_METADATA_KEY
+            metadata = dict(round_entry.get(TOOL_RESULT_PRODUCER_METADATA_KEY) or {})
+            metadata['truncated'] = True
+            round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = metadata
+        return tc_id, _retain_fetched_source(tool_content, force=True), True
 
     tool_content = (f"Content from {target_url} ({filtered_chars:,} chars):\n\n{page_content}{unknown_note}"
                     if page_content

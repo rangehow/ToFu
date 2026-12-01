@@ -4,6 +4,8 @@ Extracted from chatui lib/fetch.py to keep the main module focused on fetch logi
 All symbols are re-imported by tofu_search.fetch for backward compatibility.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ipaddress
 import os
 import re
@@ -571,6 +573,40 @@ def _normalize_code_hosting_url(url):
 #  SSRF guard — block private / loopback / reserved targets
 # ═══════════════════════════════════════════════════════
 
+# RFC 4380 Teredo prefix (2001::/32). In mainland China, poisoned local DNS
+# resolvers inject fake AAAA records in 2001::/32 for blocked international
+# domains (e.g. news.ycombinator.com -> 2001::82d3:f96). This prefix is not
+# RFC-1918, loopback, RFC-6598, link-local, ULA, or cloud metadata; exempt it
+# ONLY on DNS-resolved hostnames (never literal IP targets).
+_TEREDO_NETWORK = ipaddress.IPv6Network('2001::/32')
+
+# Call-local set of hostnames already verified safe during one fetch call so
+# _SSRFGuardAdapter.send does not repeat a blocking getaddrinfo() on the exact
+# initial host that _should_fetch() just resolved milliseconds earlier. Every
+# redirect to a different host still resolves and checks freshly.
+_verified_safe_hosts: ContextVar[set[str] | None] = ContextVar(
+    'tofu_search_verified_safe_hosts', default=None,
+)
+
+
+@contextmanager
+def verified_host_scope():
+    """Scope call-local SSRF hostname memoization to a single fetch call."""
+    token = _verified_safe_hosts.set(set())
+    try:
+        yield
+    finally:
+        _verified_safe_hosts.reset(token)
+
+
+def _is_teredo_address(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv6Address) and ip in _TEREDO_NETWORK
+
+
 def _ip_is_blocked(ip_str: str) -> bool:
     """True if ``ip_str`` is a private / loopback / link-local / reserved address."""
     try:
@@ -622,17 +658,30 @@ def _host_is_safe(host: str) -> bool:
     if _host_is_allowlisted(host):
         logger.info('[Fetch] SSRF guard: host %s allowlisted (allow_private_hosts)', host)
         return True
+    host_key = host.rstrip('.').lower()
+    verified = _verified_safe_hosts.get()
+    if verified is not None and host_key in verified:
+        return True
     # Hostname → resolve all addresses; block if any is internal.
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError:
-        # Can't resolve — let the normal request path fail/log it.
+        # Can't resolve locally (e.g. proxy-side DNS) — let the normal request
+        # path handle it, and avoid stalling a second time on the same host.
+        if verified is not None:
+            verified.add(host_key)
         return True
     for info in infos:
         addr = info[4][0]
         if _ip_is_blocked(addr):
+            if _is_teredo_address(addr):
+                logger.debug('[Fetch] SSRF guard: ignoring RFC 4380 Teredo AAAA %s for %s',
+                             addr, host)
+                continue
             logger.warning('[Fetch] SSRF guard: host %s resolves to blocked address %s', host, addr)
             return False
+    if verified is not None:
+        verified.add(host_key)
     return True
 
 

@@ -1194,6 +1194,9 @@ class StreamingToolAccumulator:
                 # orchestration, per-query `_q` tagging, and {'batch': [...]}
                 # vertical carrier (consumed at tool_dispatch.py:1063).
                 batch_vertical = fn_args.get('vertical', 'auto')
+                batch_depth = str(fn_args.get('depth') or '').strip().lower()
+                if batch_depth not in ('scan', 'deep'):
+                    batch_depth = 'standard'
                 if batch_mode:
                     from lib.tasks_pkg.handlers._adapter import run_batch_concurrent
                     from threading import Event
@@ -1204,23 +1207,28 @@ class StreamingToolAccumulator:
                         if isinstance(s, dict):
                             q = s.get('query', '')
                             if isinstance(q, str) and q.strip():
+                                item_d = str(s.get('depth') or batch_depth).strip().lower()
                                 specs.append((q.strip(),
                                               s.get('freshness', '') or batch_freshness,
-                                              s.get('vertical') or batch_vertical))
+                                              s.get('vertical') or batch_vertical,
+                                              item_d if item_d in ('scan', 'deep') else 'standard'))
                         elif isinstance(s, str) and s.strip():
-                            specs.append((s.strip(), batch_freshness, batch_vertical))
+                            specs.append((s.strip(), batch_freshness, batch_vertical, batch_depth))
 
                     def _worker(spec):
-                        q, f, v = spec
+                        q, f, v, d = spec
+                        call_ctx = dict(search_context)
+                        if d != 'standard':
+                            call_ctx['depth'] = d
                         with selected_binding.activate(), search_knowledge_scope(
                                 self._task, selected_binding) as knowledge:
                             results, search_diag, breakdown, vertical_result = search_core._web_search_one(
-                                q, user_question, f, vertical=v, **search_context)
+                                q, user_question, f, vertical=v, **call_ctx)
                             if knowledge is not None and knowledge.observed_drift:
                                 observed_drift.set()
                         return (results, search_diag, breakdown, vertical_result)
 
-                    refusals = [oversized_query_refusal(q) for q, _f, _v in specs]
+                    refusals = [oversized_query_refusal(q) for q, _f, _v, _d in specs]
                     ran = iter(run_batch_concurrent(
                         [spec for spec, refusal in zip(specs, refusals) if not refusal],
                         _worker, max_workers=5, tag='Search',
@@ -1229,7 +1237,7 @@ class StreamingToolAccumulator:
                     verticals = []
                     observations = []
                     diagnostics = []
-                    for (q, _f, _v), refusal in zip(specs, refusals):
+                    for (q, _f, _v, _d), refusal in zip(specs, refusals):
                         if refusal:
                             observations.append(failed_search_observation(q, refusal))
                             continue
@@ -1268,11 +1276,14 @@ class StreamingToolAccumulator:
                 query = fn_args.get('query', '')
                 vertical_param = fn_args.get('vertical', 'auto')
                 freshness = fn_args.get('freshness', '')
+                single_ctx = dict(search_context)
+                if batch_depth != 'standard':
+                    single_ctx['depth'] = batch_depth
                 with selected_binding.activate(), search_knowledge_scope(
                         self._task, selected_binding) as knowledge:
                     results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
                         query, user_question, freshness, vertical=vertical_param,
-                        **search_context)
+                        **single_ctx)
                 formatted_text = format_search_observations([
                     search_observation(query, results, search_diag,
                                        engine_breakdown, vertical_result)],
@@ -1304,7 +1315,8 @@ class StreamingToolAccumulator:
                 from lib.tasks_pkg.handlers.search._core import _fetch_url_one
                 from lib.tasks_pkg.handlers.search._display import _format_fetch_display
                 from lib.tasks_pkg.handlers.search._presentation import (
-                    fetch_failure_text, join_fetch_results, retain_fetch_sources,
+                    fetch_failure_text, format_focused_fetch_passages,
+                    join_fetch_results, retain_fetch_sources,
                 )
                 from lib.tasks_pkg.tool_display import _short_url
                 user_question = self._task.get('lastUserQuery', '')
@@ -1412,15 +1424,25 @@ class StreamingToolAccumulator:
                     note = (' [HTTP status unknown: the browser did not report the '
                             'final document status; content is unverified.]'
                             if item.get('browser_status_unknown') else '')
-                    text = (f"Content from {url} "
-                            f"({filtered_chars:,} chars):\n\n{page_content}{note}")
+                    focus_q = str(fn_args.get('query') or '').strip()
+                    focused_trimmed = False
+                    if focus_q and not str(fn_args.get('extract') or '').strip():
+                        raw_source = item.get('fetched_source') or page_content
+                        text, focused_trimmed = format_focused_fetch_passages(
+                            url, focus_q, raw_source, unknown_note=note)
+                        retained = retain_fetch_sources(text, [(url, item, text)], force=True)
+                    else:
+                        text = (f"Content from {url} "
+                                f"({filtered_chars:,} chars):\n\n{page_content}{note}")
+                        retained = retain_fetch_sources(text, [(url, item, text)])
                     formatted = _ContentWithDisplayResults(
-                        retain_fetch_sources(text, [(url, item, text)]),
+                        retained,
                         [_format_fetch_display(item, _short_url)],
                     )
-                    if item.get('source_truncated') or item.get('browser_status_unknown'):
+                    if (item.get('source_truncated') or focused_trimmed
+                            or item.get('browser_status_unknown')):
                         metadata = ({'truncated': True}
-                                    if item.get('source_truncated') else {})
+                                    if (item.get('source_truncated') or focused_trimmed) else {})
                         if item.get('browser_status_unknown'):
                             metadata['browserHttpStatusUnknown'] = True
                         formatted.result_producer_metadata = metadata

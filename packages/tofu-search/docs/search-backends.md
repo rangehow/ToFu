@@ -110,3 +110,26 @@ the Tofu host keeps company endpoints in release-tiered bundles. Responses are
 bounded at 8 MiB and `topK` at 50. An explicit `engines=[...]` selection is
 honoured exactly; gateway sources and the free-engine policy apply only to the
 default Web selection.
+
+### Direct BYOK search APIs & cost-first cascade (2026-12-01)
+
+Problem: users without a custom corporate search gateway had no first-class way
+to plug in standard commercial search APIs (Tavily, Brave Search API, Exa,
+Serper, Bocha), and `free_engines='fallback'` always spent paid API quota even
+when free engines would answer cleanly at $0.
+
+Decision: author the protocol request builders and response normalizers for
+`tavily`, `brave_api`, `exa`, `serper`, and `bocha` in Rust
+(`packages/tofu-search/rust/src/providers_api.rs`, exposed through
+`tofu_search._native`), activated only when their standard environment key
+(`TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `SERPER_API_KEY`,
+`BOCHA_API_KEY`) is configured. Add `free_engines='free_first'` so the
+pipeline runs $0 free engines in wave 1 and escalates to configured paid APIs
+only when wave 1 produces no `lexical_match` evidence. Pre-crawled provider
+bodies from Tavily/Exa/Bocha reuse the existing provider-body short-circuit to
+skip redundant page fetches.
+
+Alternatives rejected: adding new Python provider modules (violates the
+2026-11-30 Rust-backend decision); always running paid APIs in parallel (burns
+quota on routine queries); scraping Google/Brave anti-bot walls instead of
+offering legitimate APIs.

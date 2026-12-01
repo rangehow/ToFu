@@ -190,13 +190,31 @@ class SearchConfig:
     # Env: TOFU_SEARCH_GATEWAY_TIMEOUT_SECS.
     gateway_timeout_secs: int = 10
     # How the free engines (DDG, Brave, Bing, SearXNG, Marginalia) take part
-    # while gateway sources are configured: 'fallback' runs them only when the
-    # gateway produced no query-relevant candidate; 'parallel' always runs
-    # them alongside; 'off' never runs them, including the DDG/Brave retry
-    # and the browser-search fallback.
-    # Without gateway sources the free engines remain the only path.
+    # while gateway or BYOK API sources are configured:
+    #   'fallback'   — paid APIs first, free engines only if APIs yield no
+    #                  query-relevant candidate;
+    #   'free_first' — free engines first ($0), paid APIs only if free yields
+    #                  no query-relevant candidate (cost-saving cascade);
+    #   'parallel'   — always run both alongside;
+    #   'off'        — never run free engines, retries, or browser fallback.
+    # Without configured API sources the free engines remain the only path.
     # Env: TOFU_SEARCH_FREE_ENGINES.
     free_engines: str = 'fallback'
+
+    # ── Standard BYOK Search APIs (protocol builders/parsers in Rust) ──
+    # Optional direct API keys for standard search providers. Inactive when
+    # empty; active providers appear as API:<name> engines and obey
+    # ``free_engines`` ('fallback', 'free_first', 'parallel', 'off').
+    tavily_api_key: str = field(
+        default_factory=lambda: os.environ.get('TAVILY_API_KEY', ''), repr=False)
+    brave_api_key: str = field(
+        default_factory=lambda: os.environ.get('BRAVE_API_KEY', ''), repr=False)
+    exa_api_key: str = field(
+        default_factory=lambda: os.environ.get('EXA_API_KEY', ''), repr=False)
+    serper_api_key: str = field(
+        default_factory=lambda: os.environ.get('SERPER_API_KEY', ''), repr=False)
+    bocha_api_key: str = field(
+        default_factory=lambda: os.environ.get('BOCHA_API_KEY', ''), repr=False)
 
     # ── Travel vertical (RollingGo / 道旅 MCP) ──
     # Credential for the RollingGo hotel + flight MCP endpoints. Read from the
@@ -417,6 +435,11 @@ def configure(**kwargs) -> SearchConfig:
             'TOFU_SEARCH_GATEWAY_FULL_CONTENT': ('gateway_full_content', _as_bool),
             'TOFU_SEARCH_GATEWAY_TIMEOUT_SECS': ('gateway_timeout_secs', int),
             'TOFU_SEARCH_FREE_ENGINES': ('free_engines', str),
+            'TAVILY_API_KEY': ('tavily_api_key', str),
+            'BRAVE_API_KEY': ('brave_api_key', str),
+            'EXA_API_KEY': ('exa_api_key', str),
+            'SERPER_API_KEY': ('serper_api_key', str),
+            'BOCHA_API_KEY': ('bocha_api_key', str),
             'ROLLINGGO_API_KEY': ('rollinggo_api_key', str),
             'TOFU_XHS_MIN_INTERVAL_S': ('xhs_min_interval_s', float),
             'TOFU_XHS_CACHE_TTL_S': ('xhs_cache_ttl_s', int),

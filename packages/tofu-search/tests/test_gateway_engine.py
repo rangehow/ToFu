@@ -412,5 +412,76 @@ def test_without_gateway_sources_free_engines_stay_the_default(pipeline):
     assert sorted(calls['free']) == sorted(orchestrator_free_names())
 
 
+def test_free_first_skips_paid_apis_when_free_engines_succeed(pipeline):
+    state, calls, run = pipeline
+    state['gateway_rows'] = {'alpha-search': _useful('alpha'), 'beta-search': _useful('beta')}
+    out = run(free_engines='free_first')
+    assert sorted(calls['free']) == sorted(orchestrator_free_names())
+    assert calls['gateway'] == []
+    assert out._search_diag['fallback_attempts'] == []
+
+
+def test_free_first_escalates_to_paid_apis_when_free_engines_yield_nothing(pipeline, monkeypatch):
+    state, calls, run = pipeline
+    state['gateway_rows'] = {'alpha-search': _useful('alpha')}
+    for attr in ('search_ddg_html', 'search_brave', 'search_bing',
+                 'search_ddg_api', 'search_searxng', 'search_marginalia'):
+        monkeypatch.setattr(orchestrator, attr, lambda *a, **k: [])
+    out = run(free_engines='free_first')
+    assert sorted(calls['gateway']) == ['alpha-search', 'beta-search']
+    assert 'api-providers' in out._search_diag['fallback_attempts']
+    assert any('alpha.example' in r['url'] for r in out)
+
+
+def test_byok_tavily_provider_executes_and_normalizes_full_content(monkeypatch):
+    import json
+    from tofu_search.config import bind_call_config
+    from tofu_search.search.engines import gateway as gw_mod
+
+    captured = {}
+
+    class _FakeStreamResp:
+        status_code = 200
+        headers = {'content-type': 'application/json'}
+
+        def __init__(self, body: bytes):
+            self._body = body
+            self.closed = False
+
+        def iter_content(self, chunk_size=65536):
+            yield self._body
+
+        def close(self):
+            self.closed = True
+
+    def fake_post(url, *, data=None, headers=None, **kw):
+        captured['url'] = url
+        captured['headers'] = headers
+        captured['body'] = json.loads(data.decode('utf-8'))
+        payload = {
+            'results': [{
+                'title': 'vLLM Tensor Parallel Docs',
+                'url': 'https://docs.vllm.ai/en/latest/',
+                'content': 'Short summary',
+                'raw_content': 'Detailed documentation text ' * 20,
+                'published_date': '2026-11-30',
+            }],
+        }
+        return _FakeStreamResp(json.dumps(payload).encode('utf-8'))
+
+    monkeypatch.setattr(gw_mod, 'http_post', fake_post)
+    with bind_call_config(get_config().copy(tavily_api_key='tvly-secret-test',
+                                            gateway_full_content=True)):
+        rows = gw_mod.search_byok_provider('tavily', 'vLLM tensor parallel',
+                                           max_results=5, freshness='week')
+    assert captured['url'] == 'https://api.tavily.com/search'
+    assert captured['headers']['Authorization'] == 'Bearer tvly-secret-test'
+    assert captured['body']['time_range'] == 'week'
+    assert len(rows) == 1
+    assert rows[0]['source'] == 'API:tavily'
+    assert rows[0]['published_date'] == '2026-11-30'
+    assert 'Detailed documentation text' in rows[0]['full_content']
+
+
 def orchestrator_free_names():
     return ['DDG-HTML', 'Brave', 'Bing', 'DDG-API', 'SearXNG', 'Marginalia']

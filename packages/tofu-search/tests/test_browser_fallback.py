@@ -194,6 +194,41 @@ def test_falls_back_to_search_when_fetch_html_unparseable():
     assert out[0]['url'] == 'https://fb.example'
 
 
+def test_falls_back_to_bing_html_when_ddg_html_unparseable():
+    """When DDG HTML yields 0 parseable results, try Bing International HTML before search()."""
+    urls = []
+    calls = {'search': 0}
+    bing_html = (
+        '<ol id="b_results">'
+        '<li class="b_algo"><h2><a href="https://bing-hit.example/guide">Bing Guide</a></h2>'
+        '<p>Clear guide snippet</p></li>'
+        '</ol>'
+    )
+
+    class Provider(BrowserProvider):
+        def is_connected(self):
+            return True
+
+        def fetch_html(self, url, *, timeout=20):
+            urls.append(url)
+            if 'duckduckgo.com' in url:
+                return '<html><body>bot check</body></html>'
+            return bing_html
+
+        def search(self, query, *, max_results=8):  # pragma: no cover
+            calls['search'] += 1
+            return []
+
+    register_browser_provider(Provider())
+    out = search_via_browser('python asyncio')
+    assert len(urls) == 2
+    assert 'duckduckgo.com/html' in urls[0]
+    assert 'bing.com/search' in urls[1] and 'ensearch=1' in urls[1]
+    assert calls['search'] == 0
+    assert out[0]['url'] == 'https://bing-hit.example/guide'
+    assert out[0]['source'] == 'Bing (via browser)'
+
+
 def test_fetch_html_raising_falls_back_to_search():
     """A fetch_html that raises must not crash the pipeline — it falls back."""
     class Provider(BrowserProvider):

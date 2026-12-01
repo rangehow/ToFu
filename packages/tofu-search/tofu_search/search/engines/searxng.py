@@ -120,13 +120,13 @@ def _is_bot_wall(text, *, soup=None):
             or soup.select_one('form#challenge-form, #anubis_challenge, #cf-challenge-running') is not None)
 
 
-def _read_response(url, params, *, deadline, proxies):
+def _read_response(url, params, *, deadline, proxies, max_timeout=2.0):
     """One existing-session request; close on every path and bound decoded bytes."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise requests.Timeout('SearXNG: deadline')
     response = search_session.get(url, params=params, headers=HEADERS,
-                                  timeout=min(2.0, remaining), allow_redirects=False,
+                                  timeout=min(max_timeout, remaining), allow_redirects=False,
                                   stream=True, **proxies)
     try:
         headers = {key.lower(): value for key, value in response.headers.items()}
@@ -156,6 +156,11 @@ def _outcome(status, headers, text, max_results):
     """Return listings + static coverage warnings; never expose upstream errors."""
     if headers.get('cf-mitigated') == 'challenge':
         raise _SearxFailure('bot-wall')
+    if status in (301, 302, 303, 307, 308):
+        loc = (headers.get('location') or '').strip()
+        if loc in ('', '/'):
+            raise _SearxFailure('limiter_redirect')
+        raise _SearxFailure('http_status_%d' % status)
     if status != 200:
         raise _SearxFailure('http_status_%d' % status)
     if 'json' in headers.get('content-type', '').lower():
@@ -203,8 +208,13 @@ def search_searxng(query, max_results=6, freshness=''):
     instances = [inst for inst in instances if inst][:3 if preferred else 4]
     if not instances:
         return EngineUnavailable('unconfigured')
-    plan = proxy_mode_manager.attempt_plan('SearXNG', cfg)[0][1]
-    proxies = {'proxies': plan} if plan is not None else {}
+    if cfg.requests_transport or cfg.httpx_client_factory:
+        # Let the shared managed outbound transport own route selection and
+        # failover instead of pinning an explicit proxy override on the call.
+        proxies = {}
+    else:
+        plan = proxy_mode_manager.attempt_plan('SearXNG', cfg)[0][1]
+        proxies = {'proxies': plan} if plan is not None else {}
     params = {'q': query}
     if cfg.searxng_engines.strip():
         params['engines'] = cfg.searxng_engines.strip()
@@ -217,13 +227,18 @@ def search_searxng(query, max_results=6, freshness=''):
         if time.monotonic() >= deadline:
             failures.append('deadline')
             break
+        # Self-hosted instances fan out to upstream engines and need a realistic
+        # request allowance; public instances fail fast so dead mirrors do not
+        # burn the search budget.
+        req_cap = 8.0 if (preferred and instance == preferred) else 2.0
         try:
             status, headers, text = _read_response(
                 instance + '/search', {**params, 'format': 'json'},
-                deadline=deadline, proxies=proxies)
+                deadline=deadline, proxies=proxies, max_timeout=req_cap)
             if status in (403, 406) and headers.get('cf-mitigated') != 'challenge':
                 status, headers, text = _read_response(
-                    instance + '/search', params, deadline=deadline, proxies=proxies)
+                    instance + '/search', params,
+                    deadline=deadline, proxies=proxies, max_timeout=req_cap)
             rows, partial = _outcome(status, headers, text, max_results)
             warnings.update(partial)
             if not rows:

@@ -21,7 +21,7 @@ from tofu_search.search._common import HEADERS, http_search_get, make_result, so
 
 logger = get_logger(__name__)
 
-__all__ = ['search_bing']
+__all__ = ['search_bing', 'parse_bing_html_text']
 
 # User interface language (frontend/src/i18n/languages.json code) → Bing's
 # market and UI language. These are protocol values, not tuning choices: Bing
@@ -119,10 +119,15 @@ def _bing_decode_url(raw_url):
     return None
 
 
-def _parse_bing(resp):
-    """Parse Bing HTML response into result dicts (bs4 CSS selectors)."""
+def parse_bing_html_text(html, max_results=8, source='Bing'):
+    """Parse raw Bing SERP HTML into result dicts.
+
+    Shared by server-side Bing scraping and the host-browser search fallback.
+    """
+    if not html:
+        return []
     results = []
-    soup = soup_of(resp.text)
+    soup = soup_of(html)
     for li in soup.select('li.b_algo'):
         a = li.select_one('h2 a[href]')
         if not a:
@@ -137,7 +142,15 @@ def _parse_bing(resp):
         title = a.get_text(' ', strip=True)
         p = li.select_one('p')
         snippet = p.get_text(' ', strip=True) if p else ''
-        results.append(make_result(title, snippet, url, 'Bing'))
+        results.append(make_result(title, snippet, url, source))
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _parse_bing(resp):
+    """Parse Bing HTML response into result dicts (bs4 CSS selectors)."""
+    results = parse_bing_html_text(resp.text, max_results=50, source='Bing')
 
     # Parse-health signal: a substantial page that yields 0 result blocks is a
     # silent scraper break (layout A/B test, consent interstitial, soft block)
@@ -155,17 +168,24 @@ def search_bing(query, max_results=6, freshness=''):
     ``q`` is always the caller's query verbatim: no translation, token
     extraction or truncation runs here. Only the market/UI-language parameters
     follow the user's configured language.
+
+    For ``mkt=zh-CN``, Bing's domestic China index silently truncates
+    multi-token queries to the first word and ignores foreign ``site:`` scopes
+    unless Bing's international-index protocol parameter ``ensearch=1`` is set.
     """
     mkt, setlang = _market_for_query(query, getattr(get_config(), 'search_language', ''))
     params = {'q': query, 'mkt': mkt, 'setlang': setlang}
+    if mkt == 'zh-CN':
+        params['ensearch'] = '1'
     # Bing supports filters= with ex1:"ez1" (past day), ex1:"ez2" (past week), ex1:"ez3" (past month)
     _FRESHNESS_MAP = {'day': 'ex1:"ez1"', 'week': 'ex1:"ez2"', 'month': 'ex1:"ez3"'}
     if freshness and freshness in _FRESHNESS_MAP:
         params['filters'] = _FRESHNESS_MAP[freshness]
     headers = dict(HEADERS)
     headers['Accept-Language'] = _accept_language(mkt, setlang)
-    logger.info('[Search] Bing request q=%r mkt=%s setlang=%s count=%s filters=%r',
-                query, mkt, setlang, max_results, params.get('filters', ''))
+    logger.info('[Search] Bing request q=%r mkt=%s setlang=%s ensearch=%s count=%s filters=%r',
+                query, mkt, setlang, params.get('ensearch', ''), max_results,
+                params.get('filters', ''))
     return http_search_get(
         name='Bing',
         url='https://www.bing.com/search',

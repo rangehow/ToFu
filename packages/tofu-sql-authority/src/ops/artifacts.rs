@@ -148,15 +148,13 @@ fn evict_earliest_expiring(
         ),
         &ordered,
     )?;
-    let mut freed_rows = 0i64;
     let mut freed_bytes = 0i64;
     let mut victims: Vec<(SqlValue, SqlValue)> = Vec::new();
-    for row in &candidates {
-        if freed_rows >= rows_needed && freed_bytes >= bytes_needed {
+    for (freed_rows, row) in candidates.iter().enumerate() {
+        if freed_rows as i64 >= rows_needed && freed_bytes >= bytes_needed {
             break;
         }
         victims.push((row.get("user_id").clone(), row.get("content_sha256").clone()));
-        freed_rows += 1;
         freed_bytes += row.int("size_bytes")?;
     }
     let progressed = !victims.is_empty();
@@ -179,7 +177,7 @@ fn admit(session: &Session<'_>, user_id: i64, incoming: i64, now: i64) -> OpResu
     loop {
         let mut deficits: Vec<(&str, &Vec<SqlValue>, i64, i64)> = Vec::new();
         for (predicate, values, byte_cap, row_cap) in &caps {
-            let (rows, used) = tool_result_usage(session, *predicate, values)?;
+            let (rows, used) = tool_result_usage(session, predicate, values)?;
             let rows_needed = (rows - row_cap + 1).max(0);
             let bytes_needed = (used + incoming - byte_cap).max(0);
             if rows_needed > 0 || bytes_needed > 0 {

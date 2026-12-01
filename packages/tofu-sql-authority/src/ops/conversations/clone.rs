@@ -18,8 +18,7 @@ use crate::params;
 use crate::payload::{get, required_text, Payload};
 use crate::session::{Session, SqlValue};
 
-#[path = "segments.rs"]
-mod segments;
+use super::segments;
 
 const CLONE_RUNTIME_KEYS: &[&str] = &[
     "_activeAttemptId",

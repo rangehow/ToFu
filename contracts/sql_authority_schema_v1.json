@@ -2,7 +2,7 @@
  "format": "tofu.sql-authority-schema.v1",
  "generatedBy": "scripts/gen_sql_authority_schema.py",
  "source": "lib/storage_authority_sql/schema.py",
- "schemaVersion": 70,
+ "schemaVersion": 71,
  "tables": [
   "\n    CREATE TABLE IF NOT EXISTS storage_meta (\n        meta_key TEXT PRIMARY KEY,\n        meta_value TEXT NOT NULL\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS storage_command_receipts (\n        command_id TEXT PRIMARY KEY,\n        operation TEXT NOT NULL,\n        request_digest TEXT NOT NULL,\n        response_json BLOB NOT NULL,\n        committed_at_ms BIGINT NOT NULL\n    )\n    ",
@@ -64,6 +64,7 @@
   "\n    CREATE TABLE IF NOT EXISTS orchestration_run_events (\n        run_id TEXT NOT NULL,\n        user_id BIGINT NOT NULL,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        seq BIGINT NOT NULL,\n        type TEXT NOT NULL DEFAULT '',\n        node_id TEXT NOT NULL DEFAULT '',\n        payload TEXT NOT NULL DEFAULT '{}',\n        ts BIGINT NOT NULL DEFAULT 0,\n        PRIMARY KEY (run_id, user_id, tenant_id, seq)\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS orchestration_definitions (\n        id TEXT PRIMARY KEY,\n        user_id BIGINT NOT NULL,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        name TEXT NOT NULL DEFAULT '',\n        definition_json JSONDOC NOT NULL,\n        created_at_ms BIGINT NOT NULL,\n        updated_at_ms BIGINT NOT NULL\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS swarm_sessions (\n        swarm_key TEXT PRIMARY KEY,\n        conv_id TEXT NOT NULL DEFAULT '',\n        task_id TEXT NOT NULL DEFAULT '',\n        status TEXT NOT NULL DEFAULT 'running',\n        specs_json TEXT NOT NULL DEFAULT '[]',\n        config_json TEXT NOT NULL DEFAULT '{}',\n        created_at BIGINT NOT NULL DEFAULT 0,\n        updated_at BIGINT NOT NULL DEFAULT 0\n    )\n    ",
+  "\n    CREATE TABLE IF NOT EXISTS swarm_run_lifecycle (\n        run_identity BLOB PRIMARY KEY NOT NULL,\n        swarm_key TEXT NOT NULL,\n        owner_id BIGINT NOT NULL,\n        receipt_json TEXT NOT NULL\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS swarm_agents (\n        swarm_key TEXT NOT NULL,\n        agent_id TEXT NOT NULL,\n        role TEXT NOT NULL DEFAULT '',\n        objective TEXT NOT NULL DEFAULT '',\n        status TEXT NOT NULL DEFAULT 'pending',\n        messages_json TEXT NOT NULL DEFAULT '[]',\n        result_json TEXT NOT NULL DEFAULT '{}',\n        rounds_used BIGINT NOT NULL DEFAULT 0,\n        delivered BIGINT NOT NULL DEFAULT 0,\n        updated_at BIGINT NOT NULL DEFAULT 0,\n        checkpoint_id TEXT NOT NULL DEFAULT '',\n        PRIMARY KEY (swarm_key, agent_id)\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS swarm_agent_checkpoint_markers (\n        swarm_key TEXT NOT NULL,\n        agent_id TEXT NOT NULL,\n        result_json TEXT NOT NULL DEFAULT '{}',\n        rounds_used BIGINT NOT NULL DEFAULT 0,\n        updated_at BIGINT NOT NULL DEFAULT 0,\n        PRIMARY KEY (swarm_key, agent_id)\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS paper_reports (\n        user_id BIGINT NOT NULL,\n        paper_hash TEXT NOT NULL,\n        lang TEXT NOT NULL DEFAULT 'en',\n        report TEXT NOT NULL DEFAULT '',\n        model TEXT NOT NULL DEFAULT '',\n        meta TEXT NOT NULL DEFAULT '',\n        created_at BIGINT NOT NULL,\n        PRIMARY KEY (user_id, paper_hash, lang)\n    )\n    ",
@@ -396,7 +397,11 @@
   "CREATE INDEX IF NOT EXISTS idx_opt_prop_owner_action ON optimizer_proposals(user_id, action_type, created_at DESC, id)",
   "CREATE INDEX IF NOT EXISTS idx_opt_actlog_owner_proposal ON optimizer_action_log(user_id, proposal_id, applied_at DESC, id)",
   "CREATE INDEX IF NOT EXISTS idx_opt_actlog_owner_applied ON optimizer_action_log(user_id, applied_at DESC, id)",
-  "CREATE INDEX IF NOT EXISTS idx_opt_actlog_owner_expires ON optimizer_action_log(user_id, expires_at, id)"
+  "CREATE INDEX IF NOT EXISTS idx_opt_actlog_owner_expires ON optimizer_action_log(user_id, expires_at, id)",
+  "CREATE INDEX IF NOT EXISTS idx_swarm_lifecycle_key ON swarm_run_lifecycle(swarm_key)",
+  "CREATE INDEX IF NOT EXISTS idx_swarm_sessions_run ON swarm_sessions(task_id)",
+  "CREATE INDEX IF NOT EXISTS idx_swarm_mailbox_run ON storage_records((CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.binding.swarmRunId') END)) WHERE namespace = 'swarm.run_messages.v1'",
+  "CREATE INDEX IF NOT EXISTS idx_swarm_mailbox_disposed_key ON storage_records((CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.binding.swarmKey') END)) WHERE namespace = 'swarm.run_messages.v1' AND (CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.runDisposition') END) IS NOT NULL"
  ],
  "deferredIndexes": [
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_conversations_meta\n    ON storage_conversations(user_id, updated_at_ms, id, title,\n                             created_at_ms, settings_json, msg_count, rev)\n    ",
@@ -407,7 +412,8 @@
   "\n    CREATE INDEX IF NOT EXISTS idx_integration_owner_events\n    ON integration_events(user_id, project_root, id DESC)\n    ",
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_generation_attempts_settled\n    ON storage_generation_attempts(settled_at, attempt_id)\n    WHERE settled_at IS NOT NULL\n    ",
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_conversation_turns_current_attempt\n    ON storage_conversation_turns(current_attempt_id)\n    ",
-  "\n    CREATE INDEX IF NOT EXISTS idx_storage_conversation_changes_attempt\n    ON storage_conversation_changes(attempt_id)\n    "
+  "\n    CREATE INDEX IF NOT EXISTS idx_storage_conversation_changes_attempt\n    ON storage_conversation_changes(attempt_id)\n    ",
+  "\n    CREATE INDEX IF NOT EXISTS idx_storage_command_receipts_v2_committed\n    ON storage_command_receipts_v2(committed_at_ms)\n    "
  ],
  "retiredTables": [
   "storage_board_tasks",

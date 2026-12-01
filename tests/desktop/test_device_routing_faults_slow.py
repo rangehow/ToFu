@@ -114,7 +114,8 @@ def test_node_loss_mid_tool_settles_unavailable_and_never_duplicates(live_server
                                     {'path': str(target), 'content': 'x', 'device': node_id},
                                     user_id=OWNER)
         assert 'permission_denied' in text and not target.exists()
-        device_policy.set_ceiling(int(OWNER), node_id, {'write': True, 'exec': True}, expected_revision=0)
+        _, rev = device_policy.policy(int(OWNER), fresh=True)
+        device_policy.set_ceiling(int(OWNER), node_id, {'write': True, 'exec': True}, expected_revision=rev)
         text = _agents._run_desktop('desktop_write_file',
                                     {'path': str(target), 'content': 'x', 'device': node_id},
                                     user_id=OWNER)

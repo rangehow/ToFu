@@ -792,28 +792,16 @@ mod tests {
             &[json!({"name": "r", "path": "/tmp"})],
         );
         let schema: Value = contract::bridge().clone();
-        let mut registration = schema["$defs"]["AgentRegistration"].clone();
-        registration["$defs"] = schema["$defs"].clone();
         let mut frame = Value::Object(frame);
         frame["execution_slots"] = json!(256);
         frame["active_command_ids"] = json!([]);
         frame["route"] = json!("direct");
         frame["rtt_ms"] = json!(12);
-        let validator = jsonschema::validator_for(&registration).unwrap();
-        let errors: Vec<String> = validator
-            .iter_errors(&frame)
-            .map(|e| e.to_string())
-            .collect();
+        let errors = contract::validate_definition(&schema, "AgentRegistration", &frame);
         assert!(errors.is_empty(), "{errors:?}");
-        let system_schema = {
-            let mut s = schema["$defs"]["SystemFacts"].clone();
-            s["$defs"] = schema["$defs"].clone();
-            s
-        };
         if let Some(system) = frame.get("system") {
-            assert!(jsonschema::validator_for(&system_schema)
-                .unwrap()
-                .is_valid(system));
+            let sys_errors = contract::validate_definition(&schema, "SystemFacts", system);
+            assert!(sys_errors.is_empty(), "{sys_errors:?}");
         }
         assert_eq!(frame["capabilities"]["write"], json!(true));
         assert_eq!(frame["capabilities"]["exec"], json!(false));

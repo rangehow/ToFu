@@ -325,14 +325,26 @@ def _check_for_update():
 
 
 def _node_links(state: dict):
-    """The node's link set, created on first use with the live perms dict."""
+    """The node's link set, created on first use with the live perms dict.
+
+    Prefers the compiled Rust ``tofu-node`` binary (via
+    :class:`lib.desktop_agent.links.RustNodeLinks`) whenever
+    :func:`lib.desktop_wire.node_protocol.node_binary` resolves one, falling
+    back to the legacy Python :class:`NodeLinks` loop only when absent.
+    """
     links = state.get('links')
     if links is None:
-        from lib.desktop_agent.links import NodeLinks
+        from lib.desktop_agent.links import NodeLinks, RustNodeLinks
         from lib.desktop_agent._permissions import safe_default
+        from lib.desktop_wire.node_protocol import node_binary
         if not isinstance(state.get('perms'), dict):
             state['perms'] = safe_default()
-        links = state['links'] = NodeLinks(state['perms'], _log)
+        binary = node_binary()
+        if binary is not None:
+            _log('Using Rust tofu-node binary: %s' % binary)
+            links = state['links'] = RustNodeLinks(binary, state['perms'], _log)
+        else:
+            links = state['links'] = NodeLinks(state['perms'], _log)
     return links
 
 
@@ -611,6 +623,9 @@ def _run_tray(port: int, proc: subprocess.Popen):
             perms[key] = not perms.get(key)
             _log('Computer control tier %s -> %s' % (key, perms[key]))
             _persist_cc_state(_cc_state)
+            sync = getattr(_cc_state.get('links'), 'sync_permissions', None)
+            if callable(sync):
+                sync()
             try:
                 icon.update_menu()
             except Exception as e:

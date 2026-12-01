@@ -3,6 +3,7 @@
 //! ("Nodes and pairing", "Device routing and permissions") and
 //! packages/tofu-node/README.md.
 
+pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod contract;

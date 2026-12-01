@@ -217,6 +217,8 @@ def test_launcher_runs_the_local_link_read_only_by_default(node, monkeypatch):
     links, calls = node
     from desktop import launcher
     from lib.desktop_agent._permissions import safe_default
+    from lib.desktop_wire import node_protocol
+    monkeypatch.setattr(node_protocol, 'node_binary', lambda *a, **kw: None)
     monkeypatch.setattr(launcher, '_log', lambda msg: None)
     state = {}
     try:

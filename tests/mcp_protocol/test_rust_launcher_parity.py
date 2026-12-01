@@ -29,7 +29,7 @@ import pytest
 import lib.mcp.client as mc
 from lib.mcp.client import _vendor as vendor
 from tests.mcp_protocol.rust_parity_support import (  # noqa: F401 - fixtures
-    CRATE, REPLAY, ROOT, SESSIONS, mcp_host_binary, python_bridge, scene,
+    CRATE, REPLAY, ROOT, SESSIONS, mcp_host_binary, scene,
 )
 __all__ = ['mcp_host_binary', 'scene']
 
@@ -436,26 +436,23 @@ def test_vendored_server_connects_isolated_through_both_clients(mcp_host_binary,
     monkeypatch.setattr(mc, '_install_last_error', {})
     (tmp_path / 'home').mkdir()
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    for key in ('CARGO_HOME', 'npm_config_prefix', 'NPM_CONFIG_PREFIX', 'UV_TOOL_BIN_DIR'):
+    for key in ('CARGO_HOME', 'npm_config_prefix', 'NPM_CONFIG_PREFIX', 'UV_TOOL_BIN_DIR',
+                'TOFU_MCP_SUPPLY_CUTOFF'):
         monkeypatch.delenv(key, raising=False)
     src, _ = _register(tmp_path, monkeypatch, 'iso-mcp', 'vendored')
     uv = FakeUv(tmp_path, monkeypatch, then_exec_replay=str(tmp_path / 'replay'))
-    py = python_bridge(monkeypatch)
     host = RustMCPHost(mcp_host_binary, env=dict(os.environ), callbacks=launcher_callbacks())
     try:
         host.call('configure', scene.host_settings(), timeout=30)
         rs = RustMCPBridge(host, 1)
-        py_tools = py.connect_server('iso', {'command': 'iso-mcp'})
-        py_runs = uv.take()
         rs_tools = rs.connect_server('iso', {'command': 'iso-mcp'})
         rs_runs = uv.take()
-        assert sorted(rs_tools) == sorted(getattr(t, 'name', t) for t in py_tools)
-        assert [r['argv'] for r in rs_runs] == [r['argv'] for r in py_runs] == [
+        assert 'get_job' in rs_tools
+        assert [r['argv'] for r in rs_runs] == [
             ['run', '--no-project', '--with-editable', src, 'iso-mcp']]
-        assert rs_runs[0]['UV_PYTHON'] == py_runs[0]['UV_PYTHON'] == SERVER_MINOR
-        assert rs_runs[0]['UV_EXCLUDE_NEWER'] == py_runs[0]['UV_EXCLUDE_NEWER']
+        assert rs_runs[0]['UV_PYTHON'] == SERVER_MINOR
+        assert rs_runs[0]['UV_EXCLUDE_NEWER'] == vendor._SUPPLY_CUTOFF_DEFAULT
     finally:
-        py.disconnect_all()
         host.close()
 
 

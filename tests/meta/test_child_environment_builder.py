@@ -69,7 +69,7 @@ _SPAWNERS = frozenset({
     'create_subprocess_shell', 'open_process', 'StdioServerParameters', 'popen', 'runner',
 })
 _REPORTED_PATHS = frozenset({
-    'lib/mcp/client/_bridge.py', 'lib/scheduler/process_runner.py',
+    'lib/scheduler/process_runner.py',
     'lib/conversations/project_brain.py',
 })
 

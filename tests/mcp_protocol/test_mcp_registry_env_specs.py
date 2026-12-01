@@ -109,3 +109,14 @@ def test_build_server_config_preserves_env_keys_not_in_specs():
     env = cfg.get('env', {})
     assert env.get('XUECHENG_TOOLSET') == 'all'
     assert env.get('HAND_ADDED_FUTURE_KEY') == '1'
+
+
+@pytest.mark.skipif(
+    reg.is_opensource_build(),
+    reason='hope is a YourProvider-internal MCP server, stripped from opensource builds',
+)
+@requires_yourprovider_overlay
+def test_hope_card_ships_360s_default():
+    cfg = reg.build_server_config('hope', {'HOPE_USERNAME': 'x'})
+    assert cfg is not None
+    assert cfg.get('timeout') == 360

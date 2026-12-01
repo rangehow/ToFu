@@ -7,7 +7,10 @@
 //! checkpoint, steer injection, compaction admission, cancellation — and
 //! settle it exactly once. The core is sans-IO and deterministic: every side
 //! effect goes through a port (`ports`). The parity boundary (`replay`)
-//! runs scripted sessions; no resident host or provider route is installed.
+//! runs scripted sessions, `process_recovery` answers SIGKILL/reopen crash
+//! faults, `resident` hosts the loopback `command_control_v1` control server,
+//! `provider_wire` supplies outbound HTTP/1.1 + HTTPS/TLS (`rustls`) streaming,
+//! and `serve` wires the resident `tofu-engine serve` execution host daemon.
 //!
 //! Policy modules (pure, each pinned by the Python owner it replaces):
 //! `abort` (ABORT_CAUSES), `settlement` (monotonic terminal, commit-then-
@@ -36,6 +39,7 @@ pub mod recovery;
 pub mod redaction;
 pub mod replay;
 pub mod resident;
+pub mod serve;
 pub mod session;
 pub mod settlement;
 pub mod steer;

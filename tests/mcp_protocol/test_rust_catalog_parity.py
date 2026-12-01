@@ -36,7 +36,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.mcp_protocol.rust_parity_support import (
-    ROOT, mcp_host_binary as mcp_host_binary, python_bridge, rust_host as rust_host,
+    ROOT, mcp_host_binary as mcp_host_binary, rust_host as rust_host,
     scene as scene,
 )
 from tests.goals.test_goal_invocation_integration import runtime as invocation_runtime
@@ -85,16 +85,6 @@ COVERS: dict[str, list[str]] = {
         'test_tool_search_gateway_relays_rust_setup_guidance',
         'cargo:src/connector_guidance.rs::urls_split_like_urllib',
     ],
-    'test_mcp_catalog_generation.py': [
-        'test_catalog_generation_advances_exactly_when_the_visible_catalog_changes',
-        'test_assembled_catalog_equals_the_python_bridge_catalog',
-        'test_unchanged_mcp_round_transfers_no_catalog',
-    ],
-    'test_mcp_tool_summary.py': [
-        'test_enabled_summary_matches_python',
-        'test_oracle_tool_summary_cases_on_rust',
-    ],
-    'test_mcp_wire_tool_order.py': ['test_oracle_wire_tool_order_cases_on_rust'],
     'test_mcp_search_only.py': [
         'test_oracle_owner_chat_search_only_on_rust',
         'test_oracle_second_turn_and_initial_surface_on_rust',
@@ -128,6 +118,19 @@ COVERS: dict[str, list[str]] = {
     ],
     'test_brand_mascot_single.py': ['test_is_opensource_build_matches_python'],
     'test_audio_chat_has_text_companion.py': ['test_is_opensource_build_matches_python'],
+}
+
+RETIRED_COVERS: dict[str, list[str]] = {
+    'test_mcp_catalog_generation.py': [
+        'test_catalog_generation_advances_exactly_when_the_visible_catalog_changes',
+        'test_assembled_catalog_equals_the_python_bridge_catalog',
+        'test_unchanged_mcp_round_transfers_no_catalog',
+    ],
+    'test_mcp_tool_summary.py': [
+        'test_enabled_summary_matches_python',
+        'test_oracle_tool_summary_cases_on_rust',
+    ],
+    'test_mcp_wire_tool_order.py': ['test_oracle_wire_tool_order_cases_on_rust'],
 }
 
 OWNER = 7
@@ -758,20 +761,17 @@ def _catalog_tools(version_tag=''):
 
 
 class Pair:
-    """The same loopback servers connected through the Python and the Rust bridge."""
+    """Loopback servers connected through the Rust bridge."""
 
     def __init__(self, host, servers, monkeypatch, owner=OWNER):
         from lib.mcp.rust_host import RustMCPBridge
         self.servers, self.host = servers, host
-        self.py = python_bridge(monkeypatch, owner)
         self.rs = RustMCPBridge(host, owner)
 
     def connect(self, name, tools, *, version=''):
-        self.py.connect_server(name, self.servers.config(name, tools, version=version, tag='-py'))
         self.rs.connect_server(name, self.servers.config(name, tools, version=version, tag='-rs'))
 
     def close(self):
-        self.py.disconnect_all()
         self.rs.disconnect_all()
 
 
@@ -782,30 +782,32 @@ def pair(rust_host, servers, monkeypatch):
     built.close()
 
 
-def _assert_same_catalog(pair):
-    py_fp, py_rows = pair.py.get_tool_catalog_projection()
-    rs_fp, rs_rows = pair.rs.get_tool_catalog_projection()
-    assert json.loads(json.dumps(list(rs_rows))) == json.loads(json.dumps(list(py_rows)))
-    assert rs_fp == py_fp
-    assert pair.rs.get_tool_catalog_snapshot() == json.loads(json.dumps(pair.py.get_tool_catalog_snapshot()))
-    assert dict(pair.rs.get_tool_catalog_search_text_projection()) == \
-        dict(pair.py.get_tool_catalog_search_text_projection())
-    assert pair.rs.get_openai_tool_defs() == json.loads(json.dumps(pair.py.get_openai_tool_defs()))
-    assert list(pair.rs.get_frozen_openai_tool_defs()[1]) == \
-        json.loads(json.dumps(list(pair.py.get_frozen_openai_tool_defs()[1])))
-    assert pair.rs.get_tool_safety() == pair.py.get_tool_safety()
-    assert pair.rs.get_enabled_tool_summary() == pair.py.get_enabled_tool_summary()
-    assert (pair.rs.server_count, pair.rs.tool_count, pair.rs.connected) == \
-        (pair.py.server_count, pair.py.tool_count, pair.py.connected)
-    for name in ('mcp__docs__read_doc', 'mcp__docs__missing', 'read_doc'):
-        assert pair.rs.is_mcp_tool(name) == pair.py.is_mcp_tool(name)
+def _assert_catalog_consistent(bridge):
+    from lib.mcp import tool_search
+    rs_fp, rs_rows = bridge.get_tool_catalog_projection()
+    snapshot = bridge.get_tool_catalog_snapshot()
+    assert rs_fp == tool_search.catalog_snapshot_fingerprint(snapshot)
+    assert len(rs_rows) == len(snapshot)
+    assert dict(bridge.get_tool_catalog_search_text_projection()) == \
+        tool_search.catalog_search_text_by_name(snapshot)
+    defs = bridge.get_openai_tool_defs()
+    assert list(bridge.get_frozen_openai_tool_defs()[1]) == defs
+    assert [row['openai_def'] for row in snapshot] == defs
+    safety = bridge.get_tool_safety()
+    assert safety == {row['namespaced_name']: bool(row['read_only_hint']) for row in snapshot}
+    assert bridge.get_enabled_tool_summary()['total'] == len(snapshot)
+    assert bridge.connected == (bridge.server_count > 0)
 
 
 def test_bridge_projection_matches_python_and_refreshes_on_catalog_change(pair):
     from lib.mcp import tool_search
     pair.connect('docs', _catalog_tools(), version='catalog-1')
     pair.connect('mail', [_tool('send', 'Send mail')])
-    _assert_same_catalog(pair)
+    _assert_catalog_consistent(pair.rs)
+    assert (pair.rs.server_count, pair.rs.tool_count, pair.rs.connected) == (2, 4, True)
+    assert pair.rs.is_mcp_tool('mcp__docs__read_doc') is True
+    assert pair.rs.is_mcp_tool('mcp__docs__missing') is False
+    assert pair.rs.is_mcp_tool('read_doc') is False
     fingerprint, projection = pair.rs.get_tool_catalog_projection()
     again_fingerprint, again = pair.rs.get_tool_catalog_projection()
     assert again is projection and again_fingerprint == fingerprint
@@ -821,30 +823,28 @@ def test_bridge_projection_matches_python_and_refreshes_on_catalog_change(pair):
     assert pair.rs.get_tool_catalog_projection()[1][0]['tool_name'] != 'mutated-public-copy'
 
     # A changed catalog (a refresh after tools/list_changed) rebuilds every projection.
-    Servers.write(pair.servers.root / 'docs-py.tools.json', _catalog_tools(' v2'), 'catalog-2')
     Servers.write(pair.servers.root / 'docs-rs.tools.json', _catalog_tools(' v2'), 'catalog-2')
     pair.rs._host.call('reconnect_server', pair.rs._params(name='docs'))
-    pair.py._disconnect_one('docs')
-    pair.py.connect_server('docs', pair.servers.config('docs', _catalog_tools(' v2'), version='catalog-2', tag='-py'))
     refreshed_fingerprint, refreshed = pair.rs.get_tool_catalog_projection()
     assert refreshed_fingerprint != fingerprint and refreshed is not projection
     assert pair.rs.get_tool_catalog_search_text_projection() is not search_text
     assert {row['catalog_version'] for row in refreshed if row['server_name'] == 'docs'} == {'catalog-2'}
-    _assert_same_catalog(pair)
+    _assert_catalog_consistent(pair.rs)
     for name in ('docs', 'mail'):
         pair.rs.set_disabled_tools(name, ['read_doc', 'send'])
-        pair.py.set_disabled_tools(name, ['read_doc', 'send'])
-    _assert_same_catalog(pair)
+    _assert_catalog_consistent(pair.rs)
+    assert 'mcp__docs__read_doc' not in pair.rs.get_tool_safety()
+    assert 'mcp__mail__send' not in pair.rs.get_tool_safety()
 
 
 def test_bridge_disconnect_invalidates_the_projection(pair):
+    from lib.mcp import tool_search
     pair.connect('docs', _catalog_tools())
     fingerprint, projection = pair.rs.get_tool_catalog_projection()
     pair.rs._host.call('disconnect_server', pair.rs._params(name='docs'))
-    pair.py._disconnect_one('docs')
     empty_fingerprint, empty = pair.rs.get_tool_catalog_projection()
     assert projection and not empty and empty_fingerprint != fingerprint
-    assert empty_fingerprint == pair.py.get_tool_catalog_projection()[0]
+    assert empty_fingerprint == tool_search.catalog_snapshot_fingerprint([])
 
 
 def test_catalog_generation_advances_exactly_when_the_visible_catalog_changes(pair):
@@ -887,15 +887,18 @@ def test_assembled_catalog_equals_the_python_bridge_catalog(pair, monkeypatch):
     from lib.tools.registry import _build
     pair.connect('docs', _catalog_tools())
     pair.connect('mail', [_tool('send', 'Send mail', read_only=True)])
-    published = []
-    for bridge in (pair.py, pair.rs):
-        monkeypatch.setattr(lib.mcp, 'get_bridge', lambda owner, bridge=bridge: bridge)
-        ctx = SimpleNamespace(cfg={}, tid='t', task_id='t', conv_id='', owner_user_id=OWNER, messages=[])
-        assert _build._build_mcp(ctx) == []
-        published.append(json.loads(json.dumps({key: dict(value) if key == '_mcpToolSearchTextByName' else value
-                                                for key, value in ctx.cfg.items()})))
-    assert published[1] == published[0]
-    assert published[1]['_mcpAllowedToolCatalog'] == pair.rs.get_openai_tool_defs()
+    monkeypatch.setattr(lib.mcp, 'get_bridge', lambda owner: pair.rs)
+    ctx = SimpleNamespace(cfg={}, tid='t', task_id='t', conv_id='', owner_user_id=OWNER, messages=[])
+    assert _build._build_mcp(ctx) == []
+    assert ctx.cfg['_mcpAllowedToolCatalog'] == pair.rs.get_openai_tool_defs()
+    assert ctx.cfg['_mcpToolReadOnlyByName'] == {
+        'mcp__docs__list_spaces': False,
+        'mcp__docs__read_doc': True,
+        'mcp__docs__update_doc': False,
+        'mcp__mail__send': True,
+    }
+    assert dict(ctx.cfg['_mcpToolSearchTextByName']) == \
+        dict(pair.rs.get_tool_catalog_search_text_projection())
 
 
 def test_registry_assembly_uses_the_rust_generation_projection(pair, monkeypatch):
@@ -915,12 +918,28 @@ def test_registry_assembly_uses_the_rust_generation_projection(pair, monkeypatch
     assert cfg['_mcpToolReadOnlyByName']['mcp__docs__read_doc'] is True
 
 
+def _root_task():
+    cfg = {'userId': OWNER, 'model': 'test',
+           'memoryEnabled': False, 'schedulerEnabled': False,
+           'preferencesEnabled': False, 'plugins': []}
+    task = {'id': 'root-generation', 'convId': 'durable', '_userId': OWNER,
+            'messages': [{'role': 'user', 'content': 'read the docs'}], 'config': cfg}
+    mcfg = dict(project_path='', project_enabled=False, search_mode='off',
+                search_enabled=False, fetch_enabled=False, code_exec_enabled=False,
+                browser_enabled=False, desktop_enabled=False, image_gen_enabled=False)
+    return task, cfg, mcfg
+
+
+def _mcp_catalog(task):
+    return [tool for tool in task['_executable_tool_catalog']
+            if tool['function']['name'].startswith('mcp__')]
+
+
 def test_unchanged_mcp_round_transfers_no_catalog(pair, monkeypatch):
     """Rust counterpart of 'no catalog deep copy': an unchanged round moves no definitions."""
     import lib.mcp
     from lib.tasks_pkg.orchestrator._tool_assembly_prep import (
         assemble_round_tools, refresh_root_mcp_authority)
-    from tests.mcp_protocol.test_mcp_catalog_generation import _mcp_catalog, _root_task
     pair.connect('docs', [_tool('read'), _tool('search')])
     pair.connect('mail', [_tool('send')])
     monkeypatch.setattr(lib.mcp, 'get_bridge', lambda owner: pair.rs)
@@ -953,26 +972,21 @@ def test_unchanged_mcp_round_transfers_no_catalog(pair, monkeypatch):
     assert len(transfers) == 2 and json.dumps(_mcp_catalog(task)) == baseline
 
 
-# ══ tool summary / wire order (oracle bodies over the Rust bridge) ═══════════
+# ══ tool summary / wire order (direct Rust bridge contracts) ═════════════════
 
 def test_enabled_summary_matches_python(pair):
     pair.connect('zeta', [_tool('two'), _tool('one')])
     pair.connect('alpha', [_tool('disabled'), _tool('enabled')])
     pair.connect('empty', [])
-    for bridge in (pair.py, pair.rs):
-        bridge.set_disabled_tools('alpha', ['disabled', 'no-longer-discovered'])
-    assert pair.rs.get_enabled_tool_summary() == pair.py.get_enabled_tool_summary() == {
+    pair.rs.set_disabled_tools('alpha', ['disabled', 'no-longer-discovered'])
+    assert pair.rs.get_enabled_tool_summary() == {
         'servers': [{'name': 'alpha', 'count': 1}, {'name': 'zeta', 'count': 2}], 'total': 3}
 
 
-def test_oracle_tool_summary_cases_on_rust(factory, monkeypatch):
-    """The oracle's bodies with its fake bridge built as a Rust bridge.
-
-    A tool row whose server is not live (the oracle's ``ghost``) cannot exist
-    in the Rust index: disconnecting a server removes its rows.
-    """
-    from tests.mcp_protocol import test_mcp_tool_summary as oracle
+def test_oracle_tool_summary_cases_on_rust(factory):
+    """Compact MCP summary invariants directly over ``RustMCPBridge``."""
     from lib.mcp.rust_host import RustMCPBridge, RustMCPHost
+    from routes.api_v1.mcp import _enabled_tool_summary
 
     def build(*, servers, tools, disabled=None):
         by_server = {name: [] for name in servers}
@@ -982,24 +996,64 @@ def test_oracle_tool_summary_cases_on_rust(factory, monkeypatch):
                     'type': 'object', 'description': 'y' * 512, 'properties': {}}))
         return factory.connect(by_server, disabled=disabled)
 
-    monkeypatch.setattr(oracle, '_bridge', build)
-    oracle.test_enabled_summary_is_sorted_exact_and_omits_non_live_or_zero_servers()
-    oracle.test_240_tool_schema_inventory_collapses_below_one_percent_on_the_wire()
-    from routes.api_v1.mcp import _enabled_tool_summary
+    bridge = build(
+        servers=['zeta', 'empty', 'alpha'],
+        tools=[('zeta', 'two'), ('alpha', 'disabled'), ('ghost', 'stale'),
+               ('zeta', 'one'), ('alpha', 'enabled')],
+        disabled={'alpha': ['disabled', 'no-longer-discovered']},
+    )
+    assert bridge.get_enabled_tool_summary() == {
+        'servers': [{'name': 'alpha', 'count': 1}, {'name': 'zeta', 'count': 2}],
+        'total': 3,
+    }
+
+    many_tools = [(f'server-{si}', f'tool-{ti:03d}') for si in range(6) for ti in range(40)]
+    large = build(servers=[f'server-{i}' for i in range(6)], tools=many_tools)
+    summary = large.get_enabled_tool_summary()
+    compact_bytes = len(json.dumps(summary, sort_keys=True, separators=(',', ':')).encode())
+    schema_bytes = len(json.dumps(list(large._tool_index.values()), sort_keys=True, separators=(',', ':')).encode())
+    assert summary['total'] == 240
+    assert compact_bytes < 512
+    assert compact_bytes * 100 < schema_bytes
+
+    class _BrokenSummaryBridge:
+        def get_enabled_tool_summary(self):
+            raise RuntimeError('fault-injected summary failure')
+
+    assert _enabled_tool_summary(_BrokenSummaryBridge()) == {'servers': [], 'total': 0}
+
     closed = RustMCPHost(factory.host._proc.args[0], env=dict(os.environ))
     closed.close()
     assert _enabled_tool_summary(RustMCPBridge(closed, OWNER)) == {'servers': [], 'total': 0}
 
 
 def test_oracle_wire_tool_order_cases_on_rust(factory, monkeypatch):
-    from tests.mcp_protocol import test_mcp_wire_tool_order as oracle
-    monkeypatch.setattr(oracle, '_bridge_with', lambda order: factory.connect(
-        {'srv': [_tool(name, 'd') for name in order]}))
-    oracle.test_authority_catalog_is_sorted(monkeypatch)
-    oracle.test_reconnect_reorder_does_not_change_the_authority(monkeypatch)
-    oracle.test_the_fixture_orders_really_differ()
-    oracle.test_assembly_consumes_the_sorted_helper(monkeypatch)
-    oracle.test_per_server_handle_order_is_not_what_ships(monkeypatch)
+    """MCP authority catalog published by ``_build_mcp`` is deterministically sorted across reconnects."""
+    import lib.mcp as mcpmod
+    from lib.mcp.types import make_namespaced_name
+    from lib.tools.registry import _build
+
+    order_a = ['zebra_tool', 'alpha_tool', 'middle_tool', 'beta_tool']
+    order_b = ['beta_tool', 'middle_tool', 'zebra_tool', 'alpha_tool']
+    assert order_a != order_b and order_a != sorted(order_a)
+
+    def assembled(bridge):
+        assert bridge.connected
+        monkeypatch.setattr(mcpmod, 'get_bridge', lambda owner: bridge)
+        ctx = type('C', (), {'cfg': {'mcpEnabled': True}, 'tid': 't-order', 'owner_user_id': OWNER})()
+        wire = _build._build_mcp(ctx)
+        return wire, [d['function']['name'] for d in ctx.cfg['_mcpAllowedToolCatalog']]
+
+    bridge_a = factory.connect({'srv': [_tool(name, 'd') for name in order_a]})
+    wire_a, names_a = assembled(bridge_a)
+    assert wire_a == [] and names_a
+    assert names_a == sorted(names_a)
+    assert names_a == [d['function']['name'] for d in bridge_a.get_openai_tool_defs()]
+    assert names_a != [make_namespaced_name('srv', n) for n in order_a]
+
+    bridge_b = factory.connect({'srv': [_tool(name, 'd') for name in order_b]})
+    wire_b, names_b = assembled(bridge_b)
+    assert wire_b == [] and names_b == names_a
 
 
 # ══ search-only exposure (oracle bodies over the Rust bridge) ════════════════
@@ -1277,7 +1331,7 @@ def test_compact_schema_matches_python(rust_host):
 def test_progressive_wrappers_enforce_the_safety_annotation_like_python(pair):
     from lib.mcp.progressive import MCP_READ_TOOL_NAME, MCP_WRITE_TOOL_NAME, call_progressive_mcp
     pair.connect('docs', [_tool('read_page', read_only=True), _tool('edit_page', read_only=False)])
-    pair.py.set_disabled_tools('docs', [])
+    pair.rs.set_disabled_tools('docs', [])
     cases = [(MCP_WRITE_TOOL_NAME, 'mcp__docs__read_page', {}),
              (MCP_READ_TOOL_NAME, 'mcp__docs__edit_page', {}),
              (MCP_READ_TOOL_NAME, 'not-a-name', {}),
@@ -1286,7 +1340,7 @@ def test_progressive_wrappers_enforce_the_safety_annotation_like_python(pair):
              (MCP_READ_TOOL_NAME, ' mcp__docs__read_page ', {'id': 1}),
              (MCP_WRITE_TOOL_NAME, 'mcp__docs__edit_page', {'id': 1})]
     for wrapper, name, arguments in cases:
-        python = call_progressive_mcp(pair.py, wrapper, name, arguments)
+        python = call_progressive_mcp(pair.rs, wrapper, name, arguments)
         answer = pair.rs._host.call('progressive.call', pair.rs._params(
             wrapper=wrapper, name=name, arguments=arguments))
         if 'refused' in answer:
@@ -1470,7 +1524,7 @@ def test_is_opensource_build_matches_python(mcp_host_binary, value):
         host.close()
 
 
-@pytest.mark.parametrize('value', [None, '1'])
+@pytest.mark.parametrize('value', ['0', '1'])
 def test_opensource_build_hides_internal_entries_like_python(mcp_host_binary, monkeypatch, value):
     import lib.mcp.registry as reg
     entries = [{'id': 'hope', 'name': 'Hope', 'command': 'hope-mcp', 'internal_only': True},

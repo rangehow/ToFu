@@ -6,11 +6,15 @@ node runtime (``lib/desktop_agent``). It holds no credentials, sockets or state.
 
 Entry points: :func:`required_tier`, :func:`granted_tiers`,
 :func:`tier_refusal`, :func:`build_pairing_link`, :func:`parse_pairing_link`,
-:func:`parse_join_input`, :func:`migrate_attachments`.
+:func:`parse_join_input`, :func:`migrate_attachments`, :func:`node_binary`,
+:func:`node_command`, :func:`permission_flags`.
 """
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -240,11 +244,123 @@ def migrate_attachments(cfg: dict) -> bool:
     return changed
 
 
+# ── Rust tofu-node binary discovery ──────────────────────────────────
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RELEASE_DIR = _REPO_ROOT / 'packages' / 'tofu-node' / 'target' / 'release'
+
+
+class RustNodeBinaryError(RuntimeError):
+    """Raised when an explicitly requested ``tofu-node`` binary is invalid."""
+
+
+def _is_executable_file(path: str | os.PathLike[str]) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _node_binary_names() -> tuple[str, ...]:
+    return ('tofu-node.exe',) if sys.platform == 'win32' else ('tofu-node',)
+
+
+def _release_binary_names() -> tuple[str, ...]:
+    if sys.platform == 'win32':
+        return ('tofu-node.exe', 'tofu.exe')
+    return ('tofu-node', 'tofu')
+
+
+def _bundled_node_candidates() -> list[Path]:
+    """Candidate paths for a ``tofu-node`` binary bundled inside a frozen app.
+
+    Only ``tofu-node(.exe)`` is probed here (never ``tofu(.exe)``) so a frozen
+    desktop install on case-insensitive filesystems (Windows/macOS) can never
+    mistake the main ``Tofu(.exe)`` GUI launcher for the node binary.
+    """
+    if not getattr(sys, 'frozen', False):
+        return []
+    dirs: list[Path] = []
+    meipass = getattr(sys, '_MEIPASS', None)
+    if meipass:
+        dirs.append(Path(meipass))
+    exe_dir = Path(sys.executable).resolve().parent
+    for candidate_dir in (exe_dir, exe_dir / '_internal'):
+        if candidate_dir not in dirs:
+            dirs.append(candidate_dir)
+    names = _node_binary_names()
+    return [directory / name for directory in dirs for name in names]
+
+
+def _repo_node_candidates() -> list[Path]:
+    return [_RELEASE_DIR / name for name in _release_binary_names()]
+
+
+def node_binary(explicit: str | os.PathLike[str] | None = None) -> str | None:
+    """Resolve the Rust ``tofu-node`` executable, or ``None`` if absent.
+
+    Resolution order (first executable file wins):
+      1. ``explicit`` path argument when provided and non-empty (fails closed
+         with :class:`RustNodeBinaryError` if it does not name an executable
+         file).
+      2. A bundled ``tofu-node`` executable inside a frozen desktop build.
+      3. ``tofu-node`` on ``PATH``.
+      4. This repository's release build
+         (``packages/tofu-node/target/release/tofu-node`` or ``tofu``).
+    """
+    if explicit is not None:
+        raw = os.fspath(explicit).strip()
+        if raw:
+            candidate = Path(raw).expanduser()
+            if _is_executable_file(candidate):
+                return str(candidate)
+            raise RustNodeBinaryError(
+                f'explicit tofu-node binary is not an executable file: {raw!r}'
+            )
+    for candidate in _bundled_node_candidates():
+        if _is_executable_file(candidate):
+            return str(candidate)
+    for name in _node_binary_names():
+        packaged = shutil.which(name)
+        if packaged and _is_executable_file(packaged):
+            return packaged
+    for candidate in _repo_node_candidates():
+        if _is_executable_file(candidate):
+            return str(candidate)
+    return None
+
+
+def node_command(
+    *args: str,
+    binary: str | os.PathLike[str] | None = None,
+) -> list[str] | None:
+    """Build the argv to invoke Rust ``tofu-node`` with ``args``, or ``None``.
+
+    Both the standalone ``tofu-node`` binary and the legacy ``tofu`` binary
+    (``tofu node <args>``) are supported transparently.
+    """
+    resolved = node_binary(binary)
+    if resolved is None:
+        return None
+    if Path(resolved).stem.lower() == 'tofu':
+        return [resolved, 'node', *args]
+    return [resolved, *args]
+
+
+def permission_flags(permissions) -> list[str]:
+    """Contract-driven ``--allow-*`` CLI flags for a node-local permission dict."""
+    perms = permissions if isinstance(permissions, dict) else {}
+    keys = node_contract()['x-permission-tiers']['permission_keys']
+    flags: list[str] = []
+    for tier in tier_order():
+        key = keys.get(tier)
+        if key and perms.get(key):
+            flags.append('--allow-' + tier.replace('_', '-'))
+    return flags
+
+
 __all__ = [
-    'LegacyConnectLine', 'PairingInputError', 'PairingLink', 'attachment_id',
-    'build_pairing_link', 'default_tiers', 'fingerprint', 'granted_tiers',
-    'headless_join_command',
-    'migrate_attachments',
-    'node_contract', 'parse_join_input', 'parse_pairing_link', 'required_tier',
+    'LegacyConnectLine', 'PairingInputError', 'PairingLink', 'RustNodeBinaryError',
+    'attachment_id', 'build_pairing_link', 'default_tiers', 'fingerprint',
+    'granted_tiers', 'headless_join_command', 'migrate_attachments',
+    'node_binary', 'node_command', 'node_contract', 'parse_join_input',
+    'parse_pairing_link', 'permission_flags', 'required_tier',
     'tier_order', 'tier_refusal', 'tiers_from_permissions',
 ]

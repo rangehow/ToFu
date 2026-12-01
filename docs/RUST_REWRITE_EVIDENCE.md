@@ -210,7 +210,7 @@ managed Python runtime must stay available even when no Tofu code is Python:
 | Hope/MLP queue-policy shims | Helper launched with `sys.executable` | `lib/tools/hope_queue_policy_launcher.py:158-163` |
 | In-process plugins | Entry-point groups `tofu.tools`, app plugins, `tofu.channel_adapters`, environment and compute providers, experiments, features | `lib/tools/registry/_plugins.py:48,76`; `lib/app/plugin_registry.py`; `bundles/meituan/pyproject.toml`; `plugins/tofu-trading` |
 | Out-of-process channel adapters | stdio JSON-RPC (DX and future adapters) | `lib/channels/protocol/stdio.py`, `docs/CHANNEL_PROTOCOL.md` |
-| MCP servers | npx, uvx or python subprocesses | `lib/mcp/client/_bridge.py:1482-1556` |
+| MCP servers | npx, uvx or python subprocesses | `packages/tofu-mcp/src/rmcp_session.rs`, `packages/tofu-mcp/src/stdio_env.rs` |
 | Linear Git checkpoint gate | Runs `ruff` against the user's repository | `pyproject.toml` `test` extra (ruff comment) |
 | Document worker capabilities | python-pptx, pymupdf4llm, python-docx, docling, matplotlib | dependency map, sidecar rows |
 
@@ -2489,9 +2489,12 @@ What these numbers mean:
 ## Phase 5 progress: leaf owners
 
 Two Phase 5 leaf owners have complete Rust ports. Neither depends on Phase 0.
-The MCP client is selectable now: `lib.mcp.client._state.local_bridge` builds
-`RustMCPBridge` when `TOFU_MCP_HOST_BIN` names `tofu-mcp-host` or a packaged
-`tofu-mcp-host` is on `PATH`, and keeps the Python bridge otherwise. The
+The MCP client cutover is complete: `lib/mcp/client/_bridge.py` and
+`lib/mcp/client/_coerce.py` have been deleted (zero dual MCP bridge path).
+`lib.mcp.client._state.local_bridge` requires `tofu-mcp-host` (`TOFU_MCP_HOST_BIN`,
+`tofu-mcp-host` on `PATH`, or `packages/tofu-mcp/target/release/tofu-mcp-host`)
+and fails closed with `RustHostError` naming `packages/tofu-mcp` when no binary
+is installed. The
 conversation-sync cursor codec and cancellation envelope now have native
 implementations in `packages/tofu-conversation-sync` (PyO3);
 `lib/conversation_sync/cursor.py`, `worker_control.py`, `attempt_identity.py`,
@@ -2549,7 +2552,7 @@ owners remain the oracle and fallback until their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |
 |---|---|---|---|
-| MCP client (`lib/mcp`: bridge call path and lifecycle, `queue_policy.py`, `stdio_environment.py`, `transport.py`, `result_content.py`, `documents.py`, `bridge_relay.py`, `health_probe.py`, `browser_credentials.py`, `client/_install.py`, `client/_vendor.py`, `vendored.py`, `tool_search.py`, `progressive.py`, `connector_guidance.py`, `updates.py`, the registry edition filter) | `packages/tofu-mcp` (rmcp 3.11.0 client; binary `tofu-mcp-host`) | `lib/mcp/rust_host.py` (`RustMCPHost`, `RustMCPBridge`, host-to-binding callbacks) | `cargo test` (104); ten `tests/mcp_protocol/test_rust_*.py` suites (729), and `test_rust_coverage_map.py` proves every `tests/mcp_protocol` oracle file is Rust-backed |
+| MCP client (`packages/tofu-mcp`, sole client — `lib/mcp/client/_bridge.py` and `_coerce.py` deleted; `queue_policy.py`, `stdio_environment.py`, `transport.py`, `result_content.py`, `documents.py`, `bridge_relay.py`, `health_probe.py`, `browser_credentials.py`, `client/_install.py`, `client/_vendor.py`, `vendored.py`, `tool_search.py`, `progressive.py`, `connector_guidance.py`, `updates.py`, the registry edition filter) | `packages/tofu-mcp` (rmcp 3.11.0 client; binary `tofu-mcp-host`) | `lib/mcp/rust_host.py` (`RustMCPHost`, `RustMCPBridge`, host-to-binding callbacks; fail-closed `local_bridge()`) | `cargo test` (109); ten `tests/mcp_protocol/test_rust_*.py` suites, and `test_rust_coverage_map.py` proves every surviving (`COVERS`) and retired (`RETIRED_COVERS`, 23 files deleted) `tests/mcp_protocol` oracle file is Rust-backed |
 | Channel stdio host (`lib/channels/protocol/stdio.py`) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`, `link_binary`), default-wired via `stdio.stdio_link` and `AdapterHost.from_stdio` | `cargo test` (32, including a 26-step differential against Python's `StdioLink`); `tests/channels/conformance/test_rust_stdio_link.py` and `test_rust_stdio_selection.py` (parity + edge cases + auto-discovery/default selection) |
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding, incremental `DerivedRows` memo) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (149); snapshot/turn-image/projection integration (405) |
 | Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`, `authorization_diff.py` cell derivation, ASCII `display_names.py` canonicalization, candidate-compiler eligibility/ranking helpers including credential authorization, traversal and score construction) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (11); native parity (977); inheritance/metadata suites (26); probe/automation suites (88 passed, 70 skipped); display rule (32 passed); candidate compiler suites (339 passed); credential authorization (8 passed); traversal parity (22 passed) |
@@ -2668,10 +2671,13 @@ constant or environment variable (`lib/mcp/types.py`, `_WARM_SECONDS`,
 `DEFAULT_ACTIVE_LIMIT`). An opensource export bakes the Rust edition default
 (`registry.rs` `OPENSOURCE_BUILD_DEFAULT`) like `registry.py`'s.
 
-**Coverage.** `tests/mcp_protocol/test_rust_coverage_map.py` reads a literal
-`COVERS` dict from each `test_rust_*.py` suite and fails if any oracle file in
-`tests/mcp_protocol` has no Rust-backed test, if a named test does not exist,
-or if a suite never reaches the Rust client. Suites: `test_rust_mcp_parity.py`
+**Coverage.** `tests/mcp_protocol/test_rust_coverage_map.py` reads literal
+`COVERS` (surviving oracle files) and `RETIRED_COVERS` (23 retired
+Python-bridge-only oracle files deleted in Phase 5) dicts from each
+`test_rust_*.py` suite and fails if any surviving oracle file in
+`tests/mcp_protocol` has no Rust-backed test, if any retired oracle file is
+resurrected on disk, if a named test does not exist, or if a suite never
+reaches the Rust client. Suites: `test_rust_mcp_parity.py`
 (call path, queue guard, relay), `test_rust_results_parity.py` (results and
 the display consumers), `test_rust_lifecycle_parity.py`,
 `test_rust_credentials_parity.py`, `test_rust_launcher_parity.py`,

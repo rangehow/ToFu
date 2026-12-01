@@ -447,6 +447,79 @@ pub fn dispatch_attempt_worker(
         .map_err(storage_error)
 }
 
+/// Read-only probe returning milliseconds until any job of `task_kinds` is
+/// claimable (`Some(0)` means claimable immediately, `None` means queue empty).
+pub fn claim_horizon(
+    client: &StorageV2Client,
+    task_kinds: &[&str],
+) -> Result<Option<u64>, StoreError> {
+    if task_kinds.is_empty() {
+        return Err(refused("claim_horizon requires at least one task_kind"));
+    }
+    let payload = json!({
+        "task_kinds": task_kinds,
+    });
+    let reply = client
+        .query("worker_job.claim_horizon", payload.as_object(), None, None)
+        .map_err(storage_error)?;
+    match reply.get("claimableInMs") {
+        Some(Value::Null) | None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| acknowledgement("worker_job.claim_horizon returned invalid delay")),
+    }
+}
+
+/// Renew an active durable worker lease (`worker_job.heartbeat`).
+#[allow(clippy::too_many_arguments)]
+pub fn heartbeat_worker_job(
+    client: &StorageV2Client,
+    task_id: &str,
+    claim: &WorkerClaim,
+    now_ms: u64,
+    lease_ms: u64,
+    replay_cursor: u64,
+    command_id: &str,
+) -> Result<Value, StoreError> {
+    let payload = json!({
+        "task_id": task_id,
+        "worker_id": claim.worker_id,
+        "fencing_token": claim.fencing_token,
+        "now_ms": now_ms,
+        "lease_ms": lease_ms,
+        "replay_cursor": replay_cursor,
+    });
+    client
+        .command(
+            "worker_job.heartbeat",
+            payload.as_object(),
+            Some(command_id),
+            None,
+        )
+        .map_err(storage_error)
+}
+
+/// List compaction/checkpoint archive headers for a conversation (`compaction_archive.list`).
+pub fn list_compaction_archives(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+) -> Result<Value, StoreError> {
+    if owner_user_id == 0 || client.owner_id() != owner_user_id || conversation_id.is_empty() {
+        return Err(refused("Invalid compaction archive list identity"));
+    }
+    let payload = json!({
+        "conversation_id": conversation_id,
+        "user_id": owner_user_id,
+        "archive_scope": "",
+        "limit": 200,
+    });
+    client
+        .query("compaction_archive.list", payload.as_object(), None, None)
+        .map_err(storage_error)
+}
+
 /// Claim the next available worker job (`worker_job.claim_next`).
 pub fn claim_next_worker_job(
     client: &StorageV2Client,

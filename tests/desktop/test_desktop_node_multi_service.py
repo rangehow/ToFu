@@ -122,7 +122,9 @@ def test_one_simulated_installation_keeps_two_service_attachments(tmp_path, monk
     from lib.desktop_agent import config, links
     from lib.desktop_agent import _run
     from lib.desktop_agent._permissions import safe_default
+    from lib.desktop_wire import node_protocol
 
+    monkeypatch.setattr(node_protocol, 'node_binary', lambda *a, **kw: None)
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'desktop.json'))
     monkeypatch.setattr(config, '_host', lambda: (
         'synthetic-host', {'machine': 'fixture', 'hostname': 'fixture', 'container': ''},

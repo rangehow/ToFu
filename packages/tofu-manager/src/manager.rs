@@ -13,6 +13,7 @@
 use crate::bytecode_cache;
 use crate::datapaths;
 use crate::envpolicy::{self, Env};
+use crate::front_door::{self, FrontDoorChild, FrontDoorSpec};
 use crate::json::{self, read_object, Object, ObjectExt};
 use crate::lockstatus::{self, port_accepts};
 use crate::native_engine;
@@ -198,6 +199,7 @@ pub struct Inner {
     state_needs_save: bool,
     project_env: Env,
     worker_process: Option<Child>,
+    front_door: Option<FrontDoorChild>,
     replacement_inputs: Option<Prepared>,
     trace_requested_at: Option<f64>,
     last_monitor_error: String,
@@ -220,6 +222,7 @@ pub struct LifecycleManager {
     pub logs_dir: PathBuf,
     pub state_path: PathBuf,
     pub worker_log: PathBuf,
+    pub front_door_log: PathBuf,
     pub storage: ResidentService,
     pub execution: ResidentService,
     server_env_keys: BTreeSet<String>,
@@ -261,6 +264,7 @@ impl LifecycleManager {
             logs_dir: project.join("logs"),
             state_path: project.join("data").join(MANAGER_STATE_FILE),
             worker_log: project.join("logs/server-console.log"),
+            front_door_log: project.join("logs/front-door.log"),
             storage: ResidentService::new(Kind::Storage, &project, python),
             execution: ResidentService::new(Kind::Execution, &project, python),
             python: python.to_owned(),
@@ -280,6 +284,7 @@ impl LifecycleManager {
                 state_needs_save: false,
                 project_env: Env::new(),
                 worker_process: None,
+                front_door: None,
                 replacement_inputs: None,
                 trace_requested_at: None,
                 last_monitor_error: String::new(),
@@ -1829,6 +1834,95 @@ impl LifecycleManager {
             .replacement_refusal(prepared.storage_plan.as_ref(), storage_changes)
     }
 
+    // ── optional front-door child lifecycle (TOFU_FRONT_LISTEN) ───────
+
+    fn current_front_door_env(&self, s: &Inner) -> Env {
+        let mut env = envpolicy::process_environment();
+        env.extend(self.read_project_dotenv());
+        env.extend(Self::server_env(s));
+        let storage_conn = self.storage.record().str_of("connectionFile").to_owned();
+        if !storage_conn.is_empty()
+            && !env
+                .get("TOFU_STORAGE_CONNECTION_FILE")
+                .is_some_and(|value| !value.trim().is_empty())
+        {
+            env.insert("TOFU_STORAGE_CONNECTION_FILE".into(), storage_conn);
+        }
+        env
+    }
+
+    fn front_door_configured(&self, s: &Inner) -> bool {
+        let env = self.current_front_door_env(s);
+        env.get("TOFU_FRONT_LISTEN")
+            .is_some_and(|value| !value.trim().is_empty())
+    }
+
+    fn stop_front_door(&self, s: &mut Inner) {
+        if let Some(mut child) = s.front_door.take() {
+            let pid = child.pid;
+            let listen = child.spec.listen;
+            if let Err(error) = child.stop(front_door::FRONT_DOOR_STOP_GRACE_SECS) {
+                mlog!(Warning, "front door pid={pid} stop warning: {error}");
+            } else {
+                mlog!(Info, "front door pid={pid} on {listen} stopped cleanly");
+            }
+        }
+        let remembered = s.state.obj_of("frontDoor");
+        if !remembered.is_empty() {
+            front_door::stop_remembered(&remembered, front_door::FRONT_DOOR_STOP_GRACE_SECS);
+            s.state.remove("frontDoor");
+        }
+    }
+
+    fn reconcile_front_door(&self, s: &mut Inner) -> String {
+        let env = self.current_front_door_env(s);
+        let port = self.port(s);
+        match FrontDoorSpec::from_env(&self.project, &self.source_root, port, &env) {
+            None => {
+                self.stop_front_door(s);
+                String::new()
+            }
+            Some(Err(error)) => error,
+            Some(Ok(spec)) => {
+                if let Some(child) = s.front_door.as_mut() {
+                    if child.is_alive() && child.spec == spec {
+                        return match child.probe() {
+                            Ok(_) => String::new(),
+                            Err(error) => format!("front door health probe failed: {error}"),
+                        };
+                    }
+                    mlog!(
+                        Warning,
+                        "front door pid={} exited or changed configuration; replacing on {}",
+                        child.pid,
+                        spec.listen
+                    );
+                }
+                self.stop_front_door(s);
+                match FrontDoorChild::spawn(
+                    spec,
+                    &self.project,
+                    &self.front_door_log,
+                    front_door::FRONT_DOOR_READY_TIMEOUT_SECS,
+                ) {
+                    Ok(child) => {
+                        mlog!(
+                            Info,
+                            "front door spawned pid={} listen={} upstream={}",
+                            child.pid,
+                            child.spec.listen,
+                            child.spec.upstream
+                        );
+                        s.state.insert("frontDoor".into(), child.state_record());
+                        s.front_door = Some(child);
+                        String::new()
+                    }
+                    Err(error) => format!("front door recovery failed: {error}"),
+                }
+            }
+        }
+    }
+
     // ── spawn ──────────────────────────────────────────────────────────
 
     fn spawn(
@@ -1964,6 +2058,23 @@ impl LifecycleManager {
             }
         };
         let mut env = env;
+        let front_door_spec =
+            match FrontDoorSpec::from_env(&self.project, &self.source_root, port, &env) {
+                None => None,
+                Some(Ok(spec)) => {
+                    front_door::configure_worker_env(&spec, &mut env);
+                    Some(spec)
+                }
+                Some(Err(error)) => {
+                    return self.replacement_failed(
+                        s,
+                        source,
+                        &format!("front door configuration invalid: {error}"),
+                        retry_inputs,
+                        reset_failed_storage,
+                    );
+                }
+            };
         let worker_python = self.select_worker_runtime(s, &mut env);
         let args: Vec<String> = s
             .state
@@ -2046,6 +2157,46 @@ impl LifecycleManager {
             json!({"pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
                    "processCwd": self.project.to_string_lossy(), "spawnedAt": now()}),
         );
+        self.stop_front_door(s);
+        if let Some(spec) = front_door_spec {
+            match FrontDoorChild::spawn(
+                spec,
+                &self.project,
+                &self.front_door_log,
+                front_door::FRONT_DOOR_READY_TIMEOUT_SECS,
+            ) {
+                Ok(front_door) => {
+                    mlog!(
+                        Info,
+                        "front door spawned pid={} listen={} upstream={} source={source}",
+                        front_door.pid,
+                        front_door.spec.listen,
+                        front_door.spec.upstream
+                    );
+                    s.state
+                        .insert("frontDoor".into(), front_door.state_record());
+                    s.front_door = Some(front_door);
+                }
+                Err(error) => {
+                    if let Some(mut child) = s.worker_process.take() {
+                        let wpid = child.id() as libc::pid_t;
+                        unsafe {
+                            libc::killpg(wpid, libc::SIGTERM);
+                            libc::kill(wpid, libc::SIGTERM);
+                        }
+                        let _ = child.wait();
+                    }
+                    s.state.remove("frontDoor");
+                    return self.replacement_failed(
+                        s,
+                        source,
+                        &format!("front door failed to start: {error}"),
+                        retry_inputs,
+                        reset_failed_storage,
+                    );
+                }
+            }
+        }
         s.state.insert("workerReadyLoggedAt".into(), json!(0.0));
         s.state.insert("launchSource".into(), json!(source));
         s.state.insert("lastError".into(), json!(""));
@@ -2475,6 +2626,9 @@ impl LifecycleManager {
             );
         }
         let (mut ok, killed, mut message) = self.terminate(s, &status);
+        if ok {
+            self.stop_front_door(s);
+        }
         if ok && !keep_desired_running {
             if let Err(error) = self.stop_resident_services(s) {
                 ok = false;
@@ -2634,6 +2788,20 @@ impl LifecycleManager {
                 );
             }
         };
+        if let Some(Err(error)) = FrontDoorSpec::from_env(
+            &self.project,
+            &self.source_root,
+            launch_port,
+            &composition.environment,
+        ) {
+            let mut s = self.lock();
+            return self.refuse_restart(
+                &mut s,
+                "validation",
+                &format!("front door configuration invalid: {error}"),
+                Object::new(),
+            );
+        }
         let mut preparation_environment = composition.environment.clone();
         let operation = format!("manager {source} before shutdown");
         let mut retention_reason = String::new();
@@ -3003,6 +3171,99 @@ impl LifecycleManager {
                 observed = "degraded".into();
             }
         }
+        let mut front_door_status: Option<Value> = None;
+        let mut front_door_error = String::new();
+        if s.front_door.is_some() || self.front_door_configured(s) {
+            let (fd_running, fd_pid, fd_listen, fd_upstream, fd_ready, fd_err) =
+                if let Some(child) = s.front_door.as_mut() {
+                    let alive = child.is_alive();
+                    let listen = child.spec.listen.to_string();
+                    let upstream = child.spec.upstream.clone();
+                    let pid = child.pid;
+                    if !alive {
+                        (
+                            false,
+                            Some(pid),
+                            listen,
+                            upstream,
+                            json!(false),
+                            format!("front door pid={pid} is not running"),
+                        )
+                    } else if probe_health {
+                        match child.probe() {
+                            Ok(_) => (
+                                true,
+                                Some(pid),
+                                listen,
+                                upstream,
+                                json!(true),
+                                String::new(),
+                            ),
+                            Err(err) => (
+                                true,
+                                Some(pid),
+                                listen,
+                                upstream,
+                                json!(false),
+                                format!("front door health probe failed: {err}"),
+                            ),
+                        }
+                    } else {
+                        (
+                            true,
+                            Some(pid),
+                            listen,
+                            upstream,
+                            Value::Null,
+                            String::new(),
+                        )
+                    }
+                } else {
+                    let env = self.current_front_door_env(s);
+                    let listen = env.get("TOFU_FRONT_LISTEN").cloned().unwrap_or_default();
+                    let upstream = env
+                        .get("TOFU_FRONT_UPSTREAM")
+                        .cloned()
+                        .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.port(s)));
+                    let err = if desired == "running" {
+                        "front door is not running".to_owned()
+                    } else {
+                        String::new()
+                    };
+                    (
+                        false,
+                        None,
+                        listen,
+                        upstream,
+                        if probe_health {
+                            json!(false)
+                        } else {
+                            Value::Null
+                        },
+                        err,
+                    )
+                };
+            if probe_health && desired == "running" && !fd_err.is_empty() {
+                front_door_error = fd_err.clone();
+                ready = json!(false);
+                if last_error.is_empty() {
+                    last_error = fd_err.clone();
+                }
+                if !matches!(observed.as_str(), "conflict" | "stopping" | "crashloop") {
+                    observed = "degraded".into();
+                }
+            }
+            front_door_status = Some(json!({
+                "enabled": true,
+                "running": fd_running,
+                "pid": fd_pid,
+                "listen": fd_listen,
+                "upstream": fd_upstream,
+                "ready": fd_ready,
+                "error": fd_err,
+                "log": self.front_door_log.to_string_lossy(),
+            }));
+        }
         let pick = |record: &Object, keys: &[&str]| -> Value {
             let picked: Object = record
                 .iter()
@@ -3055,7 +3316,14 @@ impl LifecycleManager {
             "managerLog": self.logs_dir.join("server-manager.log").to_string_lossy(),
             "stateFile": self.state_path.to_string_lossy(),
         });
-        merge(low, obj(fields))
+        let mut out = merge(low, obj(fields));
+        if let Some(fd) = front_door_status {
+            out.insert("frontDoor".into(), fd);
+        }
+        if !front_door_error.is_empty() && out.str_of("readinessError").is_empty() {
+            out.insert("readinessError".into(), json!(front_door_error));
+        }
+        out
     }
 
     // ── worker runtime replica and bytecode cache ──────────────────────
@@ -3711,6 +3979,7 @@ impl LifecycleManager {
                 }
             }
             self.settle_departed_worker(s);
+            self.stop_front_door(s);
             if let Err(error) = self.stop_resident_services(s) {
                 Self::set_observed(
                     s,
@@ -3750,6 +4019,7 @@ impl LifecycleManager {
             }
             Self::remember_worker(s, &status, "");
             let execution_ready = self.recover_execution_service(s);
+            let front_door_error = self.reconcile_front_door(s);
             let probe = self.http_probe(s, pid);
             if probe.truthy("liveness") && probe.truthy("ready") {
                 let unready_since = s.state.f64_of("unreadySince");
@@ -3762,6 +4032,11 @@ impl LifecycleManager {
                     );
                 }
                 if !execution_ready {
+                    self.save_logged(s);
+                    return;
+                }
+                if !front_door_error.is_empty() {
+                    Self::set_observed(s, "degraded", &front_door_error);
                     self.save_logged(s);
                     return;
                 }
@@ -4181,6 +4456,12 @@ impl LifecycleManager {
     pub fn worker_running(&self) -> bool {
         let s = self.lock();
         self.lock_status(&s).truthy("running")
+    }
+
+    /// Whether an optional front-door child is alive (used by ownership loss retirement).
+    pub fn front_door_running(&self) -> bool {
+        let mut s = self.lock();
+        s.front_door.as_mut().is_some_and(FrontDoorChild::is_alive)
     }
 
     /// Exposed for tests.

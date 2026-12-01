@@ -69,6 +69,7 @@ except ImportError:  # pragma: no cover - path-layout fallback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LIB = os.path.join(ROOT, 'lib')
+TOFU_MCP_SRC = os.path.join(ROOT, 'packages', 'tofu-mcp', 'src')
 
 
 def _live_src(rel):
@@ -76,6 +77,12 @@ def _live_src(rel):
     able to neither satisfy nor violate a guard)."""
     with open(os.path.join(LIB, rel), encoding='utf-8') as f:
         return strip_comments(f.read(), lang='python')
+
+
+def _live_rust_src(rel):
+    """Rust MCP source with comments stripped."""
+    with open(os.path.join(TOFU_MCP_SRC, rel), encoding='utf-8') as f:
+        return strip_comments(f.read(), lang='js')
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -205,41 +212,32 @@ class TestMcpCallHasNoReadTimeout:
             'MCP_CONNECT_TIMEOUT was removed — a dead server would hang forever'
 
     def test_read_timeout_is_conditional_on_an_explicit_budget(self):
-        """``read_timeout_seconds`` must only be constructed when a budget
-        actually exists, else a None would reach timedelta()."""
-        live = _live_src(os.path.join('mcp', 'client', '_bridge.py'))
-        m = re.search(r'read_timeout_seconds=([^,\n]+)', live)
-        assert m, 'read_timeout_seconds call site vanished'
-        expr = m.group(1)
-        assert 'if timeout' in expr, (
-            f'read_timeout_seconds={expr!r} is unconditional — a None global '
-            'budget would crash in timedelta()')
+        """The Rust MCP session must only wrap a tool call in ``tokio::time::timeout``
+        when an explicit per-server or per-call budget exists; unbudgeted calls
+        must await directly with no read deadline."""
+        live = _live_rust_src('rmcp_session.rs')
+        assert re.search(
+            r'match\s+timeout\s*\{[\s\S]*?Some\(limit\)\s*=>[\s\S]*?tokio::time::timeout\(limit,\s*call\)[\s\S]*?None\s*=>\s*call\.await',
+            live,
+        ), 'RmcpSession::call_tool no longer keeps an unbudgeted `None => call.await` arm'
 
     def test_no_none_arithmetic_on_the_budget(self):
-        """Every ``timeout + 10`` site must be guarded. An unguarded one is a
-        TypeError on the FIRST MCP call, which is the worst kind of
-        regression: it only fires in production."""
-        live = _live_src(os.path.join('mcp', 'client', '_bridge.py'))
-        for m in re.finditer(r'timeout \+ 10', live):
-            seg = live[max(0, m.start() - 120):m.end() + 40]
-            assert 'if ' in seg, (
-                f'unguarded `timeout + 10` near: …{seg[-90:]!r} — crashes on a '
-                'None budget')
+        """Unbudgeted MCP calls resolve `timeout` to `None` and never invent a
+        global default numeric budget in the Rust bridge."""
+        live = _live_rust_src('bridge.rs')
+        assert 'h.config.get("timeout")' in live, \
+            'Rust MCP bridge no longer reads per-server timeout from config'
+        assert re.search(r'\.map_or\("none"\.to_string\(\)', live), \
+            'Rust MCP bridge no longer formats an omitted call budget as "none"'
 
     def test_import_and_call_shape_survive_none(self):
-        """Smoke: the module imports and the per-call budget is never rendered
-        with ``%d``. A ``%ds`` against None is a TypeError on EVERY MCP call —
-        the worst kind of regression, because it only fires in production.
-
-        Scoped to the CALL-BUDGET log lines: unrelated ``%ds`` sites (the
-        keepalive interval, the ping timeout) are real ints and must not be
-        flagged."""
-        live = _live_src(os.path.join('mcp', 'client', '_bridge.py'))
-        for m in re.finditer(r'timeout=%ds', live):
-            seg = live[max(0, m.start() - 200):m.end()]
-            assert 'ping_timeout' in seg or 'interval=' in seg, (
-                f'the per-call budget is rendered with %d near …{seg[-100:]!r} '
-                '— TypeError on a None budget')
+        """The Python MCP bridge is deleted; the Rust bridge formats optional
+        budgets safely and the public MCP facade imports cleanly."""
+        import lib.mcp
+        import lib.mcp.client
+        assert not os.path.exists(os.path.join(LIB, 'mcp', 'client', '_bridge.py'))
+        assert callable(lib.mcp.get_bridge)
+        assert callable(lib.mcp.client.get_bridge)
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -251,20 +249,19 @@ class TestDegradedBreakerNotDeadCode:
     def test_breaker_gate_still_present_and_reachable(self):
         """Owner's explicit ask: prove the streak gate did not become a branch
         that can never run. It is reachable for any server declaring its own
-        per-server ``timeout`` — the streak is bumped by
-        ``_is_call_timeout_error``, which fires on that server's
-        read-timeout."""
-        live = _live_src(os.path.join('mcp', 'client', '_bridge.py'))
+        per-server ``timeout`` — the streak is bumped on call timeout in
+        ``packages/tofu-mcp/src/bridge.rs``."""
+        live = _live_rust_src('bridge.rs')
         assert 'MCP_DEGRADED_TIMEOUT_STREAK' in live, 'the gate was deleted'
-        assert '_timeout_streak' in live, 'the streak counter was deleted'
-        assert '_is_call_timeout_error' in live, \
+        assert 'timeout_streak' in live, 'the streak counter was deleted'
+        assert 'is_call_timeout' in live, \
             'nothing bumps the streak any more — the gate IS dead code now'
 
     def test_per_server_timeout_still_reaches_the_call(self):
         """The mechanism that keeps the breaker alive: a per-server budget in
         mcp_servers.json must still be read and used."""
-        live = _live_src(os.path.join('mcp', 'client', '_bridge.py'))
-        assert re.search(r"config\.get\('timeout'", live), \
+        live = _live_rust_src('bridge.rs')
+        assert re.search(r'config\.get\("timeout"\)', live), \
             'the per-server timeout override is gone — the breaker is now dead code'
 
     def test_scoping_is_documented_where_the_constant_lives(self):
@@ -368,10 +365,16 @@ class TestBackendRatchet:
             + '\n\nA HANDSHAKE may bound itself; a WAIT may not.')
 
     def test_read_timeout_scan_is_not_vacuous(self):
-        """Anti-vacuity: a regex matching nothing makes the ratchet pass
-        forever."""
-        hits = _scan_read_timeouts()
-        assert hits, 'the read_timeout_seconds scan found nothing — vacuous'
+        """Anti-vacuity: the Python MCP bridge is deleted (so Python has no
+        ``read_timeout_seconds=`` sites), and the Rust MCP session still keeps
+        its conditional ``tokio::time::timeout`` / ``None => call.await`` gate."""
+        assert _scan_read_timeouts() == {}, (
+            'unexpected Python read_timeout_seconds= call site reintroduced in lib/'
+        )
+        rust_live = _live_rust_src('rmcp_session.rs')
+        assert 'tokio::time::timeout(' in rust_live and 'None => call.await' in rust_live, (
+            'the Rust MCP session timeout gate vanished — vacuous ratchet'
+        )
 
     def test_subprocess_kill_budget_has_no_hardcoded_default(self):
         """THE RATCHET (kill side). ``run_command`` is the one place that kills

@@ -124,28 +124,6 @@ def test_vendored_launch_argv_is_uv_run_editable():
     assert vendored_launch_argv('/usr/bin/hope-mcp') is None
 
 
-def test_bridge_translates_vendored_command_inside_owner():
-    """The translation must happen in _server_owner, before PATH resolution.
-
-    A helper that exists but is never called leaves the production coupling
-    fully intact while every unit test above stays green — the
-    "tested-but-not-wired" failure class. Assert on the OWNER's source: it
-    must call vendored_launch_argv, and it must NOT reference the deleted
-    pip auto-install path.
-    """
-    from lib.mcp.client._bridge import MCPBridge
-
-    src = inspect.getsource(MCPBridge._server_owner)
-    assert 'vendored_launch_argv' in src, (
-        '_server_owner never calls vendored_launch_argv — vendored servers '
-        'still resolve via the shared interpreter'
-    )
-    assert '_try_autoinstall_launcher' not in src, (
-        '_server_owner still references the pip auto-install fallback — the '
-        'coupling path is still reachable'
-    )
-
-
 def test_pip_into_shared_interpreter_machinery_is_deleted():
     """pip-install-into-sys.executable must be GONE, not dormant.
 

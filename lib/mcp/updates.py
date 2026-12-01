@@ -444,7 +444,7 @@ async def apply_update(name: str, *, user_id) -> dict[str, Any]:
     tools = bridge.connect_server(name, refreshed)   # may raise MCPConnectError
     result['reconnected'] = True
     result['tools_count'] = len(tools)
-    result['tool_names'] = [t.name for t in tools]
+    result['tool_names'] = [t if isinstance(t, str) else t.name for t in tools]
     logger.info('[MCP:Updates] %s reconnected on v%s with %d tools',
                 name, latest, len(tools))
     return result

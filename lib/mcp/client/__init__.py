@@ -38,15 +38,6 @@ from lib.mcp.client._errors import (  # noqa: E402,F401
     _read_stderr_tail,
 )
 
-# ── Argument schema coercion ─────────────────────────────────────────────────
-from lib.mcp.client._coerce import (  # noqa: E402,F401
-    _coerce_one,
-    _coerce_args_to_schema,
-    _extract_annotations,
-    _extract_output_schema,
-    _extract_read_only_hint,
-)
-
 # ── Owner registry state + get_bridge(user_id) ──────────────────────────────
 from lib.mcp.client._state import (  # noqa: E402,F401
     _pkg,
@@ -105,26 +96,8 @@ from lib.mcp.client._install import (  # noqa: E402,F401
     _launcher_install_hint,
 )
 
-# ── Retained Python bridge (lazy; never imported on the Rust host path) ──────
-_LAZY_BRIDGE_EXPORTS = frozenset({'MCPBridge', '_MCPServerHandle'})
-
-
-def __getattr__(name: str):
-    if name in _LAZY_BRIDGE_EXPORTS:
-        from lib.mcp.client import _bridge
-        value = getattr(_bridge, name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
-
 __all__ = [
     'MCPConnectError',
-    'MCPBridge',
-    '_MCPServerHandle',
     'get_bridge',
     'is_vendored_launcher',
     'prewarm_vendored_launcher',
@@ -140,10 +113,6 @@ __all__ = [
     '_check_snapshot_staleness',
     'reconcile_for_connect',
     '_reconcile_npx_cache',
-    '_coerce_args_to_schema',
-    '_extract_annotations',
-    '_extract_output_schema',
-    '_extract_read_only_hint',
     '_install_jobs',
     'disconnect_all_bridges',
 ]

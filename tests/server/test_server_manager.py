@@ -779,6 +779,19 @@ def test_legacy_storage_lease_owner_recognizes_native_tofudb_serve():
         'python -m lib.storage_authority_sql')
     assert (kind, label) == ('storage_authority_sql', 'Storage sidecar')
 
+    kind, label = sm._legacy_storage_lease_owner(
+        '/repo/packages/tofu-sql-authority/target/release/tofu-sql-authority '
+        '--root /repo')
+    assert (kind, label) == ('storage_authority_sql', 'Storage sidecar')
+
+    kind, label = sm._legacy_storage_lease_owner(
+        '/repo/packages/tofu-sql-authority/target/release/tofu-sql-authority serve')
+    assert (kind, label) == ('storage_authority_sql', 'Storage sidecar')
+
+    kind, _ = sm._legacy_storage_lease_owner(
+        '/repo/packages/tofu-sql-authority/target/release/tofu-sql-authority unported')
+    assert kind == 'unknown'
+
     # A bare tofu-db process that is NOT the serving authority stays unknown.
     kind, _ = sm._legacy_storage_lease_owner(
         '/repo/packages/tofu-db/target/certified/tofu-db init --data-dir /x')

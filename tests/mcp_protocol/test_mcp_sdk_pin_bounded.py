@@ -214,44 +214,6 @@ def test_mcp_spec_has_upper_bound(label, path, lang):
         )
 
 
-def test_bridge_source_keeps_v2_primary_with_v1_rolling_fallback():
-    """``_bridge.py`` must retain v2 support plus the v1 deployment bridge.
-
-    The pin alone does not migrate the client: ``requirements.txt`` saying
-    ``mcp>=2,<3`` while the bridge still imports ``streamablehttp_client``
-    (removed in v2) is an ImportError on the first remote connect. This is the
-    code-side ratchet for the migration — cheap, and red the moment anyone
-    reintroduces a v1 spelling:
-
-      * ``streamablehttp_client``  (renamed ``streamable_http_client``)
-      * ``.inputSchema``           (renamed ``.input_schema``)
-      * ``.isError``               (renamed ``.is_error``)
-      * ``'serverInfo'`` getattr   (renamed ``server_info``)
-
-    Anchored to the bridge's OWN source (not a repo-wide grep) so prose,
-    comments, and other modules' legitimate uses cannot satisfy or trip it.
-    """
-    import inspect
-
-    from lib.mcp.client import _bridge as bridge_mod
-
-    src = inspect.getsource(bridge_mod)
-    for dead in ('streamablehttp_client', '.inputSchema', '.isError'):
-        assert dead not in src, (
-            f'_bridge.py references v1-only SDK name {dead!r} — removed in '
-            f'mcp 2.x, this is an ImportError/AttributeError at runtime'
-        )
-    # And the live v2 names must be present, so this test cannot go green on
-    # an emptied/rewritten module.
-    for live in ('streamable_http_client', '.input_schema', '.is_error',
-                 "'server_info'"):
-        assert live in src, (
-            f'_bridge.py no longer uses {live!r} — the v2 migration regressed'
-        )
-    assert "getattr(_mcp_sdk, 'Client', None)" in src
-    assert 'ClientSession(read, write' in src
-
-
 def test_tofu_client_sites_are_on_the_v2_line():
     """The Tofu client's own pin must be ``mcp>=2,<3``.
 
@@ -629,21 +591,10 @@ def test_reconcile_runs_before_the_readiness_timer_not_inside_it(monkeypatch, tm
 def test_cold_install_gets_its_own_budget_without_relaxing_the_crash_ceiling():
     """A known-pending download may wait; an unidentified stall may not.
 
-    ``lib/mcp/types.py`` draws a deliberate line: a handshake that never
-    completes means the server never came up, which is a CRASH and must fail
-    fast — that is why ``MCP_CALL_TIMEOUT`` is None while
-    ``MCP_CONNECT_TIMEOUT`` deliberately stays. Simply raising the global
-    ceiling to cover a 65s npx rebuild would erase that line and make every
-    genuinely-dead server take minutes to report.
-
-    So the wide budget is granted ONLY for the state we can positively identify
-    (we just deleted this launcher's dependency tree). Both halves are pinned:
-    the cold budget must actually exceed the measured rebuild range, and the
-    ordinary ceiling must NOT have been widened.
+    Both constants are pinned: the cold budget must exceed the measured rebuild
+    range, and the ordinary crash ceiling must NOT have been widened. (Wiring of
+    the cold budget into the Rust client is tested in test_rust_launcher_parity.py.)
     """
-    import inspect
-
-    from lib.mcp.client._bridge import MCPBridge
     from lib.mcp.types import MCP_COLD_INSTALL_TIMEOUT, MCP_CONNECT_TIMEOUT
 
     ordinary = MCP_CONNECT_TIMEOUT * 2 + 5
@@ -652,64 +603,10 @@ def test_cold_install_gets_its_own_budget_without_relaxing_the_crash_ceiling():
         f'deliberate, re-derive the measurements in this test; if it was a '
         f'workaround for cold installs, use the cold budget instead.'
     )
-    # 65.0s was an observed FAILURE, and a clean-cache cold start measured
-    # 55.4s, so the cold budget has to clear those with real headroom.
     assert MCP_COLD_INSTALL_TIMEOUT > 65, (
         'the cold-install budget does not exceed the ordinary ceiling, so the '
         'measured 58.6-65.0s rebuild is still a coin flip'
     )
-
-    # The seam must actually accept the flag — a budget nothing can select is
-    # dead weight, and the production race would be untouched.
-    sig = inspect.signature(MCPBridge._async_start_owner)
-    assert 'cold_install' in sig.parameters, (
-        '_async_start_owner takes no cold_install flag, so the wide budget is '
-        'unreachable from connect_server'
-    )
-    assert sig.parameters['cold_install'].default is False, (
-        'cold_install must default to False — a routine connect must keep the '
-        'fast crash ceiling'
-    )
-
-    # And connect_server must be the thing that sets it, from the reconcile
-    # result. Asserting on the source keeps this honest without spawning a
-    # real server (which is what made the original 58-65s window invisible).
-    src = inspect.getsource(MCPBridge.connect_server)
-    assert 'reconcile_for_connect' in src, (
-        'connect_server does not run the pre-flight reconcile'
-    )
-    assert 'cold_install=' in src, (
-        'connect_server never passes cold_install, so an eviction it just '
-        'performed does not widen the budget for the rebuild it caused'
-    )
-
-    # ── The INNER timer is the one that actually binds ──────────────────
-    # Measured: granting 300s on the OUTER readiness wait was NOT enough — a
-    # trial still failed at 67.5s, because ``session.initialize()`` carries its
-    # own MCP_CONNECT_TIMEOUT. The npx download finishes only AFTER the process
-    # is spawned, so the wait lands on initialize(), not on spawn. Both timers
-    # must honour the cold budget or the outer one is decorative.
-    owner_src = inspect.getsource(MCPBridge._server_owner)
-    assert 'MCP_COLD_INSTALL_TIMEOUT' in owner_src, (
-        'the owner task still hard-codes MCP_CONNECT_TIMEOUT for the handshake. '
-        'Measured: a 300s outer budget with a 30s initialize() timer still '
-        'failed at 67.5s — the inner timer fires first.'
-    )
-    assert 'timeout=handshake_budget' in owner_src, (
-        'initialize()/list_tools() do not use the selected handshake budget'
-    )
-
-    # The flag must survive onto the handle, or the owner cannot see it.
-    # __slots__ is declared on _MCPServerHandle, so a missing slot would raise
-    # AttributeError at runtime rather than silently defaulting.
-    from lib.mcp.client._bridge import _MCPServerHandle
-    handle = _MCPServerHandle('probe', {})
-    assert handle._cold_install is False, (
-        '_cold_install must default False so a routine connect keeps the fast '
-        'crash ceiling'
-    )
-    handle._cold_install = True  # must not raise despite __slots__
-    assert handle._cold_install is True
 
 
 def test_pending_rebuild_is_visible_to_every_connect_not_just_the_evictor(tmp_path, monkeypatch):
@@ -820,48 +717,4 @@ def test_scanner_ignores_commented_and_unrelated_names():
     live = strip_comments(sample, lang='shell')
     specs = [m.group('spec').strip().rstrip(',').strip()
              for m in _MCP_SPEC_RE.finditer(live)]
-    live = strip_comments(sample, lang='shell')
-    specs = [m.group('spec').strip().rstrip(',').strip()
-             for m in _MCP_SPEC_RE.finditer(live)]
-
-
-def test_tool_schema_accessor_accepts_both_sdk_spellings():
-    """2026-08-06 outage pin: a boot-time auto-install resolved **mcp 1.29.0**
-    into the shared env (below the ``>=2,<3`` client floor this guard
-    enforces), whose ``Tool`` carries the SPEC spelling ``inputSchema``
-    while the bridge only read the v2 snake_case ``input_schema`` — all 8
-    MCP servers died on connect with ``AttributeError: 'Tool' object has no
-    attribute 'input_schema'``. ``_tool_input_schema`` (and the OpenAI
-    translation riding it) must accept BOTH spellings, so a wrong-line
-    resolve degrades to working tools instead of a dead fleet.
-
-    Load-bearing by construction: reverting the accessor to a direct
-    ``tool.input_schema`` read makes the 1.29-shaped fake raise
-    AttributeError here — the pin goes red with no separate neuter test.
-    """
-    from lib.mcp.client._bridge import MCPBridge, _tool_input_schema
-
-    payload = {'type': 'object', 'properties': {'q': {'type': 'string'}}}
-
-    class _V2Tool:   # mcp 2.x snake_case — the line the bridge targets
-        name = 'search'
-        description = 'd'
-        input_schema = payload
-
-    class _V129Tool:  # mcp 1.29 spec spelling — the 2026-08-06 incident shape
-        name = 'search'
-        description = 'd'
-        inputSchema = payload
-
-    class _BareTool:  # no schema attribute at all → open-object fallback
-        name = 'search'
-        description = 'd'
-
-    assert _tool_input_schema(_V2Tool()) == payload
-    assert _tool_input_schema(_V129Tool()) == payload
-    assert _tool_input_schema(_BareTool()) == {'type': 'object', 'properties': {}}
-
-    # The production call path: the OpenAI translation must carry the schema
-    # for the 1.29 shape too (it rides the same accessor).
-    spec = MCPBridge._tool_to_openai('github', _V129Tool())
-    assert spec['function']['parameters'] == payload
+    assert specs == ['>=1.0,<2']

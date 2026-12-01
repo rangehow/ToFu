@@ -1,9 +1,13 @@
 //! Native Rust handlers for flat experience-memory reads and storage-backed
-//! conversation working-facts reads (mirrors `routes/api_v1/memory.py` +
+//! conversation working-facts reads & mutations (mirrors `routes/api_v1/memory.py` +
 //! `routes/api_v1/working_facts.py` + `lib/memory/storage/`):
 //! - `GET` / `HEAD` `/api/v4/memory`
 //! - `GET` / `HEAD` `/api/v4/memory/{memory_id}`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts`
+//! - `POST` `/api/v4/conversations/{conv_id}/working-facts` (fact-only record &
+//!   owner decisions `confirm`/`correct`/`retract`; falls through if external
+//!   file/tool/artifact/criterion sources are cited)
+//! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts/consumers`
 //!
 //! Intentionally kept proxied to Python:
 //! - Flat memory mutations (`POST`/`PUT`/`DELETE` `/api/v4/memory*`,
@@ -14,23 +18,31 @@
 //!   with nested YAML `metadata:` blocks fall through cleanly to Python.
 //! - `/api/v4/owner-memory*`, `/api/v4/context*`, `/api/v4/profile*`,
 //!   `/api/v4/agents/memory/search`: semantic scorer & profile consolidator.
-//! - `POST /api/v4/conversations/{conv_id}/working-facts` and
-//!   `GET /api/v4/conversations/{conv_id}/working-facts/consumers` (plus any
-//!   active working fact citing live file/tool/artifact/criterion sources).
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    percent_decode_segment, query_param, require_owner_id, sha256_hex, sort_json_value,
-    v4_conditional_read_response, v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    is_strict_int, now_millis, parse_json_body, percent_decode_segment, query_param, random_hex,
+    require_owner_id, sha256_hex, sort_json_value, v4_bad_request, v4_conditional_read_response,
+    v4_conflict, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const WORKING_FACTS_NAMESPACE: &str = "working_facts_v1";
+const WORKING_FACT_CONSUMERS_NAMESPACE: &str = "working_fact_consumers_v1";
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
+const WORKING_FACT_CONSUMERS_COVERAGE: &str = "admitted_working_fact_context_since_enablement";
+const WORKING_FACT_CONSUMERS_SEMANTICS: &str =
+    "prepared_and_provider_confirmed_dependencies_not_task_acceptance";
+const WORKING_FACTS_MAX_REQUEST_BYTES: usize = 131_072;
+const WORKING_FACTS_MAX_RECORD_BYTES: usize = 8_388_608;
+const WORKING_FACTS_MAX_FACTS: usize = 256;
+const WORKING_FACT_CONSUMER_DEFAULT_PAGE: usize = 50;
+const WORKING_FACT_CONSUMER_MAX_PAGE: usize = 200;
 const MEMORY_FRONTMATTER_READ_MAX_CHARS: usize = 65_536;
 const MEMORY_ID_MAX_CHARS: usize = 255;
 const MEMORY_ID_MAX_BYTES: usize = 255;
@@ -40,6 +52,7 @@ enum MemoryRoute {
     List,
     Get(String),
     WorkingFacts(String),
+    WorkingFactConsumers(String),
 }
 
 fn match_route(path: &str) -> Option<MemoryRoute> {
@@ -56,6 +69,12 @@ fn match_route(path: &str) -> Option<MemoryRoute> {
         return None;
     }
     if let Some(rest) = path.strip_prefix("/api/v4/conversations/") {
+        if let Some(raw_conv) = rest.strip_suffix("/working-facts/consumers") {
+            if !raw_conv.is_empty() && !raw_conv.contains('/') {
+                let conv_id = percent_decode_segment(raw_conv)?;
+                return Some(MemoryRoute::WorkingFactConsumers(conv_id));
+            }
+        }
         if let Some(raw_conv) = rest.strip_suffix("/working-facts") {
             if !raw_conv.is_empty() && !raw_conv.contains('/') {
                 let conv_id = percent_decode_segment(raw_conv)?;
@@ -66,31 +85,58 @@ fn match_route(path: &str) -> Option<MemoryRoute> {
     None
 }
 
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    method == Method::POST && matches!(match_route(path), Some(MemoryRoute::WorkingFacts(_)))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !matches!(method, &Method::GET | &Method::HEAD) {
-        return None;
-    }
     match match_route(path)? {
         MemoryRoute::List => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             handle_list_memories(routes, method, query, headers, principal, request_id).await
         }
         MemoryRoute::Get(memory_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             handle_get_memory(
                 routes, method, path, &memory_id, query, headers, principal, request_id,
             )
             .await
         }
-        MemoryRoute::WorkingFacts(conv_id) => {
-            handle_read_working_facts(
-                routes, method, path, &conv_id, headers, principal, request_id,
+        MemoryRoute::WorkingFacts(conv_id) => match *method {
+            Method::GET | Method::HEAD => {
+                handle_read_working_facts(
+                    routes, method, path, &conv_id, headers, principal, request_id,
+                )
+                .await
+            }
+            Method::POST => {
+                handle_update_working_facts(
+                    routes, method, path, &conv_id, headers, body, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        },
+        MemoryRoute::WorkingFactConsumers(conv_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_read_working_fact_consumers(
+                routes, method, path, &conv_id, query, headers, principal, request_id,
             )
             .await
         }
@@ -318,6 +364,994 @@ async fn handle_read_working_facts(
         "revision": revision,
         "schemaVersion": 1,
         "semantics": WORKING_FACTS_SEMANTICS,
+    });
+    Some(v4_conditional_read_response(
+        method, headers, &data, request_id,
+    ))
+}
+
+fn canonical_digest(value: &Value) -> String {
+    let sorted = sort_json_value(value);
+    let encoded = serde_json::to_string(&sorted).unwrap_or_else(|_| "null".to_owned());
+    sha256_hex(encoded.as_bytes())
+}
+
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn has_only_fact_sources(facts_map: &Map<String, Value>) -> bool {
+    for fact in facts_map.values() {
+        let Some(obj) = fact.as_object() else {
+            return false;
+        };
+        let Some(sources) = obj.get("sources").and_then(Value::as_array) else {
+            return false;
+        };
+        for source in sources {
+            if source.get("kind").and_then(Value::as_str) != Some("fact") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_acyclic_facts(facts_map: &Map<String, Value>) -> Result<(), &'static str> {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut visiting: HashSet<&str> = HashSet::new();
+    fn visit<'a>(
+        id: &'a str,
+        facts: &'a Map<String, Value>,
+        visited: &mut HashSet<&'a str>,
+        visiting: &mut HashSet<&'a str>,
+    ) -> Result<(), &'static str> {
+        if visiting.contains(id) {
+            return Err("Working fact dependencies must be acyclic");
+        }
+        if visited.contains(id) {
+            return Ok(());
+        }
+        let Some(fact) = facts.get(id).and_then(Value::as_object) else {
+            return Err("Working fact dependency is unavailable");
+        };
+        visiting.insert(id);
+        if let Some(sources) = fact.get("sources").and_then(Value::as_array) {
+            for source in sources {
+                if source.get("kind").and_then(Value::as_str) == Some("fact") {
+                    let dep_id = source
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or("Working fact dependency is unavailable")?;
+                    visit(dep_id, facts, visited, visiting)?;
+                }
+            }
+        }
+        visiting.remove(id);
+        visited.insert(id);
+        Ok(())
+    }
+    for key in facts_map.keys() {
+        visit(key.as_str(), facts_map, &mut visited, &mut visiting)?;
+    }
+    Ok(())
+}
+
+fn principal_subject_id(principal: Option<&AuthContext>, owner_id: i64) -> String {
+    principal
+        .map(|ctx| ctx.key_id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("user:{owner_id}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_update_working_facts(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    conv_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if body.len() > WORKING_FACTS_MAX_REQUEST_BYTES {
+        let mb = (WORKING_FACTS_MAX_REQUEST_BYTES as f64) / (1024.0 * 1024.0);
+        return Some(v4_problem(
+            method,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "Payload too large",
+            &format!("Payload too large (max {mb:.1} MB)"),
+            path,
+            request_id,
+        ));
+    }
+    const ALL_COMMAND_FIELDS: &[&str] = &[
+        "action", "id", "kind", "note", "revision", "sources", "text",
+    ];
+    let parsed = match parse_json_body(body, headers, false, true, Some(ALL_COMMAND_FIELDS)) {
+        Ok(map) => map,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let action = match parsed.get("action").and_then(Value::as_str) {
+        Some(a @ ("record" | "correct" | "confirm" | "retract")) => a,
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactCommand: action must be record, correct, confirm, or retract",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some(expected_revision) = parsed
+        .get("revision")
+        .and_then(is_strict_int)
+        .filter(|r| *r >= 0)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid WorkingFactCommand: revision must be a non-negative integer",
+            path,
+            request_id,
+        ));
+    };
+
+    // Validate command schema branch before touching storage.
+    if action == "record" {
+        if parsed.contains_key("note") {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactRecord: unexpected property 'note'",
+                path,
+                request_id,
+            ));
+        }
+        let Some(text) = parsed.get("text").and_then(Value::as_str) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactRecord: text is required",
+                path,
+                request_id,
+            ));
+        };
+        if text.is_empty() || text.chars().count() > 2000 {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactRecord: text length must be 1..=2000",
+                path,
+                request_id,
+            ));
+        }
+        if let Some(id_val) = parsed.get("id") {
+            let Some(id_s) = id_val.as_str() else {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid WorkingFactRecord: id must be a string",
+                    path,
+                    request_id,
+                ));
+            };
+            if id_s.is_empty() || id_s.chars().count() > 128 {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid WorkingFactRecord: id length must be 1..=128",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        let Some(kind) = parsed.get("kind").and_then(Value::as_str) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactRecord: kind must be observation or derived",
+                path,
+                request_id,
+            ));
+        };
+        if !matches!(kind, "observation" | "derived") {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactRecord: kind must be observation or derived",
+                path,
+                request_id,
+            ));
+        }
+        let Some(sources) = parsed.get("sources").and_then(Value::as_array) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactRecord: sources must be a non-empty array",
+                path,
+                request_id,
+            ));
+        };
+        if sources.is_empty() || sources.len() > 8 {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactRecord: sources must have 1..=8 items",
+                path,
+                request_id,
+            ));
+        }
+        for source in sources {
+            let Some(sobj) = source.as_object() else {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid WorkingFactSource: must be an object",
+                    path,
+                    request_id,
+                ));
+            };
+            let skind = sobj.get("kind").and_then(Value::as_str);
+            if matches!(
+                skind,
+                Some("artifact" | "criterion" | "file" | "tool_result")
+            ) {
+                // External witnesses require Python's SourceResolver.
+                return None;
+            }
+            if skind != Some("fact") || sobj.len() != 3 {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid WorkingFactSource",
+                    path,
+                    request_id,
+                ));
+            }
+            let valid_id = sobj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 128);
+            let valid_ver = sobj
+                .get("version")
+                .and_then(is_strict_int)
+                .is_some_and(|v| v >= 1);
+            if !valid_id || !valid_ver {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid WorkingFactSource",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        if text.trim().is_empty() {
+            return Some(v4_bad_request(
+                method,
+                "Working fact text must not be blank",
+                path,
+                request_id,
+            ));
+        }
+    } else {
+        // Owner decision: correct | confirm | retract
+        if parsed.contains_key("kind") || parsed.contains_key("sources") {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactOwnerDecision: unexpected property",
+                path,
+                request_id,
+            ));
+        }
+        let valid_id = parsed
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 128);
+        if !valid_id {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactOwnerDecision: id is required",
+                path,
+                request_id,
+            ));
+        }
+        let Some(note) = parsed.get("note").and_then(Value::as_str) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactOwnerDecision: note is required",
+                path,
+                request_id,
+            ));
+        };
+        if note.is_empty() || note.chars().count() > 2000 {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactOwnerDecision: note length must be 1..=2000",
+                path,
+                request_id,
+            ));
+        }
+        if let Some(tval) = parsed.get("text") {
+            let Some(ts) = tval.as_str() else {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid WorkingFactOwnerDecision: text must be a string",
+                    path,
+                    request_id,
+                ));
+            };
+            if ts.is_empty() || ts.chars().count() > 2000 {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid WorkingFactOwnerDecision: text length must be 1..=2000",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        if note.trim().is_empty() {
+            return Some(v4_bad_request(
+                method,
+                "Describe the basis of the owner decision",
+                path,
+                request_id,
+            ));
+        }
+    }
+
+    if conv_id.is_empty() || conv_id.chars().count() > 128 {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+
+    // Verify conversation ownership.
+    let mut conv_payload = Map::new();
+    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    match routes.query("conversation.get", conv_payload).await {
+        Ok(Value::Null) => return Some(v4_not_found(method, "not_found", path, request_id)),
+        Ok(_) => {}
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+
+    let tenant = principal.and_then(|ctx| ctx.tenant_id.as_deref());
+    let key = working_facts_key(owner_id, tenant, conv_id);
+    let mut get_payload = Map::new();
+    get_payload.insert(
+        "namespace".to_owned(),
+        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+    );
+    get_payload.insert("key".to_owned(), Value::String(key.clone()));
+    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let row = match routes.query("record.get", get_payload).await {
+        Ok(val) => val,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+
+    let (mut document, current_revision) = if row.is_null() {
+        let mut doc = Map::new();
+        doc.insert("facts".to_owned(), Value::Object(Map::new()));
+        (doc, 0i64)
+    } else {
+        let row_obj = row.as_object()?;
+        let value_obj = row_obj.get("value").and_then(Value::as_object)?;
+        let stored_owner = value_obj.get("owner").and_then(Value::as_i64);
+        let stored_tenant = match value_obj.get("tenant") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Null) | None => None,
+            _ => return Some(v4_not_found(method, "not_found", path, request_id)),
+        };
+        let stored_conv = value_obj.get("conversationId").and_then(Value::as_str);
+        if stored_owner != Some(owner_id) || stored_tenant != tenant || stored_conv != Some(conv_id)
+        {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        }
+        let rev = row_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+        (value_obj.clone(), rev)
+    };
+
+    // Fall through if the stored document has external-source facts or seals.
+    let existing_facts = document
+        .get("facts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if !has_only_fact_sources(&existing_facts) {
+        return None;
+    }
+    if document
+        .get("_fileSources")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+        || document
+            .get("_toolSources")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+    {
+        return None;
+    }
+
+    if current_revision != expected_revision {
+        return Some(v4_conflict(
+            method,
+            "Working facts changed; reload before editing",
+            path,
+            request_id,
+        ));
+    }
+
+    let subject_id = principal_subject_id(principal, owner_id);
+    let now = now_millis();
+    let mut facts_map = existing_facts;
+
+    let target_id: String = if action == "record" {
+        let supplied_id = parsed.get("id").and_then(Value::as_str);
+        let identifier = match supplied_id {
+            Some(id) => id.to_owned(),
+            None => match random_hex(16) {
+                Ok(hex) => format!("wf_{hex}"),
+                Err(_) => return None,
+            },
+        };
+        let previous = facts_map
+            .get(&identifier)
+            .and_then(Value::as_object)
+            .cloned();
+        if supplied_id.is_some() && previous.is_none() {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        }
+        if previous
+            .as_ref()
+            .and_then(|p| p.get("actor"))
+            .and_then(Value::as_str)
+            == Some("owner")
+        {
+            return Some(v4_forbidden(
+                method,
+                "An agent cannot overwrite an owner-confirmed, corrected or retracted fact",
+                path,
+                request_id,
+            ));
+        }
+        if previous.is_none() && facts_map.len() >= WORKING_FACTS_MAX_FACTS {
+            return Some(v4_bad_request(
+                method,
+                "Working facts capacity reached; existing facts were preserved",
+                path,
+                request_id,
+            ));
+        }
+        // Project existing facts to evaluate fact-source bindings.
+        let projected_existing = project_fact_only_graph(&facts_map)?;
+        let projected_by_id: HashMap<String, Value> = projected_existing
+            .into_iter()
+            .filter_map(|v| {
+                let id = v.get("id")?.as_str()?.to_owned();
+                Some((id, v))
+            })
+            .collect();
+        let sources = parsed.get("sources")?.as_array()?;
+        let mut binding_states: Vec<(String, String)> = Vec::with_capacity(sources.len());
+        for source in sources {
+            let dep_id = source.get("id")?.as_str()?;
+            let dep_ver = source.get("version")?;
+            let Some(dep_raw) = facts_map.get(dep_id).and_then(Value::as_object) else {
+                return Some(v4_conflict(
+                    method,
+                    "A source changed or is unavailable; acquire its current version",
+                    path,
+                    request_id,
+                ));
+            };
+            if dep_raw.get("revision") != Some(dep_ver) {
+                return Some(v4_conflict(
+                    method,
+                    "A source changed or is unavailable; acquire its current version",
+                    path,
+                    request_id,
+                ));
+            }
+            let dep_status = projected_by_id
+                .get(dep_id)
+                .and_then(|v| v.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("unavailable");
+            if matches!(dep_status, "stale" | "unavailable" | "withdrawn") {
+                return Some(v4_conflict(
+                    method,
+                    "A source changed or is unavailable; acquire its current version",
+                    path,
+                    request_id,
+                ));
+            }
+            let dep_text = dep_raw
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            binding_states.push((dep_status.to_owned(), dep_text));
+        }
+        let text = parsed.get("text")?.as_str()?;
+        let kind = parsed.get("kind")?.as_str()?;
+        if kind == "observation" {
+            let valid_obs = binding_states.len() == 1
+                && matches!(binding_states[0].0.as_str(), "observed" | "owner_asserted")
+                && binding_states[0].1 == text;
+            if !valid_obs {
+                return Some(v4_bad_request(
+                    method,
+                    "An observation must quote exactly one current source, with text equal to that quote; use derived for a paraphrase or inference",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        let prev_rev = previous
+            .as_ref()
+            .and_then(|p| p.get("revision"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let created_at = previous
+            .as_ref()
+            .and_then(|p| p.get("createdAt"))
+            .and_then(Value::as_i64)
+            .unwrap_or(now);
+        facts_map.insert(
+            identifier.clone(),
+            json!({
+                "id": identifier,
+                "revision": prev_rev + 1,
+                "text": text,
+                "kind": kind,
+                "sources": Value::Array(sources.clone()),
+                "active": true,
+                "actor": "agent",
+                "subject": subject_id,
+                "producerTaskId": "",
+                "note": "",
+                "createdAt": created_at,
+                "updatedAt": now,
+            }),
+        );
+        if let Err(msg) = is_acyclic_facts(&facts_map) {
+            return Some(v4_bad_request(method, msg, path, request_id));
+        }
+        identifier
+    } else {
+        // Owner decision: confirm | correct | retract
+        let identifier = parsed.get("id")?.as_str()?.to_owned();
+        let note = parsed.get("note")?.as_str()?.to_owned();
+        if !facts_map.contains_key(&identifier) {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        }
+        if action == "confirm" {
+            let projected_before = project_fact_only_graph(&facts_map)?;
+            let status_before = projected_before
+                .iter()
+                .find(|v| v.get("id").and_then(Value::as_str) == Some(identifier.as_str()))
+                .and_then(|v| v.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("unavailable");
+            if matches!(status_before, "stale" | "unavailable" | "withdrawn") {
+                return Some(v4_conflict(
+                    method,
+                    "Current source bindings are required before confirmation",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        let fact = facts_map.get_mut(&identifier)?.as_object_mut()?;
+        if action == "correct" {
+            let replacement = parsed.get("text").and_then(Value::as_str).unwrap_or("");
+            if replacement.trim().is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "A correction requires replacement text",
+                    path,
+                    request_id,
+                ));
+            }
+            fact.insert("text".to_owned(), Value::String(replacement.to_owned()));
+            fact.insert(
+                "kind".to_owned(),
+                Value::String("owner_assertion".to_owned()),
+            );
+            fact.insert("sources".to_owned(), Value::Array(Vec::new()));
+            fact.insert("active".to_owned(), Value::Bool(true));
+        } else if action == "confirm" {
+            fact.insert("kind".to_owned(), Value::String("reviewed".to_owned()));
+            fact.insert("active".to_owned(), Value::Bool(true));
+        } else {
+            fact.insert("active".to_owned(), Value::Bool(false));
+        }
+        let prev_rev = fact.get("revision").and_then(Value::as_i64).unwrap_or(0);
+        fact.insert("revision".to_owned(), Value::from(prev_rev + 1));
+        fact.insert("actor".to_owned(), Value::String("owner".to_owned()));
+        fact.insert("subject".to_owned(), Value::String(subject_id));
+        fact.insert("note".to_owned(), Value::String(note));
+        fact.insert("updatedAt".to_owned(), Value::from(now));
+        identifier
+    };
+
+    document.insert("facts".to_owned(), Value::Object(facts_map.clone()));
+    document.insert("_fileSources".to_owned(), Value::Object(Map::new()));
+    if document.contains_key("_toolSources") {
+        document.insert("_toolSources".to_owned(), Value::Object(Map::new()));
+    }
+    document.insert("owner".to_owned(), Value::from(owner_id));
+    document.insert(
+        "tenant".to_owned(),
+        tenant
+            .map(|s| Value::String(s.to_owned()))
+            .unwrap_or(Value::Null),
+    );
+    document.insert(
+        "conversationId".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    document.remove("_commitDigest");
+
+    let doc_value = Value::Object(document.clone());
+    if serde_json::to_string(&doc_value)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+        > WORKING_FACTS_MAX_RECORD_BYTES
+    {
+        return Some(v4_bad_request(
+            method,
+            "Working facts record is full; existing evidence was preserved",
+            path,
+            request_id,
+        ));
+    }
+    let commit = canonical_digest(&Value::Array(vec![
+        Value::String(key.clone()),
+        Value::from(expected_revision),
+        doc_value,
+    ]));
+    document.insert("_commitDigest".to_owned(), Value::String(commit.clone()));
+
+    let mut put_payload = Map::new();
+    put_payload.insert(
+        "namespace".to_owned(),
+        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+    );
+    put_payload.insert("key".to_owned(), Value::String(key));
+    put_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    put_payload.insert("value".to_owned(), Value::Object(document));
+    put_payload.insert(
+        "expected_version".to_owned(),
+        Value::from(expected_revision),
+    );
+    match routes
+        .command(
+            "record.put",
+            put_payload,
+            Some(format!("working-facts:{commit}")),
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(error) if error.code == "database_conflict" => {
+            return Some(v4_conflict(
+                method,
+                "Working facts changed; reload before editing",
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+
+    let projected_after = project_fact_only_graph(&facts_map)?;
+    let selected: Vec<Value> = projected_after
+        .into_iter()
+        .filter(|v| v.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
+        .collect();
+    let data = json!({
+        "schemaVersion": 1,
+        "conversationId": conv_id,
+        "revision": expected_revision + 1,
+        "facts": selected,
+        "semantics": WORKING_FACTS_SEMANTICS,
+    });
+    Some(v4_json_response(method, StatusCode::OK, &data, request_id))
+}
+
+fn assess_working_fact_dependency(
+    fact: Option<&Value>,
+    first_rev: i64,
+    last_rev: i64,
+) -> (&'static str, Vec<&'static str>) {
+    let Some(fact) = fact else {
+        return ("unavailable", vec!["source_unavailable"]);
+    };
+    let status = fact
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    if status == "unavailable" {
+        return ("unavailable", vec!["source_unavailable"]);
+    }
+    let rev = fact.get("revision").and_then(Value::as_i64).unwrap_or(0);
+    if first_rev != rev || last_rev != rev {
+        return ("changed", vec!["fact_revision_changed"]);
+    }
+    if matches!(status, "stale" | "withdrawn") {
+        return ("changed", vec!["source_dependency_changed"]);
+    }
+    if status == "needs_review" {
+        return ("needs_review", vec!["source_needs_review"]);
+    }
+    ("current", Vec::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_read_working_fact_consumers(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    conv_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let page_size = match query_param(query, "limit") {
+        None => WORKING_FACT_CONSUMER_DEFAULT_PAGE,
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(n) if (1..=WORKING_FACT_CONSUMER_MAX_PAGE as i64).contains(&n) => n as usize,
+            Ok(_) => {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid WorkingFactConsumersQuery: limit out of range",
+                    path,
+                    request_id,
+                ));
+            }
+            Err(_) => {
+                return Some(v4_bad_request(
+                    method,
+                    "limit must be an integer",
+                    path,
+                    request_id,
+                ));
+            }
+        },
+    };
+    let cursor = query_param(query, "cursor").unwrap_or_default();
+    if !cursor.is_empty() && !is_lower_hex_64(&cursor) {
+        return Some(v4_bad_request(
+            method,
+            "Invalid WorkingFactConsumersQuery: cursor format invalid",
+            path,
+            request_id,
+        ));
+    }
+    if conv_id.is_empty() || conv_id.chars().count() > 128 {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+
+    // Verify conversation ownership.
+    let mut conv_payload = Map::new();
+    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    match routes.query("conversation.get", conv_payload).await {
+        Ok(Value::Null) => return Some(v4_not_found(method, "not_found", path, request_id)),
+        Ok(_) => {}
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+
+    let tenant = principal.and_then(|ctx| ctx.tenant_id.as_deref());
+    let scope_key = working_facts_key(owner_id, tenant, conv_id);
+    let prefix = format!("{scope_key}:");
+
+    // Read consumer rows.
+    let mut list_payload = Map::new();
+    list_payload.insert(
+        "namespace".to_owned(),
+        Value::String(WORKING_FACT_CONSUMERS_NAMESPACE.to_owned()),
+    );
+    list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+    list_payload.insert(
+        "after_key".to_owned(),
+        Value::String(if cursor.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}{cursor}")
+        }),
+    );
+    list_payload.insert("limit".to_owned(), Value::from((page_size + 1) as i64));
+    list_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let rows = match routes.query("record.list", list_payload).await {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => Vec::new(),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+
+    // Read working facts graph to assess consumer dependencies.
+    let mut facts_payload = Map::new();
+    facts_payload.insert(
+        "namespace".to_owned(),
+        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+    );
+    facts_payload.insert("key".to_owned(), Value::String(scope_key));
+    facts_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let facts_row = match routes.query("record.get", facts_payload).await {
+        Ok(val) => val,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+
+    let (facts_revision, current_map) = if facts_row.is_null() {
+        (0i64, HashMap::new())
+    } else {
+        let row_obj = facts_row.as_object()?;
+        let value_obj = row_obj.get("value").and_then(Value::as_object)?;
+        let stored_owner = value_obj.get("owner").and_then(Value::as_i64);
+        let stored_tenant = match value_obj.get("tenant") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Null) | None => None,
+            _ => return Some(v4_not_found(method, "not_found", path, request_id)),
+        };
+        let stored_conv = value_obj.get("conversationId").and_then(Value::as_str);
+        if stored_owner != Some(owner_id) || stored_tenant != tenant || stored_conv != Some(conv_id)
+        {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        }
+        let rev = row_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let empty = Map::new();
+        let fmap = value_obj
+            .get("facts")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let projected = project_fact_only_graph(fmap)?;
+        let by_id: HashMap<String, Value> = projected
+            .into_iter()
+            .filter_map(|v| Some((v.get("id")?.as_str()?.to_owned(), v)))
+            .collect();
+        (rev, by_id)
+    };
+
+    let has_more = rows.len() > page_size;
+    let visible = &rows[..rows.len().min(page_size)];
+    let mut consumers: Vec<Value> = Vec::with_capacity(visible.len());
+
+    for row in visible {
+        let Some(row_obj) = row.as_object() else {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        };
+        let Some(row_key) = row_obj.get("key").and_then(Value::as_str) else {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        };
+        let Some(doc) = row_obj.get("value").and_then(Value::as_object) else {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        };
+        let doc_owner = doc.get("owner").and_then(Value::as_i64);
+        let doc_tenant = match doc.get("tenant") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Null) | None => None,
+            _ => return Some(v4_not_found(method, "not_found", path, request_id)),
+        };
+        let doc_conv = doc.get("conversationId").and_then(Value::as_str);
+        let Some(task_id) = doc.get("taskId").and_then(Value::as_str) else {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        };
+        let expected_key = format!(
+            "{prefix}{}",
+            canonical_digest(&Value::String(task_id.to_owned()))
+        );
+        if doc_owner != Some(owner_id)
+            || doc_tenant != tenant
+            || doc_conv != Some(conv_id)
+            || row_key != expected_key
+        {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        }
+
+        let empty_map = Map::new();
+        let prepared_map = doc
+            .get("prepared")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_map);
+        let confirmed_map = doc
+            .get("confirmed")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_map);
+        let pending_map = doc
+            .get("pending")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_map);
+        let uncertain_map = doc
+            .get("uncertain")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_map);
+
+        let mut prepared_keys: Vec<&String> = prepared_map.keys().collect();
+        prepared_keys.sort();
+        let mut dependencies: Vec<Value> = Vec::with_capacity(prepared_keys.len());
+        let mut uncertain = false;
+        for identifier in prepared_keys {
+            let prep_arr = prepared_map
+                .get(identifier)
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 2);
+            let Some(prep_arr) = prep_arr else {
+                continue;
+            };
+            let p0 = prep_arr[0].as_i64().unwrap_or(0);
+            let p1 = prep_arr[1].as_i64().unwrap_or(0);
+            let conf_arr = confirmed_map
+                .get(identifier)
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 2);
+            let conf_pair =
+                conf_arr.map(|a| (a[0].as_i64().unwrap_or(0), a[1].as_i64().unwrap_or(0)));
+            let unconfirmed = pending_map.contains_key(identifier)
+                || uncertain_map.contains_key(identifier)
+                || conf_pair != Some((p0, p1));
+            let mut reasons: Vec<&str> = Vec::new();
+            if unconfirmed {
+                uncertain = true;
+                reasons.push("provider_consumption_not_fully_confirmed");
+            }
+            let fact = current_map.get(identifier);
+            let (mut status, src_reasons) = assess_working_fact_dependency(fact, p0, p1);
+            reasons.extend(src_reasons);
+            if status == "current" {
+                status = if unconfirmed {
+                    "unconfirmed"
+                } else {
+                    "current"
+                };
+            }
+            dependencies.push(json!({
+                "id": identifier,
+                "preparedFirstRevision": p0,
+                "preparedLastRevision": p1,
+                "confirmedFirstRevision": conf_pair.map(|(c0, _)| Value::from(c0)).unwrap_or(Value::Null),
+                "confirmedLastRevision": conf_pair.map(|(_, c1)| Value::from(c1)).unwrap_or(Value::Null),
+                "currentRevision": fact.and_then(|f| f.get("revision")).cloned().unwrap_or(Value::Null),
+                "status": status,
+                "reasons": reasons,
+            }));
+        }
+        let requires_revalidation = dependencies.iter().any(|dep| {
+            matches!(
+                dep.get("status").and_then(Value::as_str),
+                Some("changed" | "unavailable" | "needs_review")
+            )
+        });
+        consumers.push(json!({
+            "taskId": task_id,
+            "turnId": doc.get("turnId").cloned().unwrap_or_else(|| Value::String(String::new())),
+            "attemptId": doc.get("attemptId").cloned().unwrap_or_else(|| Value::String(String::new())),
+            "dependencies": dependencies,
+            "requiresRevalidation": requires_revalidation,
+            "consumptionUncertain": uncertain,
+            "updatedAt": doc.get("updatedAt").cloned().unwrap_or_else(|| Value::from(0)),
+        }));
+    }
+
+    let next_cursor = if has_more {
+        visible
+            .last()
+            .and_then(|r| r.get("key"))
+            .and_then(Value::as_str)
+            .and_then(|k| k.strip_prefix(&prefix))
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        String::new()
+    };
+
+    let data = json!({
+        "schemaVersion": 1,
+        "conversationId": conv_id,
+        "factsRevision": facts_revision,
+        "coverage": WORKING_FACT_CONSUMERS_COVERAGE,
+        "consumers": consumers,
+        "nextCursor": next_cursor,
+        "semantics": WORKING_FACT_CONSUMERS_SEMANTICS,
     });
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,

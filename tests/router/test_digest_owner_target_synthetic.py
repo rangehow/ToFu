@@ -172,6 +172,22 @@ def test_rebind_between_lookup_and_admission_never_queues_to_the_old_thread(monk
     assert ok is False
     assert 'enqueue failed' in result and 'Global Router unavailable' in result
 
+    # An executor pass over the owner's channel finds nothing to send: the old
+    # thread's zero delivery is not merely an unrun wake.
+    import lib.channels.outbox as outbox
+
+    class Sender:
+        def __init__(self):
+            self.calls = []
+
+        def send(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            raise AssertionError('no channel send is expected')
+
+    sender = Sender()
+    assert outbox.execute(OWNER, sender, channel='dx', store=store) == 0
+    assert sender.calls == []
+
 
 def test_native_enqueue_dependency_keeps_owner_store_and_command_chat_precondition(monkeypatch):
     import lib.channels.outbox as outbox

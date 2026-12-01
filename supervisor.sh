@@ -16,7 +16,7 @@
 #  `nohup … &`, it (a) uses `setsid` so the watchdog becomes its OWN session
 #  leader — fully detached from the launching terminal, so closing that
 #  terminal (SIGHUP to the terminal's process group) can NOT reach it — and
-#  (b) wraps supervisor.py in a restart loop so a crash self-heals, the one
+#  (b) wraps tofu-manager in a restart loop so a crash self-heals, the one
 #  capability plain nohup lacks. It records the watchdog PID in a PID file so
 #  `status` / `stop` / `uninstall` can manage it deterministically.
 #
@@ -37,12 +37,11 @@
 #    TOFU_SUPERVISOR_HOST      default 127.0.0.1
 #    TOFU_SUPERVISOR_PYTHON    interpreter used to launch server.py
 #    TOFU_SUPERVISOR_OWNER_PID optional ephemeral owner; unset for durable use
-#    TOFU_MANAGER_BINARY       Optional override for the lifecycle manager:
-#                              "python" forces Python supervisor.py; a path runs
-#                              that tofu-manager binary. Unset auto-discovers a
-#                              compiled Rust tofu-manager binary and falls back
-#                              to supervisor.py only when none is present.
-#                              Phase 2 cutover of docs/RUST_REWRITE_EVIDENCE.md.
+#    TOFU_MANAGER_BINARY       Optional explicit path to a compiled Rust
+#                              tofu-manager binary. Unset auto-discovers
+#                              target/release/tofu-manager, crate-local
+#                              release output, or PATH and fails closed when
+#                              absent (Phase 2 retirement of Python supervisor).
 
 set -euo pipefail
 umask 077  # manager/worker logs are owner-only by logging contract
@@ -51,31 +50,36 @@ umask 077  # manager/worker logs are owner-only by logging contract
 # uses a symlink alias. Launch argv, PID-file checks and control commands must
 # all use the same physical path.
 BASE_DIR="$(cd "$(dirname "$0")" && pwd -P)"
-PY="${TOFU_SUPERVISOR_PYTHON:-$(command -v python3)}"
 
-# Resolve the lifecycle manager: auto-discover a built Rust tofu-manager binary
-# by default, falling back to supervisor.py only when no binary is available or
-# when TOFU_MANAGER_BINARY=python explicitly requests Python.
-_MANAGER_BIN=""
-if [[ "${TOFU_MANAGER_BINARY:-}" == "python" ]]; then
-    _MANAGER_BIN=""
-elif [[ -n "${TOFU_MANAGER_BINARY:-}" ]]; then
-    _MANAGER_BIN="$TOFU_MANAGER_BINARY"
-elif [[ -f "$BASE_DIR/target/release/tofu-manager" && -x "$BASE_DIR/target/release/tofu-manager" ]]; then
-    _MANAGER_BIN="$BASE_DIR/target/release/tofu-manager"
-elif [[ -f "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" && -x "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" ]]; then
-    _MANAGER_BIN="$BASE_DIR/packages/tofu-manager/target/release/tofu-manager"
-elif _from_path="$(command -v tofu-manager 2>/dev/null)" && [[ -f "$_from_path" && -x "$_from_path" ]]; then
-    _MANAGER_BIN="$_from_path"
-fi
-
-if [[ -n "$_MANAGER_BIN" ]]; then
-    MANAGER_ARGV=("$_MANAGER_BIN" manager --source-root "$BASE_DIR")
-    MANAGER_LABEL="$(basename "$_MANAGER_BIN")"
-else
-    MANAGER_ARGV=("$PY" "$BASE_DIR/supervisor.py")
-    MANAGER_LABEL="supervisor.py"
-fi
+# Resolve the sole Rust lifecycle manager binary, failing closed if absent.
+# Called only by launch actions so status/stop/uninstall remain usable without
+# a built binary on disk.
+MANAGER_ARGV=()
+MANAGER_LABEL="tofu-manager"
+_resolve_manager() {
+    local manager_bin=""
+    if [[ "${TOFU_MANAGER_BINARY:-}" == "python" ]]; then
+        echo "TOFU_MANAGER_BINARY=python is no longer supported: the Python supervisor daemon was retired in Phase 2. Build the Rust manager with: cargo build --release -p tofu-manager" >&2
+        exit 1
+    elif [[ -n "${TOFU_MANAGER_BINARY:-}" ]]; then
+        if [[ ! -f "$TOFU_MANAGER_BINARY" || ! -x "$TOFU_MANAGER_BINARY" ]]; then
+            echo "TOFU_MANAGER_BINARY='$TOFU_MANAGER_BINARY' is not an executable file. Build the Rust manager with: cargo build --release -p tofu-manager" >&2
+            exit 1
+        fi
+        manager_bin="$TOFU_MANAGER_BINARY"
+    elif [[ -f "$BASE_DIR/target/release/tofu-manager" && -x "$BASE_DIR/target/release/tofu-manager" ]]; then
+        manager_bin="$BASE_DIR/target/release/tofu-manager"
+    elif [[ -f "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" && -x "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" ]]; then
+        manager_bin="$BASE_DIR/packages/tofu-manager/target/release/tofu-manager"
+    elif _from_path="$(command -v tofu-manager 2>/dev/null)" && [[ -f "$_from_path" && -x "$_from_path" ]]; then
+        manager_bin="$_from_path"
+    else
+        echo "Rust lifecycle manager binary 'tofu-manager' not found. Build it with: cargo build --release -p tofu-manager (or set TOFU_MANAGER_BINARY)." >&2
+        exit 1
+    fi
+    MANAGER_ARGV=("$manager_bin" manager --source-root "$BASE_DIR")
+    MANAGER_LABEL="$(basename "$manager_bin")"
+}
 UNIT_NAME="tofu-supervisor.service"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_PATH="$UNIT_DIR/$UNIT_NAME"
@@ -156,9 +160,10 @@ _owner_alive() {
 
 # The self-healing loop. Runs as the setsid session leader ($$ == session id
 # == process-group id), so a group-directed signal reaches BOTH this loop and
-# the current supervisor.py child. Restarts supervisor.py on crash; exits
+# the current tofu-manager child. Restarts tofu-manager on crash; exits
 # without restart when asked to stop.
 cmd_watchdog() {
+    _resolve_manager
     set +e   # the loop manages exit codes itself; do not let `wait` trip errexit
     # ``setsid`` detaches the session but does not close arbitrary inherited
     # descriptors. Test runners, IDEs, and calling terminals may have marked
@@ -185,12 +190,12 @@ cmd_watchdog() {
     }
     trap _on_term TERM INT
 
-    # Escalating backoff so a PERSISTENT fast failure — e.g. supervisor.py
-    # exiting immediately because port 15001 is already bound (build_server's
-    # ThreadingHTTPServer bind raises EADDRINUSE, uncaught → non-zero exit) —
-    # can NOT become a 2s CPU-pinning restart storm. A run that dies quickly
-    # doubles the wait (capped); a run that stays up past the healthy
-    # threshold resets it, so a genuine one-off crash still recovers fast.
+    # Escalating backoff so a PERSISTENT fast failure — e.g. tofu-manager
+    # exiting immediately because port 15001 is already bound (EADDRINUSE →
+    # non-zero exit) — can NOT become a 2s CPU-pinning restart storm. A run
+    # that dies quickly doubles the wait (capped); a run that stays up past
+    # the healthy threshold resets it, so a genuine one-off crash still
+    # recovers fast.
     local _backoff="$WATCHDOG_RESTART_SECS"
     echo "[watchdog] started (pid=$$) — supervising ${MANAGER_LABEL}, escalating backoff ${WATCHDOG_RESTART_SECS}..${WATCHDOG_MAX_BACKOFF_SECS}s"
     while [[ "$_stopping" -eq 0 ]]; do
@@ -199,9 +204,10 @@ cmd_watchdog() {
             break
         fi
         # The checkout path is this daemon's explicit ownership boundary. If
-        # it is removed or moved away, supervisor.py's ownership check retires
-        # it and the watchdog must not manufacture an immortal deleted-tree
-        # process by trying to restart a source file that no longer exists.
+        # it is removed or moved away, tofu-manager's ownership check retires
+        # it (watching the supervisor.py sentinel) and the watchdog must not
+        # manufacture an immortal deleted-tree process by trying to restart
+        # from a checkout that no longer exists.
         if [[ ! -f "$BASE_DIR/supervisor.py" || ! -f "$BASE_DIR/supervisor.sh" ]]; then
             echo "[watchdog] source checkout disappeared — retiring."
             break
@@ -241,6 +247,7 @@ cmd_watchdog() {
 
 cmd_daemon() {
     _check_projects
+    _resolve_manager
     mkdir -p "$BASE_DIR/data" "$BASE_DIR/logs"
     # Serialize concurrent terminal/cron/@reboot ensures. Close this fd in the
     # detached child so the launch mutex belongs only to this short command.
@@ -286,7 +293,7 @@ cmd_daemon() {
 
 # Stop the setsid/watchdog path by signalling the whole process group (the
 # watchdog session leader PID doubles as the PGID), so both the watchdog and
-# its current supervisor.py child go down together and no restart fires.
+# its current tofu-manager child go down together and no restart fires.
 cmd_stop_daemon() {
     set +e
     if ! _daemon_alive; then
@@ -318,11 +325,13 @@ cmd_stop_daemon() {
 
 cmd_run() {
     _check_projects
+    _resolve_manager
     exec "${MANAGER_ARGV[@]}"
 }
 
 cmd_install() {
     _check_projects
+    _resolve_manager
     if ! command -v systemctl >/dev/null 2>&1; then
         echo "systemctl not found — this host has no systemd." >&2
         echo "Use './supervisor.sh daemon' instead (setsid + watchdog)." >&2

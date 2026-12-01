@@ -783,3 +783,358 @@ fn loopback_streaming_transport_refuses_non_loopback_addresses() {
         Err(TransportFailure::Internal(_))
     ));
 }
+
+// ── Real HTTPS/TLS streaming transport tests (rustls + ring + webpki-roots) ──
+
+// Test Root CA (CA:TRUE) and signed leaf cert (CA:FALSE, SAN: DNS:localhost, IP:127.0.0.1),
+// valid 2020-2099, exercising strict RFC 5280 rustls-webpki chain verification.
+const TEST_TLS_CA_CERT_B64: &str = "MIIBazCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFUb2Z1IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTIzNTk1OVowHDEaMBgGA1UEAwwRVG9mdSBUZXN0IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARd9X9SBjHwcefCxbF9BQi5s8i79EuAnWdwHV2bnAEJtE05H3LGIU+mfh6N2W2uK1IY9rC/8KsLf3Or0dyk7zExo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQU0zzzJJ3OmhejeqJ2c/U1zu09ibQwCgYIKoZIzj0EAwIDSAAwRQIhAOkA9w92N2S1NYelx5ic+EWFG86k2NZVvwI4pgsy2hHvAiAI2ijTo5Mcvul0p9jGf08J6h8VvBjMcWCniAjDP+vnZw==";
+const TEST_TLS_LEAF_CERT_B64: &str = "MIIBtDCCAVqgAwIBAgIBAjAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFUb2Z1IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTIzNTk1OVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkUdOeFFNFcBGl23eTNriydPqWTU9VlpQjYUqN/sT1hegS5MktgrN1aWDOZwDBz1tpdyheSYKxMkgSJRAQzA/h6OBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwHQYDVR0OBBYEFFdA9j4pnwUTG+3ivo/5huDwMNTjMB8GA1UdIwQYMBaAFNM88ySdzpoXo3qidnP1Nc7tPYm0MAoGCCqGSM49BAMCA0gAMEUCIE2g+0LKYAI4DNZHwEoszXQY2SbPgOPsDRCf0zy7dNeoAiEAuHGerFkz8fRojzULWGiCaepYoBreP5K/ylB3Szx2iQc=";
+const TEST_TLS_LEAF_KEY_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOjsAyDF7y/zZnfMUC/BzlCZPiAzRV81Yha3i0mvdQoShRANCAASRR054UU0VwEaXbd5M2uLJ0+pZNT1WWlCNhSo3+xPWF6BLkyS2Cs3VpYM5nAMHPW2l3KF5JgrEySBIlEBDMD+H";
+
+fn test_tls_server_and_roots() -> (std::sync::Arc<rustls::ServerConfig>, rustls::RootCertStore) {
+    use base64::Engine as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let ca_der = base64::engine::general_purpose::STANDARD
+        .decode(TEST_TLS_CA_CERT_B64)
+        .unwrap();
+    let leaf_der = base64::engine::general_purpose::STANDARD
+        .decode(TEST_TLS_LEAF_CERT_B64)
+        .unwrap();
+    let key_der = base64::engine::general_purpose::STANDARD
+        .decode(TEST_TLS_LEAF_KEY_B64)
+        .unwrap();
+    let ca_cert = CertificateDer::from(ca_der);
+    let leaf_cert = CertificateDer::from(leaf_der);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf_cert], key)
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_cert).unwrap();
+    (std::sync::Arc::new(server_cfg), roots)
+}
+
+fn read_http_post_over_stream<S: std::io::Read>(stream: &mut S) -> Value {
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        assert_eq!(stream.read(&mut byte).unwrap(), 1);
+        raw.push(byte[0]);
+    }
+    let header_text = String::from_utf8(raw).unwrap();
+    let mut length = 0usize;
+    for line in header_text.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+    }
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn write_http_chunk_over_stream<S: std::io::Write>(stream: &mut S, payload: &str) {
+    write!(stream, "{:x}\r\n{}\r\n", payload.len(), payload).unwrap();
+    stream.flush().unwrap();
+}
+
+#[test]
+fn parsed_http_url_validates_schemes_hosts_ports_and_rejects_injection() {
+    let https = ParsedHttpUrl::parse("https://api.openai.com/v1/chat/completions").unwrap();
+    assert_eq!(https.scheme, HttpScheme::Https);
+    assert_eq!(https.host, "api.openai.com");
+    assert_eq!(https.port, 443);
+    assert_eq!(https.path, "/v1/chat/completions");
+    assert_eq!(https.host_header(), "api.openai.com");
+    assert_eq!(https.authority(), "api.openai.com:443");
+
+    let ipv6 = ParsedHttpUrl::parse("https://[::1]:8443/v1/responses?stream=1").unwrap();
+    assert_eq!(ipv6.host, "::1");
+    assert_eq!(ipv6.port, 8443);
+    assert_eq!(ipv6.host_header(), "[::1]:8443");
+    assert_eq!(ipv6.path, "/v1/responses?stream=1");
+
+    for bad in [
+        "ftp://example.com/v1",
+        "https://user:pass@example.com/v1",
+        "https://example.com:0/v1",
+        "https://example.com/v1\r\nX-Injected: 1",
+        "http://",
+    ] {
+        assert!(
+            ParsedHttpUrl::parse(bad).is_err(),
+            "expected URL {bad:?} to fail closed"
+        );
+    }
+}
+
+#[test]
+fn https_tls_streaming_emits_incremental_deltas_before_upstream_pause_releases() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (server_cfg, roots) = test_tls_server_and_roots();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let body = read_http_post_over_stream(&mut tls);
+        assert_eq!(body["model"], "gpt-4.1");
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+        write_http_chunk_over_stream(&mut tls, &text_frame("tls-first "));
+        release_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("client must emit first TLS delta before server releases second chunk");
+        write_http_chunk_over_stream(
+            &mut tls,
+            &(text_frame("tls-second") + &finish_frame("stop") + "data: [DONE]\n\n"),
+        );
+        tls.write_all(b"0\r\n\r\n").unwrap();
+        tls.flush().unwrap();
+    });
+
+    let url = format!("https://127.0.0.1:{}/v1", addr.port());
+    let adapter = StreamingWireProvider {
+        model: "gpt-4.1",
+        transport: HttpStreamingTransport::with_root_certificates(roots).unwrap(),
+        options: RequestOptions {
+            protocol: Protocol::OpenAi,
+            route: RouteSpec::plain(&url, "tls-test-key"),
+            max_tokens: 64,
+            temperature: None,
+            tools: None,
+            reasoning: None,
+        },
+        trace_id: "tls-stream-causal".into(),
+    };
+
+    let mut items = Vec::new();
+    let mut released = false;
+    let outcome = adapter.stream(
+        &request(),
+        &mut |item| {
+            if !released && matches!(&item, StreamItem::Text(t) if t == "tls-first ") {
+                released = true;
+                release_tx.send(()).unwrap();
+            }
+            items.push(item);
+        },
+        &CancelToken::new(),
+    );
+
+    server.join().unwrap();
+    assert!(released);
+    assert_eq!(
+        items,
+        vec![
+            StreamItem::Text("tls-first ".into()),
+            StreamItem::Text("tls-second".into()),
+        ]
+    );
+    assert!(matches!(
+        outcome,
+        ProviderOutcome::Completed { ref text, ref finish_reason, .. }
+            if text == "tls-first tls-second" && finish_reason == "stop"
+    ));
+}
+
+#[test]
+fn https_tls_streaming_cancels_cleanly_while_upstream_stalls() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (server_cfg, roots) = test_tls_server_and_roots();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let _ = read_http_post_over_stream(&mut tls);
+        write!(tls, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        write_http_chunk_over_stream(&mut tls, &text_frame("tls-partial"));
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let cancel = CancelToken::new();
+    let cancel_cb = cancel.clone();
+    let url = format!("https://localhost:{}/v1", addr.port());
+    let adapter = StreamingWireProvider {
+        model: "gpt-4.1",
+        transport: HttpStreamingTransport::with_root_certificates(roots).unwrap(),
+        options: RequestOptions {
+            protocol: Protocol::OpenAi,
+            route: RouteSpec::plain(&url, "tls-test-key"),
+            max_tokens: 64,
+            temperature: None,
+            tools: None,
+            reasoning: None,
+        },
+        trace_id: "tls-cancel".into(),
+    };
+
+    let mut items = Vec::new();
+    let outcome = adapter.stream(
+        &request(),
+        &mut |item| {
+            items.push(item);
+            cancel_cb.cancel("user_stop");
+        },
+        &cancel,
+    );
+    let _ = done_tx.send(());
+    server.join().unwrap();
+
+    assert_eq!(items, vec![StreamItem::Text("tls-partial".into())]);
+    assert_eq!(
+        outcome,
+        ProviderOutcome::Cancelled {
+            partial_text: "tls-partial".into()
+        }
+    );
+}
+
+#[test]
+fn https_tls_transport_fails_closed_against_untrusted_certificate() {
+    use std::net::TcpListener;
+
+    let (server_cfg, _self_signed_roots) = test_tls_server_and_roots();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = std::thread::spawn(move || {
+        if let Ok((tcp, _)) = listener.accept() {
+            let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 64];
+            let _ = std::io::Read::read(&mut tls, &mut buf);
+        }
+    });
+
+    let url = format!("https://127.0.0.1:{}/v1", addr.port());
+    // Default Mozilla webpki-roots MUST reject our self-signed certificate.
+    let adapter = StreamingWireProvider {
+        model: "gpt-4.1",
+        transport: HttpStreamingTransport::new().unwrap(),
+        options: RequestOptions {
+            protocol: Protocol::OpenAi,
+            route: RouteSpec::plain(&url, "tls-test-key"),
+            max_tokens: 64,
+            temperature: None,
+            tools: None,
+            reasoning: None,
+        },
+        trace_id: "tls-untrusted".into(),
+    };
+
+    let outcome = adapter.stream(&request(), &mut |_| {}, &CancelToken::new());
+    server.join().unwrap();
+    assert!(
+        matches!(outcome, ProviderOutcome::Dropped { .. }),
+        "untrusted TLS cert must fail closed, got {outcome:?}"
+    );
+}
+
+#[test]
+fn https_tls_streaming_through_explicit_http_connect_proxy() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let (server_cfg, roots) = test_tls_server_and_roots();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+
+    let origin = std::thread::spawn(move || {
+        let (tcp, _) = origin_listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let body = read_http_post_over_stream(&mut tls);
+        assert_eq!(body["model"], "gpt-4.1");
+        write!(tls, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        write_http_chunk_over_stream(
+            &mut tls,
+            &(text_frame("via-connect-proxy") + &finish_frame("stop") + "data: [DONE]\n\n"),
+        );
+        tls.write_all(b"0\r\n\r\n").unwrap();
+        tls.flush().unwrap();
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy = std::thread::spawn(move || {
+        let (mut client, _) = proxy_listener.accept().unwrap();
+        let mut raw = Vec::new();
+        let mut byte = [0u8; 1];
+        while !raw.ends_with(b"\r\n\r\n") {
+            assert_eq!(client.read(&mut byte).unwrap(), 1);
+            raw.push(byte[0]);
+        }
+        let req_line = String::from_utf8(raw).unwrap();
+        let first_line = req_line.lines().next().unwrap();
+        let target = first_line.split_whitespace().nth(1).unwrap();
+        assert!(first_line.starts_with("CONNECT "));
+        let mut upstream = TcpStream::connect(target).unwrap();
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+        client.flush().unwrap();
+        let mut client_r = client.try_clone().unwrap();
+        let mut upstream_w = upstream.try_clone().unwrap();
+        let c2u = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut client_r, &mut upstream_w);
+            let _ = upstream_w.shutdown(std::net::Shutdown::Write);
+        });
+        let _ = std::io::copy(&mut upstream, &mut client);
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        c2u.join().unwrap();
+    });
+
+    let url = format!("https://127.0.0.1:{}/v1", origin_addr.port());
+    let proxy_url = format!("http://{proxy_addr}");
+    let transport = HttpStreamingTransport::with_root_certificates(roots)
+        .unwrap()
+        .with_http_proxy(&proxy_url)
+        .unwrap();
+    let adapter = StreamingWireProvider {
+        model: "gpt-4.1",
+        transport,
+        options: RequestOptions {
+            protocol: Protocol::OpenAi,
+            route: RouteSpec::plain(&url, "tls-test-key"),
+            max_tokens: 64,
+            temperature: None,
+            tools: None,
+            reasoning: None,
+        },
+        trace_id: "tls-proxy".into(),
+    };
+
+    let outcome = adapter.stream(&request(), &mut |_| {}, &CancelToken::new());
+    origin.join().unwrap();
+    proxy.join().unwrap();
+    assert!(matches!(
+        outcome,
+        ProviderOutcome::Completed { ref text, .. } if text == "via-connect-proxy"
+    ));
+}

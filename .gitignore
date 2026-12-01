@@ -1128,7 +1128,6 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/install_frontend_dist.py
 !/scripts/install_on_server.sh
 !/scripts/install_tofudb_prebuilt.py
-!/scripts/json_schema_types.py
 !/scripts/load_resilience_harness.py
 !/scripts/measure_token_units.py
 !/scripts/migrate_checkout_path.py

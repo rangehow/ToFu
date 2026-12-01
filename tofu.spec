@@ -262,6 +262,19 @@ if not os.path.isfile(_tofudb_engine):
         'packages/tofu-db/Cargo.toml' % _tofudb_engine)
 _bundled_binaries = [(_tofudb_engine, '.')]
 
+# ── Bundle the Rust tofu-node binary when built ──
+# Placed at dest '.' (sys._MEIPASS) right beside tofu-db, where
+# lib.desktop_wire.node_protocol.node_binary() discovers it first so the
+# packaged desktop app runs the Rust node by default instead of Python
+# lib/desktop_agent. Kept non-fatal while CI legs roll out the cargo build.
+_tofunode_name = 'tofu-node.exe' if sys.platform == 'win32' else 'tofu-node'
+_tofunode_binary = os.path.join(
+    ROOT, 'packages', 'tofu-node', 'target', 'release', _tofunode_name)
+if os.path.isfile(_tofunode_binary):
+    _bundled_binaries.append((_tofunode_binary, '.'))
+else:
+    print('[tofu.spec] SKIP missing optional tofu-node binary: %s' % _tofunode_binary)
+
 # ── Analysis ──
 a = Analysis(
     [os.path.join(ROOT, 'desktop', 'launcher.py')],

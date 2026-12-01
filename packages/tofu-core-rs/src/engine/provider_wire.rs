@@ -4,13 +4,16 @@
 //! Entry points:
 //! - Buffered: `prepare`, `decode`, and `WireProvider` (`ProviderPort`).
 //! - Incremental streaming: `read_http1_head`, `Http1BodyReader`,
-//!   `StreamingTransportPort`, `Http1LoopbackTransport`, `stream_decode`, and
-//!   `StreamingWireProvider` (`ProviderPort`).
+//!   `StreamingTransportPort`, `Http1LoopbackTransport`, `HttpStreamingTransport`,
+//!   `ParsedHttpUrl`, `stream_decode`, and `StreamingWireProvider` (`ProviderPort`).
 //!
-//! Transport is explicitly injected: production bindings must use the shared
-//! network authority in `docs/NETWORK.md`; this module never connects to
-//! remote hosts or retries. `Http1LoopbackTransport` enforces loopback-only
-//! socket addresses for local harnesses and tests.
+//! Transport is explicitly injected: production bindings must supply route and
+//! proxy selection from the shared network authority (`docs/NETWORK.md`); this
+//! module never performs ambient env-var route selection or blind retries.
+//! `Http1LoopbackTransport` enforces loopback-only socket addresses for local
+//! harnesses and tests; `HttpStreamingTransport` provides outbound HTTP/1.1 and
+//! HTTPS/TLS (rustls + ring + webpki-roots) incremental streaming with strict
+//! certificate verification and immediate `CancelToken` socket shutdown.
 //! Supports the text/tool history expressible by engine `Message` and the three
 //! API-key wire protocols within canonical/wire's declared scope. No OAuth,
 //! images or native reasoning-history replay is synthesized.
@@ -22,7 +25,9 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::{Arc, OnceLock};
 
+use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 
 use crate::canonical::{self, BodySpec};
@@ -664,6 +669,426 @@ impl<R: Read> Read for GuardedReader<R> {
     }
 }
 
+fn reject_header_injection(field: &str, value: &str) -> Result<(), TransportFailure> {
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(TransportFailure::Internal(format!(
+            "invalid control character in HTTP {field}"
+        )));
+    }
+    Ok(())
+}
+
+fn encode_http1_post_request(
+    target: &str,
+    host_header: &str,
+    request: &SealedRequest,
+    trace_id: &str,
+) -> Result<Vec<u8>, TransportFailure> {
+    reject_header_injection("request target", target)?;
+    reject_header_injection("Host header", host_header)?;
+    reject_header_injection("trace_id", trace_id)?;
+    let mut wire = Vec::with_capacity(256 + request.payload.len());
+    let _ = write!(
+        wire,
+        "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        request.payload.len()
+    );
+    let mut has_trace = false;
+    for (name, value) in &request.headers {
+        reject_header_injection("header name", name)?;
+        reject_header_injection("header value", value)?;
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("x-request-id") {
+            has_trace = true;
+        }
+        let _ = write!(wire, "{name}: {value}\r\n");
+    }
+    if !has_trace && !trace_id.is_empty() {
+        let _ = write!(wire, "X-Request-Id: {trace_id}\r\n");
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(&request.payload);
+    Ok(wire)
+}
+
+fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
+    mut stream: S,
+    wire: &[u8],
+    guard: CancelGuard,
+    cancel: &CancelToken,
+) -> Result<StreamingHttpBody, TransportFailure> {
+    if let Err(err) = stream.write_all(wire).and_then(|()| stream.flush()) {
+        return Err(if cancel.is_cancelled() {
+            TransportFailure::Cancelled
+        } else {
+            TransportFailure::Dropped(format!("request write failed: {err}"))
+        });
+    }
+    let mut reader = BufReader::new(stream);
+    let head = match read_http1_head(&mut reader) {
+        Ok(head) => head,
+        Err(err) => {
+            return Err(if cancel.is_cancelled() {
+                TransportFailure::Cancelled
+            } else {
+                TransportFailure::Dropped(format!("response head failed: {err}"))
+            });
+        }
+    };
+    let body_reader = Http1BodyReader::new(reader, &head);
+    Ok(StreamingHttpBody {
+        status: head.status,
+        reader: Box::new(GuardedReader {
+            inner: body_reader,
+            _guard: guard,
+        }),
+    })
+}
+
+/// Supported wire schemes for [`HttpStreamingTransport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpScheme {
+    Http,
+    Https,
+}
+
+/// Parsed HTTP or HTTPS endpoint URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHttpUrl {
+    pub scheme: HttpScheme,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl ParsedHttpUrl {
+    pub fn parse(url: &str) -> Result<Self, TransportFailure> {
+        let (scheme, rest) = if let Some(rest) = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("HTTPS://"))
+        {
+            (HttpScheme::Https, rest)
+        } else if let Some(rest) = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("HTTP://"))
+        {
+            (HttpScheme::Http, rest)
+        } else {
+            return Err(TransportFailure::Internal(format!(
+                "unsupported provider URL scheme: {url}"
+            )));
+        };
+        if rest.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(TransportFailure::Internal(
+                "provider URL contains control characters or whitespace".into(),
+            ));
+        }
+        let (authority, path) = match rest.find(['/', '?']) {
+            Some(idx) => {
+                let tail = &rest[idx..];
+                let path = if tail.starts_with('/') {
+                    tail.to_owned()
+                } else {
+                    format!("/{tail}")
+                };
+                (&rest[..idx], path)
+            }
+            None => (rest, "/".to_owned()),
+        };
+        if authority.is_empty() || authority.contains('@') {
+            return Err(TransportFailure::Internal(format!(
+                "invalid provider URL authority: {url}"
+            )));
+        }
+        let default_port = match scheme {
+            HttpScheme::Http => 80,
+            HttpScheme::Https => 443,
+        };
+        let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+            let Some((ipv6, tail)) = stripped.split_once(']') else {
+                return Err(TransportFailure::Internal(format!(
+                    "unterminated IPv6 host in URL: {url}"
+                )));
+            };
+            if ipv6.is_empty() {
+                return Err(TransportFailure::Internal(format!(
+                    "empty IPv6 host in URL: {url}"
+                )));
+            }
+            let port = if tail.is_empty() {
+                default_port
+            } else if let Some(port_str) = tail.strip_prefix(':') {
+                port_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| {
+                        TransportFailure::Internal(format!("invalid port in URL: {url}"))
+                    })?
+            } else {
+                return Err(TransportFailure::Internal(format!(
+                    "invalid IPv6 authority in URL: {url}"
+                )));
+            };
+            (ipv6.to_owned(), port)
+        } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+            let port = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| TransportFailure::Internal(format!("invalid port in URL: {url}")))?;
+            if h.is_empty() || h.contains(':') {
+                return Err(TransportFailure::Internal(format!(
+                    "invalid host in URL: {url}"
+                )));
+            }
+            (h.to_owned(), port)
+        } else {
+            (authority.to_owned(), default_port)
+        };
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            path,
+        })
+    }
+
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn host_header(&self) -> String {
+        let is_default = matches!(
+            (self.scheme, self.port),
+            (HttpScheme::Http, 80) | (HttpScheme::Https, 443)
+        );
+        if is_default {
+            if self.host.contains(':') {
+                format!("[{}]", self.host)
+            } else {
+                self.host.clone()
+            }
+        } else {
+            self.authority()
+        }
+    }
+}
+
+fn establish_http_connect_tunnel(
+    stream: &mut TcpStream,
+    authority: &str,
+    cancel: &CancelToken,
+) -> Result<(), TransportFailure> {
+    reject_header_injection("CONNECT authority", authority)?;
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    if let Err(err) = stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+    {
+        return Err(if cancel.is_cancelled() {
+            TransportFailure::Cancelled
+        } else {
+            TransportFailure::Dropped(format!("proxy CONNECT write failed: {err}"))
+        });
+    }
+    // Read response header byte-by-byte until `\r\n\r\n` so zero post-CONNECT
+    // TLS ServerHello bytes are ever buffered ahead of rustls.
+    let mut head_bytes = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    const MAX_CONNECT_HEAD_BYTES: usize = 16 * 1024;
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(if cancel.is_cancelled() {
+                    TransportFailure::Cancelled
+                } else {
+                    TransportFailure::Dropped("proxy closed connection during CONNECT".into())
+                });
+            }
+            Ok(_) => {
+                head_bytes.push(byte[0]);
+                if head_bytes.len() > MAX_CONNECT_HEAD_BYTES {
+                    return Err(TransportFailure::Dropped(
+                        "proxy CONNECT response header exceeded bound".into(),
+                    ));
+                }
+                if head_bytes.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(err) => {
+                return Err(if cancel.is_cancelled() {
+                    TransportFailure::Cancelled
+                } else {
+                    TransportFailure::Dropped(format!("proxy CONNECT read failed: {err}"))
+                });
+            }
+        }
+    }
+    let mut cursor = io::Cursor::new(head_bytes);
+    let head = read_http1_head(&mut cursor).map_err(|err| {
+        TransportFailure::Dropped(format!("proxy CONNECT response malformed: {err}"))
+    })?;
+    if !(200..300).contains(&head.status) {
+        return Err(TransportFailure::Dropped(format!(
+            "proxy CONNECT refused with HTTP {}",
+            head.status
+        )));
+    }
+    Ok(())
+}
+
+/// Real outbound HTTP/1.1 and HTTPS/TLS incremental streaming transport
+/// (`rustls` + `ring` + Mozilla `webpki-roots`).
+///
+/// Enforces strict TLS certificate and hostname verification by default,
+/// observes `CancelToken` via immediate socket shutdown, accepts an explicit
+/// proxy route from the caller (no ambient env-var route selection), and never
+/// performs blind retries.
+#[derive(Clone)]
+pub struct HttpStreamingTransport {
+    tls: Arc<rustls::ClientConfig>,
+    proxy: Option<ParsedHttpUrl>,
+}
+
+impl HttpStreamingTransport {
+    /// Build a shared default `rustls::ClientConfig` trusting Mozilla roots
+    /// (`webpki-roots`) over safe TLS 1.2 / 1.3 versions using `ring`.
+    pub fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, TransportFailure> {
+        static DEFAULT: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+        DEFAULT
+            .get_or_init(|| {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                Self::build_tls_config(roots).map_err(|e| format!("{e:?}"))
+            })
+            .clone()
+            .map_err(TransportFailure::Internal)
+    }
+
+    fn build_tls_config(
+        roots: rustls::RootCertStore,
+    ) -> Result<Arc<rustls::ClientConfig>, TransportFailure> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| TransportFailure::Internal(format!("TLS config failed: {err}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(config))
+    }
+
+    /// Create a direct outbound HTTP/HTTPS streaming transport with Mozilla roots.
+    pub fn new() -> Result<Self, TransportFailure> {
+        Ok(Self {
+            tls: Self::default_tls_config()?,
+            proxy: None,
+        })
+    }
+
+    /// Create an outbound transport verifying TLS peers against an explicit `RootCertStore`.
+    pub fn with_root_certificates(roots: rustls::RootCertStore) -> Result<Self, TransportFailure> {
+        Ok(Self {
+            tls: Self::build_tls_config(roots)?,
+            proxy: None,
+        })
+    }
+
+    /// Create an outbound transport with a caller-supplied `rustls::ClientConfig`.
+    pub fn with_tls_config(tls: Arc<rustls::ClientConfig>) -> Self {
+        Self { tls, proxy: None }
+    }
+
+    /// Route outbound connections through an explicitly injected HTTP proxy
+    /// (`http://host:port`), using HTTP `CONNECT` tunneling for `https://` targets.
+    pub fn with_http_proxy(mut self, proxy_url: &str) -> Result<Self, TransportFailure> {
+        let parsed = ParsedHttpUrl::parse(proxy_url)?;
+        if parsed.scheme != HttpScheme::Http {
+            return Err(TransportFailure::Internal(
+                "HTTP proxy URL must use the http:// scheme".into(),
+            ));
+        }
+        self.proxy = Some(parsed);
+        Ok(self)
+    }
+}
+
+impl StreamingTransportPort for HttpStreamingTransport {
+    fn open_stream(
+        &self,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<StreamingHttpBody, TransportFailure> {
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        let target = ParsedHttpUrl::parse(&request.url)?;
+        let (connect_host, connect_port) = match &self.proxy {
+            Some(proxy) => (proxy.host.as_str(), proxy.port),
+            None => (target.host.as_str(), target.port),
+        };
+        let mut stream = TcpStream::connect((connect_host, connect_port))
+            .map_err(|err| TransportFailure::Dropped(format!("connect failed: {err}")))?;
+        let _ = stream.set_nodelay(true);
+        let cancel_socket = stream
+            .try_clone()
+            .map_err(|err| TransportFailure::Internal(format!("socket clone failed: {err}")))?;
+        let guard = cancel.on_cancel(move || {
+            let _ = cancel_socket.shutdown(Shutdown::Both);
+        });
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        match target.scheme {
+            HttpScheme::Http => {
+                let request_target = if self.proxy.is_some() {
+                    request.url.as_str()
+                } else {
+                    target.path.as_str()
+                };
+                let wire = encode_http1_post_request(
+                    request_target,
+                    &target.host_header(),
+                    request,
+                    trace_id,
+                )?;
+                write_and_open_http1_stream(stream, &wire, guard, cancel)
+            }
+            HttpScheme::Https => {
+                if self.proxy.is_some() {
+                    establish_http_connect_tunnel(&mut stream, &target.authority(), cancel)?;
+                }
+                let server_name = ServerName::try_from(target.host.clone()).map_err(|err| {
+                    TransportFailure::Internal(format!("invalid TLS server name: {err}"))
+                })?;
+                let conn = rustls::ClientConnection::new(Arc::clone(&self.tls), server_name)
+                    .map_err(|err| {
+                        TransportFailure::Internal(format!("TLS connection init failed: {err}"))
+                    })?;
+                let tls_stream = rustls::StreamOwned::new(conn, stream);
+                let wire = encode_http1_post_request(
+                    &target.path,
+                    &target.host_header(),
+                    request,
+                    trace_id,
+                )?;
+                write_and_open_http1_stream(tls_stream, &wire, guard, cancel)
+            }
+        }
+    }
+}
+
 /// Loopback-only HTTP/1.1 streaming transport for local harnesses and tests.
 /// Refuses non-loopback targets so it can never bypass `docs/NETWORK.md`.
 pub struct Http1LoopbackTransport {
@@ -713,7 +1138,7 @@ impl StreamingTransportPort for Http1LoopbackTransport {
         if cancel.is_cancelled() {
             return Err(TransportFailure::Cancelled);
         }
-        let mut stream = TcpStream::connect(self.addr)
+        let stream = TcpStream::connect(self.addr)
             .map_err(|err| TransportFailure::Dropped(format!("connect failed: {err}")))?;
         let _ = stream.set_nodelay(true);
         let cancel_socket = stream
@@ -726,56 +1151,8 @@ impl StreamingTransportPort for Http1LoopbackTransport {
             return Err(TransportFailure::Cancelled);
         }
         let (path, host) = request_path_and_host(&request.url, self.addr);
-        let mut wire = Vec::with_capacity(256 + request.payload.len());
-        let _ = write!(
-            wire,
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            request.payload.len()
-        );
-        let mut has_trace = false;
-        for (name, value) in &request.headers {
-            if name.eq_ignore_ascii_case("host")
-                || name.eq_ignore_ascii_case("content-length")
-                || name.eq_ignore_ascii_case("connection")
-            {
-                continue;
-            }
-            if name.eq_ignore_ascii_case("x-request-id") {
-                has_trace = true;
-            }
-            let _ = write!(wire, "{name}: {value}\r\n");
-        }
-        if !has_trace && !trace_id.is_empty() {
-            let _ = write!(wire, "X-Request-Id: {trace_id}\r\n");
-        }
-        wire.extend_from_slice(b"\r\n");
-        wire.extend_from_slice(&request.payload);
-        if let Err(err) = stream.write_all(&wire).and_then(|()| stream.flush()) {
-            return Err(if cancel.is_cancelled() {
-                TransportFailure::Cancelled
-            } else {
-                TransportFailure::Dropped(format!("request write failed: {err}"))
-            });
-        }
-        let mut reader = BufReader::new(stream);
-        let head = match read_http1_head(&mut reader) {
-            Ok(head) => head,
-            Err(err) => {
-                return Err(if cancel.is_cancelled() {
-                    TransportFailure::Cancelled
-                } else {
-                    TransportFailure::Dropped(format!("response head failed: {err}"))
-                });
-            }
-        };
-        let body_reader = Http1BodyReader::new(reader, &head);
-        Ok(StreamingHttpBody {
-            status: head.status,
-            reader: Box::new(GuardedReader {
-                inner: body_reader,
-                _guard: guard,
-            }),
-        })
+        let wire = encode_http1_post_request(&path, &host, request, trace_id)?;
+        write_and_open_http1_stream(stream, &wire, guard, cancel)
     }
 }
 

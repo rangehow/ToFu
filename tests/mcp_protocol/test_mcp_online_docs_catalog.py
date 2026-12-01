@@ -13,7 +13,6 @@ import re
 import pytest
 
 from lib.mcp import registry as reg
-from lib.mcp.client._bridge import MCPBridge, _MCPServerHandle
 from lib.mcp.health_probe import classify_probe_result, validate_health_probe
 
 pytestmark = pytest.mark.unit
@@ -27,14 +26,6 @@ _WRITE_TOKENS = frozenset({
     'update', 'upload',
 })
 _TOKEN_KEYS = {'tencent-docs': 'TENCENT_DOCS_TOKEN', 'kdocs': 'KDOCS_TOKEN'}
-
-
-class _Tool:
-    def __init__(self, name, *, read_only=False):
-        self.name = name
-        self.description = name
-        self.inputSchema = {'type': 'object', 'properties': {}}
-        self.annotations = {'readOnlyHint': read_only, 'destructiveHint': True}
 
 
 @pytest.mark.parametrize('server_id', sorted(_TOKEN_KEYS))
@@ -101,38 +92,6 @@ def test_review_applies_only_to_the_catalog_endpoint():
     assert reg.reviewed_read_only_tools('no-such-server', {}) == frozenset()
 
 
-def _catalog(config, tools):
-    bridge = MCPBridge()
-    handle = _MCPServerHandle('kdocs', config)
-    bridge._servers['kdocs'] = handle
-    bridge._replace_server_catalog('kdocs', handle, tools)
-    return bridge, handle
-
-
-def test_bridge_folds_the_review_into_the_read_partition():
-    bridge, _handle = _catalog(_kdocs_config(), [
-        _Tool('sheet.get_range_data'),
-        _Tool('sheet.update_range_data'),
-        _Tool('server_declared_read', read_only=True),
-    ])
-    assert bridge.get_tool_safety() == {
-        'mcp__kdocs__sheet_get_range_data': True,
-        'mcp__kdocs__sheet_update_range_data': False,
-        'mcp__kdocs__server_declared_read': True,
-    }
-    info = bridge.get_tool_info('mcp__kdocs__sheet_get_range_data')
-    assert info['annotations']['readOnlyHint'] is False, (
-        'server annotations stay the vendor\'s own evidence')
-
-
-def test_a_custom_server_reusing_the_id_gets_no_review():
-    bridge, _handle = _catalog(
-        _kdocs_config(url='https://example.invalid/mcp'),
-        [_Tool('sheet.get_range_data')])
-    assert bridge.get_tool_safety() == {
-        'mcp__kdocs__sheet_get_range_data': False}
-
-
 def test_failed_install_names_the_token_page(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
@@ -173,13 +132,3 @@ def test_failed_install_names_the_token_page(tmp_path, monkeypatch):
     message = json.dumps(body, ensure_ascii=False)
     assert 'https://docs.qq.com/open/auth/mcp.html' in message
     assert SECRET not in message
-
-
-def test_a_changed_review_rebuilds_an_identical_catalog(monkeypatch):
-    tools = [_Tool('sheet.get_range_data')]
-    bridge, handle = _catalog(_kdocs_config(), tools)
-    monkeypatch.setattr(reg, 'reviewed_read_only_tools',
-                        lambda _server, _config: frozenset())
-    assert bridge._replace_server_catalog('kdocs', handle, tools)
-    assert bridge.get_tool_safety() == {
-        'mcp__kdocs__sheet_get_range_data': False}

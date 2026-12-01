@@ -14,11 +14,12 @@
 
 mod binding;
 pub use binding::{
-    claim_next_worker_job, complete_worker_job, create_successor_attempt, dispatch_attempt_worker,
-    read_all_task_events, read_attempt, read_checkpoint_archive, read_resume_source_plan,
-    read_turn_record, retire_attempt_interrupted, start_attempt, verify_worker_claim_state,
-    CheckpointArchive, PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection,
-    StorageV2DurableStore, WorkerClaim,
+    claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
+    dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_all_task_events,
+    read_attempt, read_checkpoint_archive, read_resume_source_plan, read_turn_record,
+    retire_attempt_interrupted, start_attempt, verify_worker_claim_state, CheckpointArchive,
+    PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection, StorageV2DurableStore,
+    WorkerClaim,
 };
 
 use std::sync::Arc;

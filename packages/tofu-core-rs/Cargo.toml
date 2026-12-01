@@ -19,6 +19,10 @@ sha1_smol = "1"
 flate2 = "1"
 base64 = "0.22"
 libc = "0.2"
+# Outbound HTTPS/TLS streaming provider transport (same pinned rustls/ring/webpki-roots
+# versions as packages/tofu-manager and packages/tofu-runtime).
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "=1.0.9"
 # Event types of the execution engine are generated from contracts/events_v1.json.
 tofu-contracts = { path = "../tofu-contracts" }
 # The single storage.v2 client (Phase 3a); the engine binds its redactor.

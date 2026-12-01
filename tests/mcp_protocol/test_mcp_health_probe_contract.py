@@ -22,8 +22,6 @@ from __future__ import annotations
 
 import pytest
 
-import lib.mcp.client as mc
-from lib.mcp.client import MCPBridge
 from lib.mcp.health_probe import (
     DEFAULT_CRED_FAIL_PATTERNS,
     HEALTH_PROBE_SCHEMA,
@@ -32,10 +30,6 @@ from lib.mcp.health_probe import (
 )
 
 pytestmark = pytest.mark.unit
-
-
-class _FakeSession:
-    pass
 
 
 # ── validate_health_probe ────────────────────────────────
@@ -135,47 +129,6 @@ def test_schema_advertises_contract():
     assert HEALTH_PROBE_SCHEMA['fields']['tool']['required'] is True
     assert HEALTH_PROBE_SCHEMA['default_fail_patterns']
     assert HEALTH_PROBE_SCHEMA['structured_markers']
-
-
-# ── custom server: probe declared in LIVE config, no catalog entry ──
-
-def test_custom_server_config_declares_probe():
-    """A user's custom server (not in the catalog) opts in by putting
-    ``health_probe`` in its mcp_servers.json config. The bridge must resolve it
-    from the live handle config and classify accordingly."""
-    bridge = MCPBridge()
-    cfg = {
-        'command': 'my-cli',
-        'health_probe': {'tool': 'status', 'fail_patterns': ['boom expired']},
-    }
-    handle = mc._MCPServerHandle('mycustom', cfg)
-    handle.session = _FakeSession()
-    bridge._servers['mycustom'] = handle
-    ns = 'mcp__mycustom__status'
-    bridge._tool_index[ns] = {
-        'server_name': 'mycustom', 'tool_name': 'status',
-        'namespaced_name': ns, 'description': '', 'input_schema': {},
-        'openai_def': {}, 'read_only_hint': True,
-    }
-    # Spec resolves from config (no catalog entry for 'mycustom').
-    spec = bridge._cred_probe_spec('mycustom')
-    assert spec is not None
-    assert spec['tool'] == 'status'
-
-    bridge.call_tool = (  # type: ignore[method-assign]
-        lambda n, a, **_kwargs: 'service reports: BOOM EXPIRED token')
-    rec = bridge._run_cred_probe('mycustom')
-    assert rec['status'] == 'expired'
-    assert bridge.get_cred_health('mycustom')['status'] == 'expired'
-
-
-def test_custom_server_without_probe_is_noop():
-    bridge = MCPBridge()
-    handle = mc._MCPServerHandle('plain', {'command': 'x'})
-    handle.session = _FakeSession()
-    bridge._servers['plain'] = handle
-    assert bridge._cred_probe_spec('plain') is None
-    assert bridge._run_cred_probe('plain') is None
 
 
 # ── Dual-defense: an empty pattern list still falls back to defaults ──

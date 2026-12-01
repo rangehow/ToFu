@@ -85,6 +85,11 @@ def artifact_name(version: str) -> str:
     return f'Tofu-{version}-linux-x86_64.tar.gz'
 
 
+def node_artifact_name(version: str, arch: str = 'x86_64') -> str:
+    """The standalone Rust ``tofu-node`` filename published for Linux."""
+    return f'tofu-node-{version}-linux-{arch}'
+
+
 def start(reason: str = 'manual') -> dict:
     """Kick a background build (single-flight). Returns the current state."""
     global _worker
@@ -194,6 +199,10 @@ def _pipeline(workdir: str, version: str, sha: str, log_fh) -> str:
     # 3. Icons (hard requirement of the build — CI fails fast without them).
     _sh(f'{vpy} scripts/gen_desktop_icons.py', log_fh, cwd=src)
 
+    # 3b. Rust tofu-node binary (embedded by tofu.spec when present so the
+    #     packaged desktop app launches Rust tofu-node by default).
+    _build_rust_node(src, workdir, log_fh)
+
     # 4. PyInstaller (tofu.spec at the snapshot root).
     dist = os.path.join(workdir, 'dist')
     _sh(f'{vpy} -m PyInstaller tofu.spec --distpath {dist} '
@@ -269,6 +278,46 @@ def _record_built_artifact(dist: str, version: str, sha: str, log_fh) -> None:
     })
     logger.info('[DesktopDist] built %s (%d bytes, sha256 %.12s)',
                 name, size, sha256)
+    for rel in (os.path.join('Tofu', '_internal', 'tofu-node'),
+                os.path.join('Tofu', 'tofu-node')):
+        bundled_node = os.path.join(dist, rel)
+        if os.path.isfile(bundled_node) and os.access(bundled_node, os.X_OK):
+            node_entry = store.stage_node_binary(
+                bundled_node,
+                version=version,
+                os_key='linux',
+                arch='x86_64',
+                source='built',
+                filename=node_artifact_name(version, 'x86_64'),
+                git_sha=sha,
+            )
+            logger.info('[DesktopDist] staged Rust node %s (%d bytes, sha256 %.12s)',
+                        node_entry['filename'], node_entry['size'], node_entry['sha256'])
+            break
+
+
+def _build_rust_node(src: str, workdir: str, log_fh) -> str | None:
+    """Compile ``packages/tofu-node`` inside the clean snapshot when cargo exists."""
+    manifest = os.path.join(src, 'packages', 'tofu-node', 'Cargo.toml')
+    if not os.path.isfile(manifest) or not shutil.which('cargo'):
+        return None
+    target_dir = os.path.join(workdir, 'cargo-node-target')
+    env = inherited_child_environment()
+    env['CARGO_TARGET_DIR'] = target_dir
+    _sh(
+        f'cargo build --release --locked --offline '
+        f'--manifest-path {shlex.quote(manifest)} --bin tofu-node',
+        log_fh,
+        cwd=src,
+        env=env,
+    )
+    built = os.path.join(target_dir, 'release', 'tofu-node')
+    if not os.path.isfile(built):
+        raise RuntimeError('cargo build produced no tofu-node binary')
+    expected = os.path.join(src, 'packages', 'tofu-node', 'target', 'release', 'tofu-node')
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    shutil.copy2(built, expected)
+    return expected
 
 
 def _tofu_search_source() -> str:
@@ -403,4 +452,4 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-__all__ = ['start', 'state', 'is_running', 'artifact_name']
+__all__ = ['start', 'state', 'is_running', 'artifact_name', 'node_artifact_name']

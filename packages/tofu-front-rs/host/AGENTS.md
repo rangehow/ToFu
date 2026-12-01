@@ -20,12 +20,30 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
 
 ## Boundaries
 
-- `FrontHost` owns `/api/v4/conversation-events` and
-  `/api/v4/conversations/{id}/events` natively whenever
+- `FrontHost` owns `/api/v4/conversation-events`,
+  `/api/v4/conversations/{id}/events`, and the native Rust HTTP domain router
+  (`routes/mod.rs`, mounted AFTER `AuthGate` and BEFORE `proxy()`) whenever
   `TOFU_STORAGE_CONNECTION_FILE` attaches a `StorageV2Client` (sharing one
-  storage client pool with `StorageAuth`); without a storage connection those
-  routes stay transparently proxied to the upstream application. Production
-  front-door selection and cutover wiring remain a separate wave decision.
+  storage client pool across `StorageAuth`, `ConversationSse`, and
+  `NativeRoutes`); without a storage connection those routes stay transparently
+  proxied to the upstream application.
+- `routes/mod.rs` is the Phase 5 strangler-highway router:
+  - `routes/meta.rs`: `GET`/`HEAD` `/api/v4/meta` (contract constants from
+    `contracts/api_v4.yaml` + `tofu_storage_client::contract()`) and
+    `GET`/`HEAD` `/api/v4/auth/mode` (`credential.exists` + `auth_mode.rs` +
+    conditional weak `ETag`).
+  - `routes/conversations.rs`: `GET`/`HEAD` `/api/v4/conversations` (owner-scoped
+    catalog page, strong `ETag`, `X-Total-Count`, `Cache-Control: private, max-age=5`,
+    best-effort `worker_job.active.list` busy projection, optional `prefetch`),
+    `GET`/`HEAD` `/api/v4/conversations/{id}` (single conversation read with
+    complete-read windowed fallback + conditional weak `ETag`, excluding static
+    `pending-resume` and `search`), `GET`/`HEAD` `/api/v4/conversations/{id}/turns/rounds`,
+    `GET`/`HEAD` `/api/v4/conversations/{id}/turns/history` (`segmentPayload=full`
+    natively; `segmentPayload=refs` proxied), and `GET`/`HEAD`
+    `/api/v4/conversations/{id}/turns/{turnId}` (`turn.get` with read adapters;
+    legacy un-normalized rows fall through to proxy). `DELETE /api/v4/conversations/{id}`
+    stays proxied because it aborts active tasks on the resident execution host,
+    publishes push invalidations, and cancels desktop device waits.
 - `static_http.rs` implements deterministic strong Adler-32 `ETag`
   (`"<mtime>-<size>-<adler32>"`, matching `lib/static_serving.py`), RFC 9110
   HTTP-date parsing/formatting, `If-None-Match`/`If-Modified-Since` -> `304`,

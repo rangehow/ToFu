@@ -1,10 +1,10 @@
-"""Record the Python bridge's outcomes on a recorded MCP session as the Rust golden file.
+"""Record the Rust MCP bridge's outcomes on a recorded MCP session as the golden file.
 
-Usage (repository root): ``.venv/bin/python3 packages/tofu-mcp/scripts/gen_session_golden.py``.
-Connects ``lib.mcp.client.MCPBridge`` to tests/fixtures/mcp_sessions/replay_server.py
+Usage (repository root): ``TOFU_MCP_HOST_BIN=<path> .venv/bin/python3 packages/tofu-mcp/scripts/gen_session_golden.py``.
+Connects ``RustMCPBridge`` (``tofu-mcp-host``) to tests/fixtures/mcp_sessions/replay_server.py
 with hope_like.json and writes every call's relay-encoded result (or failure
 category) to packages/tofu-mcp/tests/fixtures/hope_like.golden.json, which
-``tests/recorded_session.rs`` compares with the Rust client byte for byte.
+``tests/recorded_session.rs`` verifies byte for byte.
 """
 from __future__ import annotations
 
@@ -39,18 +39,32 @@ CALLS = [
 
 def main() -> int:
     from lib.mcp.bridge_relay import _encode_result, _error_kind
-    import lib.mcp.client._bridge as bridge_module
-    import lib.tools.hope_queue_policy_launcher as launcher
+    from lib.mcp.rust_host import (
+        RustMCPBridge,
+        RustMCPHost,
+        default_host_settings,
+        host_binary,
+    )
 
+    binary = host_binary()
+    if not binary:
+        raise RuntimeError(
+            'tofu-mcp-host binary not found; build packages/tofu-mcp or set TOFU_MCP_HOST_BIN'
+        )
     scratch = Path(tempfile.mkdtemp())
-    os.environ['TOFU_MCP_CACHE_DIR'] = str(scratch / 'cache')
-    launcher.policy_path = lambda owner: '/nonexistent/HOPE_QUEUE_POLICY.json'
+    env = {**os.environ, 'TOFU_MCP_CACHE_DIR': str(scratch / 'cache')}
     shim = scratch / 'hope-mcp'
     shim.write_text(f'#!/bin/sh\nexec {sys.executable} {SESSIONS / "replay_server.py"} '
                     f'{SESSIONS / "hope_like.json"} "" {scratch / "state"}\n', encoding='utf-8')
     shim.chmod(0o755)
-    bridge = bridge_module.MCPBridge(owner_user_id=1)
-    bridge._stored_server_config = lambda name, refresh_browser=False: (None, None)
+    host = RustMCPHost(binary, env=env)
+    settings = {
+        **default_host_settings(),
+        'runtime_base': str(scratch / 'runtime'),
+        'policy_path_template': '/nonexistent/HOPE_QUEUE_POLICY.json',
+    }
+    host.call('configure', settings)
+    bridge = RustMCPBridge(host, owner_user_id=1)
     bridge.connect_server('hope', {'command': str(shim)})
     outcomes = []
     try:
@@ -64,6 +78,7 @@ def main() -> int:
         rows = [[name, json.loads(json.dumps(info)), disabled] for name, info, disabled in bridge.tool_index_rows()]
     finally:
         bridge.disconnect_all()
+        host.close()
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps({'calls': outcomes, 'tool_index_rows': rows}, ensure_ascii=False, indent=1) + '\n',
                    encoding='utf-8')

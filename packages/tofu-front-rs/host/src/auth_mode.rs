@@ -18,8 +18,25 @@ pub enum AuthMode {
     MultiUser,
 }
 
+/// Resolved auth-mode state, matching `lib/auth_mode.py:AuthModeState`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuthModeState {
+    pub mode: AuthMode,
+    pub since: f64,
+    pub set_by: String,
+    pub source: &'static str,
+}
+
 impl AuthMode {
-    fn parse(value: &str) -> Option<Self> {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Private => "private",
+            Self::MultiUser => "multi-user",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "open" | "public" | "none" | "off" | "disabled" | "no-auth" | "noauth" => {
                 Some(Self::Open)
@@ -32,15 +49,30 @@ impl AuthMode {
 
     /// `TOFU_AUTH_MODE` wins, then `data/config/auth.json`, then `open`.
     pub fn current() -> Self {
+        Self::current_state().mode
+    }
+
+    /// Resolve the full auth-mode state (`lib/auth_mode.py:_resolve`).
+    pub fn current_state() -> AuthModeState {
         if let Ok(value) = std::env::var("TOFU_AUTH_MODE") {
             if let Some(mode) = Self::parse(&value) {
-                return mode;
+                return AuthModeState {
+                    mode,
+                    since: 0.0,
+                    set_by: "env".to_owned(),
+                    source: "env",
+                };
             }
         }
-        if let Some(mode) = read_file_mode() {
-            return mode;
+        if let Some(state) = read_file_state() {
+            return state;
         }
-        Self::Open
+        AuthModeState {
+            mode: Self::Open,
+            since: 0.0,
+            set_by: "default".to_owned(),
+            source: "default",
+        }
     }
 
     pub fn requires_credential(self) -> bool {
@@ -48,23 +80,75 @@ impl AuthMode {
     }
 }
 
-fn read_file_mode() -> Option<AuthMode> {
+fn read_file_state() -> Option<AuthModeState> {
     let path = auth_config_path();
     let text = std::fs::read_to_string(path).ok()?;
     let document: Value = serde_json::from_str(&text).ok()?;
-    document
+    let obj = document.as_object()?;
+    let mode = obj
         .get("mode")
         .and_then(Value::as_str)
-        .and_then(AuthMode::parse)
+        .and_then(AuthMode::parse)?;
+    let since = match obj.get("since") {
+        Some(Value::Number(num)) => num.as_f64().unwrap_or(0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let since = if since.is_finite() { since } else { 0.0 };
+    let set_by: String = match obj.get("set_by") {
+        Some(Value::String(text)) => text.chars().take(80).collect(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string().chars().take(80).collect(),
+    };
+    Some(AuthModeState {
+        mode,
+        since,
+        set_by,
+        source: "file",
+    })
 }
 
-fn auth_config_path() -> PathBuf {
-    let base = std::env::var("TOFU_DATA_DIR")
+fn dir_is_populated(path: &std::path::Path) -> bool {
+    std::fs::read_dir(path)
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some()
+}
+
+/// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/config_dir.py:CONFIG_DIR`.
+pub(crate) fn auth_config_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("TOFU_DATA_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            return if path.file_name().is_some_and(|name| name == "data") {
+                path.join("config").join("auth.json")
+            } else {
+                path.join("data").join("config").join("auth.json")
+            };
+        }
+    }
+    let layout = std::env::var("TOFU_DATA_LAYOUT")
+        .unwrap_or_else(|_| "auto".to_owned())
+        .trim()
+        .to_ascii_lowercase();
+    let intree = PathBuf::from("data");
+    if layout == "intree" || (layout != "xdg" && dir_is_populated(&intree)) {
+        return intree.join("config").join("auth.json");
+    }
+    let xdg_base = std::env::var("XDG_DATA_HOME")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("data"));
-    base.join("config").join("auth.json")
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+            PathBuf::from(home).join(".local").join("share")
+        });
+    xdg_base
+        .join("Tofu")
+        .join("data")
+        .join("config")
+        .join("auth.json")
 }
 
 pub fn open_mode_allows_remote() -> bool {

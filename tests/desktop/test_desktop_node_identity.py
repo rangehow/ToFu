@@ -32,16 +32,8 @@ def shared_home(tmp_path, monkeypatch):
 
 
 def _on_host(monkeypatch, machine_id, hostname, container=''):
-    binary = str(built_node_binary())
-    monkeypatch.setattr(
-        host_identity,
-        'identity',
-        lambda **_kw: host_identity._run_host_identity(
-            binary=binary,
-            simulate_host=(machine_id, hostname, container),
-            platform='linux',
-        ),
-    )
+    monkeypatch.setattr(host_identity, '_SIMULATE_HOST', (machine_id, hostname, container))
+    monkeypatch.setattr(host_identity, '_SIMULATE_PLATFORM', 'linux')
 
 
 def test_two_containers_sharing_one_config_get_distinct_stable_ids(shared_home, monkeypatch):

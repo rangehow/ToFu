@@ -217,14 +217,22 @@ def test_one_simulated_installation_keeps_two_service_attachments(tmp_path, monk
 
 
 def test_legacy_migration_keeps_another_attachment_and_permission_choices(tmp_path, monkeypatch):
-    from lib.desktop_agent import config
+    from lib.desktop_agent import config, host_identity
     from lib.desktop_agent._permissions import safe_default
+    from lib.desktop_wire import node_protocol
     from lib.desktop_wire.node_protocol import attachment_id
+    from tests.support.tofu_node import node_binary as built_node_binary
+
+    binary = str(built_node_binary())
+    monkeypatch.setattr(
+        node_protocol,
+        'node_binary',
+        lambda explicit=None: binary if explicit is None else str(explicit),
+    )
     path = tmp_path / 'desktop.json'
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(path))
-    monkeypatch.setattr(config, '_host', lambda: (
-        'synthetic-host', {'machine': 'fixture', 'hostname': 'fixture', 'container': ''},
-        'synthetic-host'))
+    monkeypatch.setattr(host_identity, '_SIMULATE_HOST', ('fixture', 'fixture', ''))
+    monkeypatch.setattr(host_identity, '_SIMULATE_PLATFORM', 'linux')
     b = {'id': attachment_id('http://127.0.0.1:19002'),
          'url': 'http://127.0.0.1:19002', 'secret': 'fixture-b',
          'candidates': [], 'label': 'B', 'state': 'revoked', 'paired_at': 123}

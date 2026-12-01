@@ -35,6 +35,12 @@ pub struct LoadedContract {
     api_major: i64,
 }
 
+impl LoadedContract {
+    pub fn document(&self) -> &Value {
+        &self.document
+    }
+}
+
 struct ClientOperation {
     client_name: String,
     client_kind: String,

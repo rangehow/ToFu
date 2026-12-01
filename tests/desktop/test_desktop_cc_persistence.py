@@ -33,9 +33,18 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    """Isolate the agent config store in a tmp dir."""
+    """Isolate the agent config store in a tmp dir backed by Rust tofu-node."""
     import desktop.launcher as launcher
     from lib.desktop_agent import config as agent_config
+    from lib.desktop_wire import node_protocol
+    from tests.support.tofu_node import node_binary as built_node_binary
+
+    binary = str(built_node_binary())
+    monkeypatch.setattr(
+        node_protocol,
+        'node_binary',
+        lambda explicit=None: binary if explicit is None else str(explicit),
+    )
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG',
                        str(tmp_path / 'desktop_agent.json'))
     return launcher, agent_config

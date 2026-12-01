@@ -488,10 +488,7 @@ pub fn save_attachment_renew(
                     record.insert("id".into(), prev_id);
                 }
                 let mut merged: Vec<String> = Vec::new();
-                for route in route_list(previous)
-                    .into_iter()
-                    .chain(route_list(&record).into_iter())
-                {
+                for route in route_list(previous).into_iter().chain(route_list(&record)) {
                     if route != target_url && !merged.contains(&route) {
                         merged.push(route);
                     }
@@ -512,10 +509,37 @@ pub fn update_attachment(
     attachment_id: &str,
     fields: Map<String, Value>,
 ) -> Result<Option<Map<String, Value>>, String> {
+    update_attachment_checked(attachment_id, None, fields)
+}
+
+/// Atomically change one attachment, optionally verifying `expected_secret`
+/// and promoting the previous `url` into `candidates` when `url` changes.
+pub fn update_attachment_checked(
+    attachment_id: &str,
+    expected_secret: Option<&str>,
+    fields: Map<String, Value>,
+) -> Result<Option<Map<String, Value>>, String> {
     attachment_transaction(|rows| {
         for row in rows.iter_mut() {
             if let Some(obj) = row.as_object_mut() {
                 if obj.get("id").and_then(Value::as_str) == Some(attachment_id) {
+                    if let Some(expected) = expected_secret {
+                        if obj.get("secret").and_then(Value::as_str) != Some(expected) {
+                            return (None, false);
+                        }
+                    }
+                    if let Some(new_url) = fields.get("url").and_then(Value::as_str) {
+                        let old_url = obj.get("url").and_then(Value::as_str).unwrap_or("");
+                        if new_url != old_url {
+                            let mut merged: Vec<String> = Vec::new();
+                            for route in route_list(obj) {
+                                if route != new_url && !merged.contains(&route) {
+                                    merged.push(route);
+                                }
+                            }
+                            obj.insert("candidates".into(), json!(merged));
+                        }
+                    }
                     obj.extend(fields);
                     return (Some(obj.clone()), true);
                 }
@@ -523,6 +547,70 @@ pub fn update_attachment(
         }
         (None, false)
     })
+}
+
+/// Atomically replace the agent config with an explicit full snapshot.
+pub fn save_snapshot(snapshot: Config) -> Result<Config, String> {
+    update(
+        |cfg| {
+            *cfg = snapshot.clone();
+            snapshot
+        },
+        |_| true,
+    )
+}
+
+/// Read `(enabled, perms)` for tray computer-control state, keeping only canonical
+/// `allow_*` permission keys from `contracts/desktop_node_v1.schema.json`.
+pub fn load_computer_control_from(cfg: &Config) -> (bool, Map<String, Value>) {
+    let Some(cc) = cfg.get("computer_control").and_then(Value::as_object) else {
+        return (false, Map::new());
+    };
+    let enabled = cc.get("enabled").is_some_and(json_truthy);
+    let mut perms = Map::new();
+    if let Some(raw) = cc.get("perms").and_then(Value::as_object) {
+        let key_map = crate::contract::permission_keys();
+        let canonical: Vec<&str> = key_map.values().filter_map(Value::as_str).collect();
+        for key in canonical {
+            if let Some(val) = raw.get(key) {
+                perms.insert(key.to_string(), Value::Bool(json_truthy(val)));
+            }
+        }
+    }
+    (enabled, perms)
+}
+
+/// Persist tray computer-control state with values coerced to plain booleans.
+pub fn save_computer_control_raw(
+    enabled: bool,
+    perms: &Map<String, Value>,
+) -> Result<Value, String> {
+    let mut coerced = Map::new();
+    for (k, v) in perms {
+        coerced.insert(k.clone(), Value::Bool(json_truthy(v)));
+    }
+    let state = json!({
+        "enabled": enabled,
+        "perms": Value::Object(coerced),
+    });
+    update(
+        |cfg| {
+            cfg.insert("computer_control".into(), state.clone());
+            state
+        },
+        |_| true,
+    )
+}
+
+fn json_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
 }
 
 /// Leave one joined server: drop its attachment; returns whether it existed.

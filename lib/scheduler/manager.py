@@ -22,7 +22,10 @@ from lib.conversation_sync.execution_identity import ManualDetectAdmission
 from lib.identity import PrincipalContext, require_user_id
 from lib.log import audit_log, get_logger, task_log_tag
 from lib.scheduler.contract import DUE_CLAIM_INTERVAL_SECONDS
-from lib.scheduler.cron import cron_matches as _default_cron_matches
+from lib.scheduler.cron import (
+    cron_matches as _default_cron_matches,
+    scheduled_occurrence,
+)
 from lib.scheduler.process_runner import run_bounded_process
 
 from ._rust_bridge import call as _rust_call
@@ -714,6 +717,9 @@ class ScheduledTaskManager:
                 return None, 'Task not found'
 
         logger.info('▶️ Running task "%s" (manual trigger)', task['name'])
+        # One owner-triggered run is its own occurrence: a second click must
+        # execute again even inside the cron slot a scheduled run used.
+        task['_occurrence'] = 'manual:' + datetime.now().isoformat()
         if detect:
             if detect_cancel_event is not None and detect_cancel_event.is_set():
                 return None, 'Task not found'
@@ -850,12 +856,16 @@ class ScheduledTaskManager:
                     claimed = self._claim_due_task(task, now)
                     self._complete_startup_task(str(task['id']))
                     if claimed:
+                        task['_occurrence'] = scheduled_occurrence(
+                            task["schedule"], now)
                         self._dispatch_claimed_task(task)
                 elif kind == 'once_invalid':
                     logger.warning('[Scheduler] invalid once: schedule for task %s: %s — skipping',
                                    task.get('id', '?'), action.get('schedule', ''))
                 elif kind == 'once_due':
                     if self._claim_due_task(task, now):
+                        task['_occurrence'] = scheduled_occurrence(
+                            task['schedule'], now)
                         self._dispatch_claimed_task(task)
                         self.toggle_task(task['id'], user_id=int(task['user_id']), enabled=False)
                 elif kind == 'cron_invalid':
@@ -863,6 +873,8 @@ class ScheduledTaskManager:
                                  task.get('id', '?'), action.get('schedule', ''), action.get('error', ''))
                 elif kind == 'cron_due':
                     if self._claim_due_task(task, now):
+                        task['_occurrence'] = scheduled_occurrence(
+                            task['schedule'], now)
                         self._dispatch_claimed_task(task)
             except Exception as error:
                 from lib.storage import StorageError

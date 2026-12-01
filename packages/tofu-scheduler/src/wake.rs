@@ -171,9 +171,8 @@ pub fn watchdog_review_notice(kind: &str, command: &str, counts: &[(String, Stri
     lines.join("\n")
 }
 
-pub fn watchdog_review_command_id(owner: i64, task_id: &str, minute: &str) -> String {
-    let digest = sha256_hex(&json!([owner, task_id, minute]).to_string());
-    format!("router-watchdog-review:{digest}")
+pub fn watchdog_review_command_id(owner: i64, task_id: &str, occurrence: &str) -> String {
+    crate::manager::watchdog_review_command_id(owner, task_id, occurrence)
 }
 
 pub fn watchdog_review_outcome(disposition: &str, counts: &[(String, String)]) -> (bool, String) {

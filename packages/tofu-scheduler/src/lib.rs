@@ -1283,9 +1283,8 @@ mod python_api {
     }
 
     #[pyfunction]
-    pub fn watchdog_review_command_id(owner: i64, task_id: &str, minute: &str) -> String {
-        let digest = sha256_hex(&json!([owner, task_id, minute]).to_string());
-        format!("router-watchdog-review:{digest}")
+    pub fn watchdog_review_command_id(owner: i64, task_id: &str, occurrence: &str) -> String {
+        manager::watchdog_review_command_id(owner, task_id, occurrence)
     }
 
     #[pyfunction]
@@ -1454,7 +1453,7 @@ mod python_api {
         let read_page = dependency(deps, "read_page")?;
         let record_review = dependency(deps, "record_review")?;
         let wake = dependency(deps, "wake")?;
-        let now_minute = dependency(deps, "now_minute")?;
+        let occurrence = dependency(deps, "occurrence")?;
         let owner_wide_counts = dependency(deps, "owner_wide_counts")?;
         let review_system_key = dependency(deps, "review_system_key")?.extract::<String>()?;
         let default_schedule = dependency(deps, "default_schedule")?.extract::<String>()?;
@@ -1527,9 +1526,9 @@ mod python_api {
                     .to_owned(),
             ));
         }
-        let minute = now_minute.call0()?.extract::<String>()?;
+        let occurrence = occurrence.call0()?.extract::<String>()?;
         let task_id = text_or_empty(task.get_item("id").ok())?;
-        let command_id = watchdog_review_command_id(owner, &task_id, &minute);
+        let command_id = watchdog_review_command_id(owner, &task_id, &occurrence);
         let kind = if periodic { "review" } else { "re-check" };
         let notice = watchdog_review_notice(kind, task, counts.as_any())?;
         let disposition = wake.call1((notice, command_id))?.extract::<String>()?;

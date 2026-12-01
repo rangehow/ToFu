@@ -5,18 +5,21 @@ import time
 import pytest
 
 from lib.storage.errors import StorageError
-from lib.storage.v2_client import _BUSY_COMMAND_ATTEMPTS, StorageV2Client, _SessionPool
+from lib.storage.v2_client import (
+    _BUSY_COMMAND_ATTEMPTS, _LIVE_AUTHORITY_RETRY_BUDGET_S, StorageV2Client,
+    _SessionPool,
+)
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize('supervised', [True, False])
-def test_busy_rotation_preserves_command_identity_without_a_time_window(monkeypatch, supervised):
-    """A rotation can outlast sixteen fast retries and any former window.
+def test_busy_rotation_preserves_command_identity_within_the_live_budget(monkeypatch, supervised):
+    """A rotation can outlast sixteen fast retries and the former fixed window.
 
-    A supervised client rides it while its authority is alive; a standalone
-    client has no liveness witness and keeps its attempt bound. Neither one
-    consults an aggregate deadline, and every replay keeps its receipt.
+    A supervised client rides it while its authority is alive, inside the
+    live-authority budget; a standalone client has no liveness witness and
+    keeps its attempt bound. Every replay keeps its receipt.
     """
     clock = [100.0]
     identities = []
@@ -41,7 +44,8 @@ def test_busy_rotation_preserves_command_identity_without_a_time_window(monkeypa
         if supervised:
             assert client.command('turn.recover', {}, 'recovery-chunk', deadline=2) == {'recovered': 8}
             assert len(identities) == 41
-            assert clock[0] - 100.0 > 45.0  # longer than the former command window
+            # Longer than the former command window, still inside the guardrail.
+            assert 45.0 < clock[0] - 100.0 < _LIVE_AUTHORITY_RETRY_BUDGET_S
         else:
             with pytest.raises(StorageError, match='rotation is draining'):
                 client.command('turn.recover', {}, 'recovery-chunk', deadline=2)

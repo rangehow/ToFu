@@ -7177,5 +7177,18 @@
   "devicesPage.fabric.sshSaved": "SSH-Host {name} wurde gespeichert.",
   "coordinatorProgress.sidebar.stalled": "{count} angehalten",
   "coordinatorProgress.status.stalled": "Angehalten",
-  "projectCoordination.graph.status.ended": "Beendet"
+  "projectCoordination.graph.status.ended": "Beendet",
+  "world.empty.activateOffice": "KI-Büro aktivieren",
+  "world.empty.activating": "Wird gestartet…",
+  "world.empty.openPaper": "Paper- & Forschungsstudio",
+  "world.empty.connectSubs": "KI-Abonnements verbinden",
+  "welcome.studio.officeTitle": "Virtuelles KI-Büro",
+  "welcome.studio.officeDesc": "Beobachten Sie Ihr KI-Team und steuern Sie es per WeChat oder Feishu",
+  "welcome.studio.paperTitle": "Paper- & Forschungsstudio",
+  "welcome.studio.paperDesc": "Verifiziertes Review, Zitatprüfung, zweisprachiges PDF, Podcast & Video",
+  "welcome.studio.deliverableTitle": "Verifizierte Lieferobjekte",
+  "welcome.studio.deliverableDesc": "Starten Sie Paper-Feinschliff, Morph-PPTX oder Erklärvideos",
+  "welcome.studio.deliverablePrompt": "Starte ein verifiziertes Lieferobjekt (Paper-Review & Zitatprüfung / Morph-PPTX / Erklärvideo / Forschungsbericht):\nThema & Ziel:",
+  "welcome.studio.subsTitle": "Abonnements & Geräte",
+  "welcome.studio.subsDesc": "Vereinen Sie ChatGPT-, Claude-, Gemini- & Kimi-Kontingente geräteübergreifend"
 }

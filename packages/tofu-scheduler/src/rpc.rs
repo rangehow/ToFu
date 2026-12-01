@@ -183,6 +183,36 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 Some((y, mo, d, h, mi)) => json!([y, mo, d, h, mi]),
             })
         }
+        "cron.previous_run" => {
+            let expr = req_str(payload, "expression")?;
+            let prev = cron::previous_cron_run_parts(
+                expr,
+                req_i64(payload, "year")? as i32,
+                req_i64(payload, "month")? as u32,
+                req_i64(payload, "day")? as u32,
+                req_i64(payload, "hour")? as u32,
+                req_i64(payload, "minute")? as u32,
+                opt_i64(payload, "max_lookback_days", 366),
+            )
+            .map_err(RpcError::value)?;
+            Ok(match prev {
+                None => Value::Null,
+                Some((y, mo, d, h, mi)) => json!([y, mo, d, h, mi]),
+            })
+        }
+        "cron.scheduled_occurrence" => {
+            let schedule = opt_str(payload, "schedule");
+            let occ = cron::scheduled_occurrence_parts(
+                schedule,
+                req_i64(payload, "year")? as i32,
+                req_i64(payload, "month")? as u32,
+                req_i64(payload, "day")? as u32,
+                req_i64(payload, "hour")? as u32,
+                req_i64(payload, "minute")? as u32,
+            )
+            .map_err(RpcError::value)?;
+            Ok(json!(occ))
+        }
         "cron.describe" => {
             let expr = req_str(payload, "expression")?;
             Ok(json!(cron::describe_cron(expr)))
@@ -395,11 +425,16 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 &counts,
             )))
         }
-        "watchdog.command_id" => Ok(json!(wake::watchdog_review_command_id(
-            req_i64(payload, "owner")?,
-            req_str(payload, "task_id")?,
-            req_str(payload, "minute")?,
-        ))),
+        "watchdog.command_id" => {
+            let occurrence = opt_str_option(payload, "occurrence")
+                .or_else(|| opt_str_option(payload, "minute"))
+                .ok_or_else(|| RpcError::value("missing string field 'occurrence'"))?;
+            Ok(json!(manager::watchdog_review_command_id(
+                req_i64(payload, "owner")?,
+                req_str(payload, "task_id")?,
+                occurrence,
+            )))
+        }
         "watchdog.outcome" => {
             let counts = pairs_from_value(payload.get("counts"));
             let (accepted, text) =

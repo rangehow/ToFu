@@ -63,9 +63,9 @@ defined in `docs/STORAGE_TOFUDB.md`, operational bounds in `docs/STORAGE_OPERATI
   its versioned format and lock; verify the impact-cache,
   impact-selection, landing-verification and storage-process-boundary tests.
 - The Tofu-DB SQLite→native offline migration toolkit lives in the
-  `migration/` subpackage (`lib/storage_authority_sql/migration/`). It is an
+  `migration/` subpackage (`lib/storage/tofudb_migration/`). It is an
   operator-only, explicitly-invoked boundary — never a startup, wire, or live
-  serving path. See `lib/storage_authority_sql/migration/AGENTS.md` for the
+  serving path. See `lib/storage/tofudb_migration/AGENTS.md` for the
   per-module rules. Its generated limits live in
   `lib/storage/generated_tofudb_migration.py`; edit `contracts/tofudb_ir_v1.json`
   and run `scripts/gen_tofudb_ir_contract.py`, never edit the generated module.

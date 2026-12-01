@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["packages/tofu-runtime", "packages/tofu-runtime/vendor/rayon-core", "packages/tofu-manager", "packages/tofu-agent-runtime", "packages/tofu-resource-fabric", "packages/tofu-cli"]
+members = ["packages/tofu-runtime", "packages/tofu-runtime/vendor/rayon-core", "packages/tofu-manager", "packages/tofu-agent-runtime", "packages/tofu-resource-fabric", "packages/tofu-cli", "packages/tofu-licensing"]
 # Existing engines/prototypes retain their independent lock/build authorities.
 # Runtime trees are never members: launcher caches build third-party sdists
 # under data/, and .tofu/ holds nested worktrees with their own roots.

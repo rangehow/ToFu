@@ -2,10 +2,9 @@
 
 A Python signal handler runs on the main thread between bytecodes, even while
 that thread holds a lock. The resident host's handler used to set a
-``threading.Event`` directly; a shard receiving several SIGTERMs in a row
-(``ShardPool.join`` signals twice, ``ResidentService.stop`` once more)
+``threading.Event`` directly; receiving several SIGTERMs in a row
 re-entered ``Event.set`` with the Event's lock already held and hung forever,
-holding up its primary's drain. ``SignalStop`` only writes a byte; a watcher
+holding up drain. ``SignalStop`` only writes a byte; a watcher
 thread runs the request.
 """
 import os

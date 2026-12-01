@@ -18,9 +18,21 @@ from lib.storage_authority_sql.projection_codec import (
     decode_projection_from_storage,
     encode_projection_for_storage,
 )
-from lib.storage_authority_sql.reclaim_policy import requires_offline_compaction
 from lib.storage.protocol import validate_finite_json_numbers
 from lib.storage_authority_sql.adapters.base import Session
+
+
+_BULK_FREELIST_MIN_PAGES = 1_048_576
+_BULK_FREELIST_MIN_RATIO = 0.25
+
+
+def requires_offline_compaction(freelist_pages: int, page_count: int) -> bool:
+    free = max(0, int(freelist_pages))
+    total = max(0, int(page_count))
+    return (
+        free >= _BULK_FREELIST_MIN_PAGES
+        and free / max(1, total) >= _BULK_FREELIST_MIN_RATIO
+    )
 
 
 logger = get_logger(__name__)

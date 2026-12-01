@@ -65,8 +65,9 @@ same lock that records crashes, and counts each observed exit once. Native
 clients bind a runtime-owned recovery resolver before publication. After a
 transient failure, ordinary replay-safe operations pause on that resolver and
 continue on the current client, checking native protocol and owner/tenant
-scope; the wait has no aggregate deadline while the authority is alive
-([client retry contract](STORAGE.md#client-retry-contract)). Replay keeps the
+scope; the wait is bounded by the live-authority retry budget while the
+authority is alive ([client retry contract](STORAGE.md#client-retry-contract)).
+Replay keeps the
 same command ID and payload and uses the existing durable receipt, so a dead
 endpoint is never retried while supervision publishes its replacement.
 Standalone retry counts, protocol/integrity refusal, SQL ambiguous-write rules

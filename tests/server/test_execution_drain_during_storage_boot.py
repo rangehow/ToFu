@@ -48,7 +48,18 @@ def test_stop_during_storage_attach_drains_without_kill(tmp_path):
         record = execution.record()
         started = time.monotonic()
         # No retire_failed_close: a host that needs the kill fails this stop.
-        assert execution.stop(NATIVE_SERVICE_STOP_SECONDS) == ''
+        from serverctl_pkg.resident_service import ServiceOwnerDraining
+        stop_deadline = time.monotonic() + NATIVE_SERVICE_STOP_SECONDS
+        while True:
+            try:
+                assert execution.stop(NATIVE_SERVICE_STOP_SECONDS) == ''
+                break
+            except ServiceOwnerDraining:
+                # A host's command line vanishes before its lease descriptor
+                # closes; the manager's documented policy is a typed retry.
+                if time.monotonic() >= stop_deadline:
+                    raise
+                time.sleep(0.05)
         elapsed = time.monotonic() - started
         assert not execution.state_path.exists()
         assert not execution.host_matches(record)

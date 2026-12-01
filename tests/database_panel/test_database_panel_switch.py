@@ -243,7 +243,7 @@ class MigrationRecoveryTest(unittest.TestCase):
                     'runningTurns': 0, 'projectionCheckpoints': 0}}
 
             with patch.object(switch, 'data_root', return_value=str(root)), \
-                    patch('lib.storage_authority_sql.migration.source_settlement.settle_source',
+                    patch('lib.storage.tofudb_migration.source_settlement.settle_source',
                           side_effect=fake_settle):
                 source = switch._prepare_migration_source(backup)
             self.assertEqual(
@@ -255,14 +255,14 @@ class MigrationRecoveryTest(unittest.TestCase):
     def test_settle_refusal_removes_the_copy(self):
         import tempfile
         from pathlib import Path
-        from lib.storage_authority_sql.migration.source_settlement import SettlementRefused
+        from lib.storage.tofudb_migration.source_settlement import SettlementRefused
 
         with tempfile.TemporaryDirectory() as tmp:
             root = self._data_root(tmp)
             backup = Path(tmp) / 'verified-backup.sqlite3'
             backup.write_bytes(b'backup-bytes')
             with patch.object(switch, 'data_root', return_value=str(root)), \
-                    patch('lib.storage_authority_sql.migration.source_settlement.settle_source',
+                    patch('lib.storage.tofudb_migration.source_settlement.settle_source',
                           side_effect=SettlementRefused('refused')):
                 with self.assertRaises(switch.SwitchError) as ctx:
                     switch._prepare_migration_source(backup)

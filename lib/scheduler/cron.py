@@ -60,6 +60,39 @@ def next_cron_run(cron_expr, from_dt=None, max_lookahead_days=366):
     return datetime(year, month, day, hour, minute, tzinfo=dt.tzinfo)
 
 
+def previous_cron_run(cron_expr, from_dt=None, max_lookback_days=366):
+    """Find the latest datetime at or before ``from_dt`` matching the cron."""
+    if not isinstance(cron_expr, str):
+        raise TypeError('cron expression must be a string')
+    dt = from_dt or datetime.now()
+    parts = _rust_call('cron.previous_run', {
+        'expression': cron_expr,
+        'year': dt.year,
+        'month': dt.month,
+        'day': dt.day,
+        'hour': dt.hour,
+        'minute': dt.minute,
+        'max_lookback_days': int(max_lookback_days),
+    })
+    if parts is None:
+        return None
+    year, month, day, hour, minute = parts
+    return datetime(year, month, day, hour, minute, tzinfo=dt.tzinfo)
+
+
+def scheduled_occurrence(schedule, now=None):
+    """The scheduler occurrence a claim at ``now`` executes."""
+    moment = now or datetime.now()
+    return str(_rust_call('cron.scheduled_occurrence', {
+        'schedule': str(schedule or ''),
+        'year': moment.year,
+        'month': moment.month,
+        'day': moment.day,
+        'hour': moment.hour,
+        'minute': moment.minute,
+    }))
+
+
 def describe_cron(cron_expr):
     """Human-readable description of a cron expression."""
     if not isinstance(cron_expr, str):
@@ -67,4 +100,11 @@ def describe_cron(cron_expr):
     return str(_rust_call('cron.describe', {'expression': cron_expr}))
 
 
-__all__ = ['cron_matches', 'next_cron_run', 'describe_cron', 'validate_cron_expression']
+__all__ = [
+    'cron_matches',
+    'next_cron_run',
+    'previous_cron_run',
+    'scheduled_occurrence',
+    'describe_cron',
+    'validate_cron_expression',
+]

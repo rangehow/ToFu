@@ -10,18 +10,30 @@
 //!   — native Rust replacement for `serverctl.py` over loopback HTTP
 //! - `tofu doctor ...` — native Rust replacement for `serverctl.py doctor`
 //! - `tofu healthcheck ...` — native Rust replacement for `healthcheck.py` (default & `--runtime`)
+//! - `tofu bootstrap ...` — native Rust replacement for `bootstrap.py` / `bootstrap_pkg/launcher.py`
+//! - `tofu install ...` — native Rust replacement for `bootstrap_pkg/{install,process,install_transaction,install_artifacts,python_wheels}.py`
+//! - `tofu repair ...` — native Rust replacement for `bootstrap_pkg/{runtime_checks,runtime_repair}.py`
+//! - `tofu status-page ...` — native Rust replacement for `bootstrap_pkg/status_page.py`
 //! - `tofu version [--json]` — root `VERSION` + Rust binary inventory
 //! - `tofu <serve|engine|db|sql-authority|node|mcp-host|channel-stdio-link|agent-runtime|fabric|xtask> ...`
 //!   — deterministic sibling -> repo target -> `PATH` discovery + Unix `exec`
 
 pub mod approval;
+pub mod bootstrap;
+pub mod bootstrap_install;
+pub mod bootstrap_providers;
+pub mod bootstrap_status;
+pub mod bounded_exec;
 pub mod ctl;
 pub mod dispatch;
 pub mod doctor;
 pub mod healthcheck;
 pub mod http_client;
+pub mod install_tx;
 pub mod login_url;
 pub mod manager_cmd;
+pub mod python_wheels;
+pub mod runtime_repair;
 pub mod support_bundle;
 
 use crate::ctl::CtlConfig;
@@ -204,6 +216,10 @@ Core commands:
   ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle)
   doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
   healthcheck          Project checkout audit or live `--runtime` health probe
+  bootstrap            Smart server launcher with SIGKILL watchdog & bounded dependency repair
+  install <ACTION>     Installer & pre-boot dependency tooling (exec|tx|wheels|artifacts|pip|conda-deps|requirements|mypyc)
+  repair               Verify or transactionally repair the isolated JavaScript (Wasmtime) runtime
+  status-page          Loopback-only bootstrap SSE status page and API configuration form
   version              Print Tofu version and compiled Rust binary inventory
 
 Dispatched Rust subsystem binaries:
@@ -238,6 +254,10 @@ pub fn run(args: &[String]) -> i32 {
         "ctl" => ctl::run(rest),
         "doctor" => run_top_level_doctor(rest),
         "healthcheck" => healthcheck::run(rest),
+        "bootstrap" => bootstrap::run(rest),
+        "install" => bootstrap_install::run_cli(rest),
+        "repair" => runtime_repair::run_cli(rest),
+        "status-page" => bootstrap_status::run_cli(rest),
         other => {
             if let Some(spec) = dispatch::find_dispatched_subcommand(other) {
                 let project = resolve_project_root(None);

@@ -124,3 +124,17 @@ def test_timer_and_executor_rust_rpc_round_trips():
 
     truncated = _rust_bridge.call('timer.truncate_tool_result', {'text': 'z' * 9000})
     assert 'TRUNCATED: 9,000 → 8,000 chars' in truncated
+
+    occ = _rust_bridge.call('cron.scheduled_occurrence', {
+        'schedule': '7,37 * * * *',
+        'year': 2026, 'month': 12, 'day': 1, 'hour': 23, 'minute': 9,
+    })
+    assert occ == '2026-12-01T23:07'
+    cmd1 = _rust_bridge.call('watchdog.command_id', {
+        'owner': 7, 'task_id': 'review-task', 'occurrence': occ,
+    })
+    cmd2 = _rust_bridge.call('watchdog.command_id', {
+        'owner': 7, 'task_id': 'review-task', 'occurrence': '2026-12-01T23:37',
+    })
+    assert cmd1.startswith('router-watchdog-review:')
+    assert cmd1 != cmd2

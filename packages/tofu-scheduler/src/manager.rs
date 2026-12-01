@@ -947,6 +947,20 @@ pub fn service_task_metadata() -> Value {
     })
 }
 
+/// Stable command identity of one Watchdog review occurrence.
+///
+/// A retry of the same scheduler occurrence passes the same `occurrence`, so
+/// the conversation command service replays the first Turn instead of opening
+/// another one; the next cron point passes a different occurrence.
+pub fn watchdog_review_command_id(owner: i64, task_id: &str, occurrence: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let identity = serde_json::json!([owner, task_id, occurrence]).to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(identity.as_bytes());
+    format!("router-watchdog-review:{:x}", hasher.finalize())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,6 +1035,27 @@ mod tests {
         assert_eq!(
             reclaim,
             "reclaim requested: 2 blocks (1.0 MiB) freed over 3 passes since the storage engine started; a pass is running"
+        );
+    }
+
+    #[test]
+    fn watchdog_review_command_id_is_stable_for_one_occurrence() {
+        let first = watchdog_review_command_id(7, "review-task", "2026-12-01T23:07");
+        let retry = watchdog_review_command_id(7, "review-task", "2026-12-01T23:07");
+        assert_eq!(first, retry);
+        assert!(first.starts_with("router-watchdog-review:"));
+        assert_eq!(first.rsplit(':').next().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn watchdog_review_command_id_changes_at_the_next_occurrence() {
+        assert_ne!(
+            watchdog_review_command_id(7, "review-task", "2026-12-01T23:07"),
+            watchdog_review_command_id(7, "review-task", "2026-12-01T23:37")
+        );
+        assert_ne!(
+            watchdog_review_command_id(7, "review-task", "2026-12-01T23:07"),
+            watchdog_review_command_id(8, "review-task", "2026-12-01T23:07")
         );
     }
 }

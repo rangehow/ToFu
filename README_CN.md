@@ -1,21 +1,51 @@
 <p align="center">
   <img src="static/icons/tofu-welcome.svg" width="140" height="160" alt="Tofu logo" /><br/>
   <img src="static/icons/tofu-brand-title.svg" width="280" height="78" alt="Tofu" /><br/>
-  <sub>一套生产 Agent 内核：可嵌入、可独立服务，也可运行完整工作空间。</sub>
+  <sub>你的 24 小时本地 AI 办公室与零幻觉科研交付工坊 — 同时提供可嵌入任意产品的生产级 Agent 内核。</sub>
 </p>
 
 <p align="center">
   <a href="README.md">English</a> ·
+  <a href="site/index.html">产品官网页</a> ·
+  <a href="docs/COMMERCIALIZATION.md">版本与授权</a> ·
   <a href="docs/DEVELOPER_RUNTIME.md">开发者运行时</a> ·
   <a href="docs/README.md">文档导航</a> ·
   <a href="CONTRIBUTING.md">开发指南</a>
 </p>
 
-# Tofu
+# Tofu Studio（豆腐工作室）
 
-Tofu 是一套完整的 Agent 运行时，包含模型路由、流式输出、网页搜索与抓取、MCP、
+**把你的电脑和已经付过钱的所有 AI 订阅，合体成一家 24 小时替你打工的 2D 虚拟公司，以及一套硬门禁、零幻觉的科研与专业交付工坊——100% 本地优先。**
+
+普通 AI 聊天框只会生成“看起来像真的”文字：动辄编造引用、算错实验数据、破坏双栏排版，也无法在你离开电脑时持续推进项目。**Tofu** 将 **2D 动画虚拟办公室 + 微信/飞书/QQ 远程指挥** 与 **代码级硬校验交付流水线** 合二为一，未通过核验绝不放行。
+
+## 五大王牌能力
+
+| 核心引擎 | 解决什么问题 | 为什么不可替代 |
+|---|---|---|
+| **2D 动画虚拟办公室（`#/world`）** | 总负责人（Global Router）→ 项目负责人 → Git Worktree 隔离工位员工 + 自动故障巡检 | 出门直接在微信 / 飞书 / QQ / GitHub 派活，一眼掌握进度、待拍板事项与已完成交付物 |
+| **零幻觉顶会论文与科研工坊** | 面向 ACL / EMNLP / ICLR / NeurIPS / ICML 的 11 阶段断点续跑流水线（[DOCUMENT_PIPELINE.md](docs/DOCUMENT_PIPELINE.md)） | 代码级门禁强制要求 **0 编造数字**（逐项溯源至实验文件）、**OpenAlex/Crossref 真引文核查**、官方年度 LaTeX 模板强校验与 **双盲 A/B** 采纳 |
+| **一站式专业交付工坊** | 双栏保版式 PDF 精译、可编辑 Morph 动效 PPTX、论文双人播客、配音字幕动画讲解视频 | 拖入一篇论文或资料，一站式产出可直接答辩、分享与发表的全套专业成品 |
+| **多订阅聚合 +「API 增金」自动溢出** | 统一纳管 ChatGPT Codex、Claude、Gemini/Antigravity、Kimi 与 Coding Plan 额度 | 确定性分层路由（`主订阅 → 附赠 API 增金 → 自备 Key`），把你花钱买的会员额度榨干 |
+| **真实登录态浏览器扩展 + 多机织网** | Chrome/Edge 扩展直连你已登录的真实标签页；Resource Fabric 将多台电脑与实验室 GPU 织成私有集群 | 畅通登录墙/付费墙/内网系统，零信任 `tofu://` 分布式工作空间跨机调度 |
+
+## 版本矩阵（Open Core + 商业版）
+
+| 版本 | 适用人群 | 核心权益 |
+|---|---|---|
+| **社区版（MIT Open Core）** | 个人体验与开发者 | 完整本地工作空间、`tofu-agent` 运行时与 SDK、`tofu-search`、标准 2D 办公室、全部交付工坊的完整体检摘要与预览导出 |
+| **个人工作室 Pro** | 硕博科研人、独立开发者、一人公司 | 顶会论文 / 双栏 PDF / Morph PPT / 高清视频无水印导出、多订阅自动溢出、免公网配置微信/飞书/Telegram 云中继、最多 5 台设备织网（自带订阅/Key，无算力加价；离线 Ed25519 授权） |
+| **高校课题组 / 团队私有版** | 实验室与研发团队（10–50 席位） | 内网/断网 GPU 服务器一键部署、多用户 PostgreSQL 权限隔离、不限计算节点、课题组共享模板与私有 Overlay 扩展 |
+
+完整商业定位与授权协议见 [商业化与产品化架构](docs/COMMERCIALIZATION.md)，中英双语产品落地页见 [`site/index.html`](site/index.html)，离线 Ed25519 授权引擎与签发 CLI 位于 Rust crate [`packages/tofu-licensing/`](packages/tofu-licensing/)。
+
+---
+
+## 选择接入边界（完整工作室或开发者运行时）
+
+Tofu 同时是一套完整的生产级 Agent 运行时，包含模型路由、流式输出、网页搜索与抓取、MCP、
 代码/项目工具、文档与媒体工具、重试、上下文压缩、取消和结构化事件。其他项目
-现在不需要再 clone 整个仓库才能使用这些能力。
+不需要 clone 整个仓库也能嵌入这些能力。
 
 先选择适合你的接入边界：
 

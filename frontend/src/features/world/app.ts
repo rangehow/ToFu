@@ -25,6 +25,7 @@ import { createPanel, type PanelIdentity } from './panel';
 import type { OpenTarget } from './scene';
 import { createDeliverableOpener, runtimeOpenPorts, type DeliverableOpener } from '../lead-deliverables/open';
 import { mergeDeliverable, reportDeliverable, type LeadDeliverable } from '../lead-deliverables/model';
+import { mountWorldEmptySurface } from '../../surfaces/world-empty';
 
 export type ConversationDock = 'closed' | 'brief';
 /** What the world asks of the application shell; it never reaches into chat chrome itself. */
@@ -42,6 +43,10 @@ export interface WorldShell {
   confirmDefault(conversationId: string, guidanceId: string): Promise<void>;
   dock(mode: ConversationDock): void;
   classic(): void;
+  /** Optional first-run Studio Launchpad actions rendered on a clean empty office floor. */
+  activateOffice?(): Promise<void> | void;
+  openPaper?(): void;
+  openSubscriptions?(): void;
   push: PushPort | null;
 }
 export interface WorldOptions {
@@ -110,14 +115,43 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   });
   const empty = document.createElement('div');
   empty.className = 'w-empty';
-  empty.hidden = true;
-  const emptyText = document.createElement('span');
-  emptyText.textContent = t('world.empty');
-  const emptyRetry = createButton({ label: t('world.brief.retry'), size: 'sm', variant: 'secondary',
-    onClick: () => live.retryDiscovery() });
-  emptyRetry.hidden = true;
-  emptyRetry.dataset.officeDiscoveryRetry = '';
-  empty.append(emptyText, emptyRetry);
+  let activatingOffice = false;
+  const emptyProps = (visible: boolean, loadFailed: boolean) => ({
+    visible,
+    loadFailed,
+    activating: activatingOffice,
+    eyebrow: t('world.title'),
+    title: t(loadFailed ? 'leadOffice.readFailed' : 'world.office.owner'),
+    description: t('world.empty'),
+    classicLabel: t('world.brief.openClassic'),
+    retryLabel: t('world.brief.retry'),
+    activateLabel: shell.activateOffice ? t('world.empty.activateOffice') : undefined,
+    activatingLabel: shell.activateOffice ? t('world.empty.activating') : undefined,
+    openPaperLabel: shell.openPaper ? t('world.empty.openPaper') : undefined,
+    connectSubsLabel: shell.openSubscriptions ? t('world.empty.connectSubs') : undefined,
+  });
+  const emptySurface = mountWorldEmptySurface(
+    empty,
+    emptyProps(false, false),
+    {
+      onClassic: () => shell.classic(),
+      onRetry: () => live.retryDiscovery(),
+      onActivate: shell.activateOffice
+        ? async () => {
+            activatingOffice = true;
+            emptySurface.update(emptyProps(Boolean(live.state.error), live.state.error === 'load-failed'));
+            try {
+              await shell.activateOffice?.();
+            } finally {
+              activatingOffice = false;
+              emptySurface.update(emptyProps(Boolean(live.state.error), live.state.error === 'load-failed'));
+            }
+          }
+        : undefined,
+      onOpenPaper: shell.openPaper ? () => shell.openPaper?.() : undefined,
+      onConnectSubs: shell.openSubscriptions ? () => shell.openSubscriptions?.() : undefined,
+    },
+  );
   // The office's loading card: what share of its first reads has answered, over the already painted floor.
   const loader = document.createElement('div');
   loader.className = 'w-loader';
@@ -381,10 +415,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       const count = t('world.loading.progress', { done, total });
       if (loaderCount.textContent !== count) loaderCount.textContent = count;
     }
-    empty.hidden = !live.state.error;
     const loadFailed = live.state.error === 'load-failed';
-    emptyText.textContent = t(loadFailed ? 'leadOffice.readFailed' : 'world.empty');
-    emptyRetry.hidden = !loadFailed;
+    emptySurface.update(emptyProps(Boolean(live.state.error), loadFailed));
   }
 
   // The floor plan follows the stage, which spans the workspace under the HUD: a docked panel is an inset over
@@ -426,6 +458,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
 
   return {
     dispose() {
+      emptySurface.dispose();
       live.stop();
       journals.dispose();
       resizeObserver?.disconnect();

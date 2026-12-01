@@ -1,0 +1,1962 @@
+//! Native Rust `web_search` and `web_fetch` / `fetch_url` built-in tool adapters.
+//!
+//! Responsibility:
+//! - Pure-Rust HTTP/1.1 + HTTPS/TLS (`rustls` + `ring` + `webpki-roots` + `flate2`)
+//!   fetch client with fail-closed SSRF protection on initial targets AND every
+//!   redirect hop, bounded redirects/body size, explicit proxy routing, and
+//!   immediate `CancelToken` socket shutdown.
+//! - Demand-spawned JSON-lines client (`SearchCliClient`) speaking the
+//!   `tofu-search-cli jsonl` protocol (`query-plan`, `parse-provider`,
+//!   `fuse-rank`, `format-results`, `extract-html`), with pure-Rust fallbacks
+//!   when the `tofu-search-cli` binary is not present.
+//! - Concurrent batch `web_search` and `web_fetch` execution spawning one OS
+//!   thread per query/URL (Design Principle 3: zero CPU/RAM pool caps or
+//!   concurrency semaphores).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use rustls::pki_types::ServerName;
+use serde_json::{json, Value};
+
+use crate::engine::cancel::CancelToken;
+use crate::engine::provider_wire::{
+    read_http1_head, Http1BodyReader, HttpScheme, HttpStreamingTransport, ParsedHttpUrl,
+};
+use crate::engine::types::ToolRun;
+
+use super::command::scrubbed_child_environment;
+
+/// Matches `lib/tools/search.py::WEB_SEARCH_MAX_QUERY_CHARS`.
+pub const WEB_SEARCH_MAX_QUERY_CHARS: usize = 400;
+/// Default maximum raw HTTP response bytes read per fetch (2 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Default maximum extracted characters returned to the model per page/search.
+pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 20_000;
+/// Default maximum HTTP redirect hops followed per fetch.
+pub const DEFAULT_MAX_REDIRECTS: usize = 5;
+/// Default HTTP connect / read / write timeout.
+pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Supported search API response formats for pure-Rust `web_search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchProviderKind {
+    #[default]
+    Auto,
+    Searxng,
+    Tavily,
+    Brave,
+    DuckDuckGo,
+    Gateway,
+}
+
+impl SearchProviderKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "searxng" => Self::Searxng,
+            "tavily" => Self::Tavily,
+            "brave" => Self::Brave,
+            "ddg" | "duckduckgo" => Self::DuckDuckGo,
+            "gateway" => Self::Gateway,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn cli_provider_name(self) -> Option<&'static str> {
+        match self {
+            Self::Searxng => Some("searxng"),
+            Self::Tavily => Some("tavily"),
+            Self::Brave => Some("brave"),
+            Self::DuckDuckGo => Some("ddg"),
+            Self::Gateway => Some("gateway"),
+            Self::Auto => None,
+        }
+    }
+}
+
+/// Explicit configuration for native Rust `web_search` and `web_fetch` tools.
+#[derive(Clone)]
+pub struct WebToolConfig {
+    pub search_cli_bin: Option<PathBuf>,
+    pub search_endpoint: Option<String>,
+    pub search_provider: SearchProviderKind,
+    pub search_api_key: Option<String>,
+    pub proxy_url: Option<String>,
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
+    /// When `false` (production default), `web_fetch` refuses loopback, RFC1918
+    /// private, link-local (including cloud metadata `169.254.169.254`), ULA,
+    /// unspecified, and multicast targets on initial URLs AND every redirect hop.
+    pub allow_private_ips: bool,
+    pub timeout: Duration,
+    pub max_redirects: usize,
+    pub max_body_bytes: usize,
+    pub max_output_chars: usize,
+}
+
+impl Default for WebToolConfig {
+    fn default() -> Self {
+        Self {
+            search_cli_bin: None,
+            search_endpoint: None,
+            search_provider: SearchProviderKind::Auto,
+            search_api_key: None,
+            proxy_url: None,
+            tls_config: None,
+            allow_private_ips: false,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
+        }
+    }
+}
+
+impl fmt::Debug for WebToolConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebToolConfig")
+            .field("search_cli_bin", &self.search_cli_bin)
+            .field("search_endpoint", &self.search_endpoint)
+            .field("search_provider", &self.search_provider)
+            .field(
+                "search_api_key",
+                &self.search_api_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field("proxy_url", &self.proxy_url)
+            .field("allow_private_ips", &self.allow_private_ips)
+            .field("timeout", &self.timeout)
+            .field("max_redirects", &self.max_redirects)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_output_chars", &self.max_output_chars)
+            .finish()
+    }
+}
+
+// ── SSRF / Network validation ────────────────────────────────────────────────
+
+/// Returns `true` if `ip` is a loopback, private, link-local, metadata,
+/// CGNAT, multicast, broadcast, documentation, or unspecified address.
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10
+            let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || octets[0] == 0
+                || is_cgnat
+                || is_benchmark
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+        }
+    }
+}
+
+fn is_forbidden_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "metadata.google.internal"
+        || lower == "metadata"
+}
+
+fn resolve_checked_addrs(
+    parsed: &ParsedHttpUrl,
+    allow_private_ips: bool,
+) -> Result<Vec<SocketAddr>, HttpFetchError> {
+    if !allow_private_ips && is_forbidden_hostname(&parsed.host) {
+        return Err(HttpFetchError::Refused(format!(
+            "URL host {:?} is blocked by SSRF policy",
+            parsed.host
+        )));
+    }
+    if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+        if !allow_private_ips && is_forbidden_ip(ip) {
+            return Err(HttpFetchError::Refused(format!(
+                "URL target IP {ip} is blocked by SSRF policy"
+            )));
+        }
+        return Ok(vec![SocketAddr::new(ip, parsed.port)]);
+    }
+    let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|err| {
+            HttpFetchError::Network(format!("DNS resolution failed for {}: {err}", parsed.host))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(HttpFetchError::Network(format!(
+            "DNS resolution returned no addresses for {}",
+            parsed.host
+        )));
+    }
+    if !allow_private_ips {
+        for addr in &addrs {
+            if is_forbidden_ip(addr.ip()) {
+                return Err(HttpFetchError::Refused(format!(
+                    "resolved IP {} for {:?} is blocked by SSRF policy",
+                    addr.ip(),
+                    parsed.host
+                )));
+            }
+        }
+    }
+    Ok(addrs)
+}
+
+// ── Pure-Rust HTTP/1.1 + HTTPS/TLS client ────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpFetchError {
+    /// Refused before entering network I/O (bad scheme, malformed URL, SSRF block).
+    Refused(String),
+    Cancelled,
+    Network(String),
+}
+
+impl fmt::Display for HttpFetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(msg) => write!(f, "refused: {msg}"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::Network(msg) => write!(f, "network error: {msg}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub final_url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    pub truncated: bool,
+}
+
+struct ResponseHeaders {
+    status: u16,
+    chunked: bool,
+    content_length: Option<u64>,
+    location: Option<String>,
+    content_type: String,
+    content_encoding: String,
+}
+
+fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<ResponseHeaders> {
+    loop {
+        let mut status_line = String::new();
+        let n = reader.read_line(&mut status_line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before HTTP status line",
+            ));
+        }
+        let trimmed = status_line.trim_end_matches(['\r', '\n']);
+        let mut parts = trimmed.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/1.") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid HTTP status line: {trimmed}"),
+            ));
+        }
+        let status: u16 = parts.next().and_then(|c| c.parse().ok()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid HTTP status code: {trimmed}"),
+            )
+        })?;
+        let mut chunked = false;
+        let mut content_length: Option<u64> = None;
+        let mut location: Option<String> = None;
+        let mut content_type = String::new();
+        let mut content_encoding = String::new();
+        let mut header_count = 0usize;
+        loop {
+            header_count += 1;
+            if header_count > 256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many HTTP response headers",
+                ));
+            }
+            let mut line = String::new();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before end of HTTP headers",
+                ));
+            }
+            let header = line.trim_end_matches(['\r', '\n']);
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    if value
+                        .split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                    {
+                        chunked = true;
+                    }
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    if let Ok(len) = value.parse::<u64>() {
+                        content_length = Some(len);
+                    }
+                } else if name.eq_ignore_ascii_case("location") {
+                    location = Some(value.to_owned());
+                } else if name.eq_ignore_ascii_case("content-type") {
+                    content_type = value.to_owned();
+                } else if name.eq_ignore_ascii_case("content-encoding") {
+                    content_encoding = value.to_ascii_lowercase();
+                }
+            }
+        }
+        if status == 100 {
+            continue;
+        }
+        return Ok(ResponseHeaders {
+            status,
+            chunked,
+            content_length: if chunked { None } else { content_length },
+            location,
+            content_type,
+            content_encoding,
+        });
+    }
+}
+
+fn resolve_redirect_url(current: &ParsedHttpUrl, location: &str) -> Result<String, HttpFetchError> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err(HttpFetchError::Refused(
+            "empty redirect Location header".into(),
+        ));
+    }
+    // Reject any explicit non-HTTP(S) RFC 3986 scheme (e.g., `file:`, `ftp:`, `gopher:`)
+    // fail-closed instead of treating it as a relative path!
+    if let Some(colon) = loc.find(':') {
+        let prefix = &loc[..colon];
+        let is_scheme = !prefix.is_empty()
+            && !prefix.contains(['/', '?', '#'])
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if is_scheme {
+            let lower = prefix.to_ascii_lowercase();
+            if (lower == "http" || lower == "https") && loc[colon..].starts_with("://") {
+                return Ok(loc.to_owned());
+            }
+            return Err(HttpFetchError::Refused(format!(
+                "unsupported URL scheme {lower:?} in redirect Location"
+            )));
+        }
+    }
+    let scheme = match current.scheme {
+        HttpScheme::Http => "http",
+        HttpScheme::Https => "https",
+    };
+    if let Some(rest) = loc.strip_prefix("//") {
+        return Ok(format!("{scheme}://{rest}"));
+    }
+    let origin = format!("{scheme}://{}", current.host_header());
+    if loc.starts_with('/') {
+        return Ok(format!("{origin}{loc}"));
+    }
+    let base_dir = match current.path.rfind('/') {
+        Some(idx) => &current.path[..=idx],
+        None => "/",
+    };
+    Ok(format!("{origin}{base_dir}{loc}"))
+}
+
+fn establish_connect_tunnel(
+    stream: &mut TcpStream,
+    authority: &str,
+    cancel: &CancelToken,
+) -> Result<(), HttpFetchError> {
+    if authority.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(HttpFetchError::Refused(
+            "invalid proxy CONNECT authority".into(),
+        ));
+    }
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    if let Err(err) = stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+    {
+        return Err(if cancel.is_cancelled() {
+            HttpFetchError::Cancelled
+        } else {
+            HttpFetchError::Network(format!("proxy CONNECT write failed: {err}"))
+        });
+    }
+    let mut head_bytes = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    const MAX_HEAD: usize = 16 * 1024;
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(if cancel.is_cancelled() {
+                    HttpFetchError::Cancelled
+                } else {
+                    HttpFetchError::Network("proxy closed connection during CONNECT".into())
+                });
+            }
+            Ok(_) => {
+                head_bytes.push(byte[0]);
+                if head_bytes.len() > MAX_HEAD {
+                    return Err(HttpFetchError::Network(
+                        "proxy CONNECT response header exceeded bound".into(),
+                    ));
+                }
+                if head_bytes.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(err) => {
+                return Err(if cancel.is_cancelled() {
+                    HttpFetchError::Cancelled
+                } else {
+                    HttpFetchError::Network(format!("proxy CONNECT read failed: {err}"))
+                });
+            }
+        }
+    }
+    let mut cursor = io::Cursor::new(head_bytes);
+    let head = read_http1_head(&mut cursor)
+        .map_err(|err| HttpFetchError::Network(format!("proxy CONNECT malformed: {err}")))?;
+    if !(200..300).contains(&head.status) {
+        return Err(HttpFetchError::Network(format!(
+            "proxy CONNECT refused with HTTP {}",
+            head.status
+        )));
+    }
+    Ok(())
+}
+
+fn read_bounded_body<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    cancel: &CancelToken,
+) -> Result<(Vec<u8>, bool), HttpFetchError> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(HttpFetchError::Cancelled);
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining == 0 {
+                    truncated = true;
+                    break;
+                }
+                if n > remaining {
+                    out.extend_from_slice(&buf[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err(HttpFetchError::Cancelled);
+                }
+                return Err(HttpFetchError::Network(format!(
+                    "response body read failed: {err}"
+                )));
+            }
+        }
+    }
+    Ok((out, truncated))
+}
+
+fn decompress_body(
+    raw: Vec<u8>,
+    encoding: &str,
+    max_decoded_bytes: usize,
+) -> Result<(Vec<u8>, bool), HttpFetchError> {
+    let enc = encoding.trim();
+    if enc.is_empty() || enc == "identity" {
+        return Ok((raw, false));
+    }
+    let read_capped = |mut decoder: Box<dyn Read>| -> io::Result<(Vec<u8>, bool)> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            let n = decoder.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let remaining = max_decoded_bytes.saturating_sub(out.len());
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            if n > remaining {
+                out.extend_from_slice(&buf[..remaining]);
+                truncated = true;
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok((out, truncated))
+    };
+    if enc.contains("gzip") {
+        let dec = GzDecoder::new(io::Cursor::new(&raw));
+        return read_capped(Box::new(dec))
+            .map_err(|err| HttpFetchError::Network(format!("gzip decode failed: {err}")));
+    }
+    if enc.contains("deflate") {
+        let zlib = ZlibDecoder::new(io::Cursor::new(&raw));
+        if let Ok(res) = read_capped(Box::new(zlib)) {
+            return Ok(res);
+        }
+        let raw_deflate = DeflateDecoder::new(io::Cursor::new(&raw));
+        return read_capped(Box::new(raw_deflate))
+            .map_err(|err| HttpFetchError::Network(format!("deflate decode failed: {err}")));
+    }
+    Ok((raw, false))
+}
+
+fn single_http_roundtrip<S: Read + Write>(
+    mut stream: S,
+    wire_request: &[u8],
+    max_body_bytes: usize,
+    cancel: &CancelToken,
+) -> Result<(ResponseHeaders, Vec<u8>, bool), HttpFetchError> {
+    if let Err(err) = stream.write_all(wire_request).and_then(|()| stream.flush()) {
+        return Err(if cancel.is_cancelled() {
+            HttpFetchError::Cancelled
+        } else {
+            HttpFetchError::Network(format!("request write failed: {err}"))
+        });
+    }
+    let mut reader = BufReader::new(stream);
+    let headers = read_response_headers(&mut reader).map_err(|err| {
+        if cancel.is_cancelled() {
+            HttpFetchError::Cancelled
+        } else {
+            HttpFetchError::Network(format!("response header read failed: {err}"))
+        }
+    })?;
+    if matches!(headers.status, 301 | 302 | 303 | 307 | 308) && headers.location.is_some() {
+        return Ok((headers, Vec::new(), false));
+    }
+    let head = crate::engine::provider_wire::Http1ResponseHead {
+        status: headers.status,
+        chunked: headers.chunked,
+        content_length: headers.content_length,
+        retry_after_secs: None,
+    };
+    let body_reader = Http1BodyReader::new(reader, &head);
+    let (raw, body_trunc) = read_bounded_body(body_reader, max_body_bytes, cancel)?;
+    let (decoded, dec_trunc) = decompress_body(
+        raw,
+        &headers.content_encoding,
+        max_body_bytes.saturating_mul(4).max(max_body_bytes),
+    )?;
+    Ok((headers, decoded, body_trunc || dec_trunc))
+}
+
+/// Execute a pure-Rust HTTP/HTTPS GET or POST request with SSRF protection,
+/// redirect handling, gzip/deflate decoding, and immediate `CancelToken` abort.
+pub fn http_fetch(
+    config: &WebToolConfig,
+    method: &str,
+    url: &str,
+    extra_headers: &[(String, String)],
+    body: Option<&[u8]>,
+    allow_private_override: bool,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, HttpFetchError> {
+    if cancel.is_cancelled() {
+        return Err(HttpFetchError::Cancelled);
+    }
+    let allow_private = config.allow_private_ips || allow_private_override;
+    let proxy = match &config.proxy_url {
+        Some(raw) => {
+            let parsed = ParsedHttpUrl::parse(raw)
+                .map_err(|err| HttpFetchError::Refused(format!("invalid proxy URL: {err:?}")))?;
+            if parsed.scheme != HttpScheme::Http {
+                return Err(HttpFetchError::Refused(
+                    "HTTP proxy URL must use the http:// scheme".into(),
+                ));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let tls_cfg = match &config.tls_config {
+        Some(cfg) => Arc::clone(cfg),
+        None => HttpStreamingTransport::default_tls_config()
+            .map_err(|err| HttpFetchError::Network(format!("TLS init failed: {err:?}")))?,
+    };
+
+    let mut current_url = url.trim().to_owned();
+    let mut current_method = method.to_owned();
+    let mut current_body = body.map(|b| b.to_vec());
+
+    for hop in 0..=config.max_redirects {
+        if cancel.is_cancelled() {
+            return Err(HttpFetchError::Cancelled);
+        }
+        let parsed = ParsedHttpUrl::parse(&current_url).map_err(|err| {
+            HttpFetchError::Refused(format!("invalid URL {current_url:?}: {err:?}"))
+        })?;
+        // Validate SSRF policy on initial request AND every redirect target!
+        let target_addrs = if proxy.is_some() {
+            if !allow_private && is_forbidden_hostname(&parsed.host) {
+                return Err(HttpFetchError::Refused(format!(
+                    "URL host {:?} is blocked by SSRF policy",
+                    parsed.host
+                )));
+            }
+            if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+                if !allow_private && is_forbidden_ip(ip) {
+                    return Err(HttpFetchError::Refused(format!(
+                        "URL target IP {ip} is blocked by SSRF policy"
+                    )));
+                }
+            }
+            Vec::new()
+        } else {
+            resolve_checked_addrs(&parsed, allow_private)?
+        };
+
+        let mut tcp = if let Some(ref p) = proxy {
+            let proxy_addrs: Vec<SocketAddr> = (p.host.as_str(), p.port)
+                .to_socket_addrs()
+                .map_err(|err| HttpFetchError::Network(format!("proxy DNS failed: {err}")))?
+                .collect();
+            connect_first(&proxy_addrs, config.timeout)?
+        } else {
+            connect_first(&target_addrs, config.timeout)?
+        };
+        let _ = tcp.set_read_timeout(Some(config.timeout));
+        let _ = tcp.set_write_timeout(Some(config.timeout));
+        let _ = tcp.set_nodelay(true);
+
+        let cancel_sock = tcp
+            .try_clone()
+            .map_err(|err| HttpFetchError::Network(format!("socket clone failed: {err}")))?;
+        let _cancel_guard = cancel.on_cancel(move || {
+            let _ = cancel_sock.shutdown(Shutdown::Both);
+        });
+        if cancel.is_cancelled() {
+            return Err(HttpFetchError::Cancelled);
+        }
+
+        let request_target = if proxy.is_some() && parsed.scheme == HttpScheme::Http {
+            current_url.as_str()
+        } else {
+            parsed.path.as_str()
+        };
+        let mut wire = Vec::with_capacity(256 + current_body.as_ref().map_or(0, Vec::len));
+        let _ = write!(
+            wire,
+            "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: TofuEngine/1.0\r\nAccept: text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+            parsed.host_header()
+        );
+        for (k, v) in extra_headers {
+            if k.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+                || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+            {
+                return Err(HttpFetchError::Refused(
+                    "invalid control character in request header".into(),
+                ));
+            }
+            if k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("connection")
+                || k.eq_ignore_ascii_case("content-length")
+            {
+                continue;
+            }
+            let _ = write!(wire, "{k}: {v}\r\n");
+        }
+        if let Some(ref payload) = current_body {
+            let _ = write!(wire, "Content-Length: {}\r\n", payload.len());
+        }
+        wire.extend_from_slice(b"\r\n");
+        if let Some(ref payload) = current_body {
+            wire.extend_from_slice(payload);
+        }
+
+        let (headers, resp_body, truncated) = match parsed.scheme {
+            HttpScheme::Http => single_http_roundtrip(tcp, &wire, config.max_body_bytes, cancel)?,
+            HttpScheme::Https => {
+                if proxy.is_some() {
+                    establish_connect_tunnel(&mut tcp, &parsed.authority(), cancel)?;
+                }
+                let server_name = ServerName::try_from(parsed.host.clone()).map_err(|err| {
+                    HttpFetchError::Refused(format!("invalid TLS server name: {err}"))
+                })?;
+                let conn = rustls::ClientConnection::new(Arc::clone(&tls_cfg), server_name)
+                    .map_err(|err| HttpFetchError::Network(format!("TLS init failed: {err}")))?;
+                let tls_stream = rustls::StreamOwned::new(conn, tcp);
+                single_http_roundtrip(tls_stream, &wire, config.max_body_bytes, cancel)?
+            }
+        };
+
+        if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(ref loc) = headers.location {
+                if hop >= config.max_redirects {
+                    return Err(HttpFetchError::Network(format!(
+                        "exceeded maximum redirects ({})",
+                        config.max_redirects
+                    )));
+                }
+                current_url = resolve_redirect_url(&parsed, loc)?;
+                if headers.status == 303 {
+                    current_method = "GET".to_owned();
+                    current_body = None;
+                }
+                continue;
+            }
+        }
+
+        return Ok(HttpResponse {
+            final_url: current_url,
+            status: headers.status,
+            content_type: headers.content_type,
+            body: resp_body,
+            truncated,
+        });
+    }
+
+    Err(HttpFetchError::Network("redirect loop terminated".into()))
+}
+
+fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, HttpFetchError> {
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(HttpFetchError::Network(format!(
+        "TCP connect failed: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no addresses".into())
+    )))
+}
+
+// ── Demand-spawned `tofu-search-cli jsonl` client ────────────────────────────
+
+type PendingSearchSlot = Arc<(Mutex<Option<Result<Value, String>>>, Condvar)>;
+
+struct LiveSearchCli {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child: Mutex<Option<Child>>,
+    reader: Mutex<Option<JoinHandle<()>>>,
+    pending: Arc<Mutex<HashMap<u64, PendingSearchSlot>>>,
+    closed: Arc<AtomicBool>,
+}
+
+/// Thread-safe JSON-lines client to `tofu-search-cli jsonl`.
+pub struct SearchCliClient {
+    binary: PathBuf,
+    next_id: AtomicU64,
+    process: Mutex<Option<Arc<LiveSearchCli>>>,
+}
+
+impl SearchCliClient {
+    pub fn new(binary: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            binary,
+            next_id: AtomicU64::new(1),
+            process: Mutex::new(None),
+        })
+    }
+
+    /// Discover a compiled `tofu-search-cli` binary from an explicit path or
+    /// standard workspace/PATH locations without introducing unregistered env knobs.
+    pub fn discover_binary(explicit: Option<&Path>, repo_hint: Option<&Path>) -> Option<PathBuf> {
+        if let Some(path) = explicit {
+            return is_executable_file(path).then(|| path.to_path_buf());
+        }
+        if let Some(root) = repo_hint {
+            for rel in [
+                "packages/tofu-search/rust/target/release/tofu-search-cli",
+                "packages/tofu-search/rust/target/debug/tofu-search-cli",
+            ] {
+                let candidate = root.join(rel);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("tofu-search-cli");
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn ensure_started(&self) -> Result<Arc<LiveSearchCli>, String> {
+        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            if !existing.closed.load(Ordering::SeqCst) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        if !is_executable_file(&self.binary) {
+            return Err(format!(
+                "tofu-search-cli binary is not executable: {}",
+                self.binary.display()
+            ));
+        }
+
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("jsonl")
+            .env_clear()
+            .envs(scrubbed_child_environment())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: async-signal-safe session/OOM isolation for child.
+            unsafe {
+                cmd.pre_exec(super::command::apply_child_work_process_isolation);
+            }
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("failed spawning tofu-search-cli: {err}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "tofu-search-cli stdin unavailable".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "tofu-search-cli stdout unavailable".to_owned())?;
+
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let pending: Arc<Mutex<HashMap<u64, PendingSearchSlot>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_closed = Arc::clone(&closed);
+        let reader = thread::spawn(move || {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(Ok(line)) = lines.next() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let outcome = if msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                } else {
+                    let err = msg
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tofu-search-cli error")
+                        .to_owned();
+                    Err(err)
+                };
+                if let Some(waiter) = reader_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id)
+                {
+                    let (lock, cv) = &*waiter;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(outcome);
+                    cv.notify_all();
+                }
+            }
+            reader_closed.store(true, Ordering::SeqCst);
+            let remaining: Vec<PendingSearchSlot> = reader_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, s)| s)
+                .collect();
+            for waiter in remaining {
+                let (lock, cv) = &*waiter;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(Err("tofu-search-cli stream closed".into()));
+                cv.notify_all();
+            }
+        });
+
+        let proc = Arc::new(LiveSearchCli {
+            stdin,
+            child: Mutex::new(Some(child)),
+            reader: Mutex::new(Some(reader)),
+            pending,
+            closed,
+        });
+        *slot = Some(Arc::clone(&proc));
+        Ok(proc)
+    }
+
+    pub fn call(&self, op: &str, payload: Value, cancel: &CancelToken) -> Result<Value, String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let proc = self.ensure_started()?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let waiter: PendingSearchSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        proc.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::clone(&waiter));
+
+        let req = json!({ "id": id, "op": op, "payload": payload });
+        let write_res = (|| -> io::Result<()> {
+            let mut bytes = serde_json::to_vec(&req)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            bytes.push(b'\n');
+            let mut guard = proc.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pipe) = guard.as_mut() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "tofu-search-cli stdin closed",
+                ));
+            };
+            pipe.write_all(&bytes)?;
+            pipe.flush()
+        })();
+        if let Err(err) = write_res {
+            proc.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            return Err(format!("failed writing to tofu-search-cli: {err}"));
+        }
+
+        let cancel_waiter = Arc::clone(&waiter);
+        let _cancel_guard = cancel.on_cancel(move || {
+            let (lock, cv) = &*cancel_waiter;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(Err("cancelled".into()));
+                cv.notify_all();
+            }
+        });
+
+        let (lock, cv) = &*waiter;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.take().unwrap_or_else(|| Err("empty response".into()))
+    }
+
+    pub fn close(&self) {
+        let proc = self
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(proc) = proc else {
+            return;
+        };
+        proc.closed.store(true, Ordering::SeqCst);
+        proc.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = reader.join();
+        }
+        if let Some(mut child) = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.wait();
+        };
+    }
+}
+
+impl Drop for SearchCliClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+// ── Pure-Rust HTML extraction & search formatting fallbacks ──────────────────
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '&' {
+            out.push(ch);
+            continue;
+        }
+        let mut entity = String::new();
+        let mut closed = false;
+        while let Some(&next) = chars.peek() {
+            if next == ';' {
+                chars.next();
+                closed = true;
+                break;
+            }
+            if entity.len() >= 12 || !next.is_ascii_alphanumeric() && next != '#' {
+                break;
+            }
+            entity.push(next);
+            chars.next();
+        }
+        if !closed {
+            out.push('&');
+            out.push_str(&entity);
+            continue;
+        }
+        match entity.as_str() {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" | "#39" => out.push('\''),
+            "nbsp" => out.push(' '),
+            num if num.starts_with("#x") || num.starts_with("#X") => {
+                if let Ok(code) = u32::from_str_radix(&num[2..], 16) {
+                    if let Some(c) = char::from_u32(code) {
+                        out.push(c);
+                        continue;
+                    }
+                }
+                out.push('&');
+                out.push_str(&entity);
+                out.push(';');
+            }
+            num if num.starts_with('#') => {
+                if let Ok(code) = num[1..].parse::<u32>() {
+                    if let Some(c) = char::from_u32(code) {
+                        out.push(c);
+                        continue;
+                    }
+                }
+                out.push('&');
+                out.push_str(&entity);
+                out.push(';');
+            }
+            _ => {
+                out.push('&');
+                out.push_str(&entity);
+                out.push(';');
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Rust HTML-to-readable-text extractor used when `tofu-search-cli` is
+/// unavailable or returns null. Strips script/style/svg/comments and normalizes
+/// block boundaries and HTML entities.
+pub fn extract_html_fallback(html: &str) -> (Option<String>, String) {
+    let lower = html.to_ascii_lowercase();
+    let title = lower.find("<title").and_then(|start| {
+        let open_end = lower[start..].find('>')? + start + 1;
+        let close = lower[open_end..].find("</title>")? + open_end;
+        let raw = decode_html_entities(&html[open_end..close]);
+        let trimmed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+
+    let mut stripped = String::with_capacity(html.len() / 2 + 64);
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Skip HTML comments <!-- ... -->
+            if html[i..].starts_with("<!--") {
+                if let Some(end) = html[i + 4..].find("-->") {
+                    i = i + 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            let tag_end = html[i..].find('>').map(|off| i + off);
+            let Some(end_idx) = tag_end else {
+                break;
+            };
+            let tag_inner = html[i + 1..end_idx].trim();
+            let tag_name = tag_inner
+                .trim_start_matches('/')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_closing = tag_inner.starts_with('/');
+            if !is_closing && matches!(tag_name.as_str(), "script" | "style" | "noscript" | "svg") {
+                let close_needle = format!("</{tag_name}");
+                let search_from = end_idx + 1;
+                if let Some(rel) = lower[search_from..].find(&close_needle) {
+                    let close_start = search_from + rel;
+                    if let Some(rel_end) = html[close_start..].find('>') {
+                        i = close_start + rel_end + 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if matches!(
+                tag_name.as_str(),
+                "p" | "br"
+                    | "div"
+                    | "section"
+                    | "article"
+                    | "main"
+                    | "li"
+                    | "tr"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "blockquote"
+                    | "pre"
+            ) {
+                stripped.push('\n');
+            } else {
+                stripped.push(' ');
+            }
+            i = end_idx + 1;
+            continue;
+        }
+        if let Some(ch) = html[i..].chars().next() {
+            stripped.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let decoded = decode_html_entities(&stripped);
+    let mut lines = Vec::new();
+    for line in decoded.lines() {
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            lines.push(collapsed);
+        }
+    }
+    (title, lines.join("\n"))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 {
+        return (String::new(), !text.is_empty());
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (text[..byte_idx].to_owned(), true),
+        None => (text.to_owned(), false),
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else if byte == b' ' {
+            out.push('+');
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn append_query_param(base: &str, key: &str, value: &str) -> String {
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!(
+        "{base}{sep}{}={}",
+        percent_encode(key),
+        percent_encode(value)
+    )
+}
+
+#[derive(Debug, Clone)]
+struct SearchResultRow {
+    title: String,
+    url: String,
+    snippet: String,
+    source: String,
+}
+
+fn parse_search_results_json(body: &str, provider: SearchProviderKind) -> Vec<SearchResultRow> {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    // 1. Standard `{results: [...]}` (SearXNG, Tavily, Gateway)
+    if let Some(arr) = val
+        .get("results")
+        .or_else(|| val.get("data"))
+        .or_else(|| val.get("web").and_then(|w| w.get("results")))
+        .or_else(|| val.get("organic"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let url = item
+                .get("url")
+                .or_else(|| item.get("link"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if url.is_empty() {
+                continue;
+            }
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(url)
+                .trim();
+            let snippet = item
+                .get("snippet")
+                .or_else(|| item.get("content"))
+                .or_else(|| item.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let source = item
+                .get("source")
+                .or_else(|| item.get("engine"))
+                .and_then(Value::as_str)
+                .unwrap_or(match provider {
+                    SearchProviderKind::Searxng => "SearXNG",
+                    SearchProviderKind::Tavily => "Tavily",
+                    SearchProviderKind::Brave => "Brave",
+                    SearchProviderKind::DuckDuckGo => "DuckDuckGo",
+                    SearchProviderKind::Gateway | SearchProviderKind::Auto => "Web",
+                });
+            out.push(SearchResultRow {
+                title: title.to_owned(),
+                url: url.to_owned(),
+                snippet: snippet.to_owned(),
+                source: source.to_owned(),
+            });
+        }
+    }
+
+    // 2. DuckDuckGo Instant Answer `{AbstractText, AbstractURL, RelatedTopics}`
+    if out.is_empty() {
+        if let (Some(text), Some(url)) = (
+            val.get("AbstractText")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+            val.get("AbstractURL")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let title = val
+                .get("Heading")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url);
+            out.push(SearchResultRow {
+                title: title.to_owned(),
+                url: url.to_owned(),
+                snippet: text.to_owned(),
+                source: "DuckDuckGo".to_owned(),
+            });
+        }
+        if let Some(topics) = val.get("RelatedTopics").and_then(Value::as_array) {
+            for topic in topics {
+                let Some(url) = topic.get("FirstURL").and_then(Value::as_str) else {
+                    continue;
+                };
+                let text = topic.get("Text").and_then(Value::as_str).unwrap_or("");
+                let title = text.split(" - ").next().unwrap_or(url);
+                out.push(SearchResultRow {
+                    title: title.to_owned(),
+                    url: url.to_owned(),
+                    snippet: text.to_owned(),
+                    source: "DuckDuckGo".to_owned(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn format_search_results_fallback(
+    query: &str,
+    rows: &[SearchResultRow],
+    max_chars: usize,
+) -> String {
+    if rows.is_empty() {
+        return format!("No results found for query: {query}");
+    }
+    let mut out = format!("Search results for: {query}\n\n");
+    for (idx, row) in rows.iter().enumerate() {
+        use std::fmt::Write as _;
+        let _ = writeln!(out, "[{}] {} ({})", idx + 1, row.title, row.source);
+        let _ = writeln!(out, "URL: {}", row.url);
+        if !row.snippet.is_empty() {
+            let _ = writeln!(out, "{}", row.snippet);
+        }
+        out.push('\n');
+    }
+    let (bounded, truncated) = truncate_chars(out.trim_end(), max_chars);
+    if truncated {
+        format!("{bounded}\n...[truncated]")
+    } else {
+        bounded
+    }
+}
+
+// ── Built-in tool entry points ───────────────────────────────────────────────
+
+fn fetch_single_url(
+    config: &WebToolConfig,
+    search_cli: Option<&Arc<SearchCliClient>>,
+    url: &str,
+    query: Option<&str>,
+    max_chars: usize,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let resp = match http_fetch(config, "GET", url, &[], None, false, cancel) {
+        Ok(r) => r,
+        Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
+        Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
+        Err(HttpFetchError::Network(msg)) => {
+            return ToolRun::Finished {
+                output: format!("Error fetching {url}: {msg}"),
+                is_error: true,
+            };
+        }
+    };
+    if resp.status >= 400 {
+        let preview = String::from_utf8_lossy(&resp.body);
+        let (short, _) = truncate_chars(&preview, 500);
+        return ToolRun::Finished {
+            output: format!(
+                "HTTP {} fetching {}: {}",
+                resp.status, resp.final_url, short
+            ),
+            is_error: true,
+        };
+    }
+
+    let raw_text = String::from_utf8_lossy(&resp.body);
+    let is_html = resp.content_type.to_ascii_lowercase().contains("html")
+        || raw_text.trim_start().starts_with("<!")
+        || raw_text.trim_start().starts_with("<html");
+
+    let (title, mut extracted) = if is_html {
+        let cli_extracted = search_cli.and_then(|cli| {
+            let res = cli
+                .call(
+                    "extract-html",
+                    json!({
+                        "action": "extract_document",
+                        "html": raw_text.as_ref(),
+                        "url": resp.final_url,
+                        "max_chars": max_chars as i64,
+                    }),
+                    cancel,
+                )
+                .ok()?;
+            res.get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        });
+        match cli_extracted {
+            Some(text) => (None, text),
+            None => extract_html_fallback(&raw_text),
+        }
+    } else {
+        (None, raw_text.into_owned())
+    };
+
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+
+    if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+        if let Some(cli) = search_cli {
+            if let Ok(Value::String(passages)) = cli.call(
+                "extract-html",
+                json!({
+                    "action": "select_passages",
+                    "text": extracted,
+                    "query": q,
+                    "max_chars": max_chars as i64,
+                }),
+                cancel,
+            ) {
+                if !passages.trim().is_empty() {
+                    extracted = passages;
+                }
+            }
+        }
+    }
+
+    let (bounded, clipped) = truncate_chars(&extracted, max_chars);
+    let mut header = format!("URL: {}\nStatus: {}\n", resp.final_url, resp.status);
+    if let Some(t) = title {
+        header.push_str(&format!("Title: {t}\n"));
+    }
+    if !resp.content_type.is_empty() {
+        header.push_str(&format!("Content-Type: {}\n", resp.content_type));
+    }
+    header.push('\n');
+    header.push_str(&bounded);
+    if resp.truncated || clipped {
+        header.push_str("\n\n[Content truncated]");
+    }
+    ToolRun::Finished {
+        output: header,
+        is_error: false,
+    }
+}
+
+/// Built-in `web_fetch` / `fetch_url` handler. Supports single `url` or
+/// concurrent batch `urls: [...]` without any worker-pool concurrency cap.
+pub fn tool_web_fetch(
+    config: &WebToolConfig,
+    search_cli: Option<&Arc<SearchCliClient>>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    let max_chars = args
+        .get("max_chars")
+        .or_else(|| args.get("maxChars"))
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(256, 200_000))
+        .unwrap_or(config.max_output_chars);
+    let query = args
+        .get("query")
+        .or_else(|| args.get("prompt"))
+        .and_then(Value::as_str);
+
+    if let Some(urls) = args.get("urls").and_then(Value::as_array) {
+        if urls.is_empty() {
+            return ToolRun::Finished {
+                output: "Error: urls must be a non-empty array".into(),
+                is_error: true,
+            };
+        }
+        let targets: Vec<String> = urls
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .or_else(|| v.get("url").and_then(Value::as_str))
+                    .map(str::to_owned)
+            })
+            .collect();
+        if targets.is_empty() {
+            return ToolRun::Finished {
+                output: "Error: urls contained no valid URL strings".into(),
+                is_error: true,
+            };
+        }
+        let per_budget = (max_chars / targets.len()).max(512);
+        let results: Vec<(String, ToolRun)> = thread::scope(|scope| {
+            let handles: Vec<_> = targets
+                .iter()
+                .map(|target| {
+                    scope.spawn(move || {
+                        let run =
+                            fetch_single_url(config, search_cli, target, query, per_budget, cancel);
+                        (target.clone(), run)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        (
+                            String::new(),
+                            ToolRun::Finished {
+                                output: "Error: fetch worker panicked".into(),
+                                is_error: true,
+                            },
+                        )
+                    })
+                })
+                .collect()
+        });
+        if cancel.is_cancelled() {
+            return ToolRun::Cancelled { entered: true };
+        }
+        let mut sections = Vec::with_capacity(results.len());
+        let mut all_err = true;
+        for (target, run) in results {
+            match run {
+                ToolRun::Finished { output, is_error } => {
+                    if !is_error {
+                        all_err = false;
+                    }
+                    sections.push(format!("=== {target} ===\n{output}"));
+                }
+                ToolRun::RefusedBeforeEntry { reason } => {
+                    sections.push(format!("=== {target} ===\nRefused: {reason}"));
+                }
+                ToolRun::Cancelled { .. } => {
+                    return ToolRun::Cancelled { entered: true };
+                }
+                other => {
+                    sections.push(format!("=== {target} ===\nError: {other:?}"));
+                }
+            }
+        }
+        return ToolRun::Finished {
+            output: sections.join("\n\n"),
+            is_error: all_err,
+        };
+    }
+
+    let Some(url) = args
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolRun::Finished {
+            output: "Error: web_fetch requires url or urls".into(),
+            is_error: true,
+        };
+    };
+    fetch_single_url(config, search_cli, url, query, max_chars, cancel)
+}
+
+#[derive(Debug, Clone)]
+struct SearchQuerySpec {
+    query: String,
+    freshness: Option<String>,
+    vertical: Option<String>,
+    depth: String,
+}
+
+fn execute_single_search(
+    config: &WebToolConfig,
+    search_cli: Option<&Arc<SearchCliClient>>,
+    spec: &SearchQuerySpec,
+    max_chars: usize,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let trimmed = spec.query.trim();
+    if trimmed.is_empty() {
+        return ToolRun::Finished {
+            output: "Error: web_search query must be non-empty".into(),
+            is_error: true,
+        };
+    }
+    if trimmed.chars().count() > WEB_SEARCH_MAX_QUERY_CHARS {
+        return ToolRun::Finished {
+            output: format!(
+                "Error: web_search query exceeds {WEB_SEARCH_MAX_QUERY_CHARS} characters"
+            ),
+            is_error: true,
+        };
+    }
+    let Some(endpoint) = config
+        .search_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolRun::Finished {
+            output: "Error: web_search endpoint is not configured".into(),
+            is_error: true,
+        };
+    };
+
+    // Optional query planning through `tofu-search-cli`.
+    let _plan = search_cli.and_then(|cli| {
+        cli.call(
+            "query-plan",
+            json!({
+                "query": trimmed,
+                "domain": spec.vertical.as_deref().unwrap_or("auto"),
+            }),
+            cancel,
+        )
+        .ok()
+    });
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let (method, target_url, body_bytes) = match config.search_provider {
+        SearchProviderKind::Tavily => {
+            headers.push(("Content-Type".into(), "application/json".into()));
+            let mut payload = json!({
+                "query": trimmed,
+                "search_depth": if spec.depth == "deep" { "advanced" } else { "basic" },
+            });
+            if let Some(ref key) = config.search_api_key {
+                payload["api_key"] = json!(key);
+            }
+            (
+                "POST",
+                endpoint.to_owned(),
+                Some(serde_json::to_vec(&payload).unwrap_or_default()),
+            )
+        }
+        SearchProviderKind::Brave => {
+            if let Some(ref key) = config.search_api_key {
+                headers.push(("X-Subscription-Token".into(), key.clone()));
+            }
+            let mut u = append_query_param(endpoint, "q", trimmed);
+            if let Some(ref f) = spec.freshness {
+                u = append_query_param(&u, "freshness", f);
+            }
+            ("GET", u, None)
+        }
+        SearchProviderKind::Searxng => {
+            let mut u = append_query_param(endpoint, "q", trimmed);
+            u = append_query_param(&u, "format", "json");
+            if let Some(ref f) = spec.freshness {
+                u = append_query_param(&u, "time_range", f);
+            }
+            ("GET", u, None)
+        }
+        SearchProviderKind::DuckDuckGo => {
+            let mut u = append_query_param(endpoint, "q", trimmed);
+            u = append_query_param(&u, "format", "json");
+            ("GET", u, None)
+        }
+        SearchProviderKind::Gateway | SearchProviderKind::Auto => {
+            if let Some(ref key) = config.search_api_key {
+                headers.push(("Authorization".into(), format!("Bearer {key}")));
+            }
+            let mut u = append_query_param(endpoint, "q", trimmed);
+            if let Some(ref f) = spec.freshness {
+                u = append_query_param(&u, "freshness", f);
+            }
+            if let Some(ref v) = spec.vertical {
+                u = append_query_param(&u, "vertical", v);
+            }
+            ("GET", u, None)
+        }
+    };
+
+    // Explicitly configured search endpoints may be local loopback gateways.
+    let resp = match http_fetch(
+        config,
+        method,
+        &target_url,
+        &headers,
+        body_bytes.as_deref(),
+        true,
+        cancel,
+    ) {
+        Ok(r) => r,
+        Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
+        Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
+        Err(HttpFetchError::Network(msg)) => {
+            return ToolRun::Finished {
+                output: format!("Error executing web_search for {trimmed:?}: {msg}"),
+                is_error: true,
+            };
+        }
+    };
+    if resp.status >= 400 {
+        let preview = String::from_utf8_lossy(&resp.body);
+        let (short, _) = truncate_chars(&preview, 500);
+        return ToolRun::Finished {
+            output: format!("Search provider HTTP {}: {}", resp.status, short),
+            is_error: true,
+        };
+    }
+
+    let body_text = String::from_utf8_lossy(&resp.body);
+
+    // Try `tofu-search-cli` parse-provider -> fuse-rank -> format-results pipeline when available.
+    if let Some(cli) = search_cli {
+        let parsed_rows: Option<Vec<Value>> = config
+            .search_provider
+            .cli_provider_name()
+            .and_then(|pname| {
+                cli.call(
+                    "parse-provider",
+                    json!({
+                        "provider": pname,
+                        "body": body_text.as_ref(),
+                    }),
+                    cancel,
+                )
+                .ok()
+            })
+            .and_then(|v| v.as_array().cloned());
+
+        let fallback_rows = if parsed_rows.is_none() {
+            parse_search_results_json(&body_text, config.search_provider)
+        } else {
+            Vec::new()
+        };
+
+        let candidates: Vec<Value> = match parsed_rows {
+            Some(rows) => rows,
+            None => fallback_rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "title": r.title,
+                        "url": r.url,
+                        "snippet": r.snippet,
+                        "source": r.source,
+                    })
+                })
+                .collect(),
+        };
+
+        if !candidates.is_empty() {
+            let ranked = cli
+                .call(
+                    "fuse-rank",
+                    json!({
+                        "query": trimmed,
+                        "batches": [{"source": "web", "rows": candidates}],
+                    }),
+                    cancel,
+                )
+                .ok()
+                .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
+                .unwrap_or(candidates);
+
+            if let Ok(Value::String(formatted)) = cli.call(
+                "format-results",
+                json!({
+                    "query": trimmed,
+                    "results": ranked,
+                    "max_chars": max_chars as i64,
+                }),
+                cancel,
+            ) {
+                if !formatted.trim().is_empty() {
+                    return ToolRun::Finished {
+                        output: formatted,
+                        is_error: false,
+                    };
+                }
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+
+    let rows = parse_search_results_json(&body_text, config.search_provider);
+    ToolRun::Finished {
+        output: format_search_results_fallback(trimmed, &rows, max_chars),
+        is_error: false,
+    }
+}
+
+/// Built-in `web_search` handler. Supports single `query` or concurrent batch
+/// `queries: [{query, freshness?, vertical?, depth?}]` with zero concurrency cap.
+pub fn tool_web_search(
+    config: &WebToolConfig,
+    search_cli: Option<&Arc<SearchCliClient>>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    let max_chars = args
+        .get("max_chars")
+        .or_else(|| args.get("maxChars"))
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(256, 200_000))
+        .unwrap_or(config.max_output_chars);
+    let default_freshness = args
+        .get("freshness")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let default_vertical = args
+        .get("vertical")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let default_depth = args
+        .get("depth")
+        .and_then(Value::as_str)
+        .unwrap_or("standard")
+        .to_owned();
+
+    if let Some(batch) = args.get("queries").and_then(Value::as_array) {
+        if batch.is_empty() {
+            return ToolRun::Finished {
+                output: "Error: web_search queries must be a non-empty array".into(),
+                is_error: true,
+            };
+        }
+        let specs: Vec<SearchQuerySpec> = batch
+            .iter()
+            .map(|entry| {
+                let query = entry
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let freshness = entry
+                    .get("freshness")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| default_freshness.clone());
+                let vertical = entry
+                    .get("vertical")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| default_vertical.clone());
+                let depth = entry
+                    .get("depth")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| default_depth.clone());
+                SearchQuerySpec {
+                    query,
+                    freshness,
+                    vertical,
+                    depth,
+                }
+            })
+            .collect();
+
+        let per_budget = (max_chars / specs.len()).max(512);
+        // Design Principle 3: launch every query in the batch concurrently on its
+        // own OS thread with zero worker-pool / CPU / RAM concurrency caps.
+        let results: Vec<(String, ToolRun)> = thread::scope(|scope| {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|spec| {
+                    scope.spawn(move || {
+                        let run =
+                            execute_single_search(config, search_cli, spec, per_budget, cancel);
+                        (spec.query.clone(), run)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        (
+                            String::new(),
+                            ToolRun::Finished {
+                                output: "Error: search worker panicked".into(),
+                                is_error: true,
+                            },
+                        )
+                    })
+                })
+                .collect()
+        });
+        if cancel.is_cancelled() {
+            return ToolRun::Cancelled { entered: true };
+        }
+        let mut sections = Vec::with_capacity(results.len());
+        let mut all_err = true;
+        for (q, run) in results {
+            match run {
+                ToolRun::Finished { output, is_error } => {
+                    if !is_error {
+                        all_err = false;
+                    }
+                    sections.push(format!("## Query: {q}\n{output}"));
+                }
+                ToolRun::RefusedBeforeEntry { reason } => {
+                    sections.push(format!("## Query: {q}\nRefused: {reason}"));
+                }
+                ToolRun::Cancelled { .. } => {
+                    return ToolRun::Cancelled { entered: true };
+                }
+                other => {
+                    sections.push(format!("## Query: {q}\nError: {other:?}"));
+                }
+            }
+        }
+        return ToolRun::Finished {
+            output: sections.join("\n\n"),
+            is_error: all_err,
+        };
+    }
+
+    let Some(query) = args.get("query").and_then(Value::as_str) else {
+        return ToolRun::Finished {
+            output: "Error: web_search requires query or queries".into(),
+            is_error: true,
+        };
+    };
+    let spec = SearchQuerySpec {
+        query: query.to_owned(),
+        freshness: default_freshness,
+        vertical: default_vertical,
+        depth: default_depth,
+    };
+    execute_single_search(config, search_cli, &spec, max_chars, cancel)
+}

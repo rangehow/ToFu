@@ -298,3 +298,27 @@ def test_tofu_dispatch_missing_binary_fails_closed(tofu_binary: Path, tmp_path: 
     assert 'tofu xtask' in completed.stderr
     assert 'tofu-xtask' in completed.stderr
     assert 'packages/tofu-xtask' in completed.stderr
+
+
+def test_tofu_bootstrap_install_repair_and_status_page_subcommands(tofu_binary: Path, tmp_path: Path):
+    for sub, expected in (
+        ('bootstrap', 'normal managed startup'),
+        ('install', 'Installer and pre-boot dependency subcommands'),
+        ('repair', 'JavaScript (Wasmtime) native runtime'),
+        ('status-page', 'loopback-only bootstrap status page'),
+    ):
+        res = subprocess.run(
+            [str(tofu_binary), sub, '--help'],
+            cwd=REPO, capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert res.returncode == 0, (sub, res.stdout, res.stderr)
+        assert expected in res.stdout, (sub, res.stdout)
+
+    # Verify `tofu install deps-json` matches the bootstrap manifest.
+    deps = subprocess.run(
+        [str(tofu_binary), 'install', 'deps-json'],
+        cwd=REPO, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert deps.returncode == 0, deps.stderr
+    from bootstrap_pkg.install import _CONDA_PYTHON_DEPS
+    assert json.loads(deps.stdout) == list(_CONDA_PYTHON_DEPS)

@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="tofu">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <base href="/">
+  <title>Tofu UI Lab — Fast Visual Workbench</title>
+  <link rel="stylesheet" href="/frontend/src/styles/fonts.css">
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/settings.css">
+  <link rel="stylesheet" href="/static/project-integration.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/27-world-office.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/38-devices.css">
+  <link rel="stylesheet" href="/frontend/src/conversation/ui/conversation-surface.css">
+  <style>
+    /* Lab-only isolation helpers: never affect production CSS tokens or cascades. */
+    html[data-lab-loading="1"] body { opacity: 0; }
+    .lab-world-stage {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--world-backdrop, #2a1d13);
+    }
+    .lab-world-floor {
+      position: relative;
+      flex: 1;
+      overflow: hidden;
+      background:
+        repeating-linear-gradient(
+          0deg,
+          rgba(164, 126, 84, 0.22) 0px,
+          rgba(164, 126, 84, 0.22) 26px,
+          rgba(110, 78, 48, 0.26) 26px,
+          rgba(110, 78, 48, 0.26) 27px
+        ),
+        linear-gradient(180deg, #b88f64 0%, #a97f55 100%);
+    }
+  </style>
+</head>
+<body data-lab-ready="0">
+<script>
+(async function bootUiLab() {
+  'use strict';
+  const params = new URLSearchParams(location.search);
+  const scene = params.get('scene') || 'shell-welcome';
+  const theme = params.get('theme') || 'tofu';
+  const lang = params.get('lang') || 'zh';
+
+  document.documentElement.setAttribute('data-theme', theme);
+  document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+  document.documentElement.dataset.labScene = scene;
+
+  const [shellHtml, paperHtml, generalSettingsHtml, locale] = await Promise.all([
+    fetch('/index.html').then(r => r.text()),
+    fetch('/frontend/src/application-shell/fragments/paper_workspace.html').then(r => r.text()),
+    fetch('/static/settings_panels/general.html').then(r => r.text()),
+    fetch(`/frontend/src/i18n/locales/${lang === 'en' ? 'en' : 'zh'}.json`).then(r => r.json()),
+  ]);
+
+  function tr(key, fallback) {
+    return (locale && Object.prototype.hasOwnProperty.call(locale, key))
+      ? locale[key]
+      : (fallback || key);
+  }
+
+  function hydrateI18n(root) {
+    root.querySelectorAll('[data-i18n]').forEach(el => {
+      const k = el.getAttribute('data-i18n');
+      if (k && Object.prototype.hasOwnProperty.call(locale, k)) el.textContent = locale[k];
+    });
+    root.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+      const k = el.getAttribute('data-i18n-placeholder');
+      if (k && Object.prototype.hasOwnProperty.call(locale, k)) el.setAttribute('placeholder', locale[k]);
+    });
+    root.querySelectorAll('[data-i18n-title]').forEach(el => {
+      const k = el.getAttribute('data-i18n-title');
+      if (k && Object.prototype.hasOwnProperty.call(locale, k)) el.setAttribute('title', locale[k]);
+    });
+    root.querySelectorAll('[data-i18n-aria-label]').forEach(el => {
+      const k = el.getAttribute('data-i18n-aria-label');
+      if (k && Object.prototype.hasOwnProperty.call(locale, k)) el.setAttribute('aria-label', locale[k]);
+    });
+  }
+
+  function mountShellBase() {
+    const parsed = new DOMParser().parseFromString(shellHtml, 'text/html');
+    parsed.querySelectorAll('script').forEach(s => s.remove());
+    document.body.replaceChildren(...parsed.body.childNodes);
+    document.body.dataset.workspace = 'chat';
+    if (window.innerWidth <= 768) {
+      document.getElementById('sidebar')?.classList.add('collapsed');
+    }
+    // Insert fragments & settings panels in place of server comment placeholders
+    const comments = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT);
+    let node;
+    while ((node = walker.nextNode())) comments.push(node);
+    for (const c of comments) {
+      const val = c.nodeValue || '';
+      if (val.includes('APPLICATION_SHELL_FRAGMENT:paper_workspace')) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = paperHtml;
+        c.replaceWith(...tmp.childNodes);
+      } else if (val.includes('SETTINGS_PANEL:general')) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = generalSettingsHtml;
+        c.replaceWith(...tmp.childNodes);
+      }
+    }
+    hydrateI18n(document.body);
+    // Simulate realistic model label & sidebar items
+    const psLabel = document.querySelector('#presetToggle .ps-label');
+    if (psLabel) psLabel.textContent = 'Claude Sonnet 4.6';
+    const netMs = document.querySelector('#netLatencyBadge .net-ms');
+    const netBadge = document.getElementById('netLatencyBadge');
+    if (netMs) netMs.textContent = '12ms';
+    if (netBadge) netBadge.dataset.state = 'good';
+    const devicesStatus = document.querySelector('[data-devices-pill-status]');
+    if (devicesStatus) devicesStatus.textContent = lang === 'en' ? '1/1 ready' : '1/1 台可用';
+    const convList = document.getElementById('convList');
+    if (convList) {
+      convList.innerHTML = `
+        <div class="conv-item active" data-conv-id="lab-1">
+          <div class="conv-item-title">${lang === 'en' ? 'Frontend architecture review' : '前端架构与视觉升级'}</div>
+        </div>
+        <div class="conv-item" data-conv-id="lab-2">
+          <div class="conv-item-title">${lang === 'en' ? 'TofuDB benchmark analysis' : 'TofuDB 性能基准对比'}</div>
+        </div>
+        <div class="conv-item" data-conv-id="lab-3">
+          <div class="conv-item-title">${lang === 'en' ? 'Paper literature digest' : '本周论文速览与笔记'}</div>
+        </div>
+      `;
+    }
+  }
+
+  function populateConversationBar(active) {
+    const strip = document.getElementById('convStatusStrip');
+    const nav = document.getElementById('turnNav');
+    if (!strip || !nav) return;
+    if (active) {
+      strip.dataset.hasTurns = 'true';
+      nav.dataset.empty = 'false';
+      nav.innerHTML = `
+        <button type="button" class="ctx-health-bar" id="contextHealthBar" data-zone="ok">
+          <span class="ctx-meter-label">${tr('conversationBar.context', '上下文')}</span>
+          <span class="ctx-meter-track"><span class="ctx-meter-fill" style="--ctx-fill:38%"></span></span>
+          <span class="ctx-bar-pct">38%</span>
+        </button>
+        <button type="button" class="turn-nav-step">‹</button>
+        <button type="button" class="turn-nav-position">
+          <span class="turn-nav-label">${tr('conversationBar.turns', '轮次')}</span>
+          <span class="turn-nav-readout">3 / 6</span>
+        </button>
+        <button type="button" class="turn-nav-step">›</button>
+      `;
+    } else {
+      strip.dataset.hasTurns = 'false';
+      nav.dataset.empty = 'true';
+      nav.innerHTML = `
+        <button type="button" class="ctx-health-bar" id="contextHealthBar" data-zone="unknown">
+          <span class="ctx-meter-label">${tr('conversationBar.context', '上下文')}</span>
+          <span class="ctx-meter-track"><span class="ctx-meter-fill" style="--ctx-fill:0%"></span></span>
+          <span class="ctx-bar-pct">—</span>
+        </button>
+        <button type="button" class="turn-nav-step" disabled>‹</button>
+        <button type="button" class="turn-nav-position" disabled>
+          <span class="turn-nav-label">${tr('conversationBar.turns', '轮次')}</span>
+          <span class="turn-nav-readout">— / —</span>
+        </button>
+        <button type="button" class="turn-nav-step" disabled>›</button>
+      `;
+    }
+  }
+
+  function mountOnboardingFixture() {
+    const modal = document.createElement('div');
+    modal.id = 'onboardingModal';
+    modal.className = 'modal-overlay open';
+    modal.setAttribute('data-surface', 'onboarding');
+    modal.innerHTML = `
+      <div class="stg-modal ob-modal" data-part="dialog">
+        <div class="stg-modal-header" data-part="header">
+          <span class="stg-modal-title">${tr('onboard.title', '欢迎使用 Tofu')}</span>
+          <button class="stg-modal-close" id="obCloseX" aria-label="Close">✕</button>
+        </div>
+        <div class="stg-modal-body" data-part="body">
+          <p class="stg-modal-desc">${tr('onboard.chooseTitle', '先用一步向导把模型跑起来 —— 你想用哪种方式？')}</p>
+          <div class="ob-cards">
+            <div class="ob-card" id="obCardApi" role="button" tabindex="0">
+              <div class="ob-card-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg></div>
+              <div class="ob-card-title">${tr('onboard.apiCardTitle', '配置 API Key')}</div>
+              <div class="ob-card-desc">${tr('onboard.apiCardDesc', '适用于 DeepSeek、OpenAI 兼容服务、自有网关或本地部署')}</div>
+            </div>
+            <div class="ob-card" id="obCardOauth" role="button" tabindex="0">
+              <div class="ob-card-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></div>
+              <div class="ob-card-title">${tr('onboard.oauthCardTitle', '订阅账号登录')}</div>
+              <div class="ob-card-desc">${tr('onboard.oauthCardDesc', '用 Claude Pro / Max 或 ChatGPT Plus 订阅额度，无需 API Key')}</div>
+            </div>
+          </div>
+        </div>
+        <div class="stg-modal-footer" data-part="footer">
+          <button class="stg-btn-secondary" id="obSkip">${tr('onboard.skip', '跳过，稍后在设置中配置')}</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+  }
+
+  function mountConversationFixture() {
+    const chatInner = document.getElementById('chatInner');
+    if (!chatInner) return;
+    chatInner.innerHTML = `
+      <div class="message user" data-turn-id="t-1" data-surface="conversation-turn">
+        <div class="message-content">
+          <div class="message-header"><span class="message-role">${lang === 'en' ? 'You' : '你'}</span><span class="message-time">17:42</span></div>
+          <div class="md-content user-content"><p>${lang === 'en' ? 'Audit Tofu frontend design and architecture, then elevate it to top-tier craft.' : '帮我系统性审计 Tofu 的前端设计与架构，并把整体视觉和可调试性提升到顶级产品水准。'}</p></div>
+          <div class="message-actions">
+            <button class="msg-action-btn" title="Copy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+            <button class="msg-action-btn" title="Edit"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg></button>
+          </div>
+        </div>
+      </div>
+      <div class="message assistant" data-turn-id="t-2" data-surface="conversation-turn">
+        <div class="message-avatar"><img src="/static/icons/tofu-welcome.svg" width="24" height="24" alt="Tofu"></div>
+        <div class="message-content">
+          <div class="message-header"><span class="message-role">Tofu</span><span class="message-time">17:42</span></div>
+          <div class="md-content">
+            <h1>${lang === 'en' ? 'Warm Editorial Craftsmanship' : '温润克制的编辑室体验'}</h1>
+            <p>${lang === 'en' ? 'Every surface shares one semantic token vocabulary, calm chrome, and crisp typographic rhythm across Tofu, Dark, and Light themes.' : '全站所有界面共享同一套语义 Token、安静克制的壳层导航与清晰稳定的排版节奏，在豆腐、暗色与亮色三种主题下完全统一。'}</p>
+            <ul>
+              <li>${lang === 'en' ? 'Zero competing button styles or leftover neon accents.' : '彻底统一按钮、开关与弹窗语言，消除多代风格混搭。'}</li>
+              <li>${lang === 'en' ? 'True dark mode parity across Settings, Onboarding, and Composer.' : '暗色模式下设置、引导与输入框全链路统一暖炭色阶。'}</li>
+            </ul>
+            <pre><code>npm run check:styles &amp;&amp; python3 scripts/ui_inspect.py</code></pre>
+          </div>
+          <div class="message-actions">
+            <button class="msg-action-btn" title="Copy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function mountWorldEmptyFixture() {
+    document.body.dataset.workspace = 'world';
+    document.body.innerHTML = `
+      <div class="w-root lab-world-stage" data-surface="world-office">
+        <header class="w-hud" data-part="hud">
+          <div class="w-brand"><i class="w-live" data-state="live"></i><b>Tofu</b></div>
+          <p class="w-digest"><span class="w-chip">${tr('world.hud.working', '0 人在工作').replace('{count}', '0')}</span></p>
+          <time class="w-clock">05:30</time>
+          <button type="button" class="ui-btn ui-btn--sm w-classic" data-world-classic>${tr('world.hud.classic', '经典界面')}</button>
+        </header>
+        <div class="w-stage lab-world-floor" data-part="stage">
+          <div class="w-empty" data-surface="world-empty" data-surface-owner="frontend/src/surfaces/world-empty/index.ts">
+            <div class="w-empty-badge" data-part="eyebrow">${tr('world.title', 'Tofu 办公室')}</div>
+            <h2 class="w-empty-title" data-part="title">${tr('world.office.owner', '你的办公室')}</h2>
+            <p class="w-empty-copy" data-part="copy">${tr('world.empty', '还没有团队。总负责人、各项目负责人和他们的 Worker 出现后会在这里就座；所有会话都在经典界面。')}</p>
+            <div class="w-empty-actions" data-part="actions">
+              <button type="button" class="ui-btn ui-btn--sm w-empty-primary" data-world-enter-chat>${tr('world.brief.openClassic', '在经典界面打开')}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (scene === 'world-empty') {
+    mountWorldEmptyFixture();
+  } else {
+    mountShellBase();
+    const isActive = scene === 'shell-active';
+    populateConversationBar(isActive);
+    if (scene === 'shell-active') {
+      mountConversationFixture();
+    } else if (scene === 'settings') {
+      const modal = document.getElementById('settingsModal');
+      if (modal) modal.classList.add('open');
+      const firstPane = document.querySelector('#settingsModal .settings-tab-panel, #settingsModal [id^="settingsTab_"]');
+      if (firstPane) {
+        firstPane.classList.add('active');
+        firstPane.style.display = 'block';
+      }
+      document.querySelectorAll('#settingsModal .theme-option').forEach(opt => {
+        opt.classList.toggle('active', opt.getAttribute('data-theme-value') === theme || opt.dataset.theme === theme);
+      });
+      const langSelect = document.getElementById('settingLanguage');
+      if (langSelect) {
+        langSelect.innerHTML = `<option value="${lang}" selected>${lang === 'en' ? 'English' : '简体中文'}</option>`;
+      }
+      const autoTitle = document.getElementById('settingAutoGenerateTitle');
+      if (autoTitle) autoTitle.checked = true;
+      const hint = document.getElementById('settingsFooterHint');
+      if (hint) hint.textContent = '';
+    } else if (scene === 'onboarding') {
+      mountOnboardingFixture();
+    } else if (scene === 'paper-empty') {
+      document.body.dataset.workspace = 'paper';
+      const paper = document.getElementById('paperModeContainer');
+      if (paper) paper.style.display = 'flex';
+      document.querySelectorAll('.chat-wrapper, .input-area').forEach(el => { el.style.display = 'none'; });
+      const viewer = document.getElementById('paperPdfViewer');
+      if (viewer) {
+        viewer.innerHTML = `
+          <div class="paper-landing" data-surface="paper-landing">
+            <div class="paper-landing-icon"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></div>
+            <h3>${tr('paper.title', '论文阅读')}</h3>
+            <p>${tr('paper.landingDesc', '上传 PDF，或粘贴 arXiv 链接 / 搜索标题以开始精读')}</p>
+            <div class="paper-landing-actions">
+              <label class="paper-upload-btn">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                ${tr('paper.uploadPdf', '上传 PDF')}
+              </label>
+              <div class="paper-arxiv-input">
+                <svg class="paper-arxiv-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input type="text" id="paperArxivUrl" placeholder="${tr('paper.arxivPlaceholder', '搜索标题，或粘贴 arXiv / PDF 直链')}">
+                <button class="paper-arxiv-btn">${tr('paper.search', '搜索 / 获取')}</button>
+              </div>
+              <div class="paper-describe-divider"><span>${tr('paper.describeOr', '或者描述研究问题，让 Tofu 为你推荐')}</span></div>
+              <div class="paper-describe-box">
+                <div class="paper-describe-label">${tr('paper.describeLabel', '描述你想读的论文方向')}</div>
+                <textarea id="paperDescribeInput" class="paper-describe-input" rows="3" placeholder="${tr('paper.describePlaceholder', '例如：长上下文推理加速与 KV Cache 压缩的代表工作…')}"></textarea>
+                <button class="paper-describe-btn">${tr('paper.describeBtn', '推荐论文')}</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+    }
+  }
+
+  // Expose structured LLM-readable visual inspector
+  window.__tofuLabInspect = function inspectUiLab() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+
+    function parseRgba(cssColor) {
+      if (!cssColor || cssColor === 'transparent' || cssColor === 'none') return [0, 0, 0, 0];
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = cssColor;
+      ctx.fillRect(0, 0, 1, 1);
+      const d = ctx.getImageData(0, 0, 1, 1).data;
+      return [d[0], d[1], d[2], d[3] / 255];
+    }
+
+    function compositeOver(fg, bg) {
+      const a = fg[3];
+      return [
+        Math.round(fg[0] * a + bg[0] * (1 - a)),
+        Math.round(fg[1] * a + bg[1] * (1 - a)),
+        Math.round(fg[2] * a + bg[2] * (1 - a)),
+        1,
+      ];
+    }
+
+    function firstGradientColor(bgImage) {
+      if (!bgImage || bgImage === 'none') return null;
+      const m = bgImage.match(/(?:rgba?|hsla?)\([^)]*\)|#[0-9a-fA-F]{3,8}/);
+      return m ? parseRgba(m[0]) : null;
+    }
+
+    function effectiveBg(el) {
+      const chain = [];
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const cs = getComputedStyle(cur);
+        const bg = parseRgba(cs.backgroundColor);
+        if (bg[3] > 0) {
+          chain.push(bg);
+        } else {
+          const grad = firstGradientColor(cs.backgroundImage);
+          if (grad && grad[3] > 0) chain.push(grad);
+        }
+        cur = cur.parentElement;
+      }
+      let acc = [255, 255, 255, 1];
+      if (document.documentElement.getAttribute('data-theme') === 'dark') acc = [24, 22, 20, 1];
+      for (let i = chain.length - 1; i >= 0; i--) {
+        acc = compositeOver(chain[i], acc);
+      }
+      return acc;
+    }
+
+    function relLum([r, g, b]) {
+      const lin = c => {
+        const s = c / 255;
+        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    }
+
+    function contrastRatio(fg, bg) {
+      const l1 = relLum(fg);
+      const l2 = relLum(bg);
+      return Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2));
+    }
+
+    function isVisible(el) {
+      if (!el) return false;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0.5 && r.height > 0.5;
+    }
+
+    const overflowNodes = [];
+    const vw = window.innerWidth;
+    if (document.documentElement.scrollWidth > vw + 1) {
+      document.querySelectorAll('*').forEach(el => {
+        if (!isVisible(el)) return;
+        const r = el.getBoundingClientRect();
+        if (r.right > vw + 2) {
+          overflowNodes.push({
+            tag: el.tagName,
+            id: el.id || '',
+            cls: String(el.className || '').slice(0, 60),
+            right: Math.round(r.right),
+            viewport: vw,
+          });
+        }
+      });
+    }
+
+    // Check duplicate visible button labels inside major chrome containers
+    const duplicateButtons = [];
+    for (const [zone, sel] of [
+      ['topbar', '.topbar'],
+      ['sidebar', '#sidebar'],
+      ['composer', '.input-box'],
+    ]) {
+      const host = document.querySelector(sel);
+      if (!host || !isVisible(host)) continue;
+      const seen = new Map();
+      host.querySelectorAll('button, a.topbar-tool-btn').forEach(btn => {
+        if (!isVisible(btn)) return;
+        const label = (btn.innerText || '').replace(/\s+/g, ' ').trim();
+        if (!label || label.length < 2) return;
+        if (seen.has(label)) {
+          duplicateButtons.push({ zone, label, first: seen.get(label), second: btn.id || btn.className });
+        } else {
+          seen.set(label, btn.id || btn.className);
+        }
+      });
+    }
+
+    // Contrast & luminance checks on key surfaces
+    const probes = [
+      ['topbar-title', '.topbar-title'],
+      ['new-chat-btn', '.new-chat-btn'],
+      ['composer-box', '.input-box'],
+      ['search-toggle', '.search-mode-toggle'],
+      ['send-btn', '#sendBtn'],
+      ['settings-panel', '#settingsModal.open .settings-panel'],
+      ['settings-header', '#settingsModal.open .settings-header h3'],
+      ['settings-tab-active', '#settingsModal.open .settings-tab.active'],
+      ['settings-save', '#settingsModal.open .settings-footer .btn-primary'],
+      ['settings-cancel', '#settingsModal.open .settings-footer .btn-secondary'],
+      ['onboarding-modal', '#onboardingModal .ob-modal'],
+      ['onboarding-desc', '#onboardingModal .stg-modal-desc'],
+      ['onboarding-skip', '#obSkip'],
+      ['world-empty', '.w-empty'],
+      ['world-classic', '.w-classic'],
+    ];
+
+    const elements = [];
+    const warnings = [];
+    for (const [name, sel] of probes) {
+      const el = document.querySelector(sel);
+      if (!isVisible(el)) continue;
+      const cs = getComputedStyle(el);
+      const fg = parseRgba(cs.color);
+      const bg = effectiveBg(el);
+      const ratio = contrastRatio(fg, bg);
+      const bgLum = Number(relLum(bg).toFixed(3));
+      const rect = el.getBoundingClientRect();
+      const entry = {
+        name,
+        selector: sel,
+        surface: el.closest('[data-surface]')?.getAttribute('data-surface') || null,
+        rect: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) },
+        bgHex: '#' + bg.slice(0, 3).map(v => v.toString(16).padStart(2, '0')).join(''),
+        fgHex: '#' + fg.slice(0, 3).map(v => v.toString(16).padStart(2, '0')).join(''),
+        bgLum,
+        contrast: ratio,
+        fontFamily: cs.fontFamily.split(',')[0].trim(),
+        borderRadius: cs.borderRadius,
+      };
+      elements.push(entry);
+      if (theme === 'dark' && (name === 'settings-panel' || name === 'onboarding-modal') && bgLum > 0.35) {
+        warnings.push(`DARK_THEME_LIGHT_SURFACE: ${name} has bright bg ${entry.bgHex} (lum=${bgLum}) in dark theme`);
+      }
+      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty'].includes(name) && ratio < 4.5) {
+        warnings.push(`LOW_CONTRAST: ${name} ratio=${ratio}:1 (fg=${entry.fgHex} on bg=${entry.bgHex})`);
+      }
+    }
+
+    const surfaces = Array.from(document.querySelectorAll('[data-surface]')).map(el => ({
+      surface: el.getAttribute('data-surface'),
+      visible: isVisible(el),
+      parts: Array.from(el.querySelectorAll('[data-part]')).map(p => p.getAttribute('data-part')),
+    }));
+
+    return {
+      scene,
+      theme,
+      lang,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      domNodes: document.querySelectorAll('*').length,
+      horizontalOverflow: document.documentElement.scrollWidth > vw + 1,
+      overflowNodes: overflowNodes.slice(0, 10),
+      duplicateButtons,
+      elements,
+      surfaces,
+      warnings,
+    };
+  };
+
+  document.body.dataset.labReady = '1';
+})();
+</script>
+</body>
+</html>

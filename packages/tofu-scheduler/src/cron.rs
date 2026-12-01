@@ -239,6 +239,84 @@ pub fn next_cron_run_parts(
         .map(|dt| (dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute())))
 }
 
+/// Find the latest naive datetime at or before `from` (truncated to minute)
+/// that matches `expression`, within `max_lookback_days`.
+pub fn previous_cron_run_naive(
+    expression: &str,
+    from: NaiveDateTime,
+    max_lookback_days: i64,
+) -> Result<Option<NaiveDateTime>, String> {
+    let fields = fields(expression)?;
+    let minutes = parse_field(fields[0], 0, 59)?;
+    let hours = parse_field(fields[1], 0, 23)?;
+    let days = parse_field(fields[2], 1, 31)?;
+    let months = parse_field(fields[3], 1, 12)?;
+    let dow = parse_field(fields[4], 0, 6)?;
+    let mut current = from
+        .with_second(0)
+        .and_then(|value| value.with_nanosecond(0))
+        .ok_or("invalid cron clock")?;
+    let end = current - Duration::days(max_lookback_days);
+    while current >= end {
+        if !day_matches(current.date(), &days, &months, &dow) {
+            let prev = current.date().pred_opt().ok_or("cron date underflow")?;
+            current = prev.and_hms_opt(23, 59, 0).ok_or("cron clock overflow")?;
+            continue;
+        }
+        if minutes.contains(&(current.minute() as i32)) && hours.contains(&(current.hour() as i32))
+        {
+            return Ok(Some(current));
+        }
+        current -= Duration::minutes(1);
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn previous_cron_run_parts(
+    expression: &str,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    max_lookback_days: i64,
+) -> Result<Option<CronDateTimeParts>, String> {
+    let from = NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|d| d.and_hms_opt(hour, minute, 0))
+        .ok_or("invalid cron clock")?;
+    Ok(
+        previous_cron_run_naive(expression, from, max_lookback_days)?
+            .map(|dt| (dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute())),
+    )
+}
+
+/// The scheduler occurrence a claim at `(year, month, day, hour, minute)` executes.
+///
+/// A `once:` row has one occurrence (its schedule string). A cron row's
+/// occurrence is the latest matching slot at or before the claim, formatted as
+/// `YYYY-MM-DDTHH:MM`, so retries of one occurrence share one command identity.
+pub fn scheduled_occurrence_parts(
+    schedule: &str,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+) -> Result<String, String> {
+    if schedule.starts_with("once:") {
+        return Ok(schedule.to_owned());
+    }
+    let moment = NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|d| d.and_hms_opt(hour, minute, 0))
+        .ok_or("invalid cron clock")?;
+    let slot = previous_cron_run_naive(schedule, moment, 366)
+        .ok()
+        .flatten()
+        .unwrap_or(moment);
+    Ok(slot.format("%Y-%m-%dT%H:%M").to_string())
+}
+
 const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 pub fn describe_cron(expression: &str) -> String {
@@ -397,6 +475,40 @@ mod tests {
         assert_eq!(
             describe_cron("0 0 1 * *"),
             "at 00:00, on day 1 of each month"
+        );
+    }
+
+    #[test]
+    fn previous_cron_run_and_scheduled_occurrence_match_contract() {
+        assert_eq!(
+            previous_cron_run_parts("0 9 * * *", 2026, 12, 1, 9, 5, 366).unwrap(),
+            Some((2026, 12, 1, 9, 0))
+        );
+        assert_eq!(
+            previous_cron_run_parts("0 9 * * *", 2026, 12, 1, 8, 59, 366).unwrap(),
+            Some((2026, 11, 30, 9, 0))
+        );
+        assert_eq!(
+            previous_cron_run_parts("0 0 31 2 *", 2026, 1, 1, 0, 0, 366).unwrap(),
+            None
+        );
+        for minute in [8, 9, 10] {
+            assert_eq!(
+                scheduled_occurrence_parts("7,37 * * * *", 2026, 12, 1, 23, minute).unwrap(),
+                "2026-12-01T23:07"
+            );
+        }
+        assert_eq!(
+            scheduled_occurrence_parts("7,37 * * * *", 2026, 12, 1, 23, 36).unwrap(),
+            "2026-12-01T23:07"
+        );
+        assert_eq!(
+            scheduled_occurrence_parts("7,37 * * * *", 2026, 12, 1, 23, 37).unwrap(),
+            "2026-12-01T23:37"
+        );
+        assert_eq!(
+            scheduled_occurrence_parts("once:2026-12-01 23:30", 2026, 12, 1, 23, 31).unwrap(),
+            "once:2026-12-01 23:30"
         );
     }
 }

@@ -492,446 +492,73 @@
   letter-spacing: normal;
   caret-color: var(--s-ink);
 }
-/* 🧱 btn-primary — neo-brutalist gold block (matches the modal's ink border + hard shadow) */
+/* ── Unified editorial buttons (replaces retired neo-brutalist bevel blocks) ── */
 [data-theme="tofu"] .btn-primary{
-  background:#C9993F;color:#3B2E1E;
-  border:2px solid #3B2E1E;
+  background:var(--accent);color:var(--text-on-accent);
+  border:1px solid transparent;
   border-radius:var(--radius-sm);
-  position:relative;overflow:visible;
   box-shadow:var(--clay-sm);
-  clip-path:none;
-  font-family:var(--sans-body);
-  font-size:var(--font-size-md);font-weight:800;letter-spacing:0.02em;
-  padding:9px var(--space-5);
-  image-rendering:auto;
-  transition:transform 0.08s ease,box-shadow 0.08s ease,background 0.12s
+  font-family:var(--font-ui);
+  font-size:var(--font-size-md);font-weight:var(--weight-semibold);letter-spacing:0;
+  padding:0 var(--space-5);min-height:var(--control-h-md);
+  transition:background var(--motion-fast) var(--ease-standard),box-shadow var(--motion-fast) var(--ease-standard)
 }
-[data-theme="tofu"] .btn-primary:hover{
-  background:#D6A848;
-  transform:translate(-1px,-1px);
-  box-shadow:var(--clay-md)}
-[data-theme="tofu"] .btn-primary:active{
-  transform:translate(3px,3px);
-  box-shadow:0 0 0 #3B2E1E;
-  background:#BC8A35
-}
-/* 🧱 btn-secondary — neo-brutalist cream block (matches btn-primary geometry exactly) */
+[data-theme="tofu"] .btn-primary:hover{background:var(--accent-hover);color:var(--text-on-accent);box-shadow:var(--clay-md)}
+[data-theme="tofu"] .btn-primary:active{background:var(--accent-hover);box-shadow:none}
 [data-theme="tofu"] .btn-secondary{
-  background:#faf8f3;color:#3B2E1E;
-  border:2px solid #3B2E1E;
+  background:var(--surface-control);color:var(--text-primary);
+  border:1px solid var(--border);
   border-radius:var(--radius-sm);
-  position:relative;overflow:visible;
   box-shadow:var(--clay-sm);
-  clip-path:none;
-  font-family:var(--sans-body);
-  font-size:var(--font-size-md);font-weight:700;letter-spacing:0.02em;
-  padding:9px var(--space-5);
-  image-rendering:auto;
-  transition:transform 0.08s ease,box-shadow 0.08s ease,background 0.12s,color 0.1s
+  font-family:var(--font-ui);
+  font-size:var(--font-size-md);font-weight:var(--weight-medium);letter-spacing:0;
+  padding:0 var(--space-5);min-height:var(--control-h-md);
+  transition:background var(--motion-fast) var(--ease-standard),border-color var(--motion-fast) var(--ease-standard)
 }
-[data-theme="tofu"] .btn-secondary:hover{
-  background:#ECE7DD;color:#3B2E1E;
-  transform:translate(-1px,-1px);
-  box-shadow:var(--clay-md)}
-[data-theme="tofu"] .btn-secondary:active{
-  transform:translate(3px,3px);
-  box-shadow:0 0 0 #3B2E1E;
-  background:#E2DCCF
-}
-/* ── Settings buttons — standard theme button language (owner direction
-   2026-09-07, superseding the 2026-09-04 raised-gradient "bread" skin and the
-   earlier SNES pixel bevels, both retired as Settings-only divergence). Settings
-   buttons render with the same neo-brutalist blocks as the project modal's
-   Cancel/Clear/Apply row via the global [data-theme="tofu"] .btn-primary /
-   .btn-secondary rules above. Only the uppercase legacy of the all-theme base
-   in 07-settings-providers-onboarding.css needs a tofu reset here. ── */
+[data-theme="tofu"] .btn-secondary:hover{background:var(--surface-control-hover);border-color:var(--border-light);color:var(--text-primary)}
+[data-theme="tofu"] .btn-secondary:active{background:var(--bg-active);box-shadow:none}
 [data-theme="tofu"] .settings-footer .btn{text-transform:none}
-
-/* ── Settings card buttons — same blocks for the component classes the global
-   .btn-primary/.btn-secondary rules cannot reach (owner direction 2026-09-07,
-   second pass: retire the stg-btn-balance gold bread and the oauth red/dark
-   gradient breads). 0-3/0-4 specificity to outrank the settings sheet and the
-   comfort flattening, which load after this file. ── */
 [data-theme="tofu"] .settings-panel .stg-btn-balance{
-  background:#C9993F;color:#3B2E1E;
-  border:2px solid #3B2E1E;
+  background:var(--accent);color:var(--text-on-accent);
+  border:1px solid transparent;
   border-radius:var(--radius-sm);
   box-shadow:var(--clay-sm);
-  text-shadow:none;
-  text-transform:none;
-  letter-spacing:0.02em;
+  text-shadow:none;text-transform:none;letter-spacing:0;
 }
-[data-theme="tofu"] .settings-panel .stg-btn-balance:hover{
-  background:#D6A848;
-  transform:translate(-1px,-1px);
-  box-shadow:var(--clay-md);
-}
-[data-theme="tofu"] .settings-panel .stg-btn-balance:active{
-  transform:translate(3px,3px);
-  box-shadow:0 0 0 #3B2E1E;
-  background:#BC8A35;
-}
-/* The tofu-theme oauth button overrides moved to
-   frontend/src/styles/settings/01-core-panels.css (2026-09): the .oauth-
-   prefix is settings-page-specific and the half-migration guard
-   (tests/frontend/test_settings_panels_parity.py) requires it to live ONLY in the
-   settings bundle. */
+[data-theme="tofu"] .settings-panel .stg-btn-balance:hover{background:var(--accent-hover);color:var(--text-on-accent)}
+[data-theme="tofu"] .settings-panel .stg-btn-balance:active{background:var(--accent-hover);box-shadow:none}
 
-/* ══════════════════════════════════════════════════════
-   🎮 AUTO-SETUP MODAL — Game Cartridge Insert Screen
-   Concept: inserting a new game cartridge into a console.
-   The modal is a chunky game-boy-style dialog with pixel
-   borders, warm parchment bg, and SNES button styling.
-   ══════════════════════════════════════════════════════ */
-
-/* ── Overlay — warm tinted fog ── */
-[data-theme="tofu"] .stg-modal-overlay {
-  background: rgba(74, 63, 47, 0.45);
-  backdrop-filter: blur(2px);
+/* Auto-setup & onboarding modals now inherit the unified token-driven .stg-modal
+   shell in 07-settings-providers-onboarding.css (retired 2026-09 SNES cartridge skin). */
+[data-theme="tofu"] .stg-modal .stg-field input:focus{
+  border-color:var(--accent);
+  box-shadow:var(--focus-ring);
 }
-
-/* ── Modal shell — game cartridge card ── */
-[data-theme="tofu"] .stg-modal {
-  background: #FAF8F2;
-  border: 3px solid #9A8F79;
-  border-top-color: #C4B89E;
-  border-left-color: #C4B89E;
-  border-right-color: #6B5A3A;
-  border-bottom-color: #6B5A3A;
-  border-radius: 12px;
-  box-shadow:
-    0 4px 0 #5C4A33,
-    0 5px 0 #4A3D28,
-    0 8px 20px rgba(74, 63, 47, 0.25);
-  animation: tofuModalPop 0.3s cubic-bezier(0.34, 1.56, 0.64, 1) both;
-  overflow: hidden;
-  position: relative;
-}
-[data-theme="tofu"] .stg-modal::before {
-  content: none;
-  display: none;
-}
-@keyframes tofuModalPop {
-  0% { transform: scale(0.9) translateY(20px); opacity: 0; }
-  100% { transform: scale(1) translateY(0); opacity: 1; }
-}
-
-/* ── Header — cartridge label strip ── */
-[data-theme="tofu"] .stg-modal-header {
-  padding: 14px 18px var(--space-3);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-secondary);
-  position: relative;
-  z-index: 1;
-}
-/* Gold kintsugi line under header */
-[data-theme="tofu"] .stg-modal-header::after {
-  content: '';
-  position: absolute;
-  bottom: -2px;
-  left: var(--space-3); right: var(--space-3);
-  height: 1.5px;
-  background: linear-gradient(90deg, transparent, #8F5126 20%, #8F5126 80%, transparent);
-  opacity: 0.4;
-}
-[data-theme="tofu"] .stg-modal-title {
-  font-size: 15px;
-  font-weight: 700;
-  color: #4A3820;
-  letter-spacing: 0.04em;
-}
-
-/* ── Close button — pixel X ── */
-[data-theme="tofu"] .stg-modal-close {
-  width: 26px;
-  height: 26px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 2px solid rgba(138, 122, 90, 0.3);
-  border-top-color: rgba(255, 252, 246, 0.6);
-  border-left-color: rgba(255, 252, 246, 0.6);
-  border-right-color: rgba(168, 152, 120, 0.4);
-  border-bottom-color: rgba(168, 152, 120, 0.4);
-  border-radius: 6px;
-  background: linear-gradient(180deg, #F6F4EE, #EBE8DF);
-  color: #9A8F79;
-  font-size: var(--font-size-lg);
-  font-weight: 700;
-  padding: 0;
-  box-shadow: 0 1px 0 rgba(154, 144, 122, 0.3);
-  transition: all 0.1s;
-}
-[data-theme="tofu"] .stg-modal-close:hover {
-  background: #E85050;
-  color: #FFFDF8;
-  border-color: #C04040;
-  box-shadow: 0 1px 0 #903030;
-}
-
-/* ── Body ── */
-[data-theme="tofu"] .stg-modal-body {
-  padding: 18px;
-  position: relative;
-  z-index: 1;
-}
-
-/* ── Description — warm muted text ── */
-[data-theme="tofu"] .stg-modal-desc {
-  font-size: var(--font-size-xs);
-  color: #9A8F79;
-  line-height: 1.7;
-  margin-bottom: 18px;
-  padding: 10px var(--space-3);
-  background: rgba(196, 149, 106, 0.06);
-  border: 1.5px dashed rgba(196, 149, 106, 0.25);
-  border-radius: 8px;
-}
-
-/* ── Field labels — pixel game font ── */
-[data-theme="tofu"] .stg-modal .stg-field label {
-  font-size: var(--font-size-xs);
-  font-weight: 600;
-  color: #5C4A33;
-  letter-spacing: 0.03em;
-  text-transform: none;
-}
-[data-theme="tofu"] .stg-modal .stg-required {
-  color: #D06050;
-}
-
-/* ── Inputs — SNES recessed screen ── */
-[data-theme="tofu"] .stg-modal .stg-field input {
-  background: #FBF6E9;
-  border: 2.5px solid #B8AD94;
-  border-top-color: #9A9070;
-  border-left-color: #9A9070;
-  border-right-color: #D8D2C0;
-  border-bottom-color: #D8D2C0;
-  border-radius: 8px;
-  box-shadow: inset 0 2px 4px rgba(74, 63, 47, 0.08);
-  font-family:var(--sans-body);
-  font-size: var(--font-size-md);
-  font-weight: 500;
-  color: #4A3820;
-  padding: 10px 14px;
-  transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
-}
-[data-theme="tofu"] .stg-modal .stg-field input:focus {
-  transform: none;
-  background: #FFFEF8;
-  border-color: #8F5126;
-  border-top-color: #A07850;
-  border-left-color: #A07850;
-  border-right-color: #DEB890;
-  border-bottom-color: #DEB890;
-  box-shadow:
-    inset 0 2px 4px rgba(74, 63, 47, 0.06),
-    0 0 0 3px rgba(196, 149, 106, 0.15);
-}
-[data-theme="tofu"] .stg-modal .stg-field input::placeholder {
-  color: #B8AD94;
-  font-weight: 400;
-  font-style: italic;
-}
-
-/* ── Tag editor (model aliases / wire pool) — same recessed screen ──
- * Base chrome is the square brutalist frame, and the generic modal input
- * rule above outranks the base .stg-tag-input reset (0,3,1 vs 0,3,0) —
- * without these rules the editor renders as a square black box holding a
- * rounded beige input. Give the EDITOR the recessed chrome and strip the
- * inner input's own. */
-[data-theme="tofu"] .stg-modal .stg-tag-editor {
-  background: #FBF6E9;
-  border: 2.5px solid #B8AD94;
-  border-top-color: #9A9070;
-  border-left-color: #9A9070;
-  border-right-color: #D8D2C0;
-  border-bottom-color: #D8D2C0;
-  border-radius: 8px;
-  box-shadow: inset 0 2px 4px rgba(74, 63, 47, 0.08);
-  padding: var(--space-2) 10px;
-}
-[data-theme="tofu"] .stg-modal .stg-tag-editor:focus-within {
-  transform: none;
-  background: #FFFEF8;
-  border-color: #8F5126;
-  border-top-color: #A07850;
-  border-left-color: #A07850;
-  border-right-color: #DEB890;
-  border-bottom-color: #DEB890;
-  box-shadow:
-    inset 0 2px 4px rgba(74, 63, 47, 0.06),
-    0 0 0 3px rgba(196, 149, 106, 0.15);
-}
-[data-theme="tofu"] .stg-modal .stg-field .stg-tag-editor .stg-tag-input,
-[data-theme="tofu"] .stg-modal .stg-field .stg-tag-editor .stg-tag-input:focus {
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  padding: var(--space-1) 2px;
-  font-family: 'JetBrains Mono', monospace;
-  font-size: var(--font-size-sm);
-}
-[data-theme="tofu"] .stg-modal .stg-tag-chip {
-  border-color: #B8AD94;
-  border-radius: 6px;
-  background: #FFFEF8;
-  box-shadow: none;
-}
-
-/* ── Hint text ── */
-[data-theme="tofu"] .stg-modal .stg-hint {
-  font-size: 10px;
-  color: #C2B496;
-}
-
-/* ── Footer — action bar ── */
-[data-theme="tofu"] .stg-modal-footer {
-  padding: 14px 18px var(--space-4);
-  border-top: 2px solid rgba(168, 152, 120, 0.25);
-  background: linear-gradient(180deg, #FBF6E9, #F0EDE4);
-  position: relative;
-  z-index: 1;
-}
-
-/* ── Secondary button — pixel ghost ── */
-[data-theme="tofu"] .stg-modal .stg-btn-secondary {
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-  padding: var(--space-2) 18px;
-  background: linear-gradient(180deg, #F0EDE4, #E9E5DC);
-  border: 2.5px solid #B8AD94;
-  border-top-color: #DDD6C4;
-  border-left-color: #DDD6C4;
-  border-right-color: #9A9070;
-  border-bottom-color: #9A9070;
-  border-radius: 8px;
-  color: #5C4A33;
-  box-shadow: 0 2px 0 #8A8060;
-  cursor: pointer;
-  transition: transform 0.08s, box-shadow 0.08s, background 0.1s;
-}
-[data-theme="tofu"] .stg-modal .stg-btn-secondary:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 3px 0 #8A8060, 0 4px 8px rgba(74, 63, 47, 0.1);
-  background: linear-gradient(180deg, #FBF6E9, #EBE8DF);
-}
-[data-theme="tofu"] .stg-modal .stg-btn-secondary:active {
-  transform: translateY(2px);
-  box-shadow: none;
-  border-top-color: #9A9070;
-  border-left-color: #9A9070;
-  border-right-color: #DDD6C4;
-  border-bottom-color: #DDD6C4;
-}
-
-/* ── Primary button — pixel game action ── */
-[data-theme="tofu"] .stg-modal .stg-btn-primary {
-  font-size: var(--font-size-sm);
-  font-weight: 700;
-  padding: var(--space-2) var(--space-5);
-  background: linear-gradient(180deg, #D4AA80, #8F5126);
-  border: 2.5px solid #8F5126;
-  border-top-color: #E8CCA8;
-  border-left-color: #E8CCA8;
-  border-right-color: #A07850;
-  border-bottom-color: #A07850;
-  border-radius: 8px;
-  color: #FFFCF6;
-  box-shadow: 0 2px 0 #8A6840, 0 3px 6px rgba(187, 149, 114, 0.2);
-  cursor: pointer;
-  text-shadow: 0 1px 1px rgba(74, 50, 20, 0.25);
-  transition: transform 0.08s, box-shadow 0.08s, background 0.1s;
-}
-[data-theme="tofu"] .stg-modal .stg-btn-primary:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 3px 0 #8A6840, 0 4px 10px rgba(187, 149, 114, 0.3);
-  background: linear-gradient(180deg, #DEB890, #CCA078);
-}
-[data-theme="tofu"] .stg-modal .stg-btn-primary:active {
-  transform: translateY(2px);
-  box-shadow: none;
-  border-top-color: #A07850;
-  border-left-color: #A07850;
-  border-right-color: #E8CCA8;
-  border-bottom-color: #E8CCA8;
-  background: linear-gradient(180deg, #8F5126, #B88A5E);
-}
-[data-theme="tofu"] .stg-modal .stg-btn-primary:disabled {
-  background: #D8D2C4;
-  color: #B0A890;
-  border-color: #C8C2B4;
-  box-shadow: none;
-  text-shadow: none;
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-/* ── Status messages — pixel HUD alerts ── */
-[data-theme="tofu"] .stg-auto-status {
-  font-size: var(--font-size-xs);
-  font-weight: 600;
-  border-radius: 8px;
-  padding: 10px 14px;
-  line-height: 1.6;
-}
-[data-theme="tofu"] .stg-auto-loading {
-  background: rgba(196, 149, 106, 0.08);
-  color: #A07850;
-  border: 2px solid rgba(196, 149, 106, 0.3);
-  border-top-color: rgba(222, 184, 144, 0.4);
-  border-left-color: rgba(222, 184, 144, 0.4);
-  border-right-color: rgba(160, 120, 80, 0.3);
-  border-bottom-color: rgba(160, 120, 80, 0.3);
-  animation: tofuProbeShimmer 2s ease-in-out infinite;
-}
-@keyframes tofuProbeShimmer {
-  0%, 100% { background: rgba(196, 149, 106, 0.08); }
-  50% { background: rgba(196, 149, 106, 0.14); }
-}
-[data-theme="tofu"] .stg-auto-success {
-  background: rgba(106, 168, 120, 0.08);
-  color: #4A8A58;
-  border: 2px solid rgba(106, 168, 120, 0.3);
-  border-top-color: rgba(140, 200, 150, 0.4);
-  border-left-color: rgba(140, 200, 150, 0.4);
-  border-right-color: rgba(80, 130, 90, 0.3);
-  border-bottom-color: rgba(80, 130, 90, 0.3);
-}
-[data-theme="tofu"] .stg-auto-error {
-  background: rgba(184, 106, 90, 0.08);
-  color: #A85A4A;
-  border: 2px solid rgba(184, 106, 90, 0.3);
-  border-top-color: rgba(220, 140, 120, 0.4);
-  border-left-color: rgba(220, 140, 120, 0.4);
-  border-right-color: rgba(150, 80, 65, 0.3);
-  border-bottom-color: rgba(150, 80, 65, 0.3);
-}
-
-/* 🕹️ Image-gen generate btn — pixel art style */
-[data-theme="tofu"] .ig-generate-btn{
-  background:#BB9572;color:#FFFCF6;
+[data-theme="tofu"] .stg-modal .stg-btn-primary{
+  background:var(--accent);
+  border:1px solid transparent;
   border-radius:var(--radius-sm);
-  border:2px solid #8F5126;
-  border-top-color:#D4BC9E;border-left-color:#D4BC9E;
-  border-right-color:#7A441F;border-bottom-color:#7A441F;
-  box-shadow:0 2px 0 #6B4F32;
-  clip-path:none;
-  image-rendering:auto;
-  transition:transform 0.06s,box-shadow 0.06s,background 0.1s
+  color:var(--text-on-accent);
+  font-size:var(--font-size-md);
+  font-weight:var(--weight-semibold);
+  min-height:var(--control-h-md);
+  padding:0 var(--space-5);
+  box-shadow:var(--clay-sm);
+  cursor:pointer;
+  transition:background var(--motion-fast) var(--ease-standard);
 }
-[data-theme="tofu"] .ig-generate-btn:hover{
-  background:#A8845E;
-  box-shadow:0 2px 0 #5E4228
+[data-theme="tofu"] .stg-modal .stg-btn-primary:hover{background:var(--accent-hover)}
+[data-theme="tofu"] .stg-modal .stg-btn-primary:disabled{opacity:0.5;cursor:not-allowed}
+
+/* ── Image-gen generate button — unified accent CTA ── */
+[data-theme="tofu"] .ig-generate-btn{
+  background:var(--accent);color:var(--text-on-accent);
+  border-radius:var(--radius-sm);border:1px solid transparent;
+  box-shadow:var(--clay-sm);
+  transition:background var(--motion-fast) var(--ease-standard)
 }
-[data-theme="tofu"] .ig-generate-btn:active{
-  transform:translateY(2px);
-  box-shadow:none;
-  border-top-color:#7A441F;border-left-color:#7A441F;
-  border-right-color:#D4BC9E;border-bottom-color:#D4BC9E;
-  background:#9A7A58
-}
+[data-theme="tofu"] .ig-generate-btn:hover{background:var(--accent-hover)}
+[data-theme="tofu"] .ig-generate-btn:active{background:var(--accent-hover);box-shadow:none}
 /* ── Finish area — Pixel HUD Status Strip ──
    Instead of 5 heavy bordered tags competing for attention,
    unify everything into a single retro game status bar.

@@ -1,0 +1,35 @@
+# Declarative UI Surfaces (`frontend/src/surfaces/`)
+
+## Responsibility
+Colocated, single-owner, LLM-debuggable UI surface architecture built on `lit-html`
+and the Tofu design system (`docs/DESIGN_SYSTEM.md`).
+
+## Directory contract (one surface = one folder)
+
+```text
+frontend/src/surfaces/<surface-name>/
+  index.ts          # Public mount(host, props, ports) -> SurfaceHandle<Props>
+  view.ts           # Pure declarative lit-html template (zero .innerHTML concat)
+  surface.css       # Token-only styles (zero [data-theme], zero !important)
+  surface.test.ts   # Vitest unit spec (rendering, focus preservation, teardown)
+```
+
+## Rules for LLM authors & debuggers
+
+1. **Single ownership**: every mounted surface stamps `data-surface="<id>"` and
+   `data-surface-owner="<repo-relative-path>"` automatically via `defineSurface()`
+   or `markSurface()`. Major sub-regions carry `data-part="<slot>"`.
+2. **Fine-grained updates, never `.innerHTML` wipes**: use `lit-html` (`html`,
+   `nothing`) via `defineSurface()` so updates patch changed text/attributes
+   without destroying focus, selection, or `<details>` folds.
+3. **Budget discipline**: `runtime.ts` (`lit-html`) is imported by lazy/deferred
+   feature surfaces (`world`, `onboarding`, `settings`, `paper`, `devices`) so
+   the `main.ts` startup bundle stays under `BUILD_MAIN_MAX_KIB`. Always-loaded
+   shell adapters (`topbar-status`, `composer-bar`, `welcome`) use the
+   zero-dependency `provenance.ts` helper (< 0.5 KiB).
+4. **Token-only CSS**: surface stylesheets consume `00-design-tokens.css` tokens
+   exclusively — never hardcode hex colors, `rgba()`, raw px spacing, or
+   `[data-theme=...]` overrides.
+5. **Visual verification**: run `.venv/bin/python3 designs/ui-lab/audit.py`
+   after visual changes to inspect desktop/mobile screenshots and automated
+   contrast/overflow/coherence checks in ~10 seconds.

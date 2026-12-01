@@ -110,6 +110,7 @@ export function createExactTurnNavigation(ports: ExactNavigationPorts): {
     titled(previous, t('conversationBar.previousTurn'));
     titled(next, t('conversationBar.nextTurn'));
     disable(position, !conversationId || total === 0);
+    setStableAttribute(host, 'data-empty', (!conversationId || total === null || total === 0) ? 'true' : 'false');
     titled(position, t('conversationBar.jumpToTurn'));
     setStableAttribute(host, 'aria-busy', String(busy));
     setStableText(first, t('conversationBar.firstTurn')); setStableText(last, t('conversationBar.lastTurn'));

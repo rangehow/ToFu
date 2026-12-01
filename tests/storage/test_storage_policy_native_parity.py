@@ -15,6 +15,7 @@ and no runtime traffic changes.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import threading
 import types
@@ -57,7 +58,8 @@ def test_the_case_table_covers_every_decision_branch() -> None:
     cases = _load_cases()
     present = {
         case['branch']
-        for section in ('classic_retry', 'transient_retry', 'v2_retry', 'deadline')
+        for section in ('classic_retry', 'transient_retry', 'v2_retry',
+                        'live_authority', 'deadline')
         for case in cases[section]
     }
     assert set(cases['required_branches']) <= present
@@ -293,6 +295,18 @@ def _deadline_oracle(case: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
                 ceiling_seconds=query.get('ceiling_seconds')),
         })
     return {'name': case['name'], 'queries': queries}
+
+
+def test_live_authority_budget_matches_the_python_owner(native_decisions) -> None:
+    budget = v2_module._LIVE_AUTHORITY_RETRY_BUDGET_S
+    expected = []
+    for case in _load_cases()['live_authority']:
+        total = float(case['elapsed']) + float(case['pause'])
+        expected.append({
+            'name': case['name'],
+            'fits': (budget is not None and math.isfinite(total) and total < budget),
+        })
+    assert native_decisions['live_authority'] == expected
 
 
 def test_observed_service_deadline_matches_the_python_owner(

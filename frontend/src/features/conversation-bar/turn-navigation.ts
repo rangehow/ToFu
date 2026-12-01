@@ -99,6 +99,7 @@ export function createTurnNavigation(ports: ExactNavigationPorts & {
     previous.title = t('conversationBar.previousTurn'); previous.setAttribute('aria-label', t('conversationBar.previousTurn'));
     next.title = t('conversationBar.nextTurn'); next.setAttribute('aria-label', t('conversationBar.nextTurn'));
     position.disabled = !entries.length && !hasEarlier;
+    host.dataset.empty = (!entries.length && !hasEarlier) ? 'true' : 'false';
     position.title = t('conversationBar.jumpToTurn');
     position.setAttribute('aria-label', entries.length
       ? `${t('conversationBar.jumpToTurn')}: ${t('conversationBar.turnPosition', { current: current + 1, total: entries.length })}` : t('conversationBar.noTurns'));

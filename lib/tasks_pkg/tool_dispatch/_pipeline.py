@@ -2777,8 +2777,68 @@ def _unbounded_occurrence(name, arguments, write_tools) -> bool:
         for call in calls)
 
 
+def _declared_parallel_names(task, cfg, write_tools, confirmation_tools):
+    """Resolve the optional read-only qualification / serial rollback switch.
+
+    ``parallel_tool_names`` absent keeps the owner-decided 2026-10-28
+    scheduler: every admitted call starts at once, with only same-target
+    ordering. An explicit list selects the conservative mode: only the named
+    side-effect-free reads may overlap; every other call (writes, ordered
+    state, gateways, confirmation-gated calls, human waits) is a barrier that
+    waits for every earlier call and holds every later call. ``[]`` is the
+    full serial rollback.
+
+    The list is validated before admission so a typo can never silently
+    serialize or overlap a call with an effect. Names outside the write,
+    ordered-state, gateway and confirmation partitions are accepted; an
+    unknown name is inert because it cannot match an admitted call.
+    """
+    if not isinstance(cfg, dict) or 'parallel_tool_names' not in cfg:
+        return None
+    names = cfg.get('parallel_tool_names')
+    if (not isinstance(names, list)
+            or any(not isinstance(name, str) or not name for name in names)
+            or len(names) != len(set(names))):
+        raise ValueError(
+            'parallel_tool_names must be a list of unique non-empty tool names')
+    forbidden = (set(write_tools) | set(_ORDERED_STATE_TOOLS)
+                 | set(GATEWAY_TOOL_NAMES) | set(confirmation_tools))
+    invalid = sorted(set(names) & forbidden)
+    if invalid:
+        raise ValueError(
+            'parallel_tool_names may name only side-effect-free read tools; '
+            'refused: ' + ', '.join(invalid))
+    return frozenset(names)
+
+
+def _qualified_call_predecessors(admitted, predecessors, parallel_names):
+    """Add provider-order barriers around every non-qualified call.
+
+    A qualified read waits for every earlier barrier, so it can never observe
+    a write that was issued before it. A non-qualified call waits for every
+    earlier call, so it can never start before a read or write it follows.
+    Qualified reads may overlap each other. All waits point at earlier
+    futures, so the graph stays acyclic.
+    """
+    ordered_ids: list[str] = []
+    barrier_ids: list[str] = []
+    qualified: dict[str, tuple[str, ...]] = {}
+    for item in admitted:
+        call_id = item[2]
+        inherited = list(predecessors.get(call_id, ()))
+        if item[1] in parallel_names and not item[6]:
+            inherited.extend(barrier_ids)
+        else:
+            inherited.extend(ordered_ids)
+        qualified[call_id] = tuple(dict.fromkeys(inherited))
+        ordered_ids.append(call_id)
+        if item[1] not in parallel_names or item[6]:
+            barrier_ids.append(call_id)
+    return qualified
+
+
 def _plan_admitted_calls(task, admitted, project_path, write_tools,
-                         sibling_turn=None) -> list[AdmittedCall]:
+                         sibling_turn=None, parallel_names=None) -> list[AdmittedCall]:
     """Launch facts per admitted call: call-order predecessors and bounds.
 
     Writes, ordered state and ratified human waits keep the former serial
@@ -2787,8 +2847,15 @@ def _plan_admitted_calls(task, admitted, project_path, write_tools,
     of a gateway call (``sibling_turn``) also follow the earlier sibling
     gateway calls of its response, and a published gateway occurrence is
     adopted by its worker, which settles its place in that order on return.
+
+    ``parallel_names is None`` preserves the all-call scheduler. An explicit
+    set selects the qualified mode described by
+    :func:`_declared_parallel_names`.
     """
     predecessors = call_predecessors(task, project_path, admitted, write_tools)
+    if parallel_names is not None:
+        predecessors = _qualified_call_predecessors(
+            admitted, predecessors, parallel_names)
     return [
         AdmittedCall(
             item=item, predecessors=predecessors[item[2]],
@@ -2894,6 +2961,13 @@ def _run_tool_pipeline(
     publish_direct_gateway_siblings, sibling_turn,
 ) -> bool:
     tid = task_log_tag(task['id'])
+    # Per-task write/result-reuse partitions and the optional read-only
+    # qualification are resolved before admission, so an invalid rollback
+    # selector refuses the whole round before any call can take an effect.
+    _write_tools, _idempotent_tools = _task_partitions(task)
+    _confirmation_tools = _task_confirmation_tools(task)
+    _parallel_names = _declared_parallel_names(
+        task, cfg, _write_tools, _confirmation_tools)
     # One dispatch invocation owns one settlement barrier.  In particular, a
     # nested execute_tools pipeline must not share or retain the outer call's
     # complete results through the task dict.
@@ -2950,9 +3024,6 @@ def _run_tool_pipeline(
     #   on the wire, exactly like the rejected/aborted lanes ().
     tool_verdicts: dict[str, str] = {}  # tc_id → 'error' | 'aborted'
     _pipeline_timed_out = False
-    # Per-task write/idempotent partitions (base UNION custom env flags).
-    _write_tools, _idempotent_tools = _task_partitions(task)
-    _confirmation_tools = _task_confirmation_tools(task)
     unchanged_receipt_tools = compact_unchanged_tool_names()
     # ── Plan Mode read-only authority ──
     # The ban set rides the SAME per-task write partition (incl. the
@@ -3090,8 +3161,9 @@ def _run_tool_pipeline(
         drain=_drain_cancelled_tool_workers,
         log=logger,
     )
-    admitted_calls = _plan_admitted_calls(task, admitted, project_path, _write_tools,
-                                          sibling_turn)
+    admitted_calls = _plan_admitted_calls(
+        task, admitted, project_path, _write_tools, sibling_turn,
+        parallel_names=_parallel_names)
     # A read that runs CONCURRENTLY with a sibling write may capture pre-write
     # bytes, so a round that writes never caches its write-sensitive reads.
     _pipeline_timed_out = execute_admitted_tools(

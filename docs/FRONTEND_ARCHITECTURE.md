@@ -5,6 +5,36 @@ lifecycles, and the rules for extending the browser application. Boot status use
 Task-time reads follow visible demand and explicit invalidation: forced paints amplified unchanged reads; paint force now preserves settled reads while server wake hints refresh them. A throttle was rejected because it still amplifies requests and delays updates. The machine-readable ownership and shrinking-debt authority is
 `contracts/frontend_conversation_architecture_v1.json`. The one-hop map for
 conversation browser work is `frontend/src/conversation/README.md`. Update status cards use component-scoped `--space-4` sibling spacing in `02-update-shell.css`: the local-code restart notice and release verdict remain separate without global badge margins; `tests/visual/test_visual_update_spacing.py` verifies all themes and narrow layouts.
+
+## Declarative lit-html surfaces & LLM-debuggable provenance
+
+**Problem:** Hand-assembled `innerHTML` string concatenation and imperative
+`document.createElement` mutation across large runtime sections make it slow
+and error-prone for language models to locate which file owns a rendered DOM
+subtree, verify prop transitions, or iterate visually without booting the full
+application server.
+
+**Decision:** Introduce a lightweight declarative surface layer under
+`frontend/src/surfaces/` (`runtime.ts`, `provenance.ts`, `AGENTS.md`) backed by
+`lit-html` (already present in the dependency graph via Web Awesome). Every
+surface created through `defineSurface()` stamps `data-surface="<id>"` and
+`data-surface-owner="<repo-relative path>"` onto its host element, performs
+fine-grained DOM patching on `update()`, scopes imperative listeners to an
+`AbortController` torn down in `dispose()`, and exposes mounted surfaces through
+`getMountedSurfaces()`. New surfaces stay behind lazy dynamic feature imports
+(never statically imported from `main.ts`) so the startup gzip budget
+(`BUILD_MAIN_MAX_KIB = 628 KiB`) is unaffected. `frontend/src/surfaces/world-empty/`
+is the first production consumer, mounted inside the lazy `features/world` chunk
+and tested in isolation (`world-empty.test.ts`). Shell landmarks in `index.html`
+also carry `data-surface` / `data-surface-owner` attributes so `designs/ui-lab/audit.py`
+can map any visual finding directly back to its owning source file.
+
+**Alternatives rejected:** Adopting React/Vue/Svelte would duplicate build
+toolchains, add framework runtime weight to startup bundles, and conflict with
+existing native-first `frontend/src/ui/` controls; continuing to author new
+interactive cards with raw `innerHTML` templates loses fine-grained focus
+preservation and makes provenance ad-hoc.
+
 ## Optional plugin page delivery
 
 Problem: optional pages depended on deleted classic API/vendor assets and

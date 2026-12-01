@@ -470,7 +470,15 @@ def create_turn_pair(conversation_id: str, *, command_id: str,
             raise LifecycleConflict(
                 'invalid_parent_turn', str(exc)) from exc
         if exc.code == 'turn_lane_advanced':
-            raise LifecycleConflict('lane_advanced', str(exc)) from exc
+            latest = None
+            try:
+                latest = next((row for row, _attempt in _lane_turns_newest_first(
+                    conversation_id, lane_id, user_id=user_id, limit=1)), None)
+            except Exception:
+                logger.debug(
+                    'Could not hydrate lane-advanced turn conv=%s',
+                    conversation_id, exc_info=True)
+            raise LifecycleConflict('lane_advanced', str(exc), latest) from exc
         if exc.code == 'turn_superseded_by_human':
             raise LifecycleConflict('superseded_by_human', str(exc)) from exc
         if exc.code == 'database_conflict':

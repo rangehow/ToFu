@@ -12,7 +12,7 @@ import sqlite3
 
 import pytest
 
-from lib.storage_authority_sql.offline_integration import readonly_status
+from lib.project_mod.offline_integration import readonly_status
 from lib.storage_authority_sql.operation_domains.integration import _status, status_documents
 
 pytestmark = pytest.mark.unit

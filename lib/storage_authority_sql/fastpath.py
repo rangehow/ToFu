@@ -735,7 +735,7 @@ def _copy_file_checkpointed(
     progress: Any = None,
 ) -> None:
     """Copy from one durable offset, fsyncing bounded progress checkpoints."""
-    from lib.storage_authority_sql.storage_capabilities import describe_mount
+    from lib.storage.storage_capabilities import describe_mount
 
     mode = 'r+b' if destination.exists() else 'w+b'
     with source.open('rb') as source_stream, destination.open(mode) as target:

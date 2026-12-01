@@ -34,7 +34,7 @@ BUILDER = ('lib/tools/process_environment.py', 'inherited_child_environment')
 DECLARED_SITES: dict[tuple[str, str], str] = {
     ('lib/storage/supervisor.py', 'StorageSupervisor.start'):
         "Starts the storage authority child, which reads the storage host's service "
-        'identity (lib/storage_authority_sql/native_launch.py); it drops the inherited '
+        'identity (lib/storage/native_launch.py); it drops the inherited '
         'connection file and sets its own token and parent pid.',
     ('lib/desktop_agent/_exec.py', '_StreamedProcess.start'):
         "Runs in the Desktop Agent on the user's own machine, never in a server process; "

@@ -11,7 +11,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-pub use selection::{select, Selection};
+pub use selection::{matching_local_fronts, select, Selection};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -25,6 +25,22 @@ use serde_json::{json, Value};
 use storage::{appended, deadline, io, load, sync_dir, write_json};
 
 pub const SHADOW_DIRNAME: &str = "fastpath-shadow";
+pub const SNAPSHOT_NAME: &str = "snapshot.sqlite3";
+pub const SHADOW_WAL_NAME: &str = "shadow.wal";
+
+pub fn read_shadow_manifest(shadow_dir: &Path) -> OpResult<Option<Value>> {
+    load(&shadow_dir.join("manifest.json"))
+}
+
+pub fn shadow_paths(shadow_dir: &Path, manifest: &Value) -> OpResult<(PathBuf, PathBuf)> {
+    let snapshot = storage::manifest_path(shadow_dir, manifest, "snapshot_file", SNAPSHOT_NAME)?;
+    let wal = storage::manifest_path(shadow_dir, manifest, "wal_file", SHADOW_WAL_NAME)?;
+    Ok((snapshot, wal))
+}
+
+pub(crate) fn restore_from_shadow(destination: &Path, source_db: &Path, source_wal: &Path) -> OpResult<()> {
+    selection::install(destination, source_db, source_wal)
+}
 const HEADER: u64 = 32;
 
 fn wall() -> f64 {

@@ -932,7 +932,7 @@ def _retire_projection_copy(copy: Path) -> Path | None:
 
 def _forget_owner_marker(namespaced: Path) -> None:
     """Drop a namespace's owner marker once neither it nor a retired copy remains."""
-    from lib.storage_authority_sql.projection_paths import projection_owner_marker
+    from lib.storage.projection_paths import projection_owner_marker
 
     if os.path.lexists(namespaced) or any(
             _retired_copy_name(name, namespaced.name) for name in os.listdir(namespaced.parent)):
@@ -951,7 +951,7 @@ def _retire_orphaned_namespaces(namespace: Path, identity: str) -> list[Path]:
     holds its ``LOCK``. Unmarked namespaces belong to installations that have
     not launched since markers exist and are left alone.
     """
-    from lib.storage_authority_sql.projection_paths import (
+    from lib.storage.projection_paths import (
         OWNER_MARKER_SUFFIX,
         read_projection_owner,
     )
@@ -1010,7 +1010,7 @@ def _start_projection_removal(retired: list[Path]) -> None:
 def _reclaim_projection_copies(data_dir: Path, candidate: Path, active: str, now: float,
                                remove: Callable[[list[Path]], object]) -> dict:
     """Retire yielded copies of this authority's namespace, then remove them."""
-    from lib.storage_authority_sql.projection_paths import namespace_identity
+    from lib.storage.projection_paths import namespace_identity
 
     identity = namespace_identity((Path(data_dir).resolve() / AUTHORITY_NAME).resolve())
     namespace = candidate.parent

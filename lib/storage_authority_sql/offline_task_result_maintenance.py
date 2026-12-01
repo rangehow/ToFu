@@ -24,7 +24,7 @@ from typing import Any, Mapping
 import orjson
 
 from lib.storage_authority_sql import offline_maintenance as _SQLITE_TOOLING
-from lib.storage_authority_sql.preflight import ProjectLease
+from lib.storage.preflight import ProjectLease
 from lib.storage_authority_sql.projection_codec import ProjectionCodecError
 from lib.storage_authority_sql.task_result_field_codec import (
     TASK_RESULT_COMPRESSIBLE_FIELDS,

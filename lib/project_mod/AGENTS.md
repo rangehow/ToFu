@@ -238,7 +238,7 @@ tree. Only the test files the merge can affect run (recorded
 runs decide), a record at the current tip answers its outcome without
 rerunning, and only a reproduced regression counts as `regressed`. `impact_recorder.py` (pytest plugin, `sys.monitoring` plus an audit
 hook) and `impact_selection.py` own the observations and selection policy;
-`lib/storage_authority_sql/impact_cache.py` owns their reconstructible cache
+`lib/project_mod/impact_cache.py` owns their reconstructible cache
 next to the warm merge checkout, keyed by the project interpreter, a canonical
 test environment (never the launching conversation's variables) and the
 recording semantics only — selection/orchestration edits must not invalidate
@@ -314,7 +314,7 @@ that can never publish recorded as its own (`delivery.disposable_checkpoints`). 
 to a size, age, count or identifier nobody proved. `disposable_checkpoints_or_persisted` is the
 evidence read: the live store, or the same `integration.status` rows read-only from the proven
 active SQLite authority when a standalone process holds no Sidecar client
-(`lib/storage_authority_sql/offline_integration.py`); it returns evidence only, never widens the
+(`lib/project_mod/offline_integration.py`); it returns evidence only, never widens the
 proof, and fails closed on a backend or authority it cannot prove. When neither source answers,
 `stale_residue.EvidenceUnavailable` makes the landing record a fingerprint-free wait (`retry=None`)
 that re-plans on the next pass; never turn an unreadable evidence source into a conflict hold or

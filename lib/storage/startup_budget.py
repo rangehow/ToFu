@@ -61,7 +61,7 @@ def _automatic_native_fastpath_may_seed(environ: Mapping[str, str]) -> bool:
         return False
     try:
         from lib.runtime.runtime_paths import data_root
-        from lib.storage_authority_sql.native_fastpath_auto import may_seed
+        from lib.storage.native_fastpath_auto import may_seed
 
         return may_seed(Path(data_root()), environ)
     except Exception:

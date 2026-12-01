@@ -30,7 +30,7 @@ from lib.storage_authority_sql.archived_message_codec import (
     decode_archived_message_sequence_from_storage,
     encode_archived_message_sequence_with_metrics,
 )
-from lib.storage_authority_sql.preflight import ProjectLease
+from lib.storage.preflight import ProjectLease
 from lib.storage_authority_sql.projection_codec import (
     ProjectionCodecError,
     STORAGE_PROJECTION_CODEC_KEY,

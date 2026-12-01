@@ -323,6 +323,33 @@ def test_delegated_session_control_is_recorded_and_acts_through_the_shared_comma
         result['owner_delegation_action_id'], 'completed', target)
 
 
+def test_the_same_idempotency_key_cannot_control_a_different_target(d):
+    """A lost-ACK retry names the same target; reusing its key for another target must run nothing."""
+    from lib.router.owner_delegation import delegated_conversation_control
+    calls = []
+
+    def control(task, scope, arguments, *, acting_principal):
+        calls.append(dict(arguments))
+        return {'turn': None, 'attempt': None}
+
+    d.grant()
+    first = {'conversation_id': 'worker-a', 'turn_id': 'turn-1', 'attempt_id': 'attempt-1',
+             'action': 'stop', 'expected_revision': 3, 'idempotency_key': 'same-key',
+             'owner_delegation': {'reason': 'The owner asked', 'source_turn_id': 'owner-turn'}}
+    delegated_conversation_control(d.task, d.scope, first, control=control)
+    second = {**first, 'conversation_id': 'worker-b', 'turn_id': 'turn-2', 'attempt_id': 'attempt-2'}
+    try:
+        delegated_conversation_control(d.task, d.scope, second, control=control)
+    except DelegationRefused as refused:
+        assert refused.code == 'owner_delegation_idempotency_conflict'
+    else:
+        pytest.fail(f'the same idempotency key controlled a second target; control calls={len(calls)}')
+    assert [call['conversation_id'] for call in calls] == ['worker-a']
+    [record] = d.audit()
+    assert record['target'] == {'kind': 'conversation', 'conversationId': 'worker-a', 'turnId': 'turn-1',
+                                'attemptId': 'attempt-1', 'action': 'stop'}
+
+
 @pytest.mark.parametrize('model', ['model-b', None])
 def test_a_delegated_session_model_change_takes_the_same_r9_path_and_stays_auditable(d, model):
     """set_model under the grant (lib/conversations/session_model.py) is a delegated session

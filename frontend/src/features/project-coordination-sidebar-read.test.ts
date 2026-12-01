@@ -49,3 +49,41 @@ it('shows completed board data without waiting for a stalled unrelated report', 
     expect(sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe(t('coordinatorProgress.sidebar.active', { count: 1 }));
   } finally { surface.destroy(); await vi.advanceTimersByTimeAsync(0); await flight; }
 });
+
+it('ends the sidebar loading row at the coordination read deadline when the binding never answers', async () => {
+  vi.useFakeTimers();
+  let bindingSignal: AbortSignal | undefined;
+  vi.stubGlobal('fetch', vi.fn((input: string, init: RequestInit) => {
+    const endpoint = new URL(input, 'http://synthetic.invalid').pathname;
+    if (endpoint.endsWith('/coordination')) {
+      bindingSignal = init.signal!;
+      return new Promise<Response>((_resolve, reject) => bindingSignal!.addEventListener('abort', () => reject(bindingSignal!.reason), { once: true }));
+    }
+    if (endpoint.endsWith('/progress')) return Promise.resolve(answer({ projectPath: path, conversationId: leader, bindingRevision: 1, board: null }));
+    return Promise.resolve(answer(undefined));
+  }));
+  const api = createProjectEndpoints(createEndpointPorts(apiTransport, () => 'zh'));
+  const sidebar = document.createElement('div'); const canvas = document.createElement('div');
+  document.body.append(sidebar, canvas);
+  const surface = createProjectCoordinationSurface({ sidebar, canvas, mode: 'sidebar', sidebarPath: () => path,
+    scope: () => ({ path, currentConversationId: '', currentPath: () => path, binding: api.coordination,
+      progress: { read: api.coordinatorProgress }, reports: { read: api.coordinatorReports, markRead: api.markCoordinatorReportRead },
+      board: async () => null, bind: vi.fn(), navigate: vi.fn(), openEvidence() {} }), details() {}, history() {}, create() {} });
+  const flight = surface.refresh();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    const pending = sidebar.querySelector<HTMLElement>('.coordination-leader')!;
+    expect(pending.getAttribute('aria-busy')).toBe('true');
+    expect(pending.querySelector('.coordination-leader-meta')?.textContent).toBe(t('common.loading'));
+    await vi.advanceTimersByTimeAsync(11_999);
+    expect(bindingSignal?.aborted).toBe(false);
+    expect(sidebar.querySelector<HTMLElement>('.coordination-leader')?.getAttribute('aria-busy')).toBe('true');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(bindingSignal?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const settled = sidebar.querySelector<HTMLElement>('.coordination-leader')!;
+    expect(settled.getAttribute('aria-busy')).toBeNull();
+    expect(settled.querySelector('.coordination-leader-meta')?.textContent).toBe(t('projectCoordination.error'));
+    expect(sidebar.textContent).toContain(t('err.k.timeout.chip'));
+  } finally { surface.destroy(); await vi.advanceTimersByTimeAsync(0); await flight; }
+});

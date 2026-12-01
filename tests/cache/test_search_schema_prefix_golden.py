@@ -148,6 +148,7 @@ def _new_attempt_frames(monkeypatch, before, after):
     _install_connection(ws, monkeypatch, first, second)
     ws.stream_responses_websocket(_prepare(before))
     # Simulate a cold execution process resuming the same retained view.
+    ws._idle_checkpoints.clear()
     monkeypatch.delitem(sys.modules, 'tofu_search', raising=False)
     try:
         ws.stream_responses_websocket(_prepare(after, task='new-attempt'))

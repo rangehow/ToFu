@@ -1,197 +1,109 @@
-"""Shared owner-scoped matrix planning for HTTP and scheduled probes."""
-import copy
+"""Shared owner-scoped matrix planning for HTTP and scheduled probes.
+
+Bundle extraction, manual-target validation, and probe-scope checks delegate
+to pure Rust via ``_rust_bridge``; secret materialization stays here.
+"""
+
+from __future__ import annotations
+
 from collections.abc import Mapping
 from typing import Any
-from .repository import ModelRoutingRepository, OwnerBoundary
+
+from lib.model_routing._rust_bridge import call as _rust_call
+
 from .domain import ModelRoutingError
+from .repository import ModelRoutingRepository, OwnerBoundary
 
 
-def provider_bundle(document: Mapping[str, Any], provider_id: str) -> dict[str, Any] | None:
-    provider = next(
-        (row for row in document["providers"] if row["provider_id"] == provider_id),
-        None,
+def provider_bundle(
+    document: Mapping[str, Any], provider_id: str
+) -> dict[str, Any] | None:
+    return _rust_call(
+        "provider_bundle",
+        {"document": dict(document), "provider_id": str(provider_id)},
     )
-    if provider is None:
-        return None
-    accesses = [
-        row for row in document["provider_accesses"]
-        if row["provider_id"] == provider_id
-    ]
-    access_ids = {row["provider_access_id"] for row in accesses}
-    connections = [
-        row for row in document["connections"]
-        if row["provider_access_id"] in access_ids
-    ]
-    connection_ids = {row["connection_id"] for row in connections}
-    credentials = [
-        row for row in document["credentials"]
-        if row["provider_access_id"] in access_ids
-    ]
-    offerings = [
-        row for row in document["offerings"]
-        if row["provider_access_id"] in access_ids
-    ]
-    offering_ids = {row["offering_id"] for row in offerings}
-    deployments = [
-        row for row in document["deployments"]
-        if row["offering_id"] in offering_ids
-        and row["connection_id"] in connection_ids
-    ]
-    return {
-        "provider": copy.deepcopy(provider),
-        "provider_access": copy.deepcopy(accesses[0]) if accesses else None,
-        "connections": copy.deepcopy(connections),
-        "credentials": copy.deepcopy(credentials),
-        "offerings": copy.deepcopy(offerings),
-        "deployments": copy.deepcopy(deployments),
-    }
 
 
 def manual_probe_bundle(
-    bundle: Mapping[str, Any], targets: list[Mapping[str, Any]],
+    bundle: Mapping[str, Any], targets: list[Mapping[str, Any]]
 ) -> dict[str, Any]:
-    """Resolve draft names only against saved owner-scoped transport identities.
-
-    This is a transient projection, not registration or a routing mutation.
-    URLs, credentials, capabilities and identity evidence remain server-owned.
-    """
-    def invalid(message: str) -> None:
-        raise ModelRoutingError(message, kind="provider_probe_invalid_target",
-                                field="targets")
-
-    # The startProviderProbeCells contract bounds the list at the HTTP boundary.
-    if not isinstance(targets, list) or not targets:
-        invalid("Select at least one request name to detect.")
-    offerings = {row["offering_id"]: row for row in bundle["offerings"]}
-    connections = {row["connection_id"]: row for row in bundle["connections"]}
-    deployments = []
-    seen: dict[str, tuple[str, str]] = {}
-    for target in targets:
-        if not isinstance(target, Mapping) or set(target) != {
-            "offering_id", "connection_id", "wire_model_id"
-        }:
-            invalid("A detection target must specify its model, connection and request name.")
-        offering_id = target.get("offering_id")
-        connection_id = target.get("connection_id")
-        wire = target.get("wire_model_id")
-        if not all(isinstance(value, str) for value in (offering_id, connection_id, wire)):
-            invalid("Detection target identifiers must be text.")
-        wire = wire.strip()
-        if not wire or len(wire) > 256 or any(ord(char) < 32 or ord(char) == 127 for char in target["wire_model_id"]):
-            invalid("Enter a request name of 1–256 characters without control characters.")
-        offering = offerings.get(offering_id)
-        connection = connections.get(connection_id)
-        if (offering is None or connection is None
-                or not offering.get("provider_access_id")
-                or offering["provider_access_id"] != connection.get("provider_access_id")):
-            invalid("The selected model or connection is no longer available in this provider. Refresh Settings and retry.")
-        if not str(connection.get("base_url") or "").strip():
-            invalid("Configure a saved connection address before detecting this request name.")
-        pair = (offering_id, connection_id)
-        if wire in seen:
-            if seen[wire] != pair:
-                invalid("The same request name cannot select different models or connections in one detection.")
-            continue
-        seen[wire] = pair
-        deployments.append({"offering_id": offering_id, "connection_id": connection_id,
-                            "wire_model_id": wire})
-    result = copy.deepcopy(bundle)
-    result["deployments"] = deployments
-    selected = {row["offering_id"] for row in deployments}
-    result["offerings"] = [row for row in result["offerings"] if row["offering_id"] in selected]
-    return result
+    """Resolve draft names only against saved owner-scoped transport identities."""
+    return dict(
+        _rust_call(
+            "manual_probe_bundle",
+            {"bundle": dict(bundle), "targets": targets},
+        )
+    )
 
 
-def _probe_credential_eligible(credential: Mapping[str, Any], *, allow_disabled: bool) -> bool:
-    return allow_disabled or credential.get('enabled', True)
+def _probe_credential_eligible(
+    credential: Mapping[str, Any], *, allow_disabled: bool
+) -> bool:
+    return allow_disabled or credential.get("enabled", True)
 
 
 def validate_probe_scope(
-    bundle: Mapping[str, Any], *, manual: bool,
+    bundle: Mapping[str, Any],
+    *,
+    manual: bool,
     credential_indices: frozenset[int] | None = None,
     model_ids: frozenset[str] | None = None,
 ) -> None:
     """Reject empty or stale explicit scopes before cache adoption or secret reads."""
-    def invalid() -> None:
-        raise ModelRoutingError(
-            'The selected request name or credential is no longer in this matrix. Refresh Settings and retry.',
-            kind='provider_probe_empty_scope', field='only')
-
-    if credential_indices is not None:
-        if (not credential_indices
-                or not credential_indices <= set(range(len(bundle['credentials'])))
-                or any(not _probe_credential_eligible(bundle['credentials'][index], allow_disabled=True)
-                       for index in credential_indices)):
-            invalid()
-    if model_ids is None:
-        return
-    connections = {row['connection_id'] for row in bundle['connections']
-                   if (manual or row.get('enabled', True))
-                   and str(row.get('base_url') or '').strip()}
-    request_names = set()
-    for offering in bundle['offerings']:
-        if not offering.get('enabled', True):
-            continue
-        root = str((offering.get('model') or {}).get('model_id')
-                   or offering.get('pending_model_id') or '')
-        if not root:
-            continue
-        deployments = [row for row in bundle['deployments']
-                       if row['offering_id'] == offering['offering_id']
-                       and str(row.get('wire_model_id') or '').strip()]
-        if deployments:
-            request_names.update(str(row['wire_model_id']).strip() for row in deployments
-                                 if row['connection_id'] in connections)
-        elif connections:
-            request_names.add(root)
-    if not model_ids or not model_ids <= request_names:
-        invalid()
+    _rust_call(
+        "validate_probe_scope",
+        {
+            "bundle": dict(bundle),
+            "manual": bool(manual),
+            "credential_indices": (
+                None if credential_indices is None else sorted(credential_indices)
+            ),
+            "model_ids": None if model_ids is None else sorted(model_ids),
+        },
+    )
 
 
 def matrix_probe_plan(
     repository: ModelRoutingRepository,
     boundary: OwnerBoundary,
     bundle: Mapping[str, Any],
-    *, manual: bool = False, selected_credential_indices: frozenset[int] = frozenset(),
+    *,
+    manual: bool = False,
+    selected_credential_indices: frozenset[int] = frozenset(),
     selected_model_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Resolve one ProviderAccess bundle into engine probe inputs.
-
-    Returns engine inputs plus explicit request_contexts (per wire) and
-    credential_contexts (per column); these private contexts carry secrets and
-    never appear in public probe snapshots.
-    All callers skip disabled Offerings. Manual diagnostics retain disabled
-    Connections and draft request names without enabling, saving or granting
-    anything. Disabled credentials require an explicit selected column index;
-    bulk/manual mode alone never authorizes them. Reservations always exclude
-    a column, even under explicit selection.
-    Every request name is independent of credential grants and historical probe
-    evidence. Retired ``Deployment.enabled`` is ignored in both modes.
-    ``api_keys[i]`` is the resolved plaintext key for column i (never leaves
-    the process; ``public_probe_snapshot`` strips the task's private fields).
-    A pure subscription access (every credential decodes to an oauth name)
-    switches the task to the engine's oauth mode, which resolves the live
-    token per cell instead of probing the stored sentinel.
-    """
+    """Resolve one ProviderAccess bundle into engine probe inputs."""
     validate_probe_scope(
-        bundle, manual=manual, model_ids=selected_model_ids,
-        credential_indices=selected_credential_indices or None)
+        bundle,
+        manual=manual,
+        model_ids=selected_model_ids,
+        credential_indices=selected_credential_indices or None,
+    )
     connections = [
-        row for row in bundle["connections"]
-        if (manual or row.get("enabled", True)) and str(row.get("base_url") or "").strip()
+        row
+        for row in bundle["connections"]
+        if (manual or row.get("enabled", True))
+        and str(row.get("base_url") or "").strip()
     ]
     if not connections:
         raise ModelRoutingError(
-            ("Configure a saved connection address before detecting."
-             if manual else "provider access has no enabled connection with a base_url"),
+            (
+                "Configure a saved connection address before detecting."
+                if manual
+                else "provider access has no enabled connection with a base_url"
+            ),
             kind="provider_probe_no_connection",
         )
     primary = connections[0]
     connections_by_id = {row["connection_id"]: row for row in connections}
     credentials = list(bundle["credentials"])
-    eligible_indices = {index for index, row in enumerate(credentials)
-                        if _probe_credential_eligible(
-                            row, allow_disabled=manual and index in selected_credential_indices)}
+    eligible_indices = {
+        index
+        for index, row in enumerate(credentials)
+        if _probe_credential_eligible(
+            row, allow_disabled=manual and index in selected_credential_indices
+        )
+    }
     if not eligible_indices:
         raise ModelRoutingError(
             "provider access has no credentials to probe",
@@ -202,30 +114,34 @@ def matrix_probe_plan(
     credential_contexts: list[dict[str, Any]] = []
     for index, credential in enumerate(credentials):
         if index not in eligible_indices:
-            # Keep saved credential/UI column indices without reading a secret.
-            api_keys.append('')
-            oauth_names.append('')
-            credential_contexts.append({
-                'enabled': False, 'oauth': '', 'extra_headers': {},
-            })
+            api_keys.append("")
+            oauth_names.append("")
+            credential_contexts.append(
+                {
+                    "enabled": False,
+                    "oauth": "",
+                    "extra_headers": {},
+                }
+            )
             continue
         reference = str(credential.get("secret_reference") or "")
         plaintext = ""
         if reference:
-            # A local secret-resolution failure is not remote authorization
-            # evidence. Abort the plan before submitting any provider request.
             plaintext = repository.resolve_secret(boundary, reference)
-        # Request-scoped: dispatch_adapter must stay out of the boot path.
         from .dispatch_adapter import decode_credential_secret
+
         api_key, oauth, secret_headers = decode_credential_secret(
-            plaintext, kind=str(credential.get("kind") or "api_key"))
+            plaintext, kind=str(credential.get("kind") or "api_key")
+        )
         api_keys.append("oauth-managed" if oauth else api_key)
         oauth_names.append(oauth)
         credential_contexts.append({"oauth": oauth, "extra_headers": secret_headers})
-    eligible_oauth_names = [name for index, name in enumerate(oauth_names)
-                            if index in eligible_indices]
-    oauth_mode = all(name and name == eligible_oauth_names[0]
-                     for name in eligible_oauth_names)
+    eligible_oauth_names = [
+        name for index, name in enumerate(oauth_names) if index in eligible_indices
+    ]
+    oauth_mode = all(
+        name and name == eligible_oauth_names[0] for name in eligible_oauth_names
+    )
     wires_by_offering: dict[str, list[str]] = {}
     request_contexts: dict[str, dict[str, Any]] = {}
     for deployment in bundle["deployments"]:
@@ -237,15 +153,11 @@ def matrix_probe_plan(
             request_contexts[wire_id] = {
                 "base_url": connection["base_url"],
                 "protocol": connection.get("protocol") or "openai",
-                # The request name's own selectors win over the Connection's,
-                # exactly as dispatch merges them; otherwise the matrix would
-                # probe a cell with headers the real request never sends.
                 "extra_headers": {
                     **dict(connection.get("extra_headers") or {}),
                     **dict(deployment.get("extra_headers") or {}),
                 },
-                "inference_profile": dict(
-                    connection.get("inference_profile") or {}),
+                "inference_profile": dict(connection.get("inference_profile") or {}),
                 "adapter": dict(connection.get("adapter") or {}),
             }
         rows = wires_by_offering.setdefault(deployment["offering_id"], [])
@@ -255,8 +167,11 @@ def matrix_probe_plan(
     for offering in bundle["offerings"]:
         if not offering.get("enabled", True):
             continue
-        root_id = str((offering.get("model") or {}).get("model_id")
-                      or offering.get("pending_model_id") or "")
+        root_id = str(
+            (offering.get("model") or {}).get("model_id")
+            or offering.get("pending_model_id")
+            or ""
+        )
         if not root_id:
             continue
         entry: dict[str, Any] = {
@@ -268,21 +183,21 @@ def matrix_probe_plan(
         if wire_ids:
             entry["request_ids"] = wire_ids
         else:
-            # Discovery before any Deployment exists retains the explicit
-            # primary Connection; known wires never fall back to another one.
             request_contexts[root_id] = {
                 "base_url": primary["base_url"],
                 "protocol": primary.get("protocol") or "openai",
                 "extra_headers": dict(primary.get("extra_headers") or {}),
-                "inference_profile": dict(
-                    primary.get("inference_profile") or {}),
+                "inference_profile": dict(primary.get("inference_profile") or {}),
                 "adapter": dict(primary.get("adapter") or {}),
             }
         models.append(entry)
     if not models:
         raise ModelRoutingError(
-            ("Add a model and request name before detecting."
-             if manual else "provider access has no enabled offerings to probe"),
+            (
+                "Add a model and request name before detecting."
+                if manual
+                else "provider access has no enabled offerings to probe"
+            ),
             kind="provider_probe_no_offerings",
         )
     return {

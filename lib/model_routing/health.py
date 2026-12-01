@@ -1,9 +1,6 @@
 """Bounded runtime health with failure scope matching model-routing entities.
 
-``owner_health_registry`` returns the process-local table of one explicit
-routing owner and tenant. Tables are reconstructible evidence, never
-configuration: they are LRU-bounded by owner count and never shared across
-owners or tenants.
+Single-path pure-Rust authority via ``_rust_bridge`` stateful health tables.
 """
 
 from __future__ import annotations
@@ -13,10 +10,12 @@ from dataclasses import dataclass
 import threading
 import time
 from typing import Callable
+import weakref
 
-# A subscription login source (for example a missing Codex home) cannot issue
-# a token before provider ingress. Every route that resolves through the same
-# credential fails identically until the source is repaired.
+from lib.model_routing._rust_bridge import call as _rust_call
+from lib.model_routing._rust_bridge import daemon_generation as _daemon_generation
+from lib.model_routing._rust_bridge import queue_drop as _queue_drop
+
 CREDENTIAL_SOURCE_UNAVAILABLE = "credential_source_unavailable"
 MAX_OWNER_HEALTH_REGISTRIES = 1024
 
@@ -27,57 +26,45 @@ class HealthTarget:
     entity_id: str
     related_id: str = ""
 
+    def to_payload(self) -> dict[str, str]:
+        return {
+            "scope": self.scope,
+            "entity_id": self.entity_id,
+            "related_id": self.related_id,
+        }
 
-@dataclass(slots=True)
-class _HealthEntry:
-    failures: int
-    unavailable_until: float
-    expires_at: float
-    reason: str
 
-
-def _account_target(candidate) -> HealthTarget | None:
-    """The bound subscription account of one candidate, when it carries one."""
-    account_id = getattr(candidate, "subscription_account_id", "")
-    if not account_id:
-        return None
-    return HealthTarget(
-        "subscription_account", account_id, candidate.provider["provider_id"])
+def _drop_health_handle(handle: int, gen: int) -> None:
+    _queue_drop("health_drop", handle, gen)
 
 
 def classify_failure(
-    *, status_code: int | None = None, kind: str = "",
+    *, status_code: int | None = None, kind: str = ""
 ) -> str:
     """Map one typed failure to its narrowest truthful health scope."""
-    normalized = str(kind or "").lower()
-    if normalized in {
-        "subscription_quota_exhausted", "subscription_account_rejected",
-    }:
-        return "subscription_account"
-    if normalized in {
-        "route_missing", "model_not_found", "deployment_not_found",
-        "upstream_model_not_found",
-    } or status_code == 404:
-        return "deployment"
-    if status_code in {401, 402} or normalized in {
-        "credential_rejected", "payment_required", "invalid_api_key",
-        CREDENTIAL_SOURCE_UNAVAILABLE,
-    }:
-        return "credential"
-    if status_code == 403 or normalized in {
-        "credential_deployment_forbidden", "model_entitlement_denied",
-    }:
-        return "credential_deployment"
-    if normalized in {
-        "network", "connect_timeout", "connection_error", "tls_error",
-        "proxy_error", "stream_idle_timeout",
-    }:
-        return "connection"
-    return "deployment"
+    return str(
+        _rust_call(
+            "classify_failure",
+            {"status_code": status_code, "kind": str(kind or "")},
+        )
+    )
+
+
+def _candidate_ids(candidate) -> dict[str, str]:
+    provider = getattr(candidate, "provider", None)
+    return {
+        "provider_id": str(provider["provider_id"]) if isinstance(provider, dict) else "",
+        "deployment_id": str(candidate.deployment["deployment_id"]),
+        "connection_id": str(candidate.connection["connection_id"]),
+        "credential_id": str(candidate.credential["credential_id"]),
+        "subscription_account_id": str(
+            getattr(candidate, "subscription_account_id", "") or ""
+        ),
+    }
 
 
 class RouteHealthRegistry:
-    """Process-local bounded health table; configuration remains separate."""
+    """Process-local bounded health table backed by a pure-Rust HealthTable handle."""
 
     def __init__(
         self,
@@ -86,11 +73,38 @@ class RouteHealthRegistry:
         ttl_seconds: float = 3600.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.max_entries = max(64, min(int(max_entries), 16384))
-        self.ttl_seconds = max(60.0, min(float(ttl_seconds), 24 * 3600.0))
         self._clock = clock
         self._lock = threading.RLock()
-        self._entries: OrderedDict[HealthTarget, _HealthEntry] = OrderedDict()
+        self._finalizer: weakref.finalize | None = None
+        self._handle: int = 0
+        self._gen: int = -1
+        res = _rust_call(
+            "health_create",
+            {"max_entries": int(max_entries), "ttl_seconds": float(ttl_seconds)},
+        )
+        self.max_entries = int(res["max_entries"])
+        self.ttl_seconds = float(res["ttl_seconds"])
+        self._bind_handle_locked(int(res["handle"]), _daemon_generation())
+
+    def _bind_handle_locked(self, handle: int, gen: int) -> None:
+        if self._finalizer is not None:
+            self._finalizer.detach()
+        self._handle = handle
+        self._gen = gen
+        self._finalizer = weakref.finalize(self, _drop_health_handle, handle, gen)
+
+    def _ensure_handle_locked(self) -> int:
+        if _daemon_generation() != self._gen or not self._handle:
+            res = _rust_call(
+                "health_create",
+                {"max_entries": self.max_entries, "ttl_seconds": self.ttl_seconds},
+            )
+            self._bind_handle_locked(int(res["handle"]), _daemon_generation())
+        return self._handle
+
+    def _ensure_handle(self) -> int:
+        with self._lock:
+            return self._ensure_handle_locked()
 
     @staticmethod
     def target_for_failure(
@@ -99,52 +113,36 @@ class RouteHealthRegistry:
         status_code: int | None = None,
         kind: str = "",
     ) -> HealthTarget:
-        scope = classify_failure(status_code=status_code, kind=kind)
-        if scope == "subscription_account":
-            account_id = getattr(candidate, "subscription_account_id", "")
-            if account_id:
-                return HealthTarget(
-                    scope, account_id, candidate.provider["provider_id"])
-            # An unbound subscription slot has no account identity to cool;
-            # its credential remains the narrowest truthful scope.
-            return HealthTarget("credential", candidate.credential["credential_id"])
-        if scope == "connection":
-            return HealthTarget(scope, candidate.connection["connection_id"])
-        if scope == "credential":
-            return HealthTarget(scope, candidate.credential["credential_id"])
-        if scope == "credential_deployment":
-            return HealthTarget(
-                scope,
-                candidate.credential["credential_id"],
-                candidate.deployment["deployment_id"],
-            )
-        return HealthTarget("deployment", candidate.deployment["deployment_id"])
+        res = _rust_call(
+            "target_for_failure",
+            {
+                **_candidate_ids(candidate),
+                "status_code": status_code,
+                "kind": str(kind or ""),
+            },
+        )
+        return HealthTarget(
+            scope=res["scope"],
+            entity_id=res["entity_id"],
+            related_id=res["related_id"],
+        )
 
-    def _prune_locked(self, now: float) -> int:
-        expired = [
-            target for target, entry in self._entries.items()
-            if entry.expires_at <= now
-        ]
-        for target in expired:
-            self._entries.pop(target, None)
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
-        return len(expired)
-
-    def clear_failure(self, target: HealthTarget, *,
-                      reason_prefix: str = '') -> bool:
-        """Drop one learned fact when fresh owner action supersedes it.
-
-        A reason prefix keeps unrelated evidence (for example a rejected
-        sign-in) in place while clearing only the quota hold.
-        """
+    def clear_failure(
+        self, target: HealthTarget, *, reason_prefix: str = ""
+    ) -> bool:
+        """Drop one learned fact when fresh owner action supersedes it."""
         with self._lock:
-            entry = self._entries.get(target)
-            if entry is None or (reason_prefix
-                                 and not entry.reason.startswith(reason_prefix)):
-                return False
-            self._entries.pop(target, None)
-            return True
+            handle = self._ensure_handle_locked()
+            return bool(
+                _rust_call(
+                    "health_clear_failure",
+                    {
+                        "handle": handle,
+                        "target": target.to_payload(),
+                        "reason_prefix": str(reason_prefix or ""),
+                    },
+                )
+            )
 
     def record_failure(
         self,
@@ -153,41 +151,22 @@ class RouteHealthRegistry:
         reason: str,
         cooldown_seconds: float | None = None,
     ) -> None:
-        """Learn one failure episode; only a repeat after its cooldown backs off.
-
-        Observations while the target still cools (credential-recovery retries,
-        a demoted route re-admitted because nothing else qualifies, concurrent
-        requests) are the same outage: they neither escalate nor extend it.
-        """
-        now = self._clock()
+        """Learn one failure episode; only a repeat after its cooldown backs off."""
+        now = float(self._clock())
         with self._lock:
-            self._prune_locked(now)
-            previous = self._entries.get(target)
-            if (previous is not None and cooldown_seconds is None
-                    and previous.unavailable_until > now):
-                self._entries.move_to_end(target)
-                return
-            self._entries.pop(target, None)
-            failures = 1 if previous is None else min(previous.failures + 1, 16)
-            base = {
-                "deployment": 60.0,
-                "connection": 30.0,
-                "credential": 300.0,
-                "credential_deployment": 600.0,
-                "subscription_account": 300.0,
-            }.get(target.scope, 60.0)
-            cooldown = (
-                min(max(float(cooldown_seconds), 0.0), self.ttl_seconds)
-                if cooldown_seconds is not None
-                else min(base * (2 ** (failures - 1)), self.ttl_seconds)
+            handle = self._ensure_handle_locked()
+            _rust_call(
+                "health_record_failure",
+                {
+                    "handle": handle,
+                    "target": target.to_payload(),
+                    "reason": str(reason or "failure"),
+                    "cooldown_seconds": (
+                        None if cooldown_seconds is None else float(cooldown_seconds)
+                    ),
+                    "now": now,
+                },
             )
-            self._entries[target] = _HealthEntry(
-                failures=failures,
-                unavailable_until=now + cooldown,
-                expires_at=now + self.ttl_seconds,
-                reason=str(reason or "failure")[:256],
-            )
-            self._prune_locked(now)
 
     def record_candidate_failure(
         self,
@@ -199,7 +178,8 @@ class RouteHealthRegistry:
         cooldown_seconds: float | None = None,
     ) -> HealthTarget:
         target = self.target_for_failure(
-            candidate, status_code=status_code, kind=kind)
+            candidate, status_code=status_code, kind=kind
+        )
         self.record_failure(
             target,
             reason=reason or kind or str(status_code or "failure"),
@@ -209,89 +189,58 @@ class RouteHealthRegistry:
 
     def record_success(self, candidate) -> None:
         """Clear only the exact successful path; unrelated faults survive."""
-        targets = [
-            HealthTarget("deployment", candidate.deployment["deployment_id"]),
-            HealthTarget("connection", candidate.connection["connection_id"]),
-            HealthTarget("credential", candidate.credential["credential_id"]),
-            HealthTarget(
-                "credential_deployment",
-                candidate.credential["credential_id"],
-                candidate.deployment["deployment_id"],
-            ),
-        ]
-        account = _account_target(candidate)
-        if account is not None:
-            targets.append(account)
         with self._lock:
-            for target in targets:
-                self._entries.pop(target, None)
+            handle = self._ensure_handle_locked()
+            _rust_call(
+                "health_record_success",
+                {"handle": handle, **_candidate_ids(candidate)},
+            )
 
     def clear_target(self, target: HealthTarget) -> None:
         """Forget one entity after it was proven healthy again."""
         with self._lock:
-            self._entries.pop(target, None)
+            handle = self._ensure_handle_locked()
+            _rust_call(
+                "health_clear_target",
+                {"handle": handle, "target": target.to_payload()},
+            )
 
     def target_unavailable(self, target: HealthTarget) -> bool:
         """Whether one entity is still inside its learned cooldown."""
-        now = self._clock()
+        now = float(self._clock())
         with self._lock:
-            entry = self._entries.get(target)
-            return entry is not None and entry.unavailable_until > now
+            handle = self._ensure_handle_locked()
+            return bool(
+                _rust_call(
+                    "health_target_unavailable",
+                    {
+                        "handle": handle,
+                        "target": target.to_payload(),
+                        "now": now,
+                    },
+                )
+            )
 
     def candidate_state(self, candidate) -> tuple[bool, float, list[str]]:
-        now = self._clock()
-        targets = [
-            HealthTarget("deployment", candidate.deployment["deployment_id"]),
-            HealthTarget("connection", candidate.connection["connection_id"]),
-            HealthTarget("credential", candidate.credential["credential_id"]),
-            HealthTarget(
-                "credential_deployment",
-                candidate.credential["credential_id"],
-                candidate.deployment["deployment_id"],
-            ),
-        ]
-        account = _account_target(candidate)
-        if account is not None:
-            targets.append(account)
-        penalty = 0.0
-        reasons: list[str] = []
-        unavailable = False
+        now = float(self._clock())
         with self._lock:
-            self._prune_locked(now)
-            for target in targets:
-                entry = self._entries.get(target)
-                if entry is None:
-                    continue
-                self._entries.move_to_end(target)
-                penalty += float(entry.failures)
-                if entry.unavailable_until > now:
-                    unavailable = True
-                    reasons.append(f"{target.scope}:{entry.reason}")
-        return unavailable, penalty, reasons
+            handle = self._ensure_handle_locked()
+            res = _rust_call(
+                "health_candidate_state",
+                {"handle": handle, **_candidate_ids(candidate), "now": now},
+            )
+            return (bool(res[0]), float(res[1]), list(res[2]))
 
     def snapshot(self, *, limit: int = 256) -> dict:
-        now = self._clock()
+        now = float(self._clock())
         with self._lock:
-            pruned = self._prune_locked(now)
-            rows = list(self._entries.items())[-max(1, min(int(limit), 256)):]
-            return {
-                "entries": [
-                    {
-                        "scope": target.scope,
-                        "entity_id": target.entity_id,
-                        "related_id": target.related_id,
-                        "failures": entry.failures,
-                        "cooldown_remaining": max(0.0, entry.unavailable_until - now),
-                        "expires_in": max(0.0, entry.expires_at - now),
-                        "reason": entry.reason,
-                    }
-                    for target, entry in rows
-                ],
-                "count": len(self._entries),
-                "capacity": self.max_entries,
-                "ttl_seconds": self.ttl_seconds,
-                "pruned": pruned,
-            }
+            handle = self._ensure_handle_locked()
+            return dict(
+                _rust_call(
+                    "health_snapshot",
+                    {"handle": handle, "limit": int(limit), "now": now},
+                )
+            )
 
 
 _owner_registries: OrderedDict[tuple[int, str], RouteHealthRegistry] = OrderedDict()
@@ -300,6 +249,7 @@ _owner_registries_lock = threading.Lock()
 
 def _owner_registry_key(owner_user_id: int, tenant_id: str | None) -> tuple[int, str]:
     from lib.identity import require_user_id
+
     return (
         require_user_id(owner_user_id, context="route health owner"),
         str(tenant_id or "").strip(),
@@ -307,13 +257,9 @@ def _owner_registry_key(owner_user_id: int, tenant_id: str | None) -> tuple[int,
 
 
 def owner_health_registry(
-    owner_user_id: int, tenant_id: str | None = "",
+    owner_user_id: int, tenant_id: str | None = ""
 ) -> RouteHealthRegistry:
-    """Return one owner's process-local route health, creating it on demand.
-
-    The least recently used owner table is dropped beyond
-    ``MAX_OWNER_HEALTH_REGISTRIES``; losing it only forgets cooldowns.
-    """
+    """Return one owner's process-local route health, creating it on demand."""
     key = _owner_registry_key(owner_user_id, tenant_id)
     with _owner_registries_lock:
         registry = _owner_registries.get(key)
@@ -327,7 +273,7 @@ def owner_health_registry(
 
 
 def existing_owner_health_registry(
-    owner_user_id: int, tenant_id: str | None = "",
+    owner_user_id: int, tenant_id: str | None = ""
 ) -> RouteHealthRegistry | None:
     """Read-only lookup: probing health never allocates an owner table."""
     key = _owner_registry_key(owner_user_id, tenant_id)

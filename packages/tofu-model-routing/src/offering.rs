@@ -5,6 +5,11 @@
 //! values remain explicit overrides; fallback budgets never become measured
 //! limits.
 
+use serde_json::{Map, Value};
+
+use crate::json_util::{as_plain_object, is_positive_exact_int};
+use crate::rpc::RoutingError;
+
 pub const MODEL_METADATA_FIELDS: [&str; 2] = ["capabilities", "context_window"];
 /// Admission budget for an unbound ID-only listing, never a provider claim.
 pub const UNKNOWN_CONTEXT_ADMISSION_BUDGET: i64 = 32_768;
@@ -30,9 +35,75 @@ pub fn normalize_field_names(names: &[String]) -> Result<Vec<String>, InvalidInh
     Ok(unique.into_iter().map(str::to_owned).collect())
 }
 
+/// Accept only explicit positive integer catalog values (including bigints), never model-name guesses.
+pub fn declared_context_window_val(row: &Value) -> Option<Value> {
+    let obj = as_plain_object(row)?;
+    for field in ["context_window", "context_length"] {
+        if let Some(value) = obj.get(field) {
+            if is_positive_exact_int(value) {
+                return Some(value.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Use a declared/inherited window, otherwise the bounded pending admission budget.
+pub fn discovery_context_budget_val(row: &Value) -> Value {
+    declared_context_window_val(row)
+        .unwrap_or_else(|| Value::Number(UNKNOWN_CONTEXT_ADMISSION_BUDGET.into()))
+}
+
+/// Validate and sort `offering["inherited_model_fields"]`.
+pub fn inherited_model_fields_val(offering: &Value) -> Result<Vec<String>, RoutingError> {
+    let invalid = || {
+        RoutingError::routing("invalid inherited Model fields").with_field("inherited_model_fields")
+    };
+    let Some(obj) = as_plain_object(offering) else {
+        return Err(invalid());
+    };
+    let Some(fields) = obj.get("inherited_model_fields") else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = fields.as_array() else {
+        return Err(invalid());
+    };
+    let mut names = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(invalid());
+        };
+        names.push(s.to_owned());
+    }
+    normalize_field_names(&names).map_err(|_| invalid())
+}
+
+/// Resolve marked inherited fields onto `offering` in place; explicit overrides stay untouched.
+pub fn apply_inherited_model_fields_val(
+    offering: &mut Map<String, Value>,
+    model: Option<&Map<String, Value>>,
+) -> Result<(), RoutingError> {
+    let fields = inherited_model_fields_val(&Value::Object(offering.clone()))?;
+    if offering.contains_key("inherited_model_fields") {
+        offering.insert(
+            "inherited_model_fields".to_owned(),
+            Value::Array(fields.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    if let Some(model) = model {
+        for key in &fields {
+            if let Some(val) = model.get(key) {
+                offering.insert(key.clone(), val.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn names(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -64,5 +135,23 @@ mod tests {
     fn the_declared_vocabulary_is_the_schema_vocabulary() {
         assert_eq!(MODEL_METADATA_FIELDS, ["capabilities", "context_window"]);
         assert_eq!(UNKNOWN_CONTEXT_ADMISSION_BUDGET, 32_768);
+    }
+
+    #[test]
+    fn declared_context_window_handles_big_ints_and_rejects_bools() {
+        let big: Value =
+            serde_json::from_str(r#"{"context_window": 1208925819614629174706176}"#).unwrap();
+        assert_eq!(
+            declared_context_window_val(&big)
+                .unwrap()
+                .as_number()
+                .unwrap()
+                .as_str(),
+            "1208925819614629174706176"
+        );
+        assert_eq!(
+            declared_context_window_val(&json!({"context_window": true, "context_length": 16384})),
+            Some(json!(16384))
+        );
     }
 }

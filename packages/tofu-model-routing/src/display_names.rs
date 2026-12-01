@@ -1,8 +1,14 @@
 //! Model display-name policy, ported from `lib/model_routing/display_names.py`.
 //!
-//! A Model's `display_name` is presentation, never identity: the wire id stays
-//! exactly as the provider spells it. The native path accepts ASCII catalog
-//! text; the Python owner keeps handling non-ASCII input and price-card data.
+//! Full Unicode support — no Python fallback required. A Model's `display_name`
+//! is presentation, never identity: the wire id stays exactly as the provider
+//! spells it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{json, Map, Value};
+
+use crate::json_util::{as_plain_object, py_text_or_empty};
 
 const BRAND_CASING: [(&str, &str); 19] = [
     ("claude", "Claude"),
@@ -28,8 +34,22 @@ const BRAND_CASING: [(&str, &str); 19] = [
 
 const SPLIT_BRAND_VERSION_MIN: usize = 3;
 
+fn casefold(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c == 'ß' || c == 'ẞ' {
+            out.push_str("ss");
+        } else {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
 fn brand_casing(word: &str) -> Option<&'static str> {
-    let lower = word.to_ascii_lowercase();
+    let lower = casefold(word);
     BRAND_CASING
         .iter()
         .find(|(name, _)| *name == lower)
@@ -37,10 +57,7 @@ fn brand_casing(word: &str) -> Option<&'static str> {
 }
 
 fn is_separator(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t' | '\n' | '\r' | '\u{0b}' | '\u{0c}' | '_' | '/' | '-'
-    )
+    c.is_whitespace() || matches!(c, '_' | '/' | '-')
 }
 
 fn is_spelling_separator(c: char) -> bool {
@@ -53,13 +70,15 @@ fn capitalize(word: &str) -> String {
         return String::new();
     };
     let mut out = String::with_capacity(word.len());
-    out.push(first.to_ascii_uppercase());
+    for uc in first.to_uppercase() {
+        out.push(uc);
+    }
     out.push_str(chars.as_str());
     out
 }
 
 fn digits(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+    !value.is_empty() && value.chars().all(|c| c.is_ascii_digit())
 }
 
 fn version_body(token: &str) -> Option<&str> {
@@ -90,9 +109,9 @@ fn alpha_with_version(token: &str) -> Option<(&str, &str)> {
         return None;
     }
     let rest = &token[split..];
-    rest.as_bytes()
-        .first()
-        .is_some_and(|byte| byte.is_ascii_digit())
+    rest.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
         .then(|| (&token[..split], rest))
 }
 
@@ -160,10 +179,9 @@ pub fn canonical_display_name(value: &str) -> String {
 }
 
 pub fn spelling_key(value: &str) -> String {
-    value
+    casefold(value)
         .chars()
         .filter(|c| !is_spelling_separator(*c))
-        .map(|c| c.to_ascii_lowercase())
         .collect()
 }
 
@@ -209,6 +227,170 @@ pub fn display_name_issues(name: &str, model_id: &str) -> Vec<String> {
     issues
 }
 
+fn model_name_source(
+    model_id: &str,
+    display_name: &str,
+    declared: Option<&str>,
+    price: Option<&str>,
+) -> &'static str {
+    if declared.is_some_and(|d| !is_placeholder(d, model_id)) {
+        return "declared";
+    }
+    if let Some(price) = price {
+        if spelling_key(price) == spelling_key(model_id)
+            && spelling_key(display_name) == spelling_key(price)
+        {
+            return "pricing";
+        }
+    }
+    "wire"
+}
+
+pub fn audit_models(
+    models: &[Value],
+    prices: &Map<String, Value>,
+    price_names: &Map<String, Value>,
+) -> Vec<Value> {
+    let mut rows = Vec::with_capacity(models.len());
+    for model in models {
+        let Some(obj) = as_plain_object(model) else {
+            continue;
+        };
+        let creator_id = py_text_or_empty(obj.get("creator_id"));
+        let model_id = py_text_or_empty(obj.get("model_id"));
+        let current_val = obj.get("display_name").cloned().unwrap_or(Value::Null);
+        let current_str = current_val.as_str();
+        let price_name = price_names
+            .get(&spelling_key(&model_id))
+            .and_then(Value::as_str);
+        let resolved = resolve_display_name(&model_id, current_str, price_name);
+        let price_row = prices.get(&model_id).and_then(as_plain_object);
+        let input_price = price_row
+            .and_then(|p| p.get("input"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let output_price = price_row
+            .and_then(|p| p.get("output"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let issues = match current_str {
+            Some(name) => display_name_issues(name, &model_id),
+            None => vec!["display_name.empty".to_owned()],
+        };
+        let source = model_name_source(&model_id, &resolved, current_str, price_name);
+        rows.push(json!({
+            "creator_id": creator_id,
+            "model_id": model_id,
+            "display_name": current_val,
+            "resolved_display_name": resolved,
+            "name_source": source,
+            "input_price": input_price,
+            "output_price": output_price,
+            "issues": issues,
+        }));
+    }
+    rows
+}
+
+pub fn duplicate_display_names(models: &[Value]) -> Vec<Value> {
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut seen: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for model in models {
+        let Some(obj) = as_plain_object(model) else {
+            continue;
+        };
+        let creator_id = py_text_or_empty(obj.get("creator_id"));
+        let name = casefold(&py_text_or_empty(obj.get("display_name")));
+        let model_id = py_text_or_empty(obj.get("model_id"));
+        let key = (creator_id, name);
+        if !seen.contains_key(&key) {
+            order.push(key.clone());
+        }
+        seen.entry(key).or_default().push(model_id);
+    }
+    let mut out = Vec::new();
+    for key in order {
+        let ids = &seen[&key];
+        let unique: BTreeSet<&String> = ids.iter().collect();
+        if !key.1.is_empty() && unique.len() > 1 {
+            let mut sorted_ids = ids.clone();
+            sorted_ids.sort();
+            out.push(json!({
+                "creator_id": key.0,
+                "display_name": key.1,
+                "model_ids": sorted_ids,
+            }));
+        }
+    }
+    out
+}
+
+pub fn wire_identity_conflicts(document: &Value) -> Vec<Value> {
+    let Some(doc) = as_plain_object(document) else {
+        return Vec::new();
+    };
+    let mut offerings: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
+    if let Some(arr) = doc.get("offerings").and_then(Value::as_array) {
+        for row in arr {
+            if let Some(obj) = as_plain_object(row) {
+                if let Some(oid) = obj.get("offering_id").and_then(Value::as_str) {
+                    offerings.insert(oid.to_owned(), obj);
+                }
+            }
+        }
+    }
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut bound: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    if let Some(arr) = doc.get("deployments").and_then(Value::as_array) {
+        for dep in arr {
+            let Some(dep_obj) = as_plain_object(dep) else {
+                continue;
+            };
+            let Some(oid) = dep_obj.get("offering_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(offering) = offerings.get(oid) else {
+                continue;
+            };
+            let Some(model_ref) = offering.get("model").and_then(as_plain_object) else {
+                continue;
+            };
+            if model_ref.is_empty() {
+                continue;
+            }
+            let dep_access = py_text_or_empty(dep_obj.get("provider_access_id"));
+            let access_id = if !dep_access.is_empty() {
+                dep_access
+            } else {
+                py_text_or_empty(offering.get("provider_access_id"))
+            };
+            let wire = py_text_or_empty(dep_obj.get("wire_model_id"));
+            let creator = py_text_or_empty(model_ref.get("creator_id"));
+            let model = py_text_or_empty(model_ref.get("model_id"));
+            let key = (access_id, wire);
+            if !bound.contains_key(&key) {
+                order.push(key.clone());
+            }
+            bound
+                .entry(key)
+                .or_default()
+                .insert(format!("{creator}/{model}"));
+        }
+    }
+    let mut out = Vec::new();
+    for key in order {
+        let refs = &bound[&key];
+        if !key.1.is_empty() && refs.len() > 1 {
+            out.push(json!({
+                "provider_access_id": key.0,
+                "wire_model_id": key.1,
+                "model_refs": refs.iter().cloned().collect::<Vec<_>>(),
+            }));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +406,9 @@ mod tests {
             ("claude-fable-5-1", "Claude Fable 5.1"),
             ("deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017"),
             ("Hy4 preview", "Hy4 Preview"),
+            ("café-modèle", "Café Modèle"),
+            ("模型-名称", "模型 名称"),
+            ("ＡＢＣ", "ＡＢＣ"),
         ] {
             assert_eq!(canonical_display_name(wire), expected, "{wire}");
             assert_eq!(canonical_display_name(expected), expected, "{expected}");

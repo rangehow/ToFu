@@ -193,6 +193,20 @@ def test_the_same_idempotency_key_never_applies_twice(delegation):
     assert again['interrupted'] is False and again['execution_started'] is False
 
 
+def test_a_reused_idempotency_key_is_bound_to_its_target(delegation):
+    """A key retried unchanged replays; the same key naming another target is refused before any effect."""
+    delegation.grant()
+    runs = []
+    _, first_id = _act(delegation, lambda: runs.append(1) or {'created': True}, idempotency_key='k1')
+    replay, replay_id = _act(delegation, lambda: runs.append(2) or {'created': True}, idempotency_key='k1')
+    assert (replay_id, replay['replayed'], runs) == (first_id, True, [1])
+    with pytest.raises(DelegationRefused) as refused:
+        _act(delegation, lambda: runs.append(3) or {'created': True}, idempotency_key='k1',
+             target={**TARGET, 'path': '/srv/projects/other'})
+    assert refused.value.code == 'owner_delegation_idempotency_conflict'
+    assert runs == [1] and len(delegation.audit()) == 1
+
+
 @pytest.mark.parametrize('target', [
     {'kind': 'owner_settings', 'path': 'search.skip_domains'},
     {'kind': 'owner_settings', 'channel': 'dx', 'action': 'disable'},

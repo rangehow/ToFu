@@ -1,13 +1,13 @@
 """Owned task snapshots and bounded completion waits for the unified poll tool.
 
-The internal await_task adapter remains for dispatch compatibility. Status and
-all wait exits share terminal-result rendering; nonterminal/unknown states must
-never imply completion. Authorization is enforced by chat_task_runtime.
+Snapshot and running-list formatting execute in Rust (``tofu-scheduler-cli``).
+Live task lookups and wait sleeps remain here.
 """
 
 import time as _time
 
 from lib.log import get_logger
+from lib.scheduler._rust_bridge import call as _rust_call
 from lib.scheduler.executor._common import _coerce_int_arg
 from lib.task_replay.task_replay import TASK_REPLAY_TERMINAL_STATUSES
 
@@ -16,22 +16,16 @@ logger = get_logger(__name__)
 
 def _task_snapshot(task: dict) -> str:
     """Render complete terminal evidence consistently for every poll path."""
-    status = task.get('status') or 'unknown'
-    content = task.get('content') or ''
-    elapsed = round(_time.time() - task.get('created_at', _time.time()))
-    snapshot = (
-        f'Task Status:\n'
-        f'  ID: {task["id"]}\n'
-        f'  Conversation: {task.get("convId", "?")}\n'
-        f'  Status: {status}\n'
-        f'  Elapsed: {elapsed}s\n'
-        f'  Output: {len(content)} chars\n'
-        f'  Error: {task.get("error") or "none"}'
-    )
-    if status in TASK_REPLAY_TERMINAL_STATUSES:
-        label = 'Final output' if status == 'done' and not task.get('error') else 'Partial output'
-        snapshot += f'\n  {label} ({len(content)} chars):\n{content or "(empty)"}'
-    return snapshot
+    payload_task = {
+        key: task.get(key)
+        for key in ('id', 'convId', 'status', 'content', 'created_at', 'error')
+        if key in task
+    }
+    return str(_rust_call('executor.format_await_snapshot', {
+        'task': payload_task,
+        'now_epoch': _time.time(),
+        'terminal_statuses': list(TASK_REPLAY_TERMINAL_STATUSES),
+    }))
 
 
 def _aborted_wait(parent_task: dict) -> str:
@@ -45,12 +39,7 @@ def _aborted_wait(parent_task: dict) -> str:
 
 def _execute_await_task(fn_args, *, user_id: int, max_wait_s: float = 60,
                         interrupted=None):
-    """List owned running tasks, inspect status, or wait at most ``max_wait_s``.
-
-    The retired await_task adapter keeps its 60-second bound; the unified poll
-    passes its own cap and an ``interrupted`` predicate that names Stop or new
-    turn input ending the wait early.
-    """
+    """List owned running tasks, inspect status, or wait at most ``max_wait_s``."""
     from lib.tools.poll import POLL_WAIT_CAP_S
     from lib.tasks_pkg.manager.runtime import chat_task_runtime
 
@@ -67,17 +56,7 @@ def _execute_await_task(fn_args, *, user_id: int, max_wait_s: float = 60,
             for task in chat_task_runtime.snapshot_owned(user_id=int(user_id))
             if task.get('status') == 'running'
         ]
-        if not running:
-            return 'No tasks currently running. This is a status snapshot, not verified completion.'
-        lines = [f'Currently Running Tasks ({len(running)}):', '-' * 50]
-        for row in running:
-            lines.append(
-                f'  Task: {row["task_id"]}\n'
-                f'     Conversation: {row["conv_id"][:12]}...\n'
-                f'     Running for: {row["elapsed"]}s\n'
-                f'     Output so far: {row["content_len"]} chars\n'
-            )
-        return '\n'.join(lines)
+        return str(_rust_call('executor.format_await_running_list', {'running': running}))
 
     task_id = fn_args.get('task_id', '')
     if not task_id:
@@ -122,8 +101,6 @@ def _execute_await_task(fn_args, *, user_id: int, max_wait_s: float = 60,
                         'and is delivered right after this tool call; no '
                         f'terminal outcome is verified.\n{_task_snapshot(task)}')
 
-        # Recheck at the deadline: completion racing with timeout has the same
-        # full-result representation as an already-terminal status request.
         task = read_owned()
         if not task:
             return unavailable

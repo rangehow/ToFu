@@ -1,8 +1,4 @@
-//! Timezone-aware automation calendar slots, ported from
-//! `lib/scheduler/calendar.py`.
-//!
-//! Python keeps constructor validation and the `ZoneInfo` handle; these
-//! functions own date jumping, DST gap/fold handling and UTC slot selection.
+//! Timezone-aware automation calendar validation and UTC slot queries.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -10,7 +6,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Datelike, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 
-use crate::cron::parse_field;
+use crate::cron::{parse_field, validate_cron_expression};
 
 pub type UtcParts = (i32, u32, u32, u32, u32, u32, u32);
 
@@ -40,6 +36,30 @@ pub fn parse_calendar(expression: &str) -> Result<CalendarFields, String> {
         days: parse_field(fields[2], 1, 31)?,
         months: parse_field(fields[3], 1, 12)?,
         weekdays: parse_field(fields[4], 0, 6)?,
+    })
+}
+
+/// Validate both the IANA timezone and five-field cron expression, rejecting
+/// impossible month/day combinations such as Feb 31 or Apr 31.
+pub fn validate_calendar_schedule(
+    expression: &str,
+    timezone: &str,
+) -> Result<CalendarFields, String> {
+    let _zone = parse_zone(timezone)?;
+    let [minutes, hours, days, months, weekdays] = validate_cron_expression(expression)?;
+    let has_possible_date = months.iter().any(|&month| {
+        days.iter()
+            .any(|&day| day as u32 <= month_days(2000, month as u32))
+    });
+    if !has_possible_date {
+        return Err("Cron expression selects no possible calendar date".to_owned());
+    }
+    Ok(CalendarFields {
+        minutes,
+        hours,
+        days,
+        months,
+        weekdays,
     })
 }
 
@@ -238,8 +258,8 @@ pub fn next_after(
 pub fn latest_between(
     expression: &str,
     timezone: &str,
-    after: (i32, u32, u32, u32, u32, u32, u32),
-    through: (i32, u32, u32, u32, u32, u32, u32),
+    after: UtcParts,
+    through: UtcParts,
 ) -> Result<Option<UtcParts>, String> {
     let fields = parse_calendar(expression)?;
     let zone = parse_zone(timezone)?;
@@ -265,15 +285,15 @@ pub fn latest_between(
 pub fn due_slot(
     expression: &str,
     timezone: &str,
-    after: (i32, u32, u32, u32, u32, u32, u32),
-    now: (i32, u32, u32, u32, u32, u32, u32),
+    after: UtcParts,
+    now: UtcParts,
     catch_up: &str,
 ) -> Result<Option<UtcParts>, String> {
     if catch_up != "latest" && catch_up != "skip" {
         return Err("Unsupported automation catch-up policy".to_owned());
     }
-    let fields = parse_calendar(expression)?;
-    let zone = parse_zone(timezone)?;
+    let _fields = parse_calendar(expression)?;
+    let _zone = parse_zone(timezone)?;
     let now_value = utc_from_parts(now.0, now.1, now.2, now.3, now.4, now.5, now.6)?;
     let candidate = latest_between(expression, timezone, after, now)?;
     if catch_up == "skip" {
@@ -289,8 +309,6 @@ pub fn due_slot(
             }
         }
     }
-    let _ = fields;
-    let _ = zone;
     Ok(candidate)
 }
 
@@ -298,7 +316,7 @@ pub fn due_slot(
 mod tests {
     use super::*;
 
-    fn utc(value: &str) -> (i32, u32, u32, u32, u32, u32, u32) {
+    fn utc(value: &str) -> UtcParts {
         let parsed = DateTime::parse_from_rfc3339(value)
             .unwrap()
             .with_timezone(&Utc);
@@ -389,6 +407,8 @@ mod tests {
             .unwrap(),
             Some(utc("2028-02-29T00:00:00Z"))
         );
-        assert!(parse_calendar("0 0 31 2 *").is_ok());
+        assert!(validate_calendar_schedule("0 0 31 2 *", "UTC").is_err());
+        assert!(validate_calendar_schedule("0 0 31 4,6,9,11 *", "UTC").is_err());
+        assert!(validate_calendar_schedule("0 0 29 2 *", "UTC").is_ok());
     }
 }

@@ -1,15 +1,11 @@
-"""Native scheduler claim/queue helpers match the Python semantics."""
+"""Rust scheduler claim/queue helpers via tofu-scheduler-cli."""
 from __future__ import annotations
 
 import pytest
 
-from lib.scheduler import manager
+from lib.scheduler import _rust_bridge, manager
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(manager._native is None,
-                       reason='native scheduler extension absent'),
-]
+pytestmark = [pytest.mark.unit]
 
 
 @pytest.mark.parametrize('task,now_text,claimant,interval', [
@@ -21,8 +17,12 @@ pytestmark = [
      '2026-11-30T09:00:00+08:00', 'c3', 30),
 ])
 def test_claim_request(task, now_text, claimant, interval):
-    operation, payload, command_id = manager._native.claim_request(
-        task, now_text, claimant, interval)
+    operation, payload, command_id = _rust_bridge.call('manager.claim_request', {
+        'task': task,
+        'now_text': now_text,
+        'claimant': claimant,
+        'minimum_interval': interval,
+    })
     assert operation == 'scheduler.task.claim_due'
     assert payload == {
         'task_id': str(task['id']),
@@ -43,13 +43,14 @@ def test_claim_request(task, now_text, claimant, interval):
     ({}, False),
 ])
 def test_claim_outcome(result, expected):
-    assert manager._native.claim_outcome(result) is expected
+    assert _rust_bridge.call('manager.claim_outcome', {'result': result}) is expected
 
 
-@pytest.mark.parametrize('existing', [None, set(), {'a'}, {'a', 'b'}])
-def test_startup_queue_snapshot_complete(existing):
-    queued = manager._native.startup_queue(existing, 'b')
-    assert queued == (existing or set()) | {'b'}
-    assert manager._native.startup_snapshot(existing) == (existing or set())
-    completed = manager._native.startup_complete(existing, 'a')
-    assert completed == (existing or set()) - {'a'}
+def test_startup_queue_snapshot_complete():
+    mgr = manager.ScheduledTaskManager.__new__(manager.ScheduledTaskManager)
+    assert mgr._take_startup_tasks() == set()
+    mgr._queue_startup_task('a')
+    mgr._queue_startup_task('b')
+    assert mgr._take_startup_tasks() == {'a', 'b'}
+    mgr._complete_startup_task('a')
+    assert mgr._take_startup_tasks() == {'b'}

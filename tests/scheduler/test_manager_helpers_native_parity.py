@@ -1,17 +1,13 @@
-"""Native scheduler manager helpers match the Python oracles."""
+"""Rust scheduler manager helpers via tofu-scheduler-cli."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
 
 import pytest
 
-from lib.scheduler import manager
+from lib.scheduler import cron, manager
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(manager._native is None,
-                       reason='native scheduler extension absent'),
-]
+pytestmark = [pytest.mark.unit]
 
 
 @pytest.mark.parametrize('task,expected', [
@@ -22,33 +18,39 @@ pytestmark = [
 ])
 def test_claim_column(task, expected):
     assert manager._claim_column(task) == expected
-    assert manager._claim_column(task) == manager._python_claim_column(task)
 
 
-@pytest.mark.parametrize('task', [
-    {'user_id': 7}, {'user_id': '7'}, {'user_id': ' 7 '},
-    {'user_id': 1.9}, {}, {'user_id': 0}, {'user_id': -1},
-    {'user_id': 'x'}, {'user_id': None},
+@pytest.mark.parametrize('task,expected', [
+    ({'user_id': 7}, 7),
+    ({'user_id': '7'}, 7),
+    ({'user_id': ' 7 '}, 7),
+    ({'user_id': 1.9}, 1),
+    ({}, ValueError),
+    ({'user_id': 0}, ValueError),
+    ({'user_id': -1}, ValueError),
+    ({'user_id': 'x'}, ValueError),
+    ({'user_id': None}, ValueError),
 ])
-def test_owner_user_id(task):
-    try:
-        expected = manager._python_task_owner_user_id(task)
-    except Exception as error:
-        with pytest.raises(type(error)):
+def test_owner_user_id(task, expected):
+    if isinstance(expected, type):
+        with pytest.raises(expected):
             manager._task_owner_user_id(task)
     else:
         assert manager._task_owner_user_id(task) == expected
 
 
-@pytest.mark.parametrize('command', [None, '', '  ', 'do work'])
-def test_agent_command(command):
-    try:
-        manager._python_require_agent_command(command)
-    except Exception as error:
-        with pytest.raises(type(error)):
-            manager._require_agent_command(command)
-    else:
+@pytest.mark.parametrize('command,valid', [
+    (None, False),
+    ('', False),
+    ('  ', False),
+    ('do work', True),
+])
+def test_agent_command(command, valid):
+    if valid:
         manager._require_agent_command(command)
+    else:
+        with pytest.raises(ValueError):
+            manager._require_agent_command(command)
 
 
 @pytest.mark.parametrize('task_type', ['command', 'python', 'prompt', 'agent', None])
@@ -56,10 +58,8 @@ def test_agent_command(command):
 def test_code_exec_allowed(monkeypatch, task_type, allow):
     import lib as lib_module
     monkeypatch.setattr(lib_module, 'SCHEDULER_ALLOW_CODE_EXEC', allow)
-    try:
-        manager._python_require_code_exec_allowed(task_type)
-    except Exception as error:
-        with pytest.raises(type(error)):
+    if not allow and task_type in {'command', 'python'}:
+        with pytest.raises(ValueError):
             manager._require_code_exec_allowed(task_type)
     else:
         manager._require_code_exec_allowed(task_type)
@@ -73,27 +73,39 @@ def test_code_exec_allowed(monkeypatch, task_type, allow):
 def test_schedulable_type_change(monkeypatch, current, new, allow):
     import lib as lib_module
     monkeypatch.setattr(lib_module, 'SCHEDULER_ALLOW_CODE_EXEC', allow)
-    try:
-        manager._python_require_schedulable_type_change(current, new)
-    except Exception as error:
-        with pytest.raises(type(error)):
-            manager._require_schedulable_type_change(current, new)
-    else:
+    schedulable = {'command', 'python', 'prompt', 'agent'}
+    ok = (
+        current in schedulable
+        and new in schedulable
+        and (allow or new not in {'command', 'python'})
+    )
+    if ok:
         manager._require_schedulable_type_change(current, new)
+    else:
+        with pytest.raises(ValueError):
+            manager._require_schedulable_type_change(current, new)
 
 
 @pytest.mark.parametrize('schedule', [
-    '*/5 * * * *', '0 9 * * 1-5', '0 0 31 2 *',
-    '0 0 29 2 *', 'bad', '* * * *', '60 * * * *',
+    '*/5 * * * *',
+    '0 9 * * 1-5',
+    '0 0 31 2 *',
+    '0 0 29 2 *',
+    'bad',
+    '* * * *',
+    '60 * * * *',
 ])
 def test_validate_cron_schedule(schedule):
     try:
-        expected = manager._python_validate_schedule(schedule)
-    except Exception as error:
-        with pytest.raises(type(error)):
-            manager.validate_schedule(schedule)
+        cron.validate_cron_expression(schedule)
+        satisfiable = cron.next_cron_run(schedule) is not None
+    except ValueError:
+        satisfiable = False
+    if satisfiable:
+        assert manager.validate_schedule(schedule) is None
     else:
-        assert manager.validate_schedule(schedule) == expected
+        with pytest.raises(ValueError):
+            manager.validate_schedule(schedule)
 
 
 def test_validate_once_schedule():

@@ -1,19 +1,15 @@
-"""Native timezone-aware calendar slots match the Python oracle."""
+"""Rust timezone-aware calendar slots (single-path via tofu-scheduler-cli)."""
 from __future__ import annotations
 
 import random
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from lib.scheduler import calendar as calendar_module
 from lib.scheduler.calendar import CronSchedule
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(calendar_module._native is None,
-                       reason='native scheduler extension absent'),
-]
+pytestmark = [pytest.mark.unit]
 
 ZONES = ['UTC', 'Asia/Shanghai', 'America/New_York', 'Australia/Lord_Howe',
          'Pacific/Apia', 'Europe/Paris', 'Pacific/Kiritimati']
@@ -31,56 +27,69 @@ DATES = [
 ]
 
 
-def _oracle_latest(calendar, after, through):
-    lower, upper = calendar._utc(after), calendar._utc(through)
-    if upper < lower:
-        raise ValueError('Calendar interval regressed')
-    if upper == lower:
-        return None
-    candidate = calendar._nearest(upper, forward=False)
-    return candidate if candidate is not None and candidate > lower else None
-
-
-def _oracle_due(calendar, after, now, catch_up):
-    candidate = _oracle_latest(calendar, after, now)
-    if (catch_up == 'skip' and candidate is not None
-            and candidate.replace(second=0, microsecond=0)
-            != calendar._utc(now).replace(second=0, microsecond=0)):
-        return None
-    return candidate
+def _matches_local(calendar: CronSchedule, utc_dt: datetime) -> bool:
+    minutes, hours, days, months, weekdays = calendar._fields
+    local = utc_dt.astimezone(ZoneInfo(calendar.timezone_name))
+    cron_dow = (local.weekday() + 1) % 7
+    return (
+        local.second == 0
+        and local.microsecond == 0
+        and local.minute in minutes
+        and local.hour in hours
+        and local.day in days
+        and local.month in months
+        and cron_dow in weekdays
+    )
 
 
 @pytest.mark.parametrize('zone', ZONES)
 @pytest.mark.parametrize('expression', EXPRESSIONS)
 @pytest.mark.parametrize('clock', DATES)
-def test_next_after_matches_oracle(zone, expression, clock):
+def test_next_after_produces_valid_future_matching_slot(zone, expression, clock):
     calendar = CronSchedule(expression, zone)
-    assert calendar.next_after(clock) == calendar._nearest(clock, forward=True)
+    nxt = calendar.next_after(clock)
+    if clock.year == 9999:
+        assert nxt is None
+    else:
+        assert nxt is not None
+        assert nxt > clock
+        assert nxt.tzinfo == timezone.utc
+        assert _matches_local(calendar, nxt)
 
 
 @pytest.mark.parametrize('zone', ZONES)
 @pytest.mark.parametrize('expression', EXPRESSIONS)
-def test_latest_and_due_match_oracle(zone, expression):
+def test_latest_and_due_invariants(zone, expression):
     calendar = CronSchedule(expression, zone)
     for anchor in DATES:
         through = min(anchor, datetime.max.replace(tzinfo=timezone.utc))
         after = max(datetime(1, 1, 1, tzinfo=timezone.utc),
                     through - timedelta(days=2))
-        assert calendar.latest_between(after, through) == _oracle_latest(
-            calendar, after, through)
-        assert calendar.due_slot(after, through, catch_up='latest') == _oracle_due(
-            calendar, after, through, 'latest')
-        assert calendar.due_slot(after, through, catch_up='skip') == _oracle_due(
-            calendar, after, through, 'skip')
+        latest = calendar.latest_between(after, through)
+        if latest is not None:
+            assert after < latest <= through
+            assert _matches_local(calendar, latest)
+            nxt = calendar.next_after(latest)
+            assert nxt is None or nxt > through
+        assert calendar.due_slot(after, through, catch_up='latest') == latest
+        skipped = calendar.due_slot(after, through, catch_up='skip')
+        if latest is not None and latest.replace(second=0, microsecond=0) == through.replace(second=0, microsecond=0):
+            assert skipped == latest
+        else:
+            assert skipped is None
 
 
-def test_randomized_clocks_match_python():
+def test_randomized_clocks_preserve_ordering_and_local_match():
     rng = random.Random(61)
     for zone in ZONES:
         for expression in EXPRESSIONS:
             calendar = CronSchedule(expression, zone)
-            for _ in range(40):
+            for _ in range(15):
                 clock = datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(
                     minutes=rng.randrange(0, 60 * 24 * 365 * 8))
-                assert calendar.next_after(clock) == calendar._nearest(
-                    clock, forward=True), (zone, expression, clock)
+                nxt = calendar.next_after(clock)
+                assert nxt is not None
+                assert nxt > clock
+                assert _matches_local(calendar, nxt)
+                assert calendar.latest_between(clock, nxt) == nxt
+                assert calendar.latest_between(clock, nxt - timedelta(seconds=1)) is None

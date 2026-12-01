@@ -1,12 +1,20 @@
-//! Scheduler cron helpers, byte-identical to `lib/scheduler/cron.py`.
+//! Pure-Rust ToFu scheduler engine (`rlib` + `tofu-scheduler-cli` binary +
+//! optional `python` PyO3 extension).
 
 pub mod authority;
 #[cfg(feature = "python")]
 pub mod authority_py;
 pub mod calendar;
+pub mod config;
+pub mod contract;
 pub mod cron;
+pub mod executor;
 pub mod manager;
 pub mod proactive;
+pub mod rpc;
+pub mod timer;
+pub mod tool_defs;
+pub mod wake;
 
 #[cfg(feature = "python")]
 mod python_api {

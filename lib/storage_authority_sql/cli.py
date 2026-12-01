@@ -28,7 +28,7 @@ from lib.storage_authority_sql.backup_policy import (
     retire_job_manifest,
     write_job_manifest,
 )
-from lib.storage_authority_sql.preflight import ProjectLease
+from lib.storage.preflight import ProjectLease
 from lib.storage_authority_sql.durability import (
     fsync_directory, fsync_file, load_manifest,
     sha256_file, write_json_durable,

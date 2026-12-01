@@ -1411,7 +1411,7 @@ def test_checkpointed_copy_skips_sendfile_for_network_destination(
     destination = tmp_path / 'destination'
     source.write_bytes(b'network-copy')
     monkeypatch.setattr(
-        'lib.storage_authority_sql.storage_capabilities.describe_mount',
+        'lib.storage.storage_capabilities.describe_mount',
         lambda _path: SimpleNamespace(storage_class='network-filesystem'),
     )
     monkeypatch.setattr(

@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql import preflight
+from lib.storage import preflight
 
 
 pytestmark = pytest.mark.unit

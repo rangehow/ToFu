@@ -1,24 +1,30 @@
-//! Process entry point (`lib/storage_authority_sql/__main__.py`): the same
-//! environment, project lease, stdout startup envelope and stdin/PPID
-//! ownership channel as the Python Sidecar, so `StorageSupervisor` can own
-//! either implementation.
+//! Process entry point (`lib/storage_authority_sql/__main__.py` and
+//! `lib/storage_authority_sql/cli.py`): the same environment, project lease,
+//! stdout startup envelope, stdin/PPID ownership channel, and offline SQLite
+//! maintenance commands as the Python Sidecar.
 //!
-//! `tofu-sql-authority [serve] [--root <project_root>]` serves one data
-//! directory; `tofu-sql-authority unported` lists catalog operations not yet
-//! registered.
+//! Commands:
+//! - `tofu-sql-authority [serve] [--root <project_root>]`
+//! - `tofu-sql-authority unported`
+//! - `tofu-sql-authority status [--root <project_root>] [--json]`
+//! - `tofu-sql-authority preflight [--root <project_root>] [--json]`
+//! - `tofu-sql-authority backup [--root <project_root>] [--json]`
+//! - `tofu-sql-authority baseline [--root <project_root>] [--json]`
+//! - `tofu-sql-authority integrity-check [--root <project_root>] [--json]`
+//! - `tofu-sql-authority restore --backup <path> --confirm [--root <project_root>] [--json]`
+//! - `tofu-sql-authority retire-fastpath --confirm [--root <project_root>] [--json]`
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tofu_sql_authority::backend::{Backend, Config};
 use tofu_sql_authority::error::StorageError;
+use tofu_sql_authority::lease::ProjectLease;
+use tofu_sql_authority::maintenance;
 use tofu_sql_authority::server::{Server, PROTOCOL_VERSION};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -31,6 +37,56 @@ extern "C" fn request_stop(_signal: libc::c_int) {
 enum Command {
     Serve { root: Option<PathBuf> },
     Unported,
+    Status { root: Option<PathBuf>, json_output: bool },
+    Preflight { root: Option<PathBuf>, json_output: bool },
+    Backup { root: Option<PathBuf>, json_output: bool },
+    Baseline { root: Option<PathBuf>, json_output: bool },
+    IntegrityCheck { root: Option<PathBuf>, json_output: bool },
+    Restore { root: Option<PathBuf>, backup: PathBuf, json_output: bool },
+    RetireFastpath { root: Option<PathBuf>, json_output: bool },
+}
+
+fn parse_root_flag(items: &[String], index: &mut usize) -> Result<Option<PathBuf>, String> {
+    let arg = items[*index].as_str();
+    if arg == "--root" {
+        *index += 1;
+        let Some(value) = items.get(*index) else {
+            return Err("--root requires a path".into());
+        };
+        if value.trim().is_empty() {
+            return Err("--root requires a non-empty path".into());
+        }
+        *index += 1;
+        return Ok(Some(PathBuf::from(value)));
+    }
+    if let Some(value) = arg.strip_prefix("--root=") {
+        if value.trim().is_empty() {
+            return Err("--root requires a non-empty path".into());
+        }
+        *index += 1;
+        return Ok(Some(PathBuf::from(value)));
+    }
+    Ok(None)
+}
+
+fn parse_simple_maintenance_args(items: &[String]) -> Result<(Option<PathBuf>, bool), String> {
+    let mut root = None;
+    let mut json_output = false;
+    let mut index = 1usize;
+    while index < items.len() {
+        if let Some(parsed_root) = parse_root_flag(items, &mut index)? {
+            root = Some(parsed_root);
+            continue;
+        }
+        match items[index].as_str() {
+            "--json" => {
+                json_output = true;
+                index += 1;
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    Ok((root, json_output))
 }
 
 fn parse_args<I, S>(args: I) -> Result<Command, String>
@@ -42,7 +98,6 @@ where
     if items.is_empty() {
         return Ok(Command::Serve { root: None });
     }
-    let mut index = 0usize;
     match items[0].as_str() {
         "unported" => {
             if items.len() > 1 {
@@ -50,31 +105,119 @@ where
             }
             return Ok(Command::Unported);
         }
+        "status" => {
+            let (root, json_output) = parse_simple_maintenance_args(&items)?;
+            return Ok(Command::Status { root, json_output });
+        }
+        "preflight" => {
+            let (root, json_output) = parse_simple_maintenance_args(&items)?;
+            return Ok(Command::Preflight { root, json_output });
+        }
+        "backup" => {
+            let (root, json_output) = parse_simple_maintenance_args(&items)?;
+            return Ok(Command::Backup { root, json_output });
+        }
+        "baseline" => {
+            let (root, json_output) = parse_simple_maintenance_args(&items)?;
+            return Ok(Command::Baseline { root, json_output });
+        }
+        "integrity-check" => {
+            let (root, json_output) = parse_simple_maintenance_args(&items)?;
+            return Ok(Command::IntegrityCheck { root, json_output });
+        }
+        "restore" => {
+            let mut root = None;
+            let mut backup: Option<PathBuf> = None;
+            let mut confirm = false;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
+                    root = Some(parsed_root);
+                    continue;
+                }
+                let arg = items[index].as_str();
+                if arg == "--backup" {
+                    index += 1;
+                    let Some(value) = items.get(index) else {
+                        return Err("--backup requires a path".into());
+                    };
+                    if value.trim().is_empty() {
+                        return Err("--backup requires a non-empty path".into());
+                    }
+                    backup = Some(PathBuf::from(value));
+                    index += 1;
+                } else if let Some(value) = arg.strip_prefix("--backup=") {
+                    if value.trim().is_empty() {
+                        return Err("--backup requires a non-empty path".into());
+                    }
+                    backup = Some(PathBuf::from(value));
+                    index += 1;
+                } else if arg == "--confirm" {
+                    confirm = true;
+                    index += 1;
+                } else if arg == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {arg:?}"));
+                }
+            }
+            let Some(backup) = backup else {
+                return Err("restore requires --backup PATH".into());
+            };
+            if !confirm {
+                return Err("restore requires --confirm".into());
+            }
+            return Ok(Command::Restore { root, backup, json_output });
+        }
+        "retire-fastpath" => {
+            let mut root = None;
+            let mut confirm = false;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
+                    root = Some(parsed_root);
+                    continue;
+                }
+                match items[index].as_str() {
+                    "--confirm" => {
+                        confirm = true;
+                        index += 1;
+                    }
+                    "--json" => {
+                        json_output = true;
+                        index += 1;
+                    }
+                    other => return Err(format!("unknown argument {other:?}")),
+                }
+            }
+            if !confirm {
+                return Err("retire-fastpath requires --confirm".into());
+            }
+            return Ok(Command::RetireFastpath { root, json_output });
+        }
+        _ => {}
+    }
+
+    let mut index = 0usize;
+    match items[0].as_str() {
         "serve" => index = 1,
         other if other == "--root" || other.starts_with("--root=") => {}
-        other => return Err(format!("unknown command {other:?}; expected serve or unported")),
+        other => {
+            return Err(format!(
+                "unknown command {other:?}; expected serve, unported, status, preflight, \
+                 backup, baseline, integrity-check, restore, or retire-fastpath"
+            ));
+        }
     }
     let mut root: Option<PathBuf> = None;
     while index < items.len() {
-        let arg = items[index].as_str();
-        if arg == "--root" {
-            index += 1;
-            let Some(value) = items.get(index) else {
-                return Err("--root requires a path".into());
-            };
-            if value.trim().is_empty() {
-                return Err("--root requires a non-empty path".into());
-            }
-            root = Some(PathBuf::from(value));
-            index += 1;
-        } else if let Some(value) = arg.strip_prefix("--root=") {
-            if value.trim().is_empty() {
-                return Err("--root requires a non-empty path".into());
-            }
-            root = Some(PathBuf::from(value));
-            index += 1;
+        if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
+            root = Some(parsed_root);
         } else {
-            return Err(format!("unknown argument {arg:?}"));
+            return Err(format!("unknown argument {:?}", items[index]));
         }
     }
     Ok(Command::Serve { root })
@@ -96,6 +239,22 @@ struct Environment {
     data_dir: PathBuf,
     token: String,
     parent_pid: Option<i32>,
+}
+
+fn resolve_requested_root(cli_root: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(root) = cli_root {
+        return Ok(root);
+    }
+    let allow_override = std::env::var("TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE").as_deref() == Ok("1");
+    let env_root = std::env::var("TOFU_STORAGE_PROJECT_ROOT").unwrap_or_default();
+    let env_root = env_root.trim();
+    if !env_root.is_empty() {
+        if !allow_override {
+            return Err("project-root override requires explicit test authority".into());
+        }
+        return Ok(PathBuf::from(env_root));
+    }
+    Err("the Rust SQL authority requires --root or TOFU_STORAGE_PROJECT_ROOT".into())
 }
 
 fn environment(cli_root: Option<PathBuf>) -> Result<Environment, String> {
@@ -144,231 +303,6 @@ fn environment(cli_root: Option<PathBuf>) -> Result<Environment, String> {
         },
     };
     Ok(Environment { data_dir, token, parent_pid })
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis() as i64).unwrap_or(0)
-}
-
-fn hostname() -> String {
-    let mut buffer = [0u8; 256];
-    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast::<libc::c_char>(), buffer.len()) };
-    if status != 0 {
-        return String::new();
-    }
-    let length = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
-    String::from_utf8_lossy(&buffer[..length]).into_owned()
-}
-
-fn proc_start_ticks(pid: i64) -> Option<i64> {
-    if pid <= 0 {
-        return None;
-    }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(')')?.1;
-    after_comm.split_whitespace().nth(19)?.parse::<i64>().ok()
-}
-
-fn process_matches(pid: Option<i64>, ticks: Option<i64>) -> bool {
-    let (Some(pid), Some(ticks)) = (pid, ticks) else {
-        return false;
-    };
-    if pid <= 0 || ticks <= 0 {
-        return false;
-    }
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
-        return false;
-    }
-    proc_start_ticks(pid) == Some(ticks)
-}
-
-fn serves_web_owner(state_path: &Path, service_id: &str, host_pid: i32, web_pid: i32) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(state_path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() || (meta.mode() & 0o077) != 0 || meta.len() == 0 || meta.len() > 65536 {
-        return false;
-    }
-    let Ok(raw) = std::fs::read_to_string(state_path) else {
-        return false;
-    };
-    let Ok(record) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    if record.get("format").and_then(Value::as_str) != Some("tofu.native-storage-service/v1")
-        || record.get("serviceId").and_then(Value::as_str) != Some(service_id)
-        || record.get("pid").and_then(Value::as_i64) != Some(i64::from(host_pid))
-        || record.get("host").and_then(Value::as_str) != Some(hostname().as_str())
-    {
-        return false;
-    }
-    if !process_matches(
-        record.get("pid").and_then(Value::as_i64),
-        record.get("processStartTime").and_then(Value::as_i64),
-    ) || !process_matches(
-        record.get("managerPid").and_then(Value::as_i64),
-        record.get("managerStartTime").and_then(Value::as_i64),
-    ) {
-        return false;
-    }
-    let Ok(cmdline) = std::fs::read(format!("/proc/{host_pid}/cmdline")) else {
-        return false;
-    };
-    let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
-    let Some(flag_index) = args.iter().position(|arg| *arg == b"--service-id") else {
-        return false;
-    };
-    if !args.contains(&b"serverctl_pkg.native_storage_host".as_slice())
-        || args.get(flag_index + 1).copied() != Some(service_id.as_bytes())
-    {
-        return false;
-    }
-    let (Some(connection_file), Some(project_path)) =
-        (record.get("connectionFile").and_then(Value::as_str), record.get("projectPath").and_then(Value::as_str))
-    else {
-        return false;
-    };
-    let Ok(environ) = std::fs::read(format!("/proc/{web_pid}/environ")) else {
-        return false;
-    };
-    let mut found_connection = false;
-    let mut found_project = false;
-    for entry in environ.split(|byte| *byte == 0) {
-        if let Some(pos) = entry.iter().position(|byte| *byte == b'=') {
-            let (key, value) = (&entry[..pos], &entry[pos + 1..]);
-            if key == b"TOFU_STORAGE_CONNECTION_FILE" && value == connection_file.as_bytes() {
-                found_connection = true;
-            } else if key == b"TOFU_PROJECT_PATH" && value == project_path.as_bytes() {
-                found_project = true;
-            }
-        }
-    }
-    found_connection && found_project
-}
-
-fn assert_server_owner_is_parent(data_dir: &Path, expected_parent_pid: Option<i32>) -> Result<(), StorageError> {
-    let server_lock = data_dir.join(".server.lock");
-    if !server_lock.exists() {
-        return Ok(());
-    }
-    let mut handle = File::open(&server_lock)
-        .map_err(|_| StorageError::new("database_unavailable", "A Web process still owns project storage"))?;
-    let mut header = [0u8; 512];
-    let read = handle.read(&mut header).unwrap_or(0);
-    let line = String::from_utf8_lossy(&header[..read]);
-    let entry = line.lines().next().unwrap_or("").trim();
-    let owner_pid = entry.split_once('@').and_then(|(pid_text, _)| {
-        if pid_text.bytes().all(|b| b.is_ascii_digit()) {
-            pid_text.parse::<i32>().ok()
-        } else {
-            None
-        }
-    });
-    if owner_pid.is_some() && owner_pid == expected_parent_pid {
-        return Ok(());
-    }
-    if let (Some(web_pid), Some(host_pid)) = (owner_pid, expected_parent_pid) {
-        let service_id = std::env::var("TOFU_STORAGE_SERVICE_ID").unwrap_or_default();
-        let service_state = std::env::var("TOFU_STORAGE_SERVICE_STATE").unwrap_or_default();
-        if !service_id.is_empty()
-            && !service_state.is_empty()
-            && serves_web_owner(Path::new(&service_state), &service_id, host_pid, web_pid)
-        {
-            return Ok(());
-        }
-    }
-    if unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(StorageError::new("database_unavailable", "A Web process still owns project storage"));
-    }
-    unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_UN) };
-    Ok(())
-}
-
-/// `ProjectLease`: process-held exclusive OS lock plus atomic auditable stamp
-/// and credential-free diagnostic locator (`lib/storage_authority_sql/preflight.py`).
-struct ProjectLease {
-    lock: File,
-    lease_path: PathBuf,
-    stamp: Map<String, Value>,
-    released: bool,
-}
-
-impl ProjectLease {
-    fn write_stamp(lease_path: &Path, stamp: &Map<String, Value>) -> std::io::Result<()> {
-        let replacement = lease_path.with_extension("new");
-        let encoded = serde_json::to_vec(stamp).map_err(std::io::Error::other)?;
-        {
-            let mut stream = OpenOptions::new().create(true).truncate(true).write(true).open(&replacement)?;
-            stream.write_all(&encoded)?;
-            stream.flush()?;
-            stream.sync_all()?;
-        }
-        std::fs::rename(&replacement, lease_path)
-    }
-
-    fn acquire(data_dir: &Path, expected_parent_pid: Option<i32>) -> Result<Self, StorageError> {
-        assert_server_owner_is_parent(data_dir, expected_parent_pid)?;
-        let mut lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(data_dir.join(".storage-sidecar.lock"))
-            .map_err(|_| StorageError::new("database_unavailable", "storage project lease is unavailable"))?;
-        if lock.seek(SeekFrom::End(0)).unwrap_or(0) == 0 {
-            let _ = lock.write_all(&[0u8]);
-            let _ = lock.flush();
-        }
-        let _ = lock.seek(SeekFrom::Start(0));
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(StorageError::new("database_unavailable", "Another storage sidecar holds the project lease"));
-        }
-        let lease_path = data_dir.join(".storage-sidecar-lease.json");
-        let mut stamp = Map::new();
-        stamp.insert("host".into(), json!(hostname()));
-        stamp.insert("pid".into(), json!(std::process::id()));
-        stamp.insert("started_unix_ms".into(), json!(now_ms()));
-        stamp.insert("lease_id".into(), json!(uuid::Uuid::new_v4().simple().to_string()));
-        stamp.insert("status".into(), json!("running"));
-        stamp.insert("owner_kind".into(), json!("storage_authority_sql"));
-        stamp.insert("owner_label".into(), json!("Storage sidecar"));
-        stamp.insert("implementation".into(), json!("rust"));
-        stamp.insert("protocol".into(), json!(PROTOCOL_VERSION));
-        if let Err(error) = Self::write_stamp(&lease_path, &stamp) {
-            eprintln!("storage lease stamp write failed: {error}");
-        }
-        Ok(Self { lock, lease_path, stamp, released: false })
-    }
-
-    fn publish_storage_locator(&mut self, mut locator: Value) {
-        if let Some(object) = locator.as_object_mut() {
-            object.insert("published_unix_ms".into(), json!(now_ms()));
-        }
-        self.stamp.insert("storage_locator".into(), locator);
-        if let Err(error) = Self::write_stamp(&self.lease_path, &self.stamp) {
-            eprintln!("storage locator publish failed: {error}");
-        }
-    }
-
-    fn release(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        self.stamp.insert("status".into(), json!("stopped"));
-        self.stamp.insert("stopped_unix_ms".into(), json!(now_ms()));
-        if let Err(error) = Self::write_stamp(&self.lease_path, &self.stamp) {
-            eprintln!("storage lease stop stamp failed: {error}");
-        }
-        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-impl Drop for ProjectLease {
-    fn drop(&mut self) {
-        self.release();
-    }
 }
 
 fn watch_parent(parent_pid: i32) {
@@ -467,6 +401,44 @@ fn serve(cli_root: Option<PathBuf>) -> i32 {
     0
 }
 
+fn emit_maintenance_result(outcome: Result<Value, StorageError>, _json_output: bool) -> i32 {
+    match outcome {
+        Ok(value) => {
+            let encoded = tofu_sql_authority::json::dumps_sorted(&value);
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(&encoded);
+            let _ = stdout.write_all(b"\n");
+            let _ = stdout.flush();
+            0
+        }
+        Err(error) => {
+            let encoded = tofu_sql_authority::json::dumps_sorted(&json!({
+                "ok": false,
+                "error": "RuntimeError",
+                "message": error.message,
+            }));
+            let mut stderr = std::io::stderr();
+            let _ = stderr.write_all(&encoded);
+            let _ = stderr.write_all(b"\n");
+            let _ = stderr.flush();
+            2
+        }
+    }
+}
+
+fn run_maintenance<F>(cli_root: Option<PathBuf>, json_output: bool, action: F) -> i32
+where
+    F: FnOnce(&PathBuf) -> Result<Value, StorageError>,
+{
+    let root = match resolve_requested_root(cli_root) {
+        Ok(root) => root,
+        Err(diagnostic) => {
+            return emit_maintenance_result(Err(StorageError::new("database_unavailable", diagnostic)), json_output);
+        }
+    };
+    emit_maintenance_result(action(&root), json_output)
+}
+
 fn main() {
     let command = match parse_args(std::env::args().skip(1)) {
         Ok(command) => command,
@@ -483,6 +455,19 @@ fn main() {
             }
             0
         }
+        Command::Status { root, json_output } => run_maintenance(root, json_output, |r| maintenance::status(r)),
+        Command::Preflight { root, json_output } => run_maintenance(root, json_output, |r| maintenance::preflight(r)),
+        Command::Backup { root, json_output } => run_maintenance(root, json_output, |r| maintenance::backup(r)),
+        Command::Baseline { root, json_output } => run_maintenance(root, json_output, |r| maintenance::baseline(r)),
+        Command::IntegrityCheck { root, json_output } => {
+            run_maintenance(root, json_output, |r| maintenance::integrity_check(r))
+        }
+        Command::Restore { root, backup, json_output } => {
+            run_maintenance(root, json_output, |r| maintenance::restore(r, &backup))
+        }
+        Command::RetireFastpath { root, json_output } => {
+            run_maintenance(root, json_output, |r| maintenance::retire_fastpath(r))
+        }
     };
     std::process::exit(code);
 }
@@ -492,7 +477,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_args_accepts_serve_root_and_unported() {
+    fn parse_args_accepts_serve_root_unported_and_maintenance_subcommands() {
         assert_eq!(parse_args::<_, &str>([]), Ok(Command::Serve { root: None }));
         assert_eq!(parse_args(["serve"]), Ok(Command::Serve { root: None }));
         assert_eq!(
@@ -508,69 +493,42 @@ mod tests {
             Ok(Command::Serve { root: Some(PathBuf::from("/tmp/project")) })
         );
         assert_eq!(parse_args(["unported"]), Ok(Command::Unported));
+        assert_eq!(
+            parse_args(["status", "--root", "/tmp/p", "--json"]),
+            Ok(Command::Status { root: Some(PathBuf::from("/tmp/p")), json_output: true })
+        );
+        assert_eq!(parse_args(["preflight"]), Ok(Command::Preflight { root: None, json_output: false }));
+        assert_eq!(
+            parse_args(["backup", "--root=/tmp/p"]),
+            Ok(Command::Backup { root: Some(PathBuf::from("/tmp/p")), json_output: false })
+        );
+        assert_eq!(
+            parse_args(["baseline", "--json", "--root", "/tmp/p"]),
+            Ok(Command::Baseline { root: Some(PathBuf::from("/tmp/p")), json_output: true })
+        );
+        assert_eq!(
+            parse_args(["integrity-check", "--root", "/tmp/p", "--json"]),
+            Ok(Command::IntegrityCheck { root: Some(PathBuf::from("/tmp/p")), json_output: true })
+        );
+        assert_eq!(
+            parse_args(["restore", "--backup", "/tmp/p/data/backups/a.sqlite3", "--confirm", "--root", "/tmp/p"]),
+            Ok(Command::Restore {
+                root: Some(PathBuf::from("/tmp/p")),
+                backup: PathBuf::from("/tmp/p/data/backups/a.sqlite3"),
+                json_output: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["retire-fastpath", "--confirm", "--root=/tmp/p", "--json"]),
+            Ok(Command::RetireFastpath { root: Some(PathBuf::from("/tmp/p")), json_output: true })
+        );
+
         assert!(parse_args(["--root"]).is_err());
         assert!(parse_args(["--root", ""]).is_err());
         assert!(parse_args(["unknown"]).is_err());
         assert!(parse_args(["unported", "--root", "/tmp/x"]).is_err());
-    }
-
-    #[test]
-    fn project_lease_writes_auditable_stamp_locator_and_stopped_state() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).expect("data dir");
-
-        let mut lease = ProjectLease::acquire(&data_dir, None).expect("acquire");
-        let lease_path = data_dir.join(".storage-sidecar-lease.json");
-        let running: Value = serde_json::from_str(&std::fs::read_to_string(&lease_path).unwrap()).unwrap();
-        assert_eq!(running["status"], "running");
-        assert_eq!(running["owner_kind"], "storage_authority_sql");
-        assert_eq!(running["owner_label"], "Storage sidecar");
-        assert_eq!(running["pid"], std::process::id());
-        assert_eq!(running["host"], hostname());
-
-        // Contention must fail closed while held.
-        let contended = ProjectLease::acquire(&data_dir, None);
-        assert!(contended.is_err());
-
-        lease.publish_storage_locator(json!({
-            "format": "tofu.storage-locator/v1",
-            "backend": "sqlite",
-            "authority_path": data_dir.join("tofu.db").display().to_string(),
-            "configured_path": data_dir.join("tofu.db").display().to_string(),
-            "fastpath_active": false,
-        }));
-        let located: Value = serde_json::from_str(&std::fs::read_to_string(&lease_path).unwrap()).unwrap();
-        assert_eq!(located["storage_locator"]["format"], "tofu.storage-locator/v1");
-        assert!(
-            located["storage_locator"]["published_unix_ms"].as_i64().unwrap()
-                >= running["started_unix_ms"].as_i64().unwrap()
-        );
-
-        lease.release();
-        let stopped: Value = serde_json::from_str(&std::fs::read_to_string(&lease_path).unwrap()).unwrap();
-        assert_eq!(stopped["status"], "stopped");
-        assert_eq!(stopped["lease_id"], running["lease_id"]);
-        assert_eq!(stopped["storage_locator"], located["storage_locator"]);
-        assert!(stopped["stopped_unix_ms"].as_i64().unwrap() >= running["started_unix_ms"].as_i64().unwrap());
-    }
-
-    #[test]
-    fn project_lease_rejects_foreign_web_owner_but_admits_parent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).expect("data dir");
-
-        let server_lock = data_dir.join(".server.lock");
-        std::fs::write(&server_lock, format!("{}@test-host\n", std::process::id())).unwrap();
-        let web_lock = OpenOptions::new().read(true).write(true).open(&server_lock).unwrap();
-        assert_eq!(unsafe { libc::flock(web_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-
-        let rejected = ProjectLease::acquire(&data_dir, None);
-        assert!(rejected.is_err());
-
-        let mut admitted = ProjectLease::acquire(&data_dir, Some(std::process::id() as i32)).expect("parent admitted");
-        admitted.release();
-        unsafe { libc::flock(web_lock.as_raw_fd(), libc::LOCK_UN) };
+        assert!(parse_args(["restore", "--backup", "/tmp/x"]).is_err());
+        assert!(parse_args(["restore", "--confirm"]).is_err());
+        assert!(parse_args(["retire-fastpath"]).is_err());
     }
 }

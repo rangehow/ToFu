@@ -18,7 +18,7 @@ from lib.storage import (
     StorageClient, StorageError, StorageRuntime, StorageSupervisor,
 )
 from lib.storage.errors import http_status_for_storage_error
-from lib.storage_authority_sql.preflight import ProjectLease
+from lib.storage.preflight import ProjectLease
 
 
 pytestmark = pytest.mark.unit

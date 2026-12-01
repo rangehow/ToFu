@@ -138,7 +138,7 @@ def test_turn_native_conversation_projects_transcript(tmp_path):
 
 
 def test_inspector_auto_discovers_authority_from_live_lease(tmp_path):
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
 
     data_dir = tmp_path / 'data'
     data_dir.mkdir()

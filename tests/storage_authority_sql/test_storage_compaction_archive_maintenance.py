@@ -13,7 +13,7 @@ from lib.storage_authority_sql import offline_maintenance
 from lib.storage_authority_sql.archived_message_codec import (
     decode_archived_message_sequence_from_storage,
 )
-from lib.storage_authority_sql.preflight import ProjectLease
+from lib.storage.preflight import ProjectLease
 
 
 pytestmark = pytest.mark.unit

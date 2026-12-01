@@ -281,7 +281,7 @@ def test_database_paths_typed_rejection_keeps_400(monkeypatch, entry, body):
 
 
 def test_search_projection_caller_directory_is_typed_at_its_owner(tmp_path):
-    from lib.storage_authority_sql import projection_paths
+    from lib.storage import projection_paths
 
     with pytest.raises(BadRequest, match='absolute path') as caught:
         projection_paths.save_search_projection_directory(

@@ -38,6 +38,25 @@ pub(crate) fn sync_directory(path: &Path) -> OpResult<()> {
     File::open(path).map_err(io)?.sync_all().map_err(io)
 }
 
+pub(crate) fn sync_file(path: &Path) -> OpResult<()> {
+    File::open(path).map_err(io)?.sync_all().map_err(io)
+}
+
+pub(crate) fn load_manifest(path: &Path) -> OpResult<Option<Value>> {
+    let manifest_path = appended(path, ".manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&manifest_path)
+        .map_err(|_| StorageError::new("database_integrity", "backup checksum manifest is unreadable"))?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| StorageError::new("database_integrity", "backup checksum manifest is unreadable"))?;
+    if !value.is_object() {
+        return Err(StorageError::new("database_integrity", "backup checksum manifest is invalid").into());
+    }
+    Ok(Some(value))
+}
+
 pub(crate) fn write_json(path: &Path, value: &Value) -> OpResult<()> {
     let replacement = appended(path, ".new");
     let mut file = OpenOptions::new().write(true).create_new(true).open(&replacement).map_err(io)?;
@@ -191,6 +210,17 @@ pub fn backup_from_connection(
     project_root: &Path,
     at: Instant,
 ) -> OpResult<Value> {
+    backup_from_connection_with_mode(source, authority_path, data_dir, project_root, at, None)
+}
+
+pub fn backup_from_connection_with_mode(
+    source: &Connection,
+    authority_path: &Path,
+    data_dir: &Path,
+    project_root: &Path,
+    at: Instant,
+    source_mode: Option<&str>,
+) -> OpResult<Value> {
     let backups = data_dir.join("backups");
     fs::create_dir_all(&backups).map_err(io)?;
     let reclaimed = policy::reclaim(&backups)?;
@@ -241,11 +271,19 @@ pub fn backup_from_connection(
         let sha256 = checksum(&temporary, at)?;
         fs::rename(&temporary, &target).map_err(io)?;
         sync_directory(&backups)?;
-        write_json(
-            &manifest_path,
-            &json!({"format":"tofu.storage-backup.v1","backend":"sqlite","created_at":timestamps().1,
-            "artifact":target.file_name().expect("target").to_string_lossy(),"bytes":bytes,"sha256":sha256,"integrity":"ok"}),
-        )?;
+        let mut manifest = json!({
+            "format": "tofu.storage-backup.v1",
+            "backend": "sqlite",
+            "created_at": timestamps().1,
+            "artifact": target.file_name().expect("target").to_string_lossy(),
+            "bytes": bytes,
+            "sha256": sha256,
+            "integrity": "ok"
+        });
+        if let Some(mode) = source_mode {
+            manifest["source_mode"] = json!(mode);
+        }
+        write_json(&manifest_path, &manifest)?;
         let pruned = policy::prune(&backups, &target)?;
         let relative = |path: &Path| {
             path.strip_prefix(project_root)

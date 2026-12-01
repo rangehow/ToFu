@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from lib.log import get_logger
 from lib.storage_authority_sql.offline import open_readonly_sqlite_authority
-from lib.storage_authority_sql.preflight import ProjectLease
+from lib.storage.preflight import ProjectLease
 from lib.task_replay.task_event_contract import (
     STRUCTURAL_EVENT_TYPES,
     TASK_EVENT_STREAMING_RETENTION_MS,

@@ -9,8 +9,8 @@ import tempfile
 
 import pytest
 
-from lib.storage_authority_sql import storage_capabilities as capabilities
-from lib.storage_authority_sql import preflight
+from lib.storage import storage_capabilities as capabilities
+from lib.storage import preflight
 
 
 pytestmark = pytest.mark.unit

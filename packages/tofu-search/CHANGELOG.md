@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Cross-language relevance no longer rejects a fetched page that literally
+  names the query's structured identifier. `_subject_anchors` now uses the
+  same identifier grammar as `query_identifiers` (including camel-case names
+  such as `vLLM` and `JAX`), and `is_established_evidence` admits a weak or
+  unverified cross-language row only when that identifier occurs in the
+  observed body — not in the URL or the Page Links inventory. Script families
+  now distinguish Han, Kana and Hangul, so Chinese/Japanese pairs are
+  recognized as cross-language. Fetch admission, requests, model calls and
+  dependencies are unchanged.
 - Registered browser task kinds are now policy-gated at the pool entrance.
   `register_task_kind`/`register_async_task_kind` accept an optional synchronous
   `policy_guard(payload)`; it runs before any browser resource is acquired and

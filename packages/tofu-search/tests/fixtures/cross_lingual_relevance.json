@@ -1,0 +1,146 @@
+{
+  "scope": "Offline labeled cross-lingual relevance judgments; synthetic pages, no network or model calls.",
+  "samples": [
+    {
+      "id": "zh-en-vllm",
+      "language": "zh",
+      "query": "vLLM 推理加速原理",
+      "expected_relevant": true,
+      "identifier": "vLLM",
+      "expect_cross_language": true,
+      "title": "vLLM: Easy, Fast, and Cheap LLM Serving with PagedAttention",
+      "snippet": "vLLM is a high-throughput LLM inference engine using PagedAttention.",
+      "body": "vLLM is a high-throughput and memory-efficient inference and serving engine for LLMs. PagedAttention enables fast inference, and continuous batching supports online serving."
+    },
+    {
+      "id": "zh-en-diffusion",
+      "language": "zh",
+      "query": "扩散模型 采样 加速",
+      "expected_relevant": true,
+      "expect_cross_language": true,
+      "title": "Fast sampling for diffusion models",
+      "snippet": "Accelerated diffusion model sampling with fewer steps.",
+      "body": "Diffusion models generate images by iterative denoising. Fast samplers such as DDIM and DPM-Solver reduce the number of sampling steps."
+    },
+    {
+      "id": "zh-en-jax",
+      "language": "zh",
+      "query": "JAX 自动微分 原理",
+      "expected_relevant": true,
+      "identifier": "JAX",
+      "expect_cross_language": true,
+      "title": "Automatic differentiation in JAX",
+      "snippet": "How JAX implements automatic differentiation.",
+      "body": "JAX provides automatic differentiation via transformations such as grad, jvp and vjp, composed with jit compilation."
+    },
+    {
+      "id": "zh-ja-diffusion",
+      "language": "zh",
+      "query": "扩散模型 采样 加速",
+      "expected_relevant": true,
+      "expect_cross_language": true,
+      "title": "拡散モデルの高速サンプリング",
+      "snippet": "拡散モデルのサンプリングを高速化する手法。",
+      "body": "拡散モデルは反復的なノイズ除去によって画像を生成する。高速サンプラーはステップ数を削減する。拡散モデルの高速化手法は多数ある。"
+    },
+    {
+      "id": "en-zh-vllm",
+      "language": "en",
+      "query": "vLLM inference acceleration",
+      "expected_relevant": true,
+      "identifier": "vLLM",
+      "expect_cross_language": true,
+      "title": "vLLM 推理加速原理与实践",
+      "snippet": "vLLM 是一个高吞吐的大模型推理引擎。",
+      "body": "vLLM 使用 PagedAttention 实现高吞吐的大模型推理加速，支持连续批处理。vLLM 还支持前缀缓存，适合在线推理服务。"
+    },
+    {
+      "id": "en-zh-diffusion",
+      "language": "en",
+      "query": "diffusion model sampling acceleration",
+      "expected_relevant": true,
+      "expect_cross_language": true,
+      "title": "扩散模型采样加速方法",
+      "snippet": "扩散模型采样加速综述。",
+      "body": "扩散模型通过迭代去噪生成图像，快速采样器可以减少采样步数。扩散模型采样加速的方法很多，常见做法是减少采样步数或使用更高效的求解器。"
+    },
+    {
+      "id": "en-zh-rag",
+      "language": "en",
+      "query": "retrieval augmented generation architecture",
+      "expected_relevant": true,
+      "expect_cross_language": true,
+      "title": "检索增强生成系统架构",
+      "snippet": "RAG 架构介绍。",
+      "body": "检索增强生成（RAG）把外部检索结果注入大模型上下文，提升回答的事实性。系统通常包含检索器、生成器和索引。"
+    },
+    {
+      "id": "ja-en-diffusion",
+      "language": "ja",
+      "query": "拡散モデル サンプリング 高速化",
+      "expected_relevant": true,
+      "expect_cross_language": true,
+      "title": "Fast sampling for diffusion models",
+      "snippet": "Accelerated diffusion model sampling with fewer steps.",
+      "body": "Diffusion models generate images by iterative denoising. Fast samplers such as DDIM and DPM-Solver reduce the number of sampling steps."
+    },
+    {
+      "id": "ja-en-llm",
+      "language": "ja",
+      "query": "大規模言語モデル 推論 最適化",
+      "expected_relevant": true,
+      "expect_cross_language": true,
+      "title": "Optimizing LLM inference",
+      "snippet": "Techniques for faster large language model inference.",
+      "body": "Large language model inference optimization includes quantization, batching and KV-cache management for faster serving."
+    },
+    {
+      "id": "ja-zh-diffusion",
+      "language": "ja",
+      "query": "拡散モデル サンプリング 高速化",
+      "expected_relevant": true,
+      "expect_cross_language": true,
+      "title": "扩散模型采样加速方法",
+      "snippet": "扩散模型采样加速综述。",
+      "body": "扩散模型通过迭代去噪生成图像，快速采样器可以减少采样步数。扩散模型采样加速的方法很多，常见做法是减少采样步数或使用更高效的求解器。"
+    },
+    {
+      "id": "zh-en-negative",
+      "language": "zh",
+      "query": "vLLM 推理加速原理",
+      "expected_relevant": false,
+      "identifier": "vLLM",
+      "title": "Garden tomatoes",
+      "snippet": "Planting and harvesting tomatoes.",
+      "body": "Tomatoes need sun and water. This page is about gardening and vegetables, not machine learning or model serving."
+    },
+    {
+      "id": "en-zh-negative",
+      "language": "en",
+      "query": "vLLM inference acceleration",
+      "expected_relevant": false,
+      "identifier": "vLLM",
+      "title": "福冈市旅游指南",
+      "snippet": "福冈的交通、景点与美食推荐",
+      "body": "福冈的交通、酒店、美食与景点介绍。福冈是日本九州的一座城市，适合周末旅行，也有许多博物馆和公园，以及当地特色餐馆。"
+    },
+    {
+      "id": "ja-ja-negative",
+      "language": "ja",
+      "query": "大規模言語モデル 推論 最適化",
+      "expected_relevant": false,
+      "title": "週末旅行ガイド",
+      "snippet": "福岡の交通と美食。",
+      "body": "福岡の交通、ホテル、美食と観光スポットを紹介する。週末旅行に向いている。市内には多くの博物館や公園もある。"
+    },
+    {
+      "id": "zh-zh-negative",
+      "language": "zh",
+      "query": "扩散模型 采样 加速",
+      "expected_relevant": false,
+      "title": "番茄种植指南",
+      "snippet": "园艺与蔬菜种植。",
+      "body": "番茄需要阳光和水分。本页介绍园艺和蔬菜种植，与机器学习无关。番茄适合在温暖的环境中生长，并需要定期浇水。"
+    }
+  ]
+}

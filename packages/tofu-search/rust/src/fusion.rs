@@ -653,12 +653,7 @@ pub fn fuse_and_rank_batches(
             .relevance_evidence
             .as_ref()
             .is_some_and(|ev| ev.cross_language);
-        if is_established_evidence(
-            &cand.relevance,
-            query,
-            !cand.full_content.is_empty(),
-            cross_lang,
-        ) {
+        if is_established_evidence(&cand.relevance, query, &cand.full_content, cross_lang) {
             relevant.push(cand);
         } else {
             unverified.push(cand);

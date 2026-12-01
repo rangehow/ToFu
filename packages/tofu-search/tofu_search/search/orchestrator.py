@@ -292,17 +292,6 @@ def _accept_engine_batch(tag, batch, query, elapsed, engine_counts,
     return True
 
 
-def _default_web_engines():
-    return [
-        ('DDG-HTML', search_ddg_html, 20),
-        ('Brave', search_brave, 20),
-        ('Bing', search_bing, 20),
-        ('DDG-API', search_ddg_api, 6),
-        ('SearXNG', search_searxng, 6),
-        ('Marginalia', search_marginalia, 6),
-    ]
-
-
 def _deferred_wave_label(deferred_engines):
     return (
         'api-providers'
@@ -320,6 +309,40 @@ def _build_engine_breakdown(all_results):
             'title': row.get('title', '')[:100],
         })
     return breakdown
+
+
+def _log_pipeline_summary(query, step_timings, url_timings, *, raw_count,
+                          url_dedup_count, content_dedup_count, fetched_raw_count,
+                          full_content_dedup_count, irrelevant_count,
+                          relevant_count, final_count, pipeline_total):
+    timing_str = ', '.join(
+        f'{step}={step_timings.get(step, 0):.1f}s'
+        for step in ('step1_engines', 'step2_url_dedup', 'step3_content_dedup',
+                     'step4_page_fetch', 'step5_llm_filter', 'step6_bm25_rerank')
+    )
+    logger.info('[Search] Pipeline: %d raw -> %d url-dedup -> %d content-dedup -> '
+                '%d fetched -> -%d mirrored -> -%d irrelevant -> %d relevant -> %d reranked  '
+                'TOTAL=%.1fs  [%s]  query=%r',
+                raw_count, url_dedup_count, content_dedup_count,
+                fetched_raw_count, full_content_dedup_count,
+                irrelevant_count, relevant_count,
+                final_count, pipeline_total, timing_str, query[:60])
+    if url_timings:
+        url_timings.sort(key=lambda x: -x[1])
+        slow_summary = '  '.join(
+            f'[{"ok" if ok else "fail"}]{url[:50]}={et:.1f}s'
+            for url, et, ok, _chars in url_timings[:8]
+        )
+        logger.info('[Fetch] Timing breakdown (slowest first): %s', slow_summary)
+    if step_timings.get('step4_page_fetch', 0) > 15:
+        logger.warning('[Search] SLOW step4_page_fetch=%.1fs (>15s threshold). query=%r',
+                       step_timings['step4_page_fetch'], query[:60])
+    if step_timings.get('step5_llm_filter', 0) > 20:
+        logger.warning('[Search] SLOW step5_llm_filter=%.1fs (>20s threshold). query=%r',
+                       step_timings['step5_llm_filter'], query[:60])
+    if pipeline_total > 30:
+        logger.warning('[Search] SLOW PIPELINE total=%.1fs (>30s threshold) — breakdown: %s  query=%r',
+                       pipeline_total, timing_str, query[:60])
 
 
 @with_bound_optional_providers
@@ -401,7 +424,14 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
             'The query is %d characters; search engines accept at most %d, so '
             'no engine was queried.' % (query_chars, MAX_QUERY_CHARS))
 
-    web_engines = _default_web_engines()
+    web_engines = [
+        ('DDG-HTML', search_ddg_html, 20),
+        ('Brave',    search_brave,    20),
+        ('Bing',     search_bing,     20),
+        ('DDG-API',  search_ddg_api,   6),
+        ('SearXNG',  search_searxng,   6),
+        ('Marginalia', search_marginalia, 6),
+    ]
     try:
         selection = select_engines(
             query, engines, freshness, web_engines=web_engines,
@@ -898,39 +928,13 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
 
     pipeline_total = time.monotonic() - pipeline_t0
     step_timings['total'] = pipeline_total
-
-    timing_parts = []
-    for step_name in ['step1_engines', 'step2_url_dedup', 'step3_content_dedup',
-                      'step4_page_fetch', 'step5_llm_filter', 'step6_bm25_rerank']:
-        elapsed = step_timings.get(step_name, 0)
-        timing_parts.append(f'{step_name}={elapsed:.1f}s')
-    timing_str = ', '.join(timing_parts)
-
-    logger.info('[Search] Pipeline: %d raw -> %d url-dedup -> %d content-dedup -> '
-                '%d fetched -> -%d mirrored -> -%d irrelevant -> %d relevant -> %d reranked  '
-                'TOTAL=%.1fs  [%s]  query=%r',
-                len(all_results), url_dedup_count, content_dedup_count,
-                fetched_raw_count, full_content_dedup_count,
-                len(irrelevant_urls), len(relevant),
-                final_count, pipeline_total, timing_str, query[:60])
-
-    if url_timings:
-        url_timings.sort(key=lambda x: -x[1])
-        slow_summary = '  '.join(
-            f'[{"ok" if ok else "fail"}]{url[:50]}={et:.1f}s'
-            for url, et, ok, _chars in url_timings[:8]
-        )
-        logger.info('[Fetch] Timing breakdown (slowest first): %s', slow_summary)
-
-    if step_timings.get('step4_page_fetch', 0) > 15:
-        logger.warning('[Search] SLOW step4_page_fetch=%.1fs (>15s threshold). query=%r',
-                       step_timings['step4_page_fetch'], query[:60])
-    if step_timings.get('step5_llm_filter', 0) > 20:
-        logger.warning('[Search] SLOW step5_llm_filter=%.1fs (>20s threshold). query=%r',
-                       step_timings['step5_llm_filter'], query[:60])
-    if pipeline_total > 30:
-        logger.warning('[Search] SLOW PIPELINE total=%.1fs (>30s threshold) — breakdown: %s  query=%r',
-                       pipeline_total, timing_str, query[:60])
+    _log_pipeline_summary(
+        query, step_timings, url_timings,
+        raw_count=len(all_results), url_dedup_count=url_dedup_count,
+        content_dedup_count=content_dedup_count, fetched_raw_count=fetched_raw_count,
+        full_content_dedup_count=full_content_dedup_count,
+        irrelevant_count=len(irrelevant_urls), relevant_count=len(relevant),
+        final_count=final_count, pipeline_total=pipeline_total)
 
     final_results = SearchResultList(relevant[:max_results])
     # Match the existing diagnostic preview. Related identities share one

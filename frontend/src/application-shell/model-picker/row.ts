@@ -58,13 +58,13 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     chip.append(chipLabel, arrow); chip.onclick = event => { event.stopPropagation(); provider(chip, model); };
     chip.onkeydown = event => { if (event.key !== 'Escape') event.stopPropagation(); };
     view.chipLabel = chipLabel; row.append(chip);
-  } else if (model.external_runtime) {
+  } else if (model.external_runtime || model.pending_identity) {
     const tag = document.createElement('span'); tag.className = 'ps-dd-provider-tag';
-    const cliLabel = ports.text('settings.subscriptionAccountMethodCli');
-    tag.textContent = cliLabel && cliLabel !== 'settings.subscriptionAccountMethodCli' ? cliLabel : 'CLI';
+    const cli = model.external_runtime ? ports.text('settings.subscriptionAccountMethodCli') : '';
+    tag.textContent = model.external_runtime
+      ? (cli && cli !== 'settings.subscriptionAccountMethodCli' ? cli : 'CLI')
+      : (model.provider_name || model.provider_id || '');
     row.append(tag);
-  } else if (model.pending_identity) {
-    const tag = document.createElement('span'); tag.className = 'ps-dd-provider-tag'; tag.textContent = model.provider_name || model.provider_id || ''; row.append(tag);
   }
   view.refresh(); views.push(view);
   const searchRow = { element: row, haystack, section }; filter.addRow(searchRow); return searchRow;

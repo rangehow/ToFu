@@ -151,44 +151,26 @@ if (typeof window !== 'undefined') {
 }
 
 function _setAgentModeLocked(on) {
-  const locked = !!on;
+  const locked = !!on, ariaDisabled = String(locked);
   const trigger = document.getElementById('agentModeToggle');
-  /* Every projected Turn change re-applies the lock, several times a second
-   * while a reply streams; an unchanged state never rewrites an attribute. */
-  const ariaDisabled = locked ? 'true' : 'false';
-  [trigger, document.getElementById('flowToggle')].forEach((control) => {
-    if (!control) return;
-    if (control.disabled !== locked) control.disabled = locked;
-    if (control.getAttribute('aria-disabled') !== ariaDisabled) {
-      control.setAttribute('aria-disabled', ariaDisabled);
-    }
-  });
-  /* A disabled trigger swallows the click outright — swap the tooltip so the
-   * locked state explains itself instead of reading as a dead button. Ride
-   * data-i18n-title so a language repaint keeps the locked copy while the
-   * lock holds and restores the base copy after it lifts. */
+  for (const c of [trigger, document.getElementById('flowToggle')]) {
+    if (!c) continue;
+    if (c.disabled !== locked) c.disabled = locked;
+    if (c.getAttribute('aria-disabled') !== ariaDisabled) c.setAttribute('aria-disabled', ariaDisabled);
+  }
   if (trigger) {
-    const titleKey = locked
-      ? 'toolbar.agentModeLockedTooltip' : 'toolbar.agentModeTooltip';
-    if (trigger.getAttribute('data-i18n-title') !== titleKey) {
-      trigger.setAttribute('data-i18n-title', titleKey);
-    }
+    const titleKey = locked ? 'toolbar.agentModeLockedTooltip' : 'toolbar.agentModeTooltip';
+    if (trigger.getAttribute('data-i18n-title') !== titleKey) trigger.setAttribute('data-i18n-title', titleKey);
     const title = typeof t === 'function' ? t(titleKey) : trigger.title;
     if (trigger.title !== title) trigger.title = title;
   }
-  document.querySelectorAll(
-    '#agentModeMenu button, .mobile-agent-mode-item, #mobileFlow, '
-      + '#flowMenuList button',
-  )
-    .forEach((item) => { if (item.disabled !== locked) item.disabled = locked; });
+  document.querySelectorAll('#agentModeMenu button, .mobile-agent-mode-item, #mobileFlow, #flowMenuList button')
+    .forEach(item => { if (item.disabled !== locked) item.disabled = locked; });
   if (locked) {
-    const submenu = document.getElementById('submenuAgentMode');
-    const submenuTrigger = submenu?.querySelector('.submenu-trigger');
-    if (submenu?.classList.contains('open')) submenu.classList.remove('open');
-    if (submenuTrigger?.classList.contains('open')) submenuTrigger.classList.remove('open');
-    if (trigger && trigger.getAttribute('aria-expanded') !== 'false') {
-      trigger.setAttribute('aria-expanded', 'false');
-    }
+    const sm = document.getElementById('submenuAgentMode');
+    sm?.classList.remove('open');
+    sm?.querySelector('.submenu-trigger')?.classList.remove('open');
+    if (trigger?.getAttribute('aria-expanded') !== 'false') trigger?.setAttribute('aria-expanded', 'false');
     _flowMenuRenderGeneration++;
   }
 }
@@ -232,8 +214,8 @@ if (typeof window !== 'undefined') runtimeScope._deriveChatModeFromFlags = _deri
 /* Temporary picker seam; delete when toolbar model actions migrate. Display,
  * search and popup resources belong to one typed owner; persistence stays here. */
 let _modelPickerUi = null;
-let _externalRuntimes = [];
-let _externalRuntimeWarmupAttempted = false;
+let _extRuntimes = [];
+let _extWarmed = false;
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
   _modelPickerUi = createModelPicker({
@@ -246,20 +228,15 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
     }),
     hiddenModels: () => _hiddenModels,
     isChatModel: model => { if (typeof runtimeScope.isChatModel === 'function') return runtimeScope.isChatModel(model); _warnModelCapsMissing(); return true; },
-    groupKey: model => model.external_runtime
-      ? (model.external_runtime.subscription || 'antigravity')
-      : model.routing_v2 ? (model.pending_identity ? '__pending_identity__' : (model.creator_id || '__models__'))
-        : runtimeScope.modelGroupKey({ brand: model.brand, name: model.provider_name }, model),
-    groupLabel: (key, model) => model.external_runtime
-      ? (model.provider_name || runtimeScope.modelGroupLabel(key, 'Antigravity (CLI)'))
-      : model.routing_v2 ? (model.pending_identity ? t('settings.matrixProviderModels')
-        : runtimeScope.modelCreatorLabel(model.creator_id || '', model.creator_name || '', model.model_id || '')) : runtimeScope.modelGroupLabel(key, model.provider_name),
+    groupKey: model => model.routing_v2 ? (model.pending_identity ? '__pending_identity__' : (model.creator_id || '__models__'))
+      : runtimeScope.modelGroupKey({ brand: model.brand, name: model.provider_name }, model),
+    groupLabel: (key, model) => model.routing_v2 ? (model.pending_identity ? t('settings.matrixProviderModels')
+      : runtimeScope.modelCreatorLabel(model.creator_id || '', model.creator_name || '', model.model_id || '')) : runtimeScope.modelGroupLabel(key, model.provider_name),
     compare: typeof _compareModelsByDisplayName === 'function' ? _compareModelsByDisplayName : undefined,
     fold: typeof runtimeScope.modelDisplayUnits === 'function' ? runtimeScope.modelDisplayUnits : undefined,
     recentIds: () => typeof runtimeScope.recentModels === 'function' ? runtimeScope.recentModels() : [],
     shortName: id => typeof _modelShortName === 'function' ? _modelShortName(id) : id,
     brand: model => {
-      if (model.external_runtime) return model.brand || model.external_runtime.subscription || 'antigravity';
       const brand = (model.brand || '').trim(), credential = brand === 'oauth' || brand === 'adapter';
       if (!(model.routing_v2 && !model.pending_identity) && brand && !credential) return brand;
       if (!(model.routing_v2 && !model.pending_identity) && credential) return runtimeScope.modelGroupKey({ brand: model.brand, name: model.provider_name }, model);
@@ -267,62 +244,27 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
         : (typeof _detectBrand === 'function' ? _detectBrand(model.model_id) : 'generic');
     },
     icon: (brand, size) => typeof _brandSvg === 'function' ? _brandSvg(brand, size) : '', text: t,
-    select: model => model.external_runtime
-      ? selectExternalRuntimeModel(model)
-      : (model.routing_v2 ? selectModelRoute(model) : selectModel(model.model_id)),
+    select: model => (model.external_runtime || model.routing_v2) ? selectModelRoute(model) : selectModel(model.model_id),
     openSettings: () => { if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings(); if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('preset'); },
   });
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => _modelPickerUi?.destroy());
   return _modelPickerUi;
 }
-function _modelRoutingDropdownModels(documentValue) {
-  const v2 = documentValue ? projectModelPickerCatalog(documentValue, _reasoningControls) : [];
-  const external = typeof projectExternalRuntimeCatalog === 'function'
-    ? projectExternalRuntimeCatalog(_externalRuntimes) : [];
-  return external.length ? v2.concat(external) : v2;
+function _modelRoutingDropdownModels(doc) {
+  return (doc ? projectModelPickerCatalog(doc, _reasoningControls) : []).concat(projectExternalRuntimeCatalog(_extRuntimes));
 }
-function _mergeExternalRuntimeEntry(entry) {
-  if (!entry || !entry.subscription) return;
-  const rest = _externalRuntimes.filter(item => item?.subscription !== entry.subscription);
-  _externalRuntimes = entry.connected ? rest.concat([entry]) : rest;
-  const combined = _modelRoutingDropdownModels(_modelPickerLastRouting);
-  _populateModelDropdown(combined, Boolean(_modelPickerLastRouting || combined.length));
+function _setExtRuntime(entry) {
+  if (!entry?.subscription) return;
+  _extRuntimes = _extRuntimes.filter(x => x?.subscription !== entry.subscription);
+  if (entry.connected) _extRuntimes.push(entry);
+  const rows = _modelRoutingDropdownModels(_modelPickerLastRouting);
+  _populateModelDropdown(rows, Boolean(_modelPickerLastRouting || rows.length));
   _applyModelUI(config._modelIsProvisional ? null : config.model);
 }
-function _maybeWarmExternalRuntimeCatalog() {
-  if (_externalRuntimeWarmupAttempted) return;
-  const pendingAgy = _externalRuntimes.find(
-    entry => entry?.subscription === 'antigravity' && entry.connected && entry.refreshing && !(entry.models || []).length,
-  );
-  if (!pendingAgy || typeof Api === 'undefined' || typeof Api.oauth?.antigravityStatus !== 'function') return;
-  _externalRuntimeWarmupAttempted = true;
-  Api.oauth.antigravityStatus({}).then(result => {
-    if (result && result.state === 'ready' && Array.isArray(result.models) && result.models.length) {
-      _mergeExternalRuntimeEntry({
-        runtime: pendingAgy.runtime || 'acp',
-        subscription: 'antigravity',
-        label: pendingAgy.label || 'Antigravity (CLI)',
-        brand: pendingAgy.brand || 'antigravity',
-        connected: true,
-        refreshing: false,
-        models: result.models,
-      });
-    }
-  }).catch(() => { /* Background warmup is best-effort; manual verify retries. */ });
-}
 if (typeof window !== 'undefined') {
-  const _onExternalRuntimeModelsChanged = event => {
-    const detail = event?.detail;
-    if (detail && typeof detail === 'object' && detail.subscription) {
-      _mergeExternalRuntimeEntry(detail);
-    } else if (typeof _refreshServerConfigAfterSave === 'function') {
-      void _refreshServerConfigAfterSave();
-    }
-  };
-  window.addEventListener('tofu:external-runtime-models-changed', _onExternalRuntimeModelsChanged);
-  if (typeof retainedCompositionLifecycle !== 'undefined') {
-    retainedCompositionLifecycle.add(() => window.removeEventListener('tofu:external-runtime-models-changed', _onExternalRuntimeModelsChanged));
-  }
+  const onExt = e => e?.detail?.subscription ? _setExtRuntime(e.detail) : _refreshServerConfigAfterSave?.();
+  window.addEventListener('tofu:ext-models', onExt);
+  if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => window.removeEventListener('tofu:ext-models', onExt));
 }
 function _refreshModelPickerSelection() { _modelPickerUi?.refreshSelection(); }
 /* `authoritative`: the list comes from accepted routing (current or last-good).
@@ -413,79 +355,29 @@ const _modelPickerStartup = createModelPickerStartup({
        * startup response. It must never fetch full MCP schemas just to count
        * them; the owner is loaded later in the composed script but registered
        * before this promise continuation can run. */
-      if (data.mcp_tool_summary
-          && typeof runtimeScope.applyMcpToolSummary === 'function') {
-        runtimeScope.applyMcpToolSummary(data.mcp_tool_summary);
-      }
-      /* Build pricing cache from models data if available.
-       * Used ONLY by settings.js to render the model-picker pricing
-       * column. Cost-from-usage math is server-authoritative now
-       * (lib/cost.py + the batched message-cost endpoint). */
-      if (data.model_pricing) {
-        _modelPricingCache = data.model_pricing;
-      }
-      /* (Per-provider pricing overrides used to be cached here for the
-       * old client-side calcCostCny.  That's been migrated to
-       * lib/pricing.py — provider overrides are resolved server-side
-       * via lookup_pricing(model, provider_id).  Settings.js doesn't
-       * need provider scoping for its display.) */
-      /* Capture upload-shrink policy so compressImage() mirrors the backend.
-       * See routes/upload.py:get_upload_policy(). Single source of truth — no
-       * more frontend-vs-backend threshold drift (was 1024/q=0.85 vs 2048/q=0.90). */
-      if (data.upload && typeof data.upload === 'object') {
-        runtimeScope._uploadShrinkPolicy = data.upload;
-      }
-      /* Capture context-window policy so the Context Health Bar mirrors the
-       * backend exactly. See lib/tasks_pkg/compaction.build_context_policy().
-       * Single source of truth — no more frontend-vs-backend limit/threshold
-       * drift (the JS table was stuck at 0.82 vs the real 0.90, and a stale
-       * per-model regex table). */
+      if (data.mcp_tool_summary) runtimeScope.applyMcpToolSummary?.(data.mcp_tool_summary);
+      if (data.model_pricing) _modelPricingCache = data.model_pricing;
+      if (data.upload && typeof data.upload === 'object') runtimeScope._uploadShrinkPolicy = data.upload;
       if (data.context && typeof data.context === 'object') {
         runtimeScope._contextPolicy = data.context;
-        if (typeof runtimeScope.updateContextBar === 'function') runtimeScope.updateContextBar();
+        runtimeScope.updateContextBar?.();
       }
-      /* Capture translation policy (stale-partial heuristic threshold) so
-       * translation.js mirrors the backend. See lib/text_lang.py. */
-      if (data.translation && typeof data.translation === 'object') {
-        runtimeScope._translationPolicy = data.translation;
-      }
-      /* Ingest capability taxonomy (SSOT for chat / non-chat capability
-       * classification). Applied BEFORE the model-list filters below so
-       * isChatModel(m) uses the server's shape, not the hardcoded fallback.
-       * See lib/model_info/capability_taxonomy.py and the typed browser owner. */
-      if (data.capability_taxonomy
-          && typeof runtimeScope.applyCapabilityTaxonomy === 'function') {
-        runtimeScope.applyCapabilityTaxonomy(data.capability_taxonomy);
-      }
-      /* Load hidden models from server config */
+      if (data.translation && typeof data.translation === 'object') runtimeScope._translationPolicy = data.translation;
+      if (data.capability_taxonomy) runtimeScope.applyCapabilityTaxonomy?.(data.capability_taxonomy);
       _hiddenModels = new Set(data.hidden_models || []);
       _hiddenIgModels = new Set(data.hidden_ig_models || []);
-      /* Refresh an already-demanded image picker now that hidden-model policy
-       * is authoritative. An unopened image feature stays unloaded and makes
-       * no model-catalogue request on the first screen. */
-      if (typeof runtimeScope._loadIgModels === 'function') {
-        void runtimeScope._loadIgModels();
-      }
-      /* Sync serverModel with the configured default model from Settings.
-       * Without this, _resetToolsToDefaults() (called on new chat) would always
-       * use the hardcoded initial serverModel instead of the user's configured
-       * default model from the Settings "默认模型" dropdown. */
-      const cfgDefault = data.model_defaults && data.model_defaults.default_model;
-      if (cfgDefault) {
-        serverModel = cfgDefault;
-      }
-      /* Public server-config authority only. Settings' draft/cache is not a
-       * selectable route, and an unregistered ID must never be submitted. */
-      _configuredFallbackModelId = String(
-        data.model_defaults?.fallback_model || '',
-      ).trim();
-      /* Verified external-CLI runtimes (e.g. Antigravity ACP). */
+      runtimeScope._loadIgModels?.();
+      const cfgDefault = data.model_defaults?.default_model;
+      if (cfgDefault) serverModel = cfgDefault;
+      _configuredFallbackModelId = String(data.model_defaults?.fallback_model || '').trim();
       if (Array.isArray(data.external_runtimes)) {
-        _externalRuntimes = data.external_runtimes;
-        _maybeWarmExternalRuntimeCatalog();
+        _extRuntimes = data.external_runtimes;
+        const p = !_extWarmed && _extRuntimes.find(e => e?.subscription === 'antigravity' && e.connected && e.refreshing && !e.models?.length);
+        if (p && Api?.oauth?.antigravityStatus) {
+          _extWarmed = true;
+          Api.oauth.antigravityStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...p, refreshing: false, models: r.models })).catch(() => {});
+        }
       }
-      // Re-filter last-good authority under the new policy during refresh.
-      // The retired dropdown_models shim is never selectable authority.
       const _configModels = _modelRoutingDropdownModels(_modelPickerLastRouting);
       _populateModelDropdown(_configModels, Boolean(_modelPickerLastRouting || _configModels.length));
 
@@ -572,11 +464,8 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   const fromBootstrap = params.get('setup') === '1';
   const accesses = modelRoutingDocument?.provider_accesses || [];
   const credentials = modelRoutingDocument?.credentials || [];
-  const hasExternalRuntime = _externalRuntimes.some(entry => entry?.connected);
-  const noKeys = !hasExternalRuntime && (
-    !accesses.some(access => access.enabled)
-    || !credentials.some(credential => credential.enabled)
-  );
+  const noKeys = !_extRuntimes.some(e => e?.connected)
+    && (!accesses.some(a => a.enabled) || !credentials.some(c => c.enabled));
 
   if (fromBootstrap || noKeys) {
     // Clean up the URL so ?setup=1 doesn't persist on reload
@@ -620,215 +509,111 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
 }
 
 function togglePresetDropdown(event) { _getModelPickerUi().toggle(event); }
+function _commitSelectedModel(modelId, logLine) {
+  _applyModelUI(modelId);
+  _refreshModelPickerSelection();
+  commitComposerModel(getActiveConv(), captureComposerModel(config));
+  runtimeScope.pushRecentModel?.(modelId);
+  try { localStorage.setItem('claude_client_config', JSON.stringify(_configForPersist())); }
+  catch (e) { debugLog(`[selectModel] localStorage save failed: ${e.message}`, 'error'); }
+  captureActiveConversationSettings();
+  debugLog(logLine, 'success');
+}
 function selectModel(modelId) {
   const registered = _registeredModels.find(m => m.model_id === modelId);
-  if (registered && registered.external_runtime) {
-    return selectExternalRuntimeModel(registered);
-  }
-  if (registered && registered.routing_v2) {
-    return selectModelRoute(registered);
-  }
-  config.modelRef = null;
-  config.preferredProviderId = '';
-  config.externalRuntime = null;
-  config.routing = {};
-  _applyModelUI(modelId);
-  /* Record the pick through the bounded recent-model controller. An isolated
-   * fixture without the composition port simply omits the recents strip. */
-  if (typeof runtimeScope.pushRecentModel === 'function') {
-    runtimeScope.pushRecentModel(modelId);
-  }
-  try { localStorage.setItem("claude_client_config", JSON.stringify(_configForPersist())); }
-  catch (e) { debugLog(`[selectModel] localStorage save failed: ${e.message}`, 'error'); }
-  commitComposerModel(getActiveConv(), captureComposerModel(config));
-  captureActiveConversationSettings();
-  const depthSuffix = _isThinkingCapable(config.model) && config.thinkingDepth
-    ? ` [${config.thinkingDepth.toUpperCase()}]`
-    : '';
-  debugLog(`Model: ${config.model}${depthSuffix}`, "success");
+  if (registered && (registered.external_runtime || registered.routing_v2)) return selectModelRoute(registered);
+  Object.assign(config, { modelRef: null, preferredProviderId: '', externalRuntime: null, routing: {} });
+  const depthSuffix = _isThinkingCapable(modelId) && config.thinkingDepth ? ` [${config.thinkingDepth.toUpperCase()}]` : '';
+  _commitSelectedModel(modelId, `Model: ${modelId}${depthSuffix}`);
 }
-
-function selectExternalRuntimeModel(modelRow) {
-  if (!modelRow || !modelRow.model_id || !modelRow.external_runtime) return false;
-  config.modelRef = null;
-  config.preferredProviderId = '';
-  config.routing = {};
-  config.externalRuntime = Object.assign({}, modelRow.external_runtime);
-  _applyModelUI(modelRow.model_id);
-  _refreshModelPickerSelection();
-  commitComposerModel(getActiveConv(), captureComposerModel(config));
-  if (typeof runtimeScope.pushRecentModel === 'function') {
-    runtimeScope.pushRecentModel(modelRow.model_id);
-  }
-  try { localStorage.setItem('claude_client_config', JSON.stringify(_configForPersist())); }
-  catch (error) { debugLog(`[selectExternalRuntimeModel] localStorage save failed: ${error.message}`, 'error'); }
-  captureActiveConversationSettings();
-  debugLog(`本机 CLI: ${modelRow.provider_name || 'Antigravity'} · 模型: ${modelRow.model_id}`, 'success');
-  return true;
-}
-
 function selectModelRoute(modelRow) {
-  if (!modelRow || !modelRow.model_id) return false;
-  config.externalRuntime = null;
-  if (modelRow.pending_identity) {
-    config.modelRef = {
-      provider_id: modelRow.provider_id,
-      offering_id: modelRow.offering_id,
-    };
-  } else {
-    config.modelRef = {
-      creator_id: modelRow.creator_id,
-      model_id: modelRow.model_id,
-    };
-  }
-  config.preferredProviderId = modelRow.provider_id || '';
-  config.routing = config.preferredProviderId
-    ? { preferred_provider_id: config.preferredProviderId }
-    : {};
-  _applyModelUI(modelRow.model_id);
-  _refreshModelPickerSelection();
-  commitComposerModel(getActiveConv(), captureComposerModel(config));
-  if (typeof runtimeScope.pushRecentModel === 'function') {
-    runtimeScope.pushRecentModel(modelRow.model_id);
-  }
-  try { localStorage.setItem('claude_client_config', JSON.stringify(_configForPersist())); }
-  catch (error) { debugLog(`[selectModelRoute] localStorage save failed: ${error.message}`, 'error'); }
-  captureActiveConversationSettings();
-  debugLog(`服务商: ${modelRow.provider_name || '自动'} · 模型: ${modelRow.model_id}`, 'success');
+  if (!modelRow?.model_id) return false;
+  const preferredProviderId = modelRow.external_runtime ? '' : (modelRow.provider_id || '');
+  Object.assign(config, modelRow.external_runtime ? {
+    modelRef: null, preferredProviderId: '', routing: {}, externalRuntime: { ...modelRow.external_runtime },
+  } : {
+    externalRuntime: null,
+    modelRef: modelRow.pending_identity
+      ? { provider_id: modelRow.provider_id, offering_id: modelRow.offering_id }
+      : { creator_id: modelRow.creator_id, model_id: modelRow.model_id },
+    preferredProviderId,
+    routing: preferredProviderId ? { preferred_provider_id: preferredProviderId } : {},
+  });
+  _commitSelectedModel(modelRow.model_id, `服务商: ${modelRow.provider_name || '自动'} · 模型: ${modelRow.model_id}`);
   return true;
 }
 
 /* Explicit 429 recovery selects through the real picker, but the successor's
  * model is not a new composer preference. Snapshot and restore every ordinary
  * selection side effect, including the recent-model and local-config caches. */
+function _cloneModelFields(src) {
+  return {
+    model: src.model,
+    modelRef: src.modelRef ? { ...src.modelRef } : null,
+    preferredProviderId: src.preferredProviderId || '',
+    externalRuntime: src.externalRuntime ? { ...src.externalRuntime } : null,
+  };
+}
 function _captureFallbackSelectionEffects() {
   const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
+  const readLs = k => { try { return localStorage.getItem(k); } catch (_) { return null; } };
   return {
-    config: {
-      model: config.model,
-      modelRef: config.modelRef ? { ...config.modelRef } : null,
-      preferredProviderId: config.preferredProviderId || '',
-      externalRuntime: config.externalRuntime ? { ...config.externalRuntime } : null,
-      routing: { ...(config.routing || {}) },
-      provisional: config._modelIsProvisional,
-    },
-    conv: conv ? {
-      value: conv,
-      model: conv.model,
-      modelRef: conv.modelRef ? { ...conv.modelRef } : null,
-      preferredProviderId: conv.preferredProviderId || '',
-      externalRuntime: conv.externalRuntime ? { ...conv.externalRuntime } : null,
-      thinkingDepth: conv.thinkingDepth,
-    } : null,
-    recentStored: (() => { try { return localStorage.getItem('tofu_recent_models'); }
-      catch (_error) { return null; } })(),
-    stored: (() => { try { return localStorage.getItem('claude_client_config'); }
-      catch (_error) { return null; } })(),
+    config: { ..._cloneModelFields(config), routing: { ...(config.routing || {}) }, provisional: config._modelIsProvisional },
+    conv: conv ? { value: conv, ..._cloneModelFields(conv), thinkingDepth: conv.thinkingDepth } : null,
+    recentStored: readLs('tofu_recent_models'),
+    stored: readLs('claude_client_config'),
   };
 }
 function _restoreFallbackSelectionEffects(snapshot) {
-  Object.assign(config, {
-    model: snapshot.config.model,
-    modelRef: snapshot.config.modelRef,
-    preferredProviderId: snapshot.config.preferredProviderId,
-    externalRuntime: snapshot.config.externalRuntime,
-    routing: snapshot.config.routing,
-    _modelIsProvisional: snapshot.config.provisional,
+  Object.assign(config, _cloneModelFields(snapshot.config), {
+    routing: snapshot.config.routing, _modelIsProvisional: snapshot.config.provisional,
   });
-  if (snapshot.conv?.value) {
-    Object.assign(snapshot.conv.value, {
-      model: snapshot.conv.model,
-      modelRef: snapshot.conv.modelRef,
-      preferredProviderId: snapshot.conv.preferredProviderId,
-      externalRuntime: snapshot.conv.externalRuntime,
-      thinkingDepth: snapshot.conv.thinkingDepth,
-    });
-  }
-  try {
-    if (snapshot.recentStored === null) localStorage.removeItem('tofu_recent_models');
-    else localStorage.setItem('tofu_recent_models', snapshot.recentStored);
-  } catch (_error) { /* recent-model cache is best-effort */ }
-  try {
-    if (snapshot.stored === null) localStorage.removeItem('claude_client_config');
-    else localStorage.setItem('claude_client_config', snapshot.stored);
-  } catch (_error) { /* local preference cache is best-effort */ }
+  if (snapshot.conv?.value) Object.assign(snapshot.conv.value, _cloneModelFields(snapshot.conv), { thinkingDepth: snapshot.conv.thinkingDepth });
+  const writeLs = (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (_) {} };
+  writeLs('tofu_recent_models', snapshot.recentStored);
+  writeLs('claude_client_config', snapshot.stored);
   _applyModelUI(snapshot.config.provisional ? null : snapshot.config.model);
   _refreshModelPickerSelection();
 }
 function toggleAutoTranslate() {
-  autoTranslate = !autoTranslate;
-  localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate));
-  const btn = document.getElementById("translateToggle");
-  const badge = document.getElementById("translateBadge");
-  if (btn) btn.classList.toggle("active", autoTranslate);
-  if (badge) badge.style.display = autoTranslate ? "" : "none";
+  _applyAutoTranslateUI(!autoTranslate);
   captureActiveConversationSettings();
-  // Tool cards show model-authored text translated under the same setting.
   toolCardPresentation.refresh();
   debugLog(`Auto-Translate: ${autoTranslate ? "ON" : "OFF"}`, "success");
-
-  // One-time hint about <notranslate> when first enabling
   if (autoTranslate && !localStorage.getItem("claude_translate_hint_shown")) {
     localStorage.setItem("claude_translate_hint_shown", "1");
-    showToast(
-      "", "Translation Tip",
-      "Select text and press Ctrl+J to wrap it in &lt;notranslate&gt; — that part won't be translated.",
-      8000
-    );
+    showToast("", "Translation Tip", "Select text and press Ctrl+J to wrap it in &lt;notranslate&gt; — that part won't be translated.", 8000);
   }
 }
 function _applyAutoTranslateUI(enabled) {
-  if (typeof enabled !== "undefined") {
+  if (enabled !== undefined) {
     autoTranslate = !!enabled;
-    localStorage.setItem(
-      "claude_auto_translate",
-      JSON.stringify(autoTranslate),
-    );
+    localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate));
   }
-  const btn = document.getElementById("translateToggle");
+  document.getElementById("translateToggle")?.classList.toggle("active", autoTranslate);
   const badge = document.getElementById("translateBadge");
-  if (btn) btn.classList.toggle("active", autoTranslate);
   if (badge) badge.style.display = autoTranslate ? "" : "none";
 }
 
-// ══════════════════════════════════════════════════════
-// Toolbar Sub-menus — dropdown grouping for tool toggles
-// ══════════════════════════════════════════════════════
+function _closeToolbarSubmenus() {
+  document.querySelectorAll(".toolbar-submenu.open").forEach(s => {
+    s.classList.remove("open");
+    const tr = s.querySelector(".submenu-trigger");
+    if (tr) { tr.classList.remove("open"); tr.setAttribute('aria-expanded', 'false'); }
+  });
+}
 function toggleSubmenu(id) {
   const el = document.getElementById(id);
   if (!el) return;
   const wasOpen = el.classList.contains("open");
-  // close all sub-menus first
-  document.querySelectorAll(".toolbar-submenu.open").forEach(s => {
-    s.classList.remove("open");
-    const t = s.querySelector(".submenu-trigger");
-    if (t) {
-      t.classList.remove("open");
-      t.setAttribute('aria-expanded', 'false');
-    }
-  });
+  _closeToolbarSubmenus();
   if (!wasOpen) {
     el.classList.add("open");
-    const t = el.querySelector(".submenu-trigger");
-    if (t) {
-      t.classList.add("open");
-      t.setAttribute('aria-expanded', 'true');
-    }
+    const tr = el.querySelector(".submenu-trigger");
+    if (tr) { tr.classList.add("open"); tr.setAttribute('aria-expanded', 'true'); }
   }
 }
-// Close sub-menus on outside click
-document.addEventListener("click", (e) => {
-  if (!e.target.closest(".toolbar-submenu")) {
-    document.querySelectorAll(".toolbar-submenu.open").forEach(s => {
-      s.classList.remove("open");
-      const t = s.querySelector(".submenu-trigger");
-      if (t) {
-        t.classList.remove("open");
-        t.setAttribute('aria-expanded', 'false');
-      }
-    });
-  }
-});
+document.addEventListener("click", e => { if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus(); });
 
 function updateSubmenuCounts() {
   /* Track whether any count pill's VISIBILITY flipped (display:none ↔
@@ -1180,34 +965,19 @@ function _renderFlowMenu(custom) {
       document.getElementById('flowMenuStatus'), catalog, t);
   }
   const items = projectOrchestrationFlowPickerItems(custom, t, {
-    includeNone: false,
-    includeBuiltins: false,
+    includeNone: false, includeBuiltins: false,
   });
-  list.innerHTML = items.length ? items.map(it =>
-    '<button type="button" class="flow-menu-item' + ((it.flow === activeFlow) ? ' selected' : '') + '" '
-    + 'role="radio" aria-checked="' + (it.flow === activeFlow ? 'true' : 'false') + '" '
-    + 'aria-selected="' + (it.flow === activeFlow ? 'true' : 'false') + '" '
-    + 'data-flow="' + escapeHtml(it.flow) + '">'
-    + '<span class="flow-menu-icon">' + orchestrationFlowPickerIcon(it.flow) + '</span>'
-    + '<span class="flow-menu-text"><span class="flow-menu-name">' + escapeHtml(it.name) + '</span>'
-    + '<span class="flow-menu-desc">' + escapeHtml(it.desc) + '</span></span>'
-    + '<span class="flow-menu-check">✓</span>'
-    + '</button>'
-  ).join('') : (catalogNoticeVisible ? ''
-    : '<div class="agent-workflow-empty">'
-      + escapeHtml(t('toolbar.noSavedWorkflows')) + '</div>');
+  list.innerHTML = items.length ? items.map(it => {
+    const sel = it.flow === activeFlow;
+    const on = sel ? 'true' : 'false';
+    return `<button type="button" class="flow-menu-item${sel ? ' selected' : ''}" role="radio" aria-checked="${on}" aria-selected="${on}" data-flow="${escapeHtml(it.flow)}"><span class="flow-menu-icon">${orchestrationFlowPickerIcon(it.flow)}</span><span class="flow-menu-text"><span class="flow-menu-name">${escapeHtml(it.name)}</span><span class="flow-menu-desc">${escapeHtml(it.desc)}</span></span><span class="flow-menu-check">✓</span></button>`;
+  }).join('') : (catalogNoticeVisible ? ''
+    : `<div class="agent-workflow-empty">${escapeHtml(t('toolbar.noSavedWorkflows'))}</div>`);
   if (typeof wireOrchestrationFlowPicker === 'function') {
+    const focusTrigger = () => document.getElementById('agentModeToggle')?.focus();
     wireOrchestrationFlowPicker(list, {
-      onSelect: function (flow) {
-        setActiveFlow(flow);
-        const trigger = document.getElementById('agentModeToggle');
-        if (trigger) trigger.focus();
-      },
-      onEscape: function () {
-        if (!_closeAgentModeMenu()) return;
-        const trigger = document.getElementById('agentModeToggle');
-        if (trigger) trigger.focus();
-      },
+      onSelect(flow) { setActiveFlow(flow); focusTrigger(); },
+      onEscape() { if (_closeAgentModeMenu()) focusTrigger(); },
     });
   }
   if (focused !== null) {

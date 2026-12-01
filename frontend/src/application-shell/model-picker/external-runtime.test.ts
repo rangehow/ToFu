@@ -34,10 +34,10 @@ describe('external runtime model picker projection', () => {
       model_id: 'gemini-4-neon-high',
       display_name: 'Gemini 4 Neon (High)',
       brand: 'antigravity',
-      routing_v2: false,
       external_runtime: { runtime: 'acp', subscription: 'antigravity' },
       capabilities: ['text', 'thinking'],
     });
+    expect(rows[0].routing_v2).toBeFalsy();
   });
 
   it('distinguishes external runtime models from API models sharing an ID', () => {

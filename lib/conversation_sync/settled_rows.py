@@ -42,18 +42,112 @@ helpers that recognize settled rows, although it never receives one.
 
 from __future__ import annotations
 
+import atexit
 import copy
 import json
 import math
 import operator
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 from itertools import islice
 from typing import Any
 
 try:
     import tofu_conversation_sync as _native
-except ImportError:  # source checkout / pure install: Python oracle below.
+except ImportError:
     _native = None
+
+_DERIVE_LOCK = threading.Lock()
+_DERIVE_PROC: subprocess.Popen | None = None
+_DERIVE_BIN = ""
+_DERIVE_REQ_ID = 0
+_BIN_NAME = "tofu-conversation-sync-cli.exe" if sys.platform == "win32" else "tofu-conversation-sync-cli"
+
+
+def _resolve_derive_bin() -> str:
+    on_path = shutil.which("tofu-conversation-sync-cli")
+    if on_path and os.access(on_path, os.X_OK):
+        return on_path
+    pkg = Path(__file__).resolve().parent
+    rust_dir = pkg.parents[1] / "packages" / "tofu-conversation-sync"
+    cache_dir = Path(tempfile.gettempdir()) / "tofu-conversation-sync-cli-rust-cache"
+    for cand in (
+        pkg / "_bin" / _BIN_NAME, rust_dir / "target" / "release" / _BIN_NAME,
+        rust_dir / "target" / "debug" / _BIN_NAME, cache_dir / "release" / _BIN_NAME,
+        cache_dir / "debug" / _BIN_NAME,
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    cargo = shutil.which("cargo")
+    if cargo and (rust_dir / "Cargo.toml").is_file():
+        subprocess.run(
+            [cargo, "build", "--locked", "--offline", "--no-default-features", "--bin", "tofu-conversation-sync-cli"],
+            cwd=str(rust_dir), env={**os.environ, "CARGO_TARGET_DIR": str(cache_dir)},
+            capture_output=True, text=True, check=False,
+        )
+        built = cache_dir / "debug" / _BIN_NAME
+        if built.is_file() and os.access(built, os.X_OK):
+            return str(built)
+    raise RuntimeError("Rust tofu-conversation-sync-cli binary not found")
+
+
+def _close_derive_proc() -> None:
+    global _DERIVE_PROC, _DERIVE_BIN
+    proc, _DERIVE_PROC, _DERIVE_BIN = _DERIVE_PROC, None, ""
+    if proc is not None:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+atexit.register(_close_derive_proc)
+
+
+def _rust_derive_call(payload: dict[str, Any]) -> Any:
+    global _DERIVE_PROC, _DERIVE_BIN, _DERIVE_REQ_ID
+    with _DERIVE_LOCK:
+        _DERIVE_REQ_ID += 1
+        line = json.dumps({"id": _DERIVE_REQ_ID, "op": "derived_rows", "payload": payload})
+        for attempt in range(2):
+            binary = _resolve_derive_bin()
+            if _DERIVE_PROC is None or _DERIVE_PROC.poll() is not None or _DERIVE_BIN != binary:
+                _close_derive_proc()
+                _DERIVE_PROC = subprocess.Popen(
+                    [binary, "jsonl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1,
+                )
+                _DERIVE_BIN = binary
+            assert _DERIVE_PROC.stdin is not None and _DERIVE_PROC.stdout is not None
+            try:
+                _DERIVE_PROC.stdin.write(line + "\n")
+                _DERIVE_PROC.stdin.flush()
+                raw = _DERIVE_PROC.stdout.readline()
+            except (BrokenPipeError, OSError):
+                _close_derive_proc()
+                if attempt == 0:
+                    continue
+                raise
+            if not raw:
+                _close_derive_proc()
+                if attempt == 0:
+                    continue
+                raise RuntimeError("tofu-conversation-sync-cli exited during derived_rows")
+            resp = json.loads(raw)
+            if not resp.get("ok"):
+                raise ValueError(resp.get("error") or "derived_rows failed")
+            return resp["result"]
+    raise RuntimeError("tofu-conversation-sync-cli failed for derived_rows")
 
 __all__ = [
     'DerivedRows', 'FrameCharge', 'SettledDict', 'SettledList', 'SettledRowMutation',
@@ -597,100 +691,85 @@ class DerivedRows:
         return type(None), ()
 
 
-def _python_derive_rows(rows, derive, previous: DerivedRows | None = None, *, weigh=None):
+def derive_rows(rows, derive, previous: DerivedRows | None = None, *, weigh=None):
     """Return ``(derived, memo)``; ``derived`` is a new list equal to ``derive(rows)``.
 
     ``derive(items)`` returns the derived rows of a list, position by
-    position, and must be pure for settled rows. Only live positions and rows
-    that are new or replaced since ``previous`` (this list's last memo) are
-    derived again; rows dropped from the front of a bounded window keep the
-    remaining positions reusable. ``weigh(row)`` is an optional additive
-    measure summed over reused outputs into ``memo.weight``. Passing
-    ``{id(derived): memo}`` to ``detach_sharing_settled`` shares and charges
-    the reused outputs without visiting them.
+    position, and must be pure for settled rows. Rebase planning and memo
+    folding execute in `packages/tofu-conversation-sync`.
     """
+    if _native is not None:
+        return _native.derive_rows(
+            rows, derive, previous, weigh, is_settled, settled_retained_bytes)
     rows = list(rows)
-    base = _rebase(rows, previous)
-    if base is None:
-        derived = list(derive(rows))
-        return derived, _fold_derived(
-            rows, derived, range(len(rows)), frozenset(), 0, 0, True, weigh)
-    offset, changed = base
-    live = previous.live
-    kept = len(previous.inputs) - offset
-    if not offset and not changed and kept == len(rows):
+    plan = _rust_derive_call({
+        "action": "plan",
+        "input_ids": [id(row) for row in rows],
+        "prev_input_ids": [id(row) for row in previous.inputs] if previous is not None else None,
+        "prev_live": list(previous.live) if previous is not None else [],
+        "prev_distinct": bool(previous.distinct) if previous is not None else True,
+    })
+    mode = plan["mode"]
+    positions = plan["positions"]
+    if mode == "noop":
         derived = list(previous.outputs)
-        if live:
-            for position, output in zip(live, derive([rows[index] for index in live])):
+        if positions:
+            for position, output in zip(positions, derive([rows[index] for index in positions])):
                 derived[position] = output
         return derived, previous
-    live_positions = set(live)
-    removed = [previous.outputs[index] for index in range(offset)
-               if index not in live_positions]
-    removed += [previous.outputs[offset + position] for position in changed
-                if offset + position not in live_positions]
-    if removed and not previous.distinct:
+    if mode == "full":
         derived = list(derive(rows))
-        return derived, _fold_derived(
-            rows, derived, range(len(rows)), frozenset(), 0, 0, True, weigh)
-    shared, charge, weight = previous.shared, previous.charge, previous.weight
-    if removed:
-        shared = shared.difference(map(id, removed))
-        charge -= sum(map(settled_retained_bytes, removed))
-        if weigh is not None:
+        removed_ids: list[int] = []
+        removed_bytes: list[int] = []
+        initial_shared: list[int] = []
+        initial_charge = 0
+        initial_distinct = True
+        weight = 0
+    else:
+        offset = plan["offset"]
+        kept = plan["kept"]
+        removed = [previous.outputs[idx] for idx in plan["removed_output_indices"]]
+        removed_ids = [id(item) for item in removed]
+        removed_bytes = [settled_retained_bytes(item) for item in removed]
+        initial_shared = list(previous.shared)
+        initial_charge = previous.charge
+        initial_distinct = bool(previous.distinct)
+        weight = previous.weight
+        if weigh is not None and removed:
             weight -= sum(map(weigh, removed))
-    positions = sorted({index - offset for index in live if index >= offset}.union(
-        changed, range(kept, len(rows))))
-    derived = list(islice(previous.outputs, offset, None)) + rows[kept:]
-    for position, output in zip(positions, derive([rows[index] for index in positions])):
-        derived[position] = output
-    return derived, _fold_derived(
-        rows, derived, positions, shared, charge, weight, previous.distinct, weigh)
-
-
-def _rebase(rows, previous):
-    """``(offset, changed)`` while ``previous`` still describes ``rows``, else None.
-
-    ``offset`` rows left the front of the list; ``changed`` lists the
-    positions of ``rows`` that hold another object than ``previous`` held.
-    """
-    if previous is None:
-        return None
-    inputs = previous.inputs
-    offset = 0
-    if rows and inputs and rows[0] is not inputs[0]:
-        first = rows[0]
-        offset = next((index for index in range(1, len(inputs))
-                       if inputs[index] is first), 0)
-        if not offset:
-            return None
-    if len(rows) < len(inputs) - offset:
-        return None
-    if all(map(operator.is_, rows, islice(inputs, offset, None))):
-        return offset, ()
-    same = map(operator.is_, rows, islice(inputs, offset, None))
-    return offset, [position for position, unchanged in enumerate(same) if not unchanged]
-
-
-def _fold_derived(rows, derived, positions, shared, charge, weight, distinct, weigh):
-    """Memo of ``rows``: freshly derived ``positions`` join the reused ones."""
-    added = set()
-    live = []
-    for position in positions:
-        output = derived[position]
-        if is_settled(output) and is_settled(rows[position]):
-            identity = id(output)
-            if identity in shared or identity in added:
-                distinct = False
-            else:
-                added.add(identity)
-                charge += settled_retained_bytes(output)
-            if weigh is not None:
-                weight += weigh(output)
-        else:
-            live.append(position)
-    return DerivedRows(tuple(rows), tuple(derived), tuple(live), shared.union(added),
-                       charge, weight, distinct)
+        derived = list(islice(previous.outputs, offset, None)) + rows[kept:]
+        for position, output in zip(positions, derive([rows[index] for index in positions])):
+            derived[position] = output
+    output_settled = [is_settled(derived[p]) for p in positions]
+    input_settled = [is_settled(rows[p]) for p in positions]
+    folded = _rust_derive_call({
+        "action": "fold",
+        "positions": positions,
+        "output_ids": [id(derived[p]) for p in positions],
+        "input_settled": input_settled,
+        "output_settled": output_settled,
+        "output_bytes": [
+            settled_retained_bytes(derived[p]) if (output_settled[i] and input_settled[i]) else 0
+            for i, p in enumerate(positions)
+        ],
+        "removed_output_ids": removed_ids,
+        "removed_output_bytes": removed_bytes,
+        "initial_shared": initial_shared,
+        "initial_charge": initial_charge,
+        "initial_distinct": initial_distinct,
+    })
+    if weigh is not None:
+        for p in folded["weighed_positions"]:
+            weight += weigh(derived[p])
+    return derived, DerivedRows(
+        tuple(rows),
+        tuple(derived),
+        tuple(folded["live"]),
+        frozenset(folded["shared"]),
+        folded["charge"],
+        weight,
+        folded["distinct"],
+    )
 
 
 _JSON_TEXT_KEY = ('json-text',)
@@ -971,10 +1050,3 @@ def detach_frame_sharing_settled(frame: dict) -> tuple[dict, FrameCharge]:
     owner = _SharingCopy(True, defer_atoms=True)
     detached = owner.copy_frame(frame)
     return detached, FrameCharge(detached, owner)
-
-
-def derive_rows(rows, derive, previous: DerivedRows | None = None, *, weigh=None):
-    if _native is not None:
-        return _native.derive_rows(
-            rows, derive, previous, weigh, is_settled, settled_retained_bytes)
-    return _python_derive_rows(rows, derive, previous, weigh=weigh)

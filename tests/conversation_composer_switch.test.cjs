@@ -96,7 +96,8 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
       '_restoreConvProject', '_enrichConvProjectContext', 'loadProjectStatus',
       '_saveConvProjectPath', 'clearProject']),
     declarations('main.js', ['_conversationModelController', 'restoreConversationSettingsToComposer']),
-    declarations('main/main_conv_lifecycle.js', ['_projectConversationNavigation', 'loadConversation']),
+    declarations('main/main_conv_lifecycle.js', ['_conversationLoadFailureText',
+      '_projectConversationNavigation', 'loadConversation']),
   ].join('\n'), ctx);
   const listeners = new Map();
   typed('sidebar', 'frontend/src/application-shell/interactions').installSidebarInteractions(

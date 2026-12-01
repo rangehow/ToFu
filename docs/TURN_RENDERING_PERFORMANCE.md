@@ -860,4 +860,124 @@ Specs: `conversation-viewport.test.ts`, `round-directory-navigation.test.ts`,
 `tests/model_routing/test_model_catalog_tab.py`, and provider/visual browser
 regression suites.
 
+## Settings sub-page, OAuth accounting and progress validation latency
+
+Problem: even after the main-thread smoothness pass, opening Settings and
+clicking through sub-pages (`Providers`, `Presets`, `Subscription / Usage`,
+`Messaging`, `Skills`, `MCP`, `Tools`, `Preferences`, `Speech`, `Knowledge`)
+still stalled for seconds on real workspaces (802 conversations, 86,616 API
+rounds, 3 OpenCode Go accounts, Bailian Token Plan, Codex OAuth, and a 162 KiB
+coordinator progress board):
+1. Backend OAuth & subscription endpoints repeated expensive work on every
+   request:
+   - `load_provider_templates()` re-read and normalized all 53 JSON templates
+     from disk on every call (~35 ms), and `SubscriptionAccounts.directory()`
+     invoked `account_provider_for_subscription()` repeatedly while scanning
+     offerings in O(N×M) without `token_snapshot()` (~320 ms CPU per
+     `/api/v4/oauth/subscriptions` request).
+   - `load_subscription_usage()` and `load_account_usage()` rescanned all 802
+     conversations (86k+ `apiRounds`) from scratch on every `/api/v4/oauth/usage`
+     call, importing `observed_usage_totals` and formatting `time.strftime(gmtime)`
+     inside the inner loop (~1.2–1.4 s CPU; 3.5–10 s under live contention).
+   - `load_plan_quotas()` and `refresh_plan_supplies()` /
+     `refresh_subscription_catalogs()` probed upstream accounts sequentially,
+     compounding RTT across accounts and delaying `/api/v4/oauth/status` and
+     `/api/v4/oauth/usage/quotas`.
+   - `validate_progress()` ran `Draft202012Validator` three times per
+     `/api/v4/project/coordination/progress` read on the full 162 KiB task
+     board (~68 ms × 3 = ~204 ms CPU).
+2. Frontend Settings reads queued and flashed unnecessarily:
+   - `openSettings()` launched secondary OAuth/CatPaw reads ahead of
+     `loadServerConfig()`'s microtask-dispatched fetch, contending for
+     HTTP/1.1 connection slots.
+   - Reopening Settings wiped `#stgProviderList`, `#stgModelCatalog`,
+     `#stgPresetTable`, `#mcpCatalogGrid`, `#toolsInvBody`, `#prefsStatus`,
+     and `#sttStatusBanner` back to `"正在加载..."` despite staged client data.
+   - Visiting `Messaging` issued a duplicate `/api/v4/server-config` fetch,
+     `Skills` serialized `catalog()` and global `list()` behind
+     `/api/v4/project/recent`, and `Knowledge` began downloading its lazy
+     presenter chunk only on click.
+
+Decision: structural concurrency, exact invalidation witnesses, and
+zero-spinner projection (no TTLs, debounce timers, or arbitrary caps):
+- **Stat-witness template/feed caches** (`lib/provider/provider_template_recipes.py`,
+  `lib/provider/provider_template_feed.py`): cache parsed templates/feeds keyed
+  by exact filesystem `(name, st_mtime_ns, st_size, st_ino)` witnesses and
+  return fresh clones (`orjson.loads` with `copy.deepcopy` fallback).
+- **Single-pass indexed OAuth directory & request authority snapshot**
+  (`lib/oauth/accounts.py`, `routes/api_v1/oauth_accounts.py`): pre-index
+  accounts/accesses/credentials/connections/offerings in one O(N) pass inside
+  `token_snapshot()`, derive account namespace directly from the subscription
+  spec, and share one `ModelRoutingRepository().get(boundary)` read per
+  request via a ContextVar when using the concrete `SubscriptionAccounts`.
+- **Per-conversation compiled usage cache & fast date key**
+  (`lib/oauth/account_usage.py`): hoist `observed_usage_totals`, memoize
+  UTC day index `(at // 86_400_000)`, compile per-conversation summaries keyed
+  by exact conversation metadata witness, and reuse an exact-witness merged
+  result (`cache_identity is` check) with a receipt-disjointness fast path and
+  exact tuple-level fallback on cross-conversation receipt collisions.
+- **Parallel upstream OAuth/plan probes** (`lib/provider/plan_quota.py`,
+  `lib/provider/opencode_go_usage.py`, `lib/provider/command_code_usage.py`,
+  `lib/provider/subscription_catalog.py`, `lib/oauth/plan_accounts.py`,
+  `routes/api_v1/oauth.py`): wrap `oauth_status()` in `token_snapshot()` and
+  fan out independent provider/account upstream probes via `ThreadPoolExecutor`
+  while keeping authority CAS reconciliation sequential and deterministic.
+- **Canonical-digest progress validation fixed point**
+  (`lib/conversations/coordinator_progress.py`,
+  `lib/project_dispatch/repository.py`): memoize valid progress documents by
+  canonical `orjson.dumps(..., OPT_SORT_KEYS)` `blake2b` digest (guarded by
+  `_is_plain_json_value` when `decoded=False`, `decoded=True` for JSON-decoded
+  reads).
+- **Frontend Settings session reuse, FIFO priority, parallel Skills & zero-spinner reopen**
+  (`frontend/src/features/settings/server-config-reader.ts`, `core-panel.ts`,
+  `knowledge-tab.ts`, `tools-inventory.ts`, `speech.ts`,
+  `frontend/src/features/skills/panel.ts`,
+  `frontend/src/features/memory/preferences.ts`,
+  `frontend/src/runtime/sections/settings/mcp.js`): retain the settled
+  `CoreServerConfig` per `SettingsReadSession` (`{force: true}` for explicit
+  post-OAuth refresh), dispatch `loadServerConfig` and
+  `refreshSubscriptionCatalogs` ahead of secondary OAuth/CatPaw reads,
+  parallelize `skillProjects()`, `catalog()`, and global `list()` in Skills,
+  preload `knowledge-presenters` on `pointerover`/`focusin` over the Knowledge
+  tab, and project staged data immediately on reopen while fresh reads
+  reconcile in place (keeping `settingsTab_preset` `inert` until authoritative
+  config/routing settles).
+
+Alternatives rejected: timed/TTL caches for OAuth usage or templates (can serve
+stale account state after writes); skipping authoritative Settings re-reads on
+reopen (risks stale routing or presets); eager preloading of all lazy tabs on
+modal open (wastes bandwidth and CPU for unused tabs).
+
+Paired A/B measurements on 2026-12-01 (backend microbenchmarks on the live
+802-conversation / 86,616-round workspace & 162 KiB board; frontend headless
+Chromium against live `127.0.0.1:15000` via `readonly_proxy.mjs`):
+
+| Benchmark / Metric | Baseline (`main`) | Candidate | Speedup / Delta |
+|---|---:|---:|---:|
+| `load_provider_templates()` (53 templates) | 35.09 ms | 4.36 ms | 8.0× |
+| `SubscriptionAccounts.directory()` (`/oauth/subscriptions`) | 319.79 ms | 1.17 ms | 273.3× |
+| `load_subscription_usage()` (802 convs / 86k rows, 0 changed) | 1,241.01 ms | 0.81 ms | 1,532× |
+| `load_subscription_usage()` (802 convs / 86k rows, 1 conv changed) | 1,229.86 ms | 24.81 ms | 49.6× |
+| `load_account_usage()` (802 convs / 86k rows) | 495.59 ms | 12.99 ms | 38.2× |
+| `load_plan_quotas()` (3 accounts, 300 ms RTT) | 907.08 ms | 321.74 ms | 2.82× |
+| `refresh_plan_supplies()` (2 plans, 400 ms RTT) | 855.77 ms | 438.59 ms | 1.95× |
+| `validate_progress()` (real 162 KiB board, 3×/read) | 68.08 ms | 0.77 ms | 88.4× |
+| Warm-reopen Settings loading spinners (6 sub-pages) | 3 | 0 | -100% |
+| Duplicate `/api/v4/server-config` on Messaging tab | 1 | 0 | -100% |
+| Skills `catalog` start lag after `project/recent` | 9.6 ms | 0.3 ms | parallel |
+| Knowledge chunk download on hover before click | 0 (on click) | 1 (on hover) | preloaded |
+
+Specs: Vitest `frontend/src/features/{settings,skills,memory,voice,world}/`
+(44 files, 314 tests); `tests/frontend/test_settings_load_lifecycle.py`,
+`test_settings_tab_activation.py`, `test_settings_mcp_reads.py`,
+`test_settings_import_oauth_lifecycle.py`,
+`test_settings_plan_accounts_browser.py`, `test_frontend_skills_panel_design.py`,
+`test_frontend_tools_panel.py`; `tests/providers/test_provider_template_recipes.py`,
+`test_provider_template_feed.py`, `test_plan_quota.py`,
+`test_opencode_go_usage.py`, `test_command_code_usage.py`,
+`test_subscription_catalog_baseline.py`, `test_speech_routing_lifecycle.py`;
+`tests/api/test_oauth_accounts_api.py`, `test_oauth_usage_api.py`;
+`tests/oauth/test_account_usage_records.py`,
+`tests/project_mod/test_coordinator_progress.py`.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

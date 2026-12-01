@@ -141,6 +141,9 @@ export async function refreshSttStatus(): Promise<void> {
   const banner = document.getElementById('sttStatusBanner');
   const api = globals().Api?.audio;
   if (!(banner instanceof HTMLElement) || !api) return;
+  if (audioCapabilities.current) {
+    projectSttStatus(audioCapabilities.current);
+  }
   try {
     const capabilities = await audioCapabilities.refresh();
     if (generation !== statusGeneration

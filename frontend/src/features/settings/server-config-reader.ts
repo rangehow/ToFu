@@ -46,11 +46,22 @@ interface ConfigRead {
   session: SettingsReadSession | null;
   promise: Promise<CoreServerConfig | null>;
 }
+interface SettledConfig {
+  session: SettingsReadSession;
+  config: CoreServerConfig;
+}
 let pending: ConfigRead | null = null;
+let settled: SettledConfig | null = null;
 
-export function loadServerConfig(session = currentSettingsReadSession()): Promise<CoreServerConfig | null> {
+export function loadServerConfig(
+  session = currentSettingsReadSession(),
+  options?: {force?: boolean},
+): Promise<CoreServerConfig | null> {
   if (session && !session.isCurrent()) return Promise.resolve(null);
   if (pending?.session === session) return pending.promise;
+  if (!options?.force && session && settled?.session === session) {
+    return Promise.resolve(settled.config);
+  }
   const request: ConfigRead = {
     session,
     promise: Promise.resolve().then(async () => {
@@ -60,6 +71,12 @@ export function loadServerConfig(session = currentSettingsReadSession()): Promis
         const bridge = runtime();
         bridge._serverConfig = config;
         if (config) {
+          if (session) {
+            settled = {session, config};
+            session.scope.signal.addEventListener('abort', () => {
+              if (settled?.session === session) settled = null;
+            }, {once: true});
+          }
           bridge.debugLog?.('[Settings] Misc server config loaded: ' + Object.keys(config.presets || {}).length + ' presets; providers load from model-routing v2', 'info');
           if (config.model_pricing) bridge._setModelPricingCache?.(config.model_pricing);
           if (config.model_price_display?.usd_rates) bridge._modelPriceDisplayPolicy = config.model_price_display;

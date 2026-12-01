@@ -5,6 +5,8 @@ plan-key accounts share inventory, alias, default and removal commands. The
 connection method selects how an account is authorized, never which semantics
 apply.
 """
+import contextlib
+import contextvars
 import re
 import time
 
@@ -69,12 +71,30 @@ def _error(error):
     raise error
 
 
+_request_authority: contextvars.ContextVar = contextvars.ContextVar(
+    'oauth_accounts_request_authority', default=None)
+
+
+@contextlib.contextmanager
+def _authority_snapshot():
+    slot: dict = {}
+    token = _request_authority.set(slot)
+    try:
+        yield slot
+    finally:
+        _request_authority.reset(token)
+
+
 def _plan_provider_ids(boundary):
     """Committed provider ids that name a coding-plan (subscription) template."""
     from lib.provider.provider_template_recipes import load_provider_templates
     plan_keys = {row['key'] for row in load_provider_templates()
                  if row.get('category') == 'subscription'}
-    providers = ModelRoutingRepository().get(boundary).document.get('providers') or []
+    authority = ModelRoutingRepository().get(boundary)
+    slot = _request_authority.get()
+    if slot is not None:
+        slot[boundary] = authority
+    providers = authority.document.get('providers') or []
     return sorted({row['provider_id'] for row in providers
                    if isinstance(row, dict) and row.get('provider_id') in plan_keys})
 
@@ -120,44 +140,54 @@ def register_accounts(blueprint):
     def oauth_subscription_usage():
         if request.args:
             return api_bad_request('Unexpected usage parameters')
+        from lib.oauth.token_store import token_snapshot
+
         boundary = _identity()
         plan_ids = []
-        try:
-            from lib.oauth.account_usage import load_subscription_usage
+        with _authority_snapshot() as authority_slot:
+            try:
+                from lib.oauth.account_usage import load_subscription_usage
 
-            plan_ids = _plan_provider_ids(boundary)
-            usage = load_subscription_usage(
-                boundary.owner_user_id, plan_provider_ids=plan_ids)
-        except (StorageError, RuntimeError, ModelRoutingError) as error:  # local analytics must not hide account management
-            logger.warning('[OAuth] local subscription usage unavailable: %s', error)
-            usage = {'source': 'local_record', 'status': 'unavailable'}
-        # Provider meters are read by their own route: a vendor network call
-        # can take seconds and must never delay the local record above.
-        # Published plan prices are provider facts, kept separate from the
-        # local record. A missing or ambiguous price stays explicit and never
-        # removes the usage projection above.
-        try:
-            from lib.oauth.subscription_pricing import build_subscription_pricing
-            from lib.oauth.subscription_tiers import detect_tiers
+                plan_ids = _plan_provider_ids(boundary)
+                usage = load_subscription_usage(
+                    boundary.owner_user_id, plan_provider_ids=plan_ids)
+            except (StorageError, RuntimeError, ModelRoutingError) as error:  # local analytics must not hide account management
+                logger.warning('[OAuth] local subscription usage unavailable: %s', error)
+                usage = {'source': 'local_record', 'status': 'unavailable'}
+            # Provider meters are read by their own route: a vendor network call
+            # can take seconds and must never delay the local record above.
+            # Published plan prices are provider facts, kept separate from the
+            # local record. A missing or ambiguous price stays explicit and never
+            # removes the usage projection above.
+            try:
+                from lib.oauth.subscription_pricing import build_subscription_pricing
+                from lib.oauth.subscription_tiers import detect_tiers
 
-            directory = _service().directory(boundary)
-            subscriptions = directory.get('subscriptions') or []
-            selections = directory.get('tierSelections') or {}
-            usage['subscriptionPricing'] = build_subscription_pricing(
-                subscriptions, selections=selections,
-                detected=detect_tiers([
-                    row for row in subscriptions
-                    if row.get('provider') not in selections]))
-            usage['subscriptionPricing']['revision'] = directory.get(
-                'revision', 0)
-        except Exception as error:
-            logger.warning('[OAuth] subscription pricing unavailable: %s', error)
-            usage['subscriptionPricing'] = {
-                'exchangeRate': {'usdToCny': None, 'source': 'unavailable',
-                                 'updatedAt': 0},
-                'providers': {},
-                'revision': 0,
-            }
+                with token_snapshot():
+                    service = _service()
+                    cached_authority = authority_slot.get(boundary)
+                    if (cached_authority is not None
+                            and isinstance(service, SubscriptionAccounts)):
+                        directory = service.directory(boundary, authority=cached_authority)
+                    else:
+                        directory = service.directory(boundary)
+                    subscriptions = directory.get('subscriptions') or []
+                    selections = directory.get('tierSelections') or {}
+                    usage['subscriptionPricing'] = build_subscription_pricing(
+                        subscriptions, selections=selections,
+                        detected=detect_tiers([
+                            row for row in subscriptions
+                            if row.get('provider') not in selections]))
+                    usage['subscriptionPricing']['revision'] = directory.get(
+                        'revision', 0)
+            except Exception as error:
+                logger.warning('[OAuth] subscription pricing unavailable: %s', error)
+                usage['subscriptionPricing'] = {
+                    'exchangeRate': {'usdToCny': None, 'source': 'unavailable',
+                                     'updatedAt': 0},
+                    'providers': {},
+                    'revision': 0,
+                }
         return api_ok(usage)
 
     @blueprint.route('/api/v1/oauth/usage/quotas', methods=['GET'])

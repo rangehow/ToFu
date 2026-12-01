@@ -248,6 +248,7 @@ export async function populateToolsInventory(): Promise<void> {
   inventoryRead = scope;
   const current = () => requestSequence === inventoryRequestSequence && !scope.signal.aborted
     && document.getElementById('toolsInvBody') === body;
+  if (inventorySnapshot) renderCurrentInventory();
   body?.setAttribute('aria-busy', 'true');
   try {
     const snapshot = await toolsApi().inventory({signal: scope.signal});

@@ -5592,7 +5592,9 @@ function _mcpReadPorts() {
     tools: function(server, options) { return Api.mcp.toolsListForServer(server, options); },
     loading: function() {
       var grid = document.getElementById('mcpCatalogGrid');
-      if (grid) grid.innerHTML = '<p class="stg-loading">' + escapeHtml(t('mcp.loading')) + '</p>';
+      if (grid && !_mcpCatalog.length) {
+        grid.innerHTML = '<p class="stg-loading">' + escapeHtml(t('mcp.loading')) + '</p>';
+      }
     },
     catalogSummary: function(data) {
       if (data.mcp_tool_summary && typeof runtimeScope.applyMcpToolSummary === 'function') {

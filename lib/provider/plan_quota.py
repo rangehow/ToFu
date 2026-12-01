@@ -135,16 +135,29 @@ def _unreadable_plan(repository, boundary, provider_id: str) -> dict:
     return summary
 
 
+def _load_one_plan_quota(repository, boundary, provider_id: str) -> dict:
+    reader = PLAN_READERS.get(provider_id)
+    if reader is not None:
+        return reader(repository, boundary)
+    return _unreadable_plan(repository, boundary, provider_id)
+
+
 def load_plan_quotas(repository, boundary, plan_provider_ids) -> dict:
     """Provider usage for every connected plan, readable or explicitly not."""
-    quotas = {}
-    for provider_id in plan_provider_ids:
-        reader = PLAN_READERS.get(provider_id)
-        if reader is not None:
-            quotas[provider_id] = reader(repository, boundary)
-            continue
-        quotas[provider_id] = _unreadable_plan(repository, boundary, provider_id)
-    return quotas
+    ordered = list(plan_provider_ids)
+    if len(ordered) <= 1:
+        return {
+            provider_id: _load_one_plan_quota(repository, boundary, provider_id)
+            for provider_id in ordered
+        }
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=len(ordered)) as pool:
+        futures = {
+            provider_id: pool.submit(_load_one_plan_quota, repository, boundary, provider_id)
+            for provider_id in ordered
+        }
+        return {provider_id: futures[provider_id].result() for provider_id in ordered}
 
 
 __all__ = [

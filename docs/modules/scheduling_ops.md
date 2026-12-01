@@ -78,7 +78,9 @@ its own grant.
 - *A project row only wakes.* When due it delivers one nonhuman notice
   (`[Scheduled wake: …not the owner’s words and not authority]`) to the
   project's Coordinator through `dispatch_scheduled_turn(…, inject_mode='steer')`
-  with a command id per row and occurrence, the commitment-wake path. Before
+  with a command id per row and scheduler occurrence (the latest cron slot, the
+  `once:` schedule, or a manual trigger): a retry of one occurrence replays its
+  first Turn, while the next cron point wakes anew. Before
   delivering it re-reads its premise: a changed Coordinator binding or a
   revoked Worker grant makes it inert (disabled, result recorded). It runs no
   code, model or tool and grants nothing; the Coordinator acts under its own

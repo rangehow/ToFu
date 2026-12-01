@@ -6,10 +6,10 @@ A pure-frontend visual workbench and inspection harness for Tofu's production st
 
 ```bash
 # Capture all core surfaces + emit structured audit.json
-.venv/bin/python3 scripts/ui_inspect.py
+.venv/bin/python3 designs/ui-lab/audit.py
 
 # Target specific scenes/themes and compare against a saved baseline
-.venv/bin/python3 scripts/ui_inspect.py \
+.venv/bin/python3 designs/ui-lab/audit.py \
   --scenes shell-welcome,settings,onboarding,world-empty \
   --themes tofu,dark,light \
   --out "$TMPDIR/ui-lab-after" \

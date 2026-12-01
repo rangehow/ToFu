@@ -124,7 +124,17 @@
 .w-chip[data-tone="loading"] { background: var(--world-glass-strong); color: var(--studio-cream); }
 /* Digits stay in the interface font: the pixel face makes 2/8 and 5/9 ambiguous at HUD size. */
 .w-clock { margin-left: auto; color: var(--studio-cream-muted); font: 700 var(--font-size-md)/1 var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.w-classic { flex: none; }
+.w-classic {
+  flex: none;
+  background: var(--studio-walnut-raised);
+  border-color: var(--world-hairline);
+  color: var(--studio-cream);
+}
+.w-classic:hover {
+  background: var(--world-glass-strong);
+  border-color: var(--studio-brass);
+  color: var(--studio-brass-bright);
+}
 @media (max-width: 1023px) {
   .w-hud { gap: var(--space-2); padding: var(--space-2) var(--space-3); }
   .w-digest { flex-wrap: nowrap; overflow: hidden; }

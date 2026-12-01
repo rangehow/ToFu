@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <base href="/">
   <title>Tofu UI Lab — Fast Visual Workbench</title>
   <link rel="stylesheet" href="/frontend/src/styles/fonts.css">
   <link rel="stylesheet" href="/static/styles.css">
@@ -269,7 +270,12 @@
     } else if (scene === 'settings') {
       const modal = document.getElementById('settingsModal');
       if (modal) modal.classList.add('open');
-      // Highlight matching theme picker button
+      // Make General tab panel visible for visual inspection of toggles, selects, theme cards
+      const firstPane = document.querySelector('#settingsModal .settings-tab-content, #settingsModal [id^="settingsTab_"]');
+      if (firstPane) {
+        firstPane.classList.add('active');
+        firstPane.style.display = 'block';
+      }
       document.querySelectorAll('#settingsModal .theme-option').forEach(opt => {
         opt.classList.toggle('active', opt.getAttribute('data-theme-value') === theme || opt.dataset.theme === theme);
       });

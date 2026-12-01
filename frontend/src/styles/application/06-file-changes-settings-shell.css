@@ -54,39 +54,7 @@
    (mirrors My Day design system)
    ═══════════════════════════════════════════ */
 
-/* ── Design tokens (inherit from myday, fallback for when myday CSS isn't loaded) ──
-   Modern quiet-surface system: hairline borders, layered diffuse shadows,
-   rounded corners. --s-line* drive every border; --s-shadow-* are elevation,
-   not decoration. Brand gold survives as the focus/accent voice. */
-.settings-panel {
-  --s-white:     #faf8f3;
-  --s-cream:     #f2ecda;
-  --s-skin:      #e4d6bf;
-  --s-board:     #35302a;
-  --s-board-lit: #443c32;
-  --s-gold:      #c9993f;
-  --s-gold-dim:  #a87d2e;
-  --s-gold-glow: rgba(201,153,63,0.18);
-  --s-ink:       #1a1814;
-  --s-ink-soft:  #3d362c;
-  --s-done:      #4ade80;
-  --s-blocked:   #f87171;
-  --s-accent:    #6366f1;
-  --s-danger:    #dc2626;
-  --s-line:        rgba(26, 24, 20, 0.08);
-  --s-line-strong: rgba(26, 24, 20, 0.15);
-  --s-shadow:    0 4px 10px rgba(26, 24, 20, 0.06), 0 18px 44px rgba(26, 24, 20, 0.14);
-  --s-shadow-md: 0 2px 4px rgba(26, 24, 20, 0.05), 0 8px 22px rgba(26, 24, 20, 0.10);
-  --s-shadow-sm: 0 1px 2px rgba(26, 24, 20, 0.04), 0 3px 8px rgba(26, 24, 20, 0.06);
-  --s-shadow-xs: 0 1px 2px rgba(26, 24, 20, 0.05);
-  --s-border:    1px solid var(--s-line-strong);
-  --s-border-sm: 1px solid var(--s-line);
-  --s-radius:    9px;
-  --s-radius-sm: 6px;
-  --s-radius-lg: 14px;
-}
-
-/* ── Modal shell — the tofu block ── */
+/* ── Settings modal shell — inherits theme-aware --s-* tokens from 00-design-tokens.css ── */
 .settings-panel {
   width: 860px;
   max-width: 96vw;
@@ -96,49 +64,37 @@
   display: flex;
   flex-direction: column;
   background: var(--s-white);
-  border: 1px solid rgba(26, 24, 20, 0.18);
+  border: 1px solid var(--s-line-strong);
   border-radius: var(--s-radius-lg);
-  box-shadow: 0 24px 70px rgba(26, 24, 20, 0.32), 0 6px 22px rgba(26, 24, 20, 0.14);
+  box-shadow: var(--shadow-modal, var(--s-shadow));
   color: var(--s-ink);
-  font-family: 'Inter', 'SF Pro', -apple-system, system-ui, sans-serif;
-  animation: tofuSlam 0.25s cubic-bezier(0.2, 1.2, 0.4, 1) both;
+  font-family: var(--font-ui);
+  animation: tofuSlam 0.18s var(--ease-standard) both;
   overflow: hidden;
 }
 .settings-panel * { box-sizing: border-box; }
 
-/* ── Header — thick bottom border like a tofu slice line ── */
+/* ── Header — clean hairline bar ── */
 .settings-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 18px var(--space-6) 14px;
+  padding: var(--space-4) var(--space-6);
   border-bottom: 1px solid var(--s-line);
   background: var(--s-cream);
   flex-shrink: 0;
   position: relative;
 }
-/* Gold kintsugi line under header */
 .settings-header::after {
-  content: '';
-  position: absolute;
-  bottom: -2px;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(90deg,
-    transparent 0%,
-    var(--s-gold) 15%,
-    var(--s-gold) 50%,
-    var(--s-gold-dim) 85%,
-    transparent 100%);
-  opacity: 0.55;
+  display: none;
+  content: none;
 }
 .settings-header h3 {
   margin: 0;
-  font-size: 20px;
-  font-weight: 900;
-  letter-spacing: -0.02em;
-  text-transform: uppercase;
+  font-size: var(--font-size-2xl);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.015em;
+  text-transform: none;
   color: var(--s-ink);
 }
 
@@ -199,49 +155,46 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 14px var(--space-3) 6px;
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.12em;
+  padding: var(--space-3) var(--space-3) var(--space-1);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: rgba(26, 24, 20, 0.38);
+  color: var(--text-tertiary);
   user-select: none;
 }
 .settings-tab {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
   border: 1px solid transparent;
   background: transparent;
   color: var(--s-ink-soft);
   font-family: inherit;
   font-size: var(--font-size-md);
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  border-radius: 8px;
+  font-weight: var(--weight-medium);
+  border-radius: var(--radius-xs);
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease,
-              box-shadow 0.15s ease;
+  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
   text-align: left;
   white-space: nowrap;
   position: relative;
 }
 .settings-tab:hover {
-  background: rgba(26, 24, 20, 0.05);
+  background: var(--bg-hover);
   color: var(--s-ink);
 }
 .settings-tab:focus-visible {
-  outline: 2px solid var(--s-gold-dim);
-  outline-offset: 1px;
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
-/* Active = soft gold wash pill (macOS grouped-list selection) */
 .settings-tab.active {
-  background: rgba(201, 153, 63, 0.14);
-  border-color: rgba(201, 153, 63, 0.30);
+  background: var(--accent-subtle);
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
   color: var(--s-ink);
   box-shadow: none;
-  font-weight: 700;
+  font-weight: var(--weight-semibold);
 }
 .settings-tab.active:active {
   box-shadow: none;
@@ -309,12 +262,12 @@
   width: 100%;
   min-height: 80px;
   padding: var(--space-3) 14px;
-  background: #fff;
+  background: var(--surface-control);
   border: var(--s-border);
   border-radius: var(--s-radius);
   box-shadow: none;
   color: var(--s-ink);
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--font-mono);
   font-size: var(--font-size-md);
   outline: none;
   resize: vertical;
@@ -419,23 +372,23 @@ input.settings-mono {
   height: 36px;
   padding-block: 0;
   padding-left: var(--space-3);
-  background-color: #fff;
+  background-color: var(--surface-control);
   border: 1px solid var(--s-line-strong);
-  border-radius: 8px;
-  box-shadow: 0 1px 2px rgba(26, 24, 20, 0.05);
+  border-radius: var(--radius-xs);
+  box-shadow: var(--s-shadow-xs);
   color: var(--s-ink);
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--font-ui);
   font-size: var(--font-size-md);
   outline: none;
   margin-bottom: 10px;
-  transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast), background var(--motion-fast);
 }
 .settings-panel .settings-field input { padding-right: var(--space-3); }
 .settings-panel .settings-field input:focus,
 .settings-panel .settings-field select:focus {
-  border-color: var(--s-gold);
-  box-shadow: 0 0 0 3px var(--s-gold-glow);
-  background-color: #fff;
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+  background-color: var(--surface-elevated);
 }
 
 /* ── Toggle rows — quiet white cards (hairline border, soft lift) ── */
@@ -762,19 +715,19 @@ input.settings-mono {
    only override vars.
    ══════════════════════════════════════ */
 .stg-toggle {
-  --stg-toggle-width: 52px;
-  --stg-toggle-height: 30px;
-  --stg-toggle-thumb-size: 24px;
+  --stg-toggle-width: 44px;
+  --stg-toggle-height: 24px;
+  --stg-toggle-thumb-size: 18px;
   --stg-toggle-thumb-gap: 3px;
-  --stg-toggle-track-radius: 8px;
-  --stg-toggle-thumb-radius: 5px;
+  --stg-toggle-track-radius: var(--radius-pill);
+  --stg-toggle-thumb-radius: 50%;
   --stg-toggle-travel: calc(var(--stg-toggle-width) - var(--stg-toggle-thumb-size) - 2 * var(--stg-toggle-thumb-gap));
   position: relative;
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
   padding: 3px 2px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   cursor: pointer;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
@@ -794,62 +747,50 @@ input.settings-mono {
   box-sizing: border-box;
   width: var(--stg-toggle-width);
   height: var(--stg-toggle-height);
-  border: 0;
+  border: 1px solid var(--s-line-strong);
   border-radius: var(--stg-toggle-track-radius);
-  background: linear-gradient(180deg, #ddd6c8 0%, #e9e3d6 100%);
-  box-shadow:
-    inset 0 1.5px 3px rgba(70, 58, 35, 0.22),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.6);
-  transition: background 200ms ease, box-shadow 200ms ease;
+  background: var(--surface-sunken);
+  box-shadow: none;
+  transition: background var(--motion-base) var(--ease-standard), border-color var(--motion-base) var(--ease-standard);
 }
 .stg-toggle-thumb {
   position: absolute;
-  top: var(--stg-toggle-thumb-gap);
-  left: var(--stg-toggle-thumb-gap);
+  top: calc(var(--stg-toggle-thumb-gap) - 1px);
+  left: calc(var(--stg-toggle-thumb-gap) - 1px);
   box-sizing: border-box;
   width: var(--stg-toggle-thumb-size);
   height: var(--stg-toggle-thumb-size);
   border: 0;
   border-radius: var(--stg-toggle-thumb-radius);
-  background: linear-gradient(180deg, #ffffff 0%, #f1ede4 100%);
-  box-shadow:
-    0 2px 5px rgba(50, 40, 20, 0.3),
-    0 1px 1.5px rgba(50, 40, 20, 0.18),
-    inset 0 0 0 0.5px rgba(0, 0, 0, 0.04);
-  transition: transform 260ms cubic-bezier(.34, 1.45, .64, 1);
+  background: var(--surface-elevated);
+  box-shadow: var(--knob-shadow);
+  transition: transform var(--motion-base) var(--ease-standard);
 }
 .stg-toggle input:checked ~ .stg-toggle-track {
-  background: linear-gradient(180deg, #0c8a80 0%, #14b8a6 100%);
-  box-shadow:
-    inset 0 1.5px 3px rgba(0, 55, 50, 0.35),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.18);
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: none;
 }
 .stg-toggle input:checked ~ .stg-toggle-track .stg-toggle-thumb {
   transform: translateX(var(--stg-toggle-travel));
+  background: var(--text-on-accent);
 }
 .stg-toggle:hover input:not(:disabled):not(:checked) ~ .stg-toggle-track {
-  background: linear-gradient(180deg, #d5cebf 0%, #e2dccc 100%);
+  background: var(--bg-hover);
 }
 .stg-toggle:hover input:checked:not(:disabled) ~ .stg-toggle-track {
-  background: linear-gradient(180deg, #0a7c73 0%, #11a898 100%);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 .stg-toggle:active input:not(:disabled):not(:checked) ~ .stg-toggle-track .stg-toggle-thumb {
-  transform: scale(1.12);
+  transform: scale(1.06);
 }
 .stg-toggle:active input:checked:not(:disabled) ~ .stg-toggle-track .stg-toggle-thumb {
-  transform: translateX(var(--stg-toggle-travel)) scale(1.12);
+  transform: translateX(var(--stg-toggle-travel)) scale(1.06);
 }
-.stg-toggle input:focus-visible ~ .stg-toggle-track {
-  box-shadow:
-    inset 0 1.5px 3px rgba(70, 58, 35, 0.22),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.6),
-    0 0 0 3px rgba(20, 184, 166, 0.3);
-}
+.stg-toggle input:focus-visible ~ .stg-toggle-track,
 .stg-toggle input:checked:focus-visible ~ .stg-toggle-track {
-  box-shadow:
-    inset 0 1.5px 3px rgba(0, 55, 50, 0.35),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.18),
-    0 0 0 3px rgba(20, 184, 166, 0.3);
+  box-shadow: var(--focus-ring);
 }
 .stg-toggle input:disabled ~ .stg-toggle-track {
   opacity: .5;

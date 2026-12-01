@@ -413,54 +413,47 @@
 .oauth-manual-fallback .btn-small {
   padding: 6px var(--space-4);
   font-size: var(--font-size-sm);
-  font-weight: 700;
+  font-weight: var(--weight-medium);
   border: 1px solid var(--s-line-strong);
-  border-radius: var(--s-radius);
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  background: linear-gradient(180deg, #ffffff 0%, #f6f1e3 100%);
+  background: var(--surface-control);
   color: var(--s-ink);
-  box-shadow: inset 0 1px 0 #ffffff, 0 1px 2px rgba(26, 24, 20, 0.10), 0 3px 8px rgba(26, 24, 20, 0.06);
-  transition: transform 0.12s, box-shadow 0.12s, background 0.12s;
+  box-shadow: var(--s-shadow-xs);
+  transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
 }
 .oauth-provider-actions .btn-small:hover,
 .oauth-manual-fallback .btn-small:hover {
-  transform: translateY(-1px);
-  box-shadow: inset 0 1px 0 #ffffff, 0 2px 4px rgba(26, 24, 20, 0.12), 0 8px 18px rgba(26, 24, 20, 0.09);
+  background: var(--surface-control-hover);
+  border-color: var(--border-light);
 }
 .oauth-provider-actions .btn-small:active,
 .oauth-manual-fallback .btn-small:active {
-  transform: translateY(1px);
-  box-shadow: inset 0 2px 4px rgba(26, 24, 20, 0.12), 0 1px 2px rgba(26, 24, 20, 0.08);
+  background: var(--bg-active);
 }
 .oauth-provider-actions .btn-primary,
 .oauth-manual-fallback .btn-primary {
-  background: linear-gradient(180deg, #3d362c 0%, #1a1814 100%);
-  border-color: #0c0b09;
-  color: var(--s-white);
-  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 24, 20, 0.18),
-    0 4px 12px rgba(26, 24, 20, 0.22);
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--text-on-accent);
+  font-weight: var(--weight-semibold);
 }
 .oauth-provider-actions .btn-primary:hover,
 .oauth-manual-fallback .btn-primary:hover {
-  background: linear-gradient(180deg, #4a4237 0%, #221f1a 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 2px 4px rgba(26, 24, 20, 0.18),
-    0 8px 20px rgba(26, 24, 20, 0.26);
+  background: var(--accent-hover);
+  color: var(--text-on-accent);
 }
 .oauth-provider-actions .btn-danger,
 .oauth-manual-fallback .btn-danger {
-  background: linear-gradient(180deg, #f26d6d 0%, #dc2626 55%, #c11f1f 100%);
-  color: #fff;
-  border-color: #b91c1c;
-  text-shadow: 0 1px 0 rgba(122, 16, 16, 0.30);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 1px 2px rgba(26, 24, 20, 0.14),
-    0 4px 12px rgba(220, 38, 38, 0.26);
+  background: var(--error-bg);
+  color: var(--error-text);
+  border-color: var(--error-border);
+  font-weight: var(--weight-semibold);
 }
 .oauth-provider-actions .btn-danger:hover,
 .oauth-manual-fallback .btn-danger:hover {
-  background: linear-gradient(180deg, #f57f7f 0%, #e23232 55%, #c92424 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 2px 4px rgba(26, 24, 20, 0.15),
-    0 8px 20px rgba(220, 38, 38, 0.32);
+  background: color-mix(in srgb, var(--error-text) 16%, transparent);
+  color: var(--error-text);
 }
 .oauth-manual-fallback {
   margin-top: 10px;
@@ -757,83 +750,7 @@
 
 /* ══ mcp / skills settings pages (moved from styles.css 2026-07-18) ══ */
 
-/* ══ tofu-theme overrides for the oauth buttons (moved from
-   application/12-tofu-theme-project-controls.css 2026-09 — the .oauth-
-   prefix is settings-page-specific and must live ONLY in this bundle;
-   guard: tests/frontend/test_settings_panels_parity.py) ══ */
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small{
-  background:#faf8f3;color:#1a1814;
-  border:2px solid #1a1814;
-  border-radius:var(--radius-sm);
-  box-shadow:var(--clay-sm);
-  text-shadow:none;
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small:hover,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small:hover{
-  background:#ECE7DD;
-  transform:translate(-1px,-1px);
-  box-shadow:var(--clay-md);
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small:active,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small:active{
-  transform:translate(3px,3px);
-  box-shadow:0 0 0 #1a1814;
-  background:#E2DCCF;
-}
-/* tofu block language: the danger/primary variants are flat color blocks,
-   never the base gradient bread. */
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-danger{
-  background:#C0392B;color:#fff;
-  border:2px solid #1a1814;
-  border-radius:var(--radius-sm);
-  box-shadow:var(--clay-sm);
-  text-shadow:none;
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-danger:hover{
-  background:#D04432;
-  transform:translate(-1px,-1px);
-  box-shadow:var(--clay-md);
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-primary{
-  background:#C9993F;color:#1a1814;
-  border:2px solid #1a1814;
-  border-radius:var(--radius-sm);
-  box-shadow:var(--clay-sm);
-  text-shadow:none;
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-primary:hover{
-  background:#D9AB4B;
-  transform:translate(-1px,-1px);
-  box-shadow:var(--clay-md);
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-primary,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small.btn-primary{
-  background:#C9993F;color:#1a1814;
-  border-color:#1a1814;
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-primary:hover,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small.btn-primary:hover{
-  background:#D6A848;
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-primary:active,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small.btn-primary:active{
-  background:#BC8A35;
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-danger,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small.btn-danger{
-  background:#C0392B;color:#FFFCF6;
-  border-color:#1a1814;
-  text-shadow:none;
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-danger:hover,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small.btn-danger:hover{
-  background:#D0492F;
-}
-[data-theme="tofu"] .settings-panel .oauth-provider-actions .btn-small.btn-danger:active,
-[data-theme="tofu"] .settings-panel .oauth-manual-fallback .btn-small.btn-danger:active{
-  background:#A93324;
-}
+/* OAuth buttons now consume theme-aware tokens directly above (no tofu-only bevel overrides). */
 /* ══════════════════════════════════════
    MCP Apps Tab — App Store (brutalist tofu)
    ══════════════════════════════════════ */

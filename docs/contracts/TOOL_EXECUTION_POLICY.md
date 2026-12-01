@@ -160,7 +160,12 @@ URL allowed an apparently permitted redirector to deliver a banned source.
 **Alternative rejected:** checking only the final response prevents publication
 but still contacts the forbidden target. Loopback and host tests:
 `packages/tofu-search/tests/test_fetch_redirect_bans.py` and
-`tests/tasks_pkg/test_fetch_redirect_policy.py`.
+`tests/tasks_pkg/test_fetch_redirect_policy.py`. Reader and search-vertical
+API requests through `tofu_search.http_client` apply the same matcher before
+creating the request and on every redirect hop; the browser scrape provider
+checks its requested URL before opening a tab and the final tab URL before
+extraction (`packages/tofu-search/tests/test_http_client_ban.py`,
+`tests/browser/test_browser_scrape_provider.py`).
 
 ### Browser bridge containment for operator bans
 

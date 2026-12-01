@@ -43,8 +43,11 @@ fully-downloaded ``.part`` file.
 
 from __future__ import annotations
 
+import hashlib
 import ntpath
 import os
+import platform
+import sys
 import time
 
 from lib.json_store import locked_path, read_json, update_json_atomic, write_json_atomic
@@ -334,6 +337,122 @@ def find_for_platform(os_key: str, arch: str = '',
     return out
 
 
+_HOST_OS_MAP = {'win32': 'windows', 'darwin': 'macos', 'linux': 'linux'}
+_HOST_ARCH_MAP = {
+    'x86_64': 'x86_64', 'amd64': 'x86_64',
+    'arm64': 'arm64', 'aarch64': 'arm64',
+}
+
+
+def _host_platform() -> tuple[str, str]:
+    os_key = _HOST_OS_MAP.get(sys.platform, sys.platform)
+    raw_arch = (platform.machine() or '').strip().lower()
+    arch = _HOST_ARCH_MAP.get(raw_arch, raw_arch or 'x86_64')
+    return os_key, arch
+
+
+def stage_node_binary(
+    source_path: str | os.PathLike[str] | None = None,
+    *,
+    version: str = '',
+    os_key: str | None = None,
+    arch: str | None = None,
+    source: str = 'built',
+    filename: str = '',
+    git_sha: str = '',
+) -> dict:
+    """Atomically stage a compiled Rust ``tofu-node`` binary in the store.
+
+    Recorded with ``kind='node'`` so it is servable via :func:`resolve_file`
+    and :func:`find_node_binary` without ever shadowing ``kind='full'`` desktop
+    installers in :func:`find_for_platform`. Fails closed with
+    :class:`lib.desktop_wire.node_protocol.RustNodeBinaryError` when
+    ``source_path`` is invalid or no Rust node binary can be resolved.
+    """
+    from lib.desktop_wire.node_protocol import RustNodeBinaryError, node_binary
+
+    resolved = node_binary(source_path)
+    if resolved is None:
+        raise RustNodeBinaryError(
+            'no compiled tofu-node binary available to stage in desktop_dist'
+        )
+    host_os, host_arch = _host_platform()
+    target_os = (os_key or host_os).strip().lower()
+    target_arch = (arch or host_arch).strip().lower()
+    target_version = (version or server_version() or '0.0.0').strip()
+    suffix = '.exe' if target_os == 'windows' else ''
+    name = (filename or f'tofu-node-{target_version}-{target_os}-{target_arch}{suffix}').strip()
+    dest = artifact_path(name)
+    if dest is None:
+        raise ValueError(f'unsafe node binary artifact filename: {name!r}')
+
+    dest_part = dest + '.part'
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with open(resolved, 'rb') as src_fh, open(dest_part, 'wb') as dst_fh:
+            for chunk in iter(lambda: src_fh.read(1024 * 1024), b''):
+                dst_fh.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+        if os.name == 'posix':
+            os.chmod(dest_part, 0o755)
+        os.replace(dest_part, dest)
+    except BaseException:
+        try:
+            os.remove(dest_part)
+        except OSError:
+            pass
+        raise
+
+    entry = {
+        'kind': 'node',
+        'os': target_os,
+        'arch': target_arch,
+        'label': f'Tofu Node ({target_os} {target_arch})',
+        'filename': name,
+        'size': size,
+        'sha256': digest.hexdigest(),
+        'source': source,
+        'version': target_version,
+        'fetched_at': time.time(),
+    }
+    if git_sha:
+        entry['git_sha'] = git_sha
+    record_artifact(entry)
+    return entry
+
+
+def find_node_binary(os_key: str, arch: str = '') -> dict | None:
+    """Return the best servable ``kind='node'`` Rust binary entry, or None."""
+    target_os = (os_key or '').strip().lower()
+    target_arch = (arch or '').strip().lower()
+    if not target_os:
+        return None
+    cands = []
+    for entry in artifacts().values():
+        if (not isinstance(entry, dict)
+                or entry.get('kind') != 'node'
+                or entry.get('os') != target_os):
+            continue
+        if target_arch and entry.get('arch') != target_arch:
+            continue
+        name = entry.get('filename') or ''
+        path = artifact_path(name)
+        if path is not None and os.path.isfile(path) and not os.path.islink(path):
+            cands.append(entry)
+    if not cands:
+        return None
+    cands.sort(key=lambda a: (
+        _version_key(a.get('version')),
+        1 if a.get('source') == 'built' else 0,
+        a.get('fetched_at') or 0.0,
+    ), reverse=True)
+    return cands[0]
+
+
 def _version_key(version) -> tuple:
     """Sort key for a version string ('0.14.2' / 'v0.14.2'); unknown → 0."""
     try:
@@ -436,6 +555,7 @@ def last_check_age_s() -> float | None:
 __all__ = [
     '_store_dir', 'artifact_path', 'load_manifest', 'save_manifest', 'artifacts',
     'resolve_file', 'record_artifact', 'remove_not_in', 'find_for_platform',
+    'stage_node_binary', 'find_node_binary',
     'mark_refresh', 'manifest_age_s', 'last_error_age_s', 'server_version',
     'older_than_server', 'behind_server', 'mark_checked', 'last_check_age_s',
 ]

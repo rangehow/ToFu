@@ -135,6 +135,204 @@ fn python_str(value: &Value) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn validate_definition(root: &Value, definition: &str, value: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    let target = &root["$defs"][definition];
+    validate_node(root, target, value, &mut Vec::new(), &mut errors);
+    errors
+}
+
+#[cfg(test)]
+fn validate_node(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    path: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let Some(rules) = schema.as_object() else {
+        return;
+    };
+    let loc = |p: &[String]| {
+        if p.is_empty() {
+            "$".to_string()
+        } else {
+            p.join(".")
+        }
+    };
+    for (keyword, rule) in rules {
+        match keyword.as_str() {
+            "$ref" => {
+                if let Some(name) = rule.as_str().and_then(|s| s.strip_prefix("#/$defs/")) {
+                    validate_node(root, &root["$defs"][name], value, path, errors);
+                }
+            }
+            "type" => {
+                let matches = |ty: &str| match ty {
+                    "object" => value.is_object(),
+                    "array" => value.is_array(),
+                    "string" => value.is_string(),
+                    "boolean" => value.is_boolean(),
+                    "null" => value.is_null(),
+                    "number" => value.is_number(),
+                    "integer" => {
+                        value.is_i64()
+                            || value.is_u64()
+                            || value.as_f64().is_some_and(|f| f.fract() == 0.0)
+                    }
+                    _ => false,
+                };
+                let ok = match rule {
+                    Value::String(name) => matches(name),
+                    Value::Array(names) => names.iter().filter_map(Value::as_str).any(matches),
+                    _ => true,
+                };
+                if !ok {
+                    errors.push(format!("{}: expected type {rule}, got {value}", loc(path)));
+                }
+            }
+            "const" if value != rule => {
+                errors.push(format!("{}: expected const {rule}, got {value}", loc(path)));
+            }
+            "enum" => {
+                if !rule.as_array().is_some_and(|opts| opts.contains(value)) {
+                    errors.push(format!("{}: {value} not in enum {rule}", loc(path)));
+                }
+            }
+            "required" => {
+                if let Some(obj) = value.as_object() {
+                    for key in rule
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        if !obj.contains_key(key) {
+                            errors.push(format!("{}: missing required property {key}", loc(path)));
+                        }
+                    }
+                }
+            }
+            "additionalProperties" if rule == &Value::Bool(false) => {
+                let declared = rules.get("properties").and_then(Value::as_object);
+                if let Some(obj) = value.as_object() {
+                    for key in obj.keys() {
+                        if !declared.is_some_and(|d| d.contains_key(key)) {
+                            errors.push(format!("{}: unexpected property {key}", loc(path)));
+                        }
+                    }
+                }
+            }
+            "properties" => {
+                if let (Some(obj), Some(props)) = (value.as_object(), rule.as_object()) {
+                    for (name, prop_rule) in props {
+                        if let Some(item) = obj.get(name) {
+                            path.push(name.clone());
+                            validate_node(root, prop_rule, item, path, errors);
+                            path.pop();
+                        }
+                    }
+                }
+            }
+            "minLength" => {
+                if let Some(s) = value.as_str() {
+                    let min = rule.as_u64().unwrap_or(0) as usize;
+                    if s.chars().count() < min {
+                        errors.push(format!("{}: length < {min}", loc(path)));
+                    }
+                }
+            }
+            "maxLength" => {
+                if let Some(s) = value.as_str() {
+                    let max = rule.as_u64().unwrap_or(u64::MAX) as usize;
+                    if s.chars().count() > max {
+                        errors.push(format!("{}: length > {max}", loc(path)));
+                    }
+                }
+            }
+            "pattern" => {
+                if let (Some(s), Some(pat)) = (value.as_str(), rule.as_str()) {
+                    match regex::Regex::new(pat) {
+                        Ok(re) if re.is_match(s) => {}
+                        _ => errors.push(format!("{}: {s:?} does not match /{pat}/", loc(path))),
+                    }
+                }
+            }
+            "minimum" => {
+                if !value.is_boolean() {
+                    if let (Some(n), Some(m)) = (value.as_f64(), rule.as_f64()) {
+                        if n < m {
+                            errors.push(format!("{}: {n} < minimum {m}", loc(path)));
+                        }
+                    }
+                }
+            }
+            "exclusiveMinimum" => {
+                if !value.is_boolean() {
+                    if let (Some(n), Some(m)) = (value.as_f64(), rule.as_f64()) {
+                        if n <= m {
+                            errors.push(format!("{}: {n} <= exclusiveMinimum {m}", loc(path)));
+                        }
+                    }
+                }
+            }
+            "minItems" => {
+                if let Some(items) = value.as_array() {
+                    let min = rule.as_u64().unwrap_or(0) as usize;
+                    if items.len() < min {
+                        errors.push(format!("{}: item count < {min}", loc(path)));
+                    }
+                }
+            }
+            "maxItems" => {
+                if let Some(items) = value.as_array() {
+                    let max = rule.as_u64().unwrap_or(u64::MAX) as usize;
+                    if items.len() > max {
+                        errors.push(format!("{}: item count > {max}", loc(path)));
+                    }
+                }
+            }
+            "uniqueItems" if rule == &Value::Bool(true) => {
+                if let Some(items) = value.as_array() {
+                    for i in 0..items.len() {
+                        if items[i + 1..].contains(&items[i]) {
+                            errors.push(format!(
+                                "{}: duplicate array item {}",
+                                loc(path),
+                                items[i]
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            "items" => {
+                if let Some(items) = value.as_array() {
+                    for (idx, item) in items.iter().enumerate() {
+                        path.push(idx.to_string());
+                        validate_node(root, rule, item, path, errors);
+                        path.pop();
+                    }
+                }
+            }
+            "anyOf" => {
+                if let Some(options) = rule.as_array() {
+                    let matched = options.iter().any(|opt| {
+                        let mut probe = Vec::new();
+                        validate_node(root, opt, value, &mut Vec::new(), &mut probe);
+                        probe.is_empty()
+                    });
+                    if !matched {
+                        errors.push(format!("{}: matched none of anyOf", loc(path)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

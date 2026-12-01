@@ -6,7 +6,25 @@ Credential grants preserve the reachability of the previously pending wires.
 """
 from collections import defaultdict
 from copy import deepcopy
+from lib.model_catalog._creator_identity import strip_routing_decoration
 from .offering_metadata import apply_inherited_model_fields, inherited_model_fields, declared_context_window
+
+
+def _catalog_matches(by_name, model_id):
+    """Catalog rows for one wire name, accepting known provider decoration.
+
+    Google's listing names ``models/gemini-4-argon`` while the catalog names
+    the same creator id ``gemini-4-argon``; relay namespaces and revision
+    markers are the same identity evidence migration already accepts. An
+    exact hit is authoritative and ambiguous matches stay unresolved.
+    """
+    if not isinstance(model_id, str) or not model_id:
+        return []
+    exact = by_name.get(model_id) or []
+    if exact:
+        return exact
+    normalized = strip_routing_decoration(model_id)
+    return (by_name.get(normalized) or []) if normalized != model_id else []
 
 
 def inherit_discovered_metadata(rows, models):
@@ -26,7 +44,7 @@ def inherit_discovered_metadata(rows, models):
         else:
             row['context_window'] = window
         row['inherited_model_fields'] = sorted(inherit)
-        matches = by_name.get(row.get('model_id'), [])
+        matches = _catalog_matches(by_name, row.get('model_id'))
         if len(matches) == 1:
             apply_inherited_model_fields(row, matches[0])
         result.append(row)
@@ -46,7 +64,7 @@ def reconcile_catalog_identities(document: dict, *, access_id: str | None = None
         if (offering.get('identity_state') != 'pending_identity'
                 or (access_id is not None and offering['provider_access_id'] != access_id)):
             continue
-        matches = models.get(offering.get('pending_model_id'), [])
+        matches = _catalog_matches(models, offering.get('pending_model_id'))
         if len(matches) != 1:
             continue
         model = matches[0]

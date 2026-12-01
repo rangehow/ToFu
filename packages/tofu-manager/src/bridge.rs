@@ -131,14 +131,4 @@ impl Bridge {
             .unwrap_or("")
             .to_owned())
     }
-
-    /// `lib.process_owner.record_exit`; `Ok(None)` while the kernel does not prove the exit yet.
-    pub fn record_exit(&self, owner: &Value, directory: &str) -> Result<Option<String>, String> {
-        let reply =
-            self.call(json!({"operation": "record-exit", "owner": owner, "directory": directory}))?;
-        if let Some(path) = reply.get("path").and_then(Value::as_str) {
-            return Ok(Some(path.to_owned()));
-        }
-        Ok(None)
-    }
 }

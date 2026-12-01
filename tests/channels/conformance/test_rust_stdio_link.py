@@ -154,6 +154,88 @@ def test_close_reaps_an_adapter_that_ignores_stdin_and_sigterm():
     assert link.returncode == -9
 
 
+def test_rust_link_forwards_env_and_cwd_and_close_is_idempotent(tmp_path):
+    from lib.channels.protocol.rust_stdio import RustStdioLink
+    target_dir = tmp_path / 'adapter-cwd'
+    target_dir.mkdir()
+    script = r'printf "%s %s %s\n" "$ONLY" "${HOME:-nohome}" "$(pwd -P)" >&2; read x; exit 0'
+    link = RustStdioLink(['/bin/sh', '-c', script], env={'ONLY': 'secret-token'}, cwd=target_dir)
+    assert link.close(5.0)
+    assert link.close(5.0)
+    assert link.returncode == 0
+    assert link.stderr_tail == f'secret-token nohome {target_dir.resolve()}'
+
+
+def test_rust_link_close_with_zero_or_negative_timeout_reaps_and_reports_status():
+    from lib.channels.protocol.rust_stdio import RustStdioLink
+    ready_adapter = (
+        'import json, signal, sys, time\n'
+        'if sys.argv[1] == "ignore_term":\n'
+        '    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+        'print("bye", file=sys.stderr, flush=True)\n'
+        'req = json.loads(sys.stdin.readline())\n'
+        'print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ready": True}}), flush=True)\n'
+        'if sys.argv[1] == "ignore_term":\n'
+        '    while True:\n'
+        '        time.sleep(1)\n'
+        'sys.stdin.readline()\n'
+        'sys.exit(4)\n'
+    )
+    zero_link = RustStdioLink([sys.executable, '-c', ready_adapter, 'exit_on_eof'])
+    assert zero_link.request('ready', {}) == {'ready': True}
+    assert zero_link.close(0.0)
+    assert zero_link.returncode in (4, -15, -9)
+    assert zero_link.stderr_tail == 'bye'
+
+    neg_link = RustStdioLink([sys.executable, '-c', ready_adapter, 'ignore_term'])
+    assert neg_link.request('ready', {}) == {'ready': True}
+    assert neg_link.close(-1.0)
+    assert neg_link.returncode == -9
+    assert neg_link.stderr_tail == 'bye'
+
+
+def test_rust_link_rejects_empty_argv_and_non_finite_close_timeout():
+    from lib.channels.protocol.rust_stdio import RustStdioLink
+    with pytest.raises(ValueError, match='argv'):
+        RustStdioLink([])
+    link = RustStdioLink(['/bin/sh', '-c', 'read x'])
+    try:
+        for bad in (float('nan'), float('inf'), float('-inf')):
+            with pytest.raises(ValueError, match='finite'):
+                link.close(bad)
+    finally:
+        assert link.close(5.0)
+
+
+def test_rust_link_surfaces_spawn_failure_returncode_and_stderr_tail():
+    from lib.channels.protocol.rust_stdio import RustStdioLink
+    link = RustStdioLink(['/nonexistent/tofu-channel-adapter-missing'])
+    try:
+        with pytest.raises(ProtocolError) as ended:
+            link.request('initialize', {})
+        assert ended.value.code == ERRORS['internalError']
+        _eventually(lambda: link.returncode is not None, what='the link exiting after spawn failure')
+        assert link.returncode == 2
+        _eventually(lambda: 'cannot start the adapter' in link.stderr_tail, what='link spawn diagnostic on stderr')
+    finally:
+        assert not link.close(5.0)
+    assert link.returncode == 2
+    assert 'cannot start the adapter' in link.stderr_tail
+
+
+def test_rust_link_surfaces_unexpected_link_crash_without_hanging():
+    import signal
+    from lib.channels.protocol.rust_stdio import RustStdioLink
+    link = RustStdioLink(['/bin/sh', '-c', 'read x'])
+    os.kill(link._proc.pid, signal.SIGKILL)
+    with pytest.raises(ProtocolError) as ended:
+        link.request('initialize', {})
+    assert ended.value.code == ERRORS['internalError']
+    _eventually(lambda: link.returncode == -9, what='unexpected link crash returncode')
+    assert not link.close(5.0)
+    assert link.returncode == -9
+
+
 # ── every conformance case of the reference-stdio driver ─────────────────────
 
 class RustReferenceStdioDriver(ReferenceStdioDriver):

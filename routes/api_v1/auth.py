@@ -322,6 +322,23 @@ def _effective_peer_addr() -> str:
     )
 
 
+def _trusted_proxy_principal() -> Optional[AuthContext]:
+    """Verify and return a signed front-door principal claim, if presented.
+
+    Returns ``None`` in direct mode or when no principal claim headers are
+    present (preserving normal storage-backed credential validation). Behind
+    ``TOFU_BEHIND_TRUSTED_PROXY``, any invalid, expired, tampered, malformed,
+    or non-loopback principal claim raises
+    :class:`lib.trusted_proxy.PrincipalClaimError` so the gate fails closed.
+    """
+    from lib.trusted_proxy import effective_principal
+    return effective_principal(
+        request.remote_addr or '',
+        request.headers,
+        str(current_app.secret_key or ''),
+    )
+
+
 def _remote_is_loopback() -> bool:
     """True when the effective request peer is the local host.
 
@@ -464,6 +481,22 @@ async def auth_before_request():
     if any(path.startswith(p) for p in _PUBLIC_PREFIXES):
         return None
 
+    # Signed principal claim handoff from the trusted Rust front door.
+    # Evaluated before bridge, open-mode, and public short-circuits so a
+    # tampered/expired/malformed claim always fails closed with 401 and a valid
+    # claim avoids a duplicate storage credential.validate lookup.
+    from lib.trusted_proxy import PrincipalClaimError
+    try:
+        trusted_ctx = _trusted_proxy_principal()
+    except PrincipalClaimError as exc:
+        _auth_log.warning(
+            'Auth: rejected invalid proxy principal claim on %s (peer=%s): %s',
+            path, request.remote_addr, exc)
+        return api_typed_error(
+            'permission', status=401,
+            detail='Invalid or expired proxy principal claim.',
+            source='api_v1.auth.proxy_principal')
+
     # ── Bridge endpoints: credential-only, address-blind ────────────
     # Placed BEFORE the open-mode short-circuit on purpose: otherwise the
     # synthetic local-admin grant would wave a bridge poll through on peer
@@ -487,7 +520,19 @@ async def auth_before_request():
                     'X-Browser-Protocol-Version', ''),
             )
             g.browser_poll_admission_lease = poll_lease
-        bridge_context = await _bridge_auth_context()
+        if trusted_ctx is not None:
+            if (trusted_ctx.via_open_mode
+                    or 'agents:bridge' not in trusted_ctx.scopes
+                    or trusted_ctx.owner_user_id is None):
+                _auth_log.warning(
+                    'Auth: proxy principal claim lacks bridge authority on %s (key=%s)',
+                    path, trusted_ctx.key_id)
+                return api_unauthorized(
+                    'bridge_auth_required',
+                    hint='pair this device to obtain an agents:bridge credential')
+            bridge_context = trusted_ctx
+        else:
+            bridge_context = await _bridge_auth_context()
         if bridge_context is not None:
             g.auth_ctx = bridge_context
             g.bridge_auth_context = bridge_context
@@ -525,7 +570,18 @@ async def auth_before_request():
     credential_required = _mode_requires_credential()
     candidate = presented_credential()
     token = candidate.token
-    ctx = await _validate_token(token) if token else None
+    if trusted_ctx is not None:
+        if credential_required and (trusted_ctx.via_open_mode or not trusted_ctx.key_id):
+            _auth_log.warning(
+                'Auth: rejected non-credential proxy principal in private mode on %s',
+                path)
+            return api_typed_error(
+                'permission', status=401,
+                detail='Invalid proxy principal claim for private mode.',
+                source='api_v1.auth.proxy_principal')
+        ctx = trusted_ctx
+    else:
+        ctx = await _validate_token(token) if token else None
     if not credential_required:
         ctx_open = ctx
         # Synthetic full-admin grant is loopback-only by default. A
@@ -575,7 +631,12 @@ async def auth_before_request():
     #    We resolve even on public paths so /api/v1/keys/whoami can tell
     #    the caller who they are.
     used_query_token = False
-    if token:
+    if trusted_ctx is not None:
+        audit_log('api_request_auth', key_id=ctx.key_id,
+                  name=ctx.name, path=path)
+        if token and (request.args.get('token') or '').strip() == token:
+            used_query_token = True
+    elif token:
         if ctx is not None:
             audit_log('api_request_auth', key_id=ctx.key_id,
                       name=ctx.name, path=path)

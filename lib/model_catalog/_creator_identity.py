@@ -110,6 +110,11 @@ _VERSION_SUFFIX = re.compile(r'[-.]v\d+$', re.IGNORECASE)
 # Vertex snapshot markers: ``@default``, ``@20250805``.
 _VERTEX_SUFFIX = re.compile(r'@(?:default|\d{8})$', re.IGNORECASE)
 
+# Google's Generative Language API names every base model by its resource
+# path (``models/gemini-2.5-pro``). The collection selects the API namespace,
+# not a model or creator; the resource name itself is the creator's own id.
+_MODEL_RESOURCE_PREFIX = re.compile(r'^models/(?=[A-Za-z0-9])', re.IGNORECASE)
+
 
 # Aggregator channel suffixes name the access product, not a distinct model.
 # Keep the set explicit: broad suffix stripping would collapse real variants
@@ -194,21 +199,43 @@ def strip_creator_namespace(model_id: object) -> str:
         text = stripped
 
 
+def strip_provider_resource_prefix(model_id: object) -> str:
+    """Return *model_id* minus an API resource collection prefix only.
+
+    Google's OpenAI-compatible listing returns ``models/gemini-4-argon``
+    while the creator's public API id is ``gemini-4-argon``. This strips that
+    exact collection path and nothing else, so callers can distinguish a
+    provider resource spelling from relay/SKU decoration they must not
+    attribute to a creator by name alone.
+    """
+    if not isinstance(model_id, str):
+        return ''
+    text = model_id.strip()
+    while True:
+        stripped = _MODEL_RESOURCE_PREFIX.sub('', text, count=1)
+        if stripped == text:
+            return text
+        text = stripped
+
+
 def strip_routing_decoration(model_id: object) -> str:
     """Return *model_id* minus relay routing decoration.
 
     Regional prefixes, creator namespaces, Bedrock version markers and Vertex
     snapshot markers are stripped iteratively (``au.anthropic.claude-x-v1:0``
-    → ``claude-x``). Snapshot *dates* inside the bare id are kept — they are
-    part of the creator's own API id (``claude-haiku-4-5-20251001``).
+    → ``claude-x``). An API resource collection prefix is removed first
+    (``models/gemini-4-argon`` → ``gemini-4-argon``). Snapshot *dates* inside
+    the bare id are kept — they are part of the creator's own API id
+    (``claude-haiku-4-5-20251001``).
     """
     if not isinstance(model_id, str):
         return ''
     text = model_id.strip()
     regional = False
     while True:
-        stripped = _REGIONAL_PREFIX.sub('', text, count=1)
-        regional = regional or stripped != text
+        after_resource = _MODEL_RESOURCE_PREFIX.sub('', text, count=1)
+        stripped = _REGIONAL_PREFIX.sub('', after_resource, count=1)
+        regional = regional or stripped != after_resource
         stripped = _strip_one_creator_namespace(stripped)
         stripped = _RELAY_PUBLISHER_PREFIX.sub('', stripped, count=1)
         stripped = _VERSION_REVISION_SUFFIX.sub('', stripped)
@@ -339,6 +366,7 @@ __all__ = [
     'is_creator_row',
     'merge_keys',
     'strip_creator_namespace',
+    'strip_provider_resource_prefix',
     'strip_region_display_tag',
     'strip_routing_decoration',
 ]

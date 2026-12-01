@@ -17,6 +17,7 @@ from lib.model_catalog._creator_identity import (
     has_regional_prefix,
     is_creator_row,
     strip_creator_namespace,
+    strip_provider_resource_prefix,
     strip_routing_decoration,
 )
 from lib.model_catalog._score_matching import match_model, normalize_name
@@ -55,6 +56,12 @@ pytestmark = pytest.mark.unit
     # Vertex snapshot markers.
     ('claude-opus-4-1@20250805', 'claude-opus-4-1'),
     ('gemini-2.5-pro@default', 'gemini-2.5-pro'),
+    # Google's OpenAI-compatible listing names the API resource collection.
+    ('models/gemini-2.5-pro', 'gemini-2.5-pro'),
+    ('models/gemini-2.5-pro@default', 'gemini-2.5-pro'),
+    ('models/aqa', 'aqa'),
+    ('models', 'models'),
+    ('models/', 'models/'),
     # First-party ids pass through untouched — including bare ``-vN`` model
     # names that only strip once relay decoration was seen.
     ('deepseek-v3', 'deepseek-v3'),
@@ -68,6 +75,19 @@ pytestmark = pytest.mark.unit
 ])
 def test_strip_routing_decoration(raw, expected):
     assert strip_routing_decoration(raw) == expected
+
+
+@pytest.mark.parametrize('raw,expected', [
+    ('models/gemini-2.5-pro', 'gemini-2.5-pro'),
+    ('models/aqa', 'aqa'),
+    ('cerebras-llama-4', 'cerebras-llama-4'),
+    ('models', 'models'),
+    ('models/', 'models/'),
+    ('', ''),
+    (None, ''),
+])
+def test_strip_provider_resource_prefix_removes_only_the_api_collection(raw, expected):
+    assert strip_provider_resource_prefix(raw) == expected
 
 
 # Publisher namespaces of creators that no hand-kept list names. The family
@@ -195,6 +215,8 @@ def test_canonical_key_unifies_creator_and_relay_skus():
 
     ('labs-devstral-small-2512', 'mistral'),
     ('lyria-3-pro-preview', 'google'),
+    ('models/gemini-4-argon', 'google'),
+    ('models/aqa', None),
     ('google/gemma-2-2b-it', 'google'),
     ('phi-4', 'microsoft'),
     ('minimax-m2.5', 'minimax'),

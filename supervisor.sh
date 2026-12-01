@@ -37,8 +37,11 @@
 #    TOFU_SUPERVISOR_HOST      default 127.0.0.1
 #    TOFU_SUPERVISOR_PYTHON    interpreter used to launch server.py
 #    TOFU_SUPERVISOR_OWNER_PID optional ephemeral owner; unset for durable use
-#    TOFU_MANAGER_BINARY       Rust manager (packages/tofu-manager) to run instead
-#                              of supervisor.py; unset keeps the Python manager.
+#    TOFU_MANAGER_BINARY       Optional override for the lifecycle manager:
+#                              "python" forces Python supervisor.py; a path runs
+#                              that tofu-manager binary. Unset auto-discovers a
+#                              compiled Rust tofu-manager binary and falls back
+#                              to supervisor.py only when none is present.
 #                              Phase 2 cutover of docs/RUST_REWRITE_EVIDENCE.md.
 
 set -euo pipefail
@@ -49,12 +52,29 @@ umask 077  # manager/worker logs are owner-only by logging contract
 # all use the same physical path.
 BASE_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 PY="${TOFU_SUPERVISOR_PYTHON:-$(command -v python3)}"
-# The manager program: the Python supervisor until the Rust manager's parity
-# is proven and the owner cuts over by naming its binary.
-if [[ -n "${TOFU_MANAGER_BINARY:-}" ]]; then
-    MANAGER_ARGV=("$TOFU_MANAGER_BINARY" manager --source-root "$BASE_DIR")
+
+# Resolve the lifecycle manager: auto-discover a built Rust tofu-manager binary
+# by default, falling back to supervisor.py only when no binary is available or
+# when TOFU_MANAGER_BINARY=python explicitly requests Python.
+_MANAGER_BIN=""
+if [[ "${TOFU_MANAGER_BINARY:-}" == "python" ]]; then
+    _MANAGER_BIN=""
+elif [[ -n "${TOFU_MANAGER_BINARY:-}" ]]; then
+    _MANAGER_BIN="$TOFU_MANAGER_BINARY"
+elif [[ -f "$BASE_DIR/target/release/tofu-manager" && -x "$BASE_DIR/target/release/tofu-manager" ]]; then
+    _MANAGER_BIN="$BASE_DIR/target/release/tofu-manager"
+elif [[ -f "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" && -x "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" ]]; then
+    _MANAGER_BIN="$BASE_DIR/packages/tofu-manager/target/release/tofu-manager"
+elif _from_path="$(command -v tofu-manager 2>/dev/null)" && [[ -f "$_from_path" && -x "$_from_path" ]]; then
+    _MANAGER_BIN="$_from_path"
+fi
+
+if [[ -n "$_MANAGER_BIN" ]]; then
+    MANAGER_ARGV=("$_MANAGER_BIN" manager --source-root "$BASE_DIR")
+    MANAGER_LABEL="$(basename "$_MANAGER_BIN")"
 else
     MANAGER_ARGV=("$PY" "$BASE_DIR/supervisor.py")
+    MANAGER_LABEL="supervisor.py"
 fi
 UNIT_NAME="tofu-supervisor.service"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -93,11 +113,9 @@ _check_projects() {
 
 # ── setsid/watchdog helpers ─────────────────────────────────────
 
-# True iff the PID file names a live process (the watchdog session leader).
-_daemon_alive() {
-    [[ -f "$PID_FILE" ]] || return 1
-    local pid
-    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+# True iff the given PID is still this checkout's live watchdog session leader.
+_pid_is_watchdog() {
+    local pid="$1"
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
     local cmdline
@@ -106,6 +124,14 @@ _daemon_alive() {
     # watchdog from status/stop, and daemon launches a second owner.
     cmdline="$(ps -ww -p "$pid" -o args= 2>/dev/null || true)"
     [[ "$cmdline" == *"$BASE_DIR/supervisor.sh __watchdog__"* ]]
+}
+
+# True iff the PID file names a live process (the watchdog session leader).
+_daemon_alive() {
+    [[ -f "$PID_FILE" ]] || return 1
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    _pid_is_watchdog "$pid"
 }
 
 # Durable daemons intentionally have no process owner. Ephemeral test/dev
@@ -166,7 +192,7 @@ cmd_watchdog() {
     # doubles the wait (capped); a run that stays up past the healthy
     # threshold resets it, so a genuine one-off crash still recovers fast.
     local _backoff="$WATCHDOG_RESTART_SECS"
-    echo "[watchdog] started (pid=$$) — supervising supervisor.py, escalating backoff ${WATCHDOG_RESTART_SECS}..${WATCHDOG_MAX_BACKOFF_SECS}s"
+    echo "[watchdog] started (pid=$$) — supervising ${MANAGER_LABEL}, escalating backoff ${WATCHDOG_RESTART_SECS}..${WATCHDOG_MAX_BACKOFF_SECS}s"
     while [[ "$_stopping" -eq 0 ]]; do
         if ! _owner_alive; then
             echo "[watchdog] configured owner disappeared — retiring."
@@ -197,9 +223,9 @@ cmd_watchdog() {
         if [[ "$_ran" -ge "$WATCHDOG_HEALTHY_SECS" ]]; then
             # Healthy run → treat the death as a fresh incident, reset backoff.
             _backoff="$WATCHDOG_RESTART_SECS"
-            echo "[watchdog] supervisor.py exited (code=$code) after ${_ran}s — restarting in ${_backoff}s"
+            echo "[watchdog] ${MANAGER_LABEL} exited (code=$code) after ${_ran}s — restarting in ${_backoff}s"
         else
-            echo "[watchdog] supervisor.py exited (code=$code) after only ${_ran}s (fast-fail, e.g. port in use) — backing off ${_backoff}s"
+            echo "[watchdog] ${MANAGER_LABEL} exited (code=$code) after only ${_ran}s (fast-fail, e.g. port in use) — backing off ${_backoff}s"
         fi
         sleep "$_backoff"
         # Escalate for the NEXT iteration if this one was a fast-fail.
@@ -272,13 +298,13 @@ cmd_stop_daemon() {
     # Negative PID → signal the process group. Fall back to the bare PID.
     kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     local i
-    for i in $(seq 1 15); do
-        if ! _daemon_alive; then
+    for i in $(seq 1 75); do
+        if ! _pid_is_watchdog "$pid"; then
             [[ -f "$PID_FILE" ]] && rm -f "$PID_FILE"
             echo "Supervisor watchdog stopped."
             return 0
         fi
-        sleep 1
+        sleep 0.2
     done
     echo "Watchdog still alive after 15s — escalating to SIGKILL." >&2
     kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true

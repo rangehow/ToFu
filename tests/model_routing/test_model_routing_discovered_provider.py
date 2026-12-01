@@ -103,10 +103,12 @@ def test_large_listing_creation_keeps_a_ranked_part() -> None:
     bundle = _relay_bundle(listing, official_directory=directory,
                            keep_model_ids=["embed-chosen"])
 
-    kept = {row["pending_model_id"] for row in bundle["offerings"]}
+    kept = {row.get("pending_model_id") or row["model"]["model_id"]
+            for row in bundle["offerings"]}
     assert listed_model_count(listing) == 702
     assert len(kept) == DISCOVERY_RETAINED_MODEL_COUNT
-    assert {"embed-chosen", "meta-llama/Llama-3.3-70B-Instruct"} <= kept
+    # The catalog spelling is bound (confirmed), the relay wire is retained.
+    assert {"embed-chosen", "Llama-3.3-70B-Instruct"} <= kept
     assert not any(model_id.startswith("embed-0") for model_id in kept)
     assert sorted(model_id for model_id in kept if model_id.startswith("vendor/")) == [
         f"vendor/tune-{index:03d}" for index in range(DISCOVERY_RETAINED_MODEL_COUNT - 2)]

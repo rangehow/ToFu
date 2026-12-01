@@ -100,6 +100,19 @@ def _xlsx_defined_tables(file_bytes: bytes) -> dict[str, list[tuple[str, str]]]:
     return out
 
 
+def _apply_text_limit(text: str, limit: int, warnings: list[str], *, detail: str = '') -> str:
+    """Budget rendered text and retain an explicit, never-partial cut marker."""
+    if len(text) > limit:
+        marker = '\n[…truncated]'
+        kept = max(0, limit - len(marker))
+        warnings.append(truncation_warning(
+            kept=kept, total=len(text), unit='chars', detail=detail))
+        # If the caller's budget cannot hold even the marker, return the whole
+        # marker rather than presenting an unmarked fragment as complete.
+        return text[:kept] + marker
+    return text
+
+
 def _extract_docx(file_bytes: bytes, limit: int) -> dict:
     """Extract text from .docx using python-docx → Markdown-like output."""
     try:
@@ -132,12 +145,6 @@ def _extract_docx(file_bytes: bytes, limit: int) -> dict:
         }
 
     parts = []
-    total_chars = 0
-    # Denominator for any truncation warning: the full text length this doc
-    # WOULD have produced. Computed from the paragraph texts already in
-    # memory via python-docx, so a cut can say "kept N of M chars" rather
-    # than only naming the limit it hit.
-    doc_total_chars = sum(len(p.text.strip()) for p in doc.paragraphs)
 
     # ── Paragraphs with heading detection ──
     for para in doc.paragraphs:
@@ -165,27 +172,13 @@ def _extract_docx(file_bytes: bytes, limit: int) -> dict:
         else:
             line = text
 
-        total_chars += len(line)
-        if total_chars > limit:
-            remaining = limit - (total_chars - len(line))
-            if remaining > 50:
-                parts.append(line[:remaining])
-            parts.append(f'\n[…truncated at {limit:,} chars]')
-            warnings.append(truncation_warning(
-                kept=total_chars - len(line) + max(remaining, 0),
-                total=doc_total_chars, unit='chars',
-                detail=f'char limit {limit:,}'))
-            break
         parts.append(line)
 
     # ── Tables → Markdown tables ──
     for table in doc.tables:
-        if total_chars > limit:
-            break
         rows = [[cell.text for cell in row.cells] for row in table.rows]
         table_md = render_markdown_table(rows)
         if table_md:
-            total_chars += len(table_md)
             parts.append('')
             parts.append(table_md)
 
@@ -193,6 +186,7 @@ def _extract_docx(file_bytes: bytes, limit: int) -> dict:
     # Clean up excessive blank lines
     import re
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
+    text = _apply_text_limit(text, limit, warnings)
 
     logger.info('[DocParser] Extracted .docx: %d paragraphs, %d tables, %s chars',
                 len(doc.paragraphs), len(doc.tables), f'{len(text):,}')

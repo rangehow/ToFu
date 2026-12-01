@@ -410,7 +410,26 @@ def _is_bot_extracted_text(text):
 #  编码检测
 # ═══════════════════════════════════════════════════════
 
+# A declared BOM outranks every charset guess (HTML5 encoding sniffing).
+# UTF-32LE must precede UTF-16LE because its BOM starts with the shorter one.
+_UNICODE_BOMS = (
+    (b'\x00\x00\xfe\xff', 'utf-32'),
+    (b'\xff\xfe\x00\x00', 'utf-32'),
+    (b'\xef\xbb\xbf', 'utf-8-sig'),
+    (b'\xfe\xff', 'utf-16'),
+    (b'\xff\xfe', 'utf-16'),
+)
+
+
 def _decode_bytes(raw, hint):
+    for bom, encoding in _UNICODE_BOMS:
+        if raw.startswith(bom):
+            try:
+                return raw.decode(encoding)
+            except UnicodeDecodeError as e:
+                logger.debug('[Fetch] BOM decode failed for encoding=%s: %s',
+                             encoding, e, exc_info=True)
+                break
     meta_enc = None
     try:
         m = re.search(rb'charset\s*=\s*["\']?\s*([A-Za-z0-9_-]+)', raw[:4096], re.I)

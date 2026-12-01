@@ -2028,11 +2028,18 @@ exceptions still propagate. The legacy boolean reflects a returning enqueue,
 an in-app publish, or an empty skip; it can be true when the result says
 `FAILED`.
 
-For an explicitly injected client, the current account lookup, enqueue, and
-asynchronous executor are not proven to use the same authority. This diagnostic
-change does not fix that scope mismatch, an account-rebinding race, possible
-unknown-result resends, scheduler success accounting, or a delivery-confirmed
-watermark; `last_run` is not such a watermark.
+The command-chat lookup and the outbox admission use the same owner-scoped
+store configuration, including an explicitly injected client. Admission also
+refuses a target that is no longer the account's command chat in the snapshot
+it reads (`enqueue(..., require_command_chat=True)`), so a rebind between the
+lookup and admission cannot reroute the digest through a non-command-thread
+policy to the superseded thread. A rebind after that snapshot leaves the
+already-recorded item under the ordinary outbox rules; whether such a queued
+item should stop or continue is the owner's pending decision, not this path's.
+The asynchronous executor remains a separate process and authority boundary:
+possible unknown-result resends, scheduler success accounting, and a
+delivery-confirmed watermark are still open; `last_run` is not such a
+watermark.
 
 **Digest message.** `assemble_digest` writes its own copy in the owner's UI
 language: the owner's last confirmed language mirror, defaulting to the UI

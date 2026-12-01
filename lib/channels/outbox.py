@@ -257,7 +257,7 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
             attachments: list[dict[str, Any]] | None = None, authority: str = 'owner',
             review: frozenset[str] | None = None, needs_approval: bool = False,
             store: ChannelStore | None = None, required_binding: list | None = None,
-            require_hosted: bool = False) -> OutboxItem:
+            require_hosted: bool = False, require_command_chat: bool = False) -> OutboxItem:
     """Record one outbound message; ``attachments`` are admitted records (``lib.channels.attachments``),
     named in the text instead where the platform carries no files.
 
@@ -268,6 +268,10 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
     thread's message a draft. A new draft is announced in the command chat.
     ``require_hosted`` refuses a send that would be queued when no live
     executor hosts its channel; a draft is still recorded.
+    ``require_command_chat`` refuses a send whose thread is no longer the
+    account's command chat in the same snapshot admission reads, so a rebind
+    between the caller's lookup and this call can never reroute the message
+    through a non-command-thread policy.
     """
     if authority not in OUTBOX_AUTHORITIES:
         raise ValueError(f'unknown outbox authority {authority!r}')
@@ -293,6 +297,9 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
         if reply_thread != key:
             raise ChannelError('invalid_reply_to', 'reply_to must be an event of the same thread')
     command = is_command_chat(key, account)
+    if require_command_chat and not command:
+        raise ChannelError('command_chat_changed',
+                           'The account no longer uses this thread as its command chat; nothing was recorded')
     state, decided_by = _admission(store, key, account, authority=authority, review=review,
                                    reply_to=reply_to or None, needs_approval=needs_approval)
     if require_hosted and state == 'queued':

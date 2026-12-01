@@ -282,6 +282,18 @@ def _digest_dependencies(task, *, client, now):
     def day():
         return (now or datetime.now()).strftime('%Y-%m-%d')
 
+    stores = {}
+
+    def channel_store(owner_id):
+        # Admission uses the same owner-scoped store configuration as the target
+        # lookup, so an injected authority is never split across two stores.
+        if client is None:
+            return None
+        if owner_id not in stores:
+            from lib.channels.store import ChannelStore
+            stores[owner_id] = ChannelStore(owner_id, client=client)
+        return stores[owner_id]
+
     def command_chats(owner_id):
         return _push_command_chats(owner_id, client)
 
@@ -289,7 +301,8 @@ def _digest_dependencies(task, *, client, now):
         from lib.channels.outbox import enqueue
         return enqueue(owner_id, command_chat, text,
                        idempotency_key=key, origin=origin,
-                       authority=authority)
+                       authority=authority, store=channel_store(owner_id),
+                       require_command_chat=True)
 
     def outbox_state(item):
         from lib.channels.model import OutboxItem
@@ -370,13 +383,16 @@ def _python_run_digest(task, *, client=None, now=None):
     day = (now or datetime.now()).strftime('%Y-%m-%d')
     from lib.channels.outbox import enqueue
     from lib.channels.model import ChannelError, OutboxItem
+    from lib.channels.store import ChannelStore
+    store = ChannelStore(owner, client=client) if client is not None else None
     returned, failed, observed = [], [], []
     for channel, label, command_chat in _push_command_chats(owner, client):
         try:
             item = enqueue(owner, command_chat, text,
                            idempotency_key=f'digest:{owner}:{day}:{channel}',
                            origin={'initiator': 'system', 'kind': 'digest'},
-                           authority='owner')
+                           authority='owner', store=store,
+                           require_command_chat=True)
         except Exception as error:
             logger.warning('[Digest] outbox enqueue failed channel=%s', channel, exc_info=True)
             # Only inspect the known exception's plain data; do not execute

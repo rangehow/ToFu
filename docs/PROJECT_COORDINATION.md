@@ -735,6 +735,24 @@ pure over its ports; `_Ports` reuses the Coordinator's own owners (delegation,
 rework and accept is an ordinary audited act of this lead. A reviewer that
 could not start is an impasse named in the reason.
 
+**Restart and compaction recovery.** `delegate_project_work` with `review`
+records the loop handle as `reviewLoopId` on the author's request and on each
+reviewer request (the existing dispatch row; no new store). The coordinator
+assignment view and history rows project it, the continuation appends
+`(review loop …; poll separately)` to each linked Worker state, and
+`get_project_workers` / zero-argument `poll` list unfinished loops by reading
+their own `project.review_loop.v1` records under the owner/project key prefix.
+The continuation adds a "Pending independent reviews" section with each handle,
+phase and current Workers, so a lead whose transcript was compacted or whose
+service restarted can still find and poll the loop; the scan is read-only and
+starts, accepts or reworks nothing. A pending Worker with no persisted
+assignment is reported as `unavailable` (unproven), never as a failed review:
+only an explicit refusal that reports `execution_started: false` is failed. A
+poll still advances the loop from the durable dispatch evidence. Verification:
+`tests/project_mod/test_review_loop_recovery.py` covers a restart while the
+reviewer runs, a restart after its result was stored but not displayed, and a
+legacy loop with no request link.
+
 Alternatives considered: a blocking tool call that runs the whole loop (holds
 one model round for hours of Worker time and cannot survive a restart; the
 poll contract already exists for waiting); storing the review spec on the
@@ -747,7 +765,9 @@ grant shape of every delegation; their brief forbids edits and their result
 publishes no files, so the audit is what they deliver). Specifications:
 `tests/project_mod/test_review_loops.py` (pure advance across two rounds,
 impasses, replay and durable records, plus a delegation driven through
-`delegate_project_work` and `poll`).
+`delegate_project_work` and `poll`) and
+`tests/project_mod/test_review_loop_recovery.py` (restart visibility and
+unproven-pending classification).
 
 ### Waiting for Workers
 
@@ -757,9 +777,9 @@ returned. The role lookup of the Coordinator ceiling (`coordinator_scope`, never
 the tool selection) routes every handle to `coordinator_workers.poll_workers`,
 so a Coordinator reaches only its own Workers, never a background command, swarm
 agent or another conversation's task; without IDs, `poll` lists this request's
-Workers that are running or starting, checking every Worker of the request, never
-only a first page of it; a Turn without a request of its own checks its project
-history's newest page. The wait runs in the existing tool
+Workers that are running or starting plus its unfinished independent review
+loops, checking every Worker of the request, never only a first page of it; a
+Turn without a request of its own checks its project history's newest page. The wait runs in the existing tool
 invocation using disposable terminal subscriptions and interruptible Stop.
 Each Worker is in one phase (`phase` on a returned row): `running`;
 `needs_review` (a completed execution its Coordinator has not reviewed);

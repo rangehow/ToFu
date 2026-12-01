@@ -306,6 +306,12 @@ class Records:
         return self
 
     def query(self, operation, payload):
+        if operation == 'record.list':
+            after = payload.get('after_key', '')
+            rows = [{'key': key, **row} for (namespace, key), row in sorted(self.rows.items())
+                    if namespace == payload['namespace'] and key.startswith(payload['prefix'])
+                    and key > after][:payload['limit']]
+            return deepcopy(rows)
         assert operation == 'record.get'
         row = self.rows.get((payload['namespace'], payload['key']))
         return deepcopy(row)
@@ -320,7 +326,8 @@ class Records:
         self.rows[key] = {'value': deepcopy(payload['value']), 'version': version + 1}
 
 
-SCOPE = {'user_id': 7, 'project_path': '/project', 'conversation_id': 'coordinator', 'binding_revision': 1}
+SCOPE = {'user_id': 7, 'project_path': '/project', 'conversation_id': 'coordinator',
+         'binding_revision': 1, 'tenant_id': 'tenant-a'}
 
 
 def test_wait_persists_rounds_returns_on_verdict_and_reports_foreign_news():

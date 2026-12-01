@@ -214,7 +214,7 @@ for _name, _definition, _description in (
      'List a page of registered Worker execution assignments for this original request, including work from earlier Coordinator turns. '
      'This is not a roster of every created conversation: use list_conversations with scope=project to find empty conversation shells. '
      'Use scope=project on new human input to find earlier work in this Coordinator binding (history pages of up to 32 rows). A page keeps only the rows that fit one readable result; use next_cursor as after_id to continue exactly after the last row shown. An empty filtered page can still have a cursor. Source Turn and current_request distinguish earlier objectives. '
-     'Delegations whose Worker is still starting, or could not start, are listed under starting_workers. Passive facts only; get_project_assignment reads full evidence.'),
+     'Delegations whose Worker is still starting, or could not start, are listed under starting_workers. Pending independent review loops are listed under review_loops; poll each loop_id in its own call. Passive facts only; get_project_assignment reads full evidence.'),
     ('cancel_project_work', 'cancelProjectWork',
      'Cancel a Worker this Coordinator binding dispatched, in any of its requests (an automatic continuation included). Withdraws its grant and stops every live attempt in its Worker conversation, including turns that ran without the assignment binding. '
      'Late background-command results stay attached to the cancelled attempt as assignment evidence and never start another automatic Worker turn; running commands are not killed. '

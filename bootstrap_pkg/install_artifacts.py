@@ -1,7 +1,9 @@
 """Installer artifact admission before environment creation.
 
-Entrypoints: prepare_search_wheel(root, python), build_search_wheel and CLI. Dependencies: stdlib;
-wheel build uses pip in the supplied bootstrap interpreter, never the live env.
+Entrypoints: prepare_search_wheel(root, python, runtime=None), build_search_wheel
+and CLI. Dependencies: stdlib; the target interpreter's pip supplies wheel tags.
+The search cache is keyed by target interpreter/platform, and a declared or
+bundled wheel whose tags do not match that target is refused before staging.
 Content-addressed caches live beside the checkout and survive HOME changes.
 """
 from __future__ import annotations
@@ -19,6 +21,8 @@ import shutil
 import tempfile
 from urllib.parse import unquote, urlsplit
 import zipfile
+
+from . import python_wheels
 
 
 def wheel_version(wheel: Path) -> str:
@@ -38,12 +42,22 @@ def _version(value: str) -> tuple[int, ...]:
     return tuple(map(int, value.split('.')))
 
 
-def prepare_search_wheel(root: Path, python: str) -> Path:
+def prepare_search_wheel(root: Path, python: str, *, runtime: dict | None = None) -> Path:
     root = root.resolve()
     requirement = re.search(r'^tofu-search>=([0-9.]+)', (root / 'requirements.txt').read_text(), re.M)
     if requirement is None:
         raise ValueError('No tofu-search compatibility floor declared')
     floor = requirement[1]
+    runtime = runtime or python_wheels.identity(python)
+    target = python_wheels.target(runtime)
+
+    def require_compatible(wheel: Path) -> None:
+        if not python_wheels.compatible(wheel.name, runtime):
+            raise ValueError(
+                f'Search artifact {wheel.name} is incompatible with target '
+                f"{target['python']}/{target['platform']}/{target['machine']}; "
+                'refusing a foreign-platform wheel')
+
     member = root / 'packages/tofu-search'
     # Hash only retained package/build inputs, never dist or container caches.
     files = [member / name for name in ('pyproject.toml', 'README.md')]
@@ -72,9 +86,13 @@ def prepare_search_wheel(root: Path, python: str) -> Path:
             raise ValueError('Release search artifact hash/version mismatch; refusing installation')
         if _version(declared['version']) < _version(floor):
             raise ValueError('Release manifest search version is below application floor')
+        require_compatible(artifact)
         source.update(release_manifest.read_bytes())
     for bundled in sorted((root / 'vendor').glob('tofu_search-*.whl')):
         source.update(bundled.read_bytes())
+    # The cache is a platform slot: a wheel admitted for one target must never
+    # be returned for another. Hash the target identity into its key.
+    source.update(json.dumps(target, sort_keys=True).encode())
     cache = root / '.tofu-install-cache/search' / source.hexdigest()
     cache.mkdir(parents=True, exist_ok=True)
     receipt = cache / 'manifest.json'
@@ -88,21 +106,27 @@ def prepare_search_wheel(root: Path, python: str) -> Path:
             raise ValueError('Artifact hash mismatch; refusing installation. Remove the corrupt search cache and retry.')
         if _version(wheel_version(wheel)) < _version(floor):
             raise ValueError('Cached search wheel is below the required floor')
+        require_compatible(wheel)
         return wheel
     with tempfile.TemporaryDirectory(prefix='.build-', dir=cache) as temporary:
         staging = Path(temporary)
         bundled = sorted((root / 'vendor').glob('tofu_search-*.whl'),
                          key=lambda path: _version(wheel_version(path)))
         suitable = ([artifact] if release_manifest.is_file() else
-                    [wheel for wheel in bundled if _version(wheel_version(wheel)) >= _version(floor)])
+                    [wheel for wheel in bundled
+                     if _version(wheel_version(wheel)) >= _version(floor)
+                     and python_wheels.compatible(wheel.name, runtime)])
         if suitable:
             candidate = suitable[-1]
         elif (member / 'pyproject.toml').is_file():
             candidate = build_search_wheel(member, staging, python)
         else:
-            raise ValueError(f'RELEASE CONSISTENCY ERROR: requires tofu-search>={floor}; '
-                             'no compatible bundled wheel or retained source. '
-                             'Changing mirrors or retrying cannot repair a missing release artifact.')
+            raise ValueError(
+                f'RELEASE CONSISTENCY ERROR: requires tofu-search>={floor} for target '
+                f"{target['python']}/{target['platform']}/{target['machine']}; "
+                'no compatible bundled wheel or retained source. '
+                'Changing mirrors or retrying cannot repair a missing release artifact.')
+        require_compatible(candidate)
         version = wheel_version(candidate)
         if _version(version) < _version(floor):
             raise ValueError(f'Search artifact {version} is below required {floor}')
@@ -113,7 +137,8 @@ def prepare_search_wheel(root: Path, python: str) -> Path:
         temporary_wheel.write_bytes(content)
         temporary_wheel.replace(wheel)
         record = {'schema': 1, 'version': version, 'filename': wheel.name,
-                  'sha256': hashlib.sha256(content).hexdigest(), 'input_sha256': source.hexdigest()}
+                  'sha256': hashlib.sha256(content).hexdigest(), 'input_sha256': source.hexdigest(),
+                  'target': target}
         pending = staging / 'manifest.json'
         pending.write_text(json.dumps(record, indent=2) + '\n')
         pending.replace(receipt)

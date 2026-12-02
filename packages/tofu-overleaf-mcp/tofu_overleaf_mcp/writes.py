@@ -1,9 +1,4 @@
-"""Acknowledged Git file writes for the pinned upstream MCP implementation.
-
-The upstream project lock encloses commit and this adapter's exact-object push.
-Receipts describe an acknowledged Git revision, never a cloud compile revision.
-One request owns the active context; no output text establishes commit success.
-"""
+"""Acknowledged Git file writes for the pinned upstream MCP implementation."""
 from __future__ import annotations
 
 import asyncio
@@ -12,16 +7,18 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
-import re
 import threading
 import time
+from typing import Any
 import uuid
 
 from git import Repo
-from jsonschema import Draft202012Validator
 
+from . import _ops_rust_bridge as _ops_bridge
 from .git_push import push_commit
+
 
 @lru_cache(maxsize=1)
 def contract():
@@ -32,23 +29,27 @@ CONTROL = contract()['x-mcp-write-protocol']['control_field']
 META = contract()['x-mcp-write-protocol']['metadata_key']
 
 
-def definition(name):
-    return {**contract()['$defs'][name],
-            **({'$defs': contract()['$defs']} if name == 'OverleafWriteReceiptV1' else {})}
-
-
 class WriteError(ValueError):
     pass
 
 
+def _write_rpc(op: str, payload: dict[str, Any] | None = None) -> Any:
+    try:
+        return _ops_bridge.call(op, payload)
+    except _ops_bridge.RustRpcError as exc:
+        if exc.error_type == 'WriteError':
+            raise WriteError(exc.message) from None
+        raise
+
+
+def definition(name):
+    return _write_rpc('overleaf_mcp.writes_definition', {'name': name})
+
+
 def _path(value):
-    if not isinstance(value, str) or not 0 < len(value) <= 1024 or re.search(r'[\\\x00-\x1f]', value):
+    if not isinstance(value, str):
         raise WriteError('write_path_invalid')
-    path = PurePosixPath(value)
-    if path.is_absolute() or str(path) == '.' or '..' in path.parts or any(
-            part.lower() == '.git' for part in path.parts) or re.match(r'^[a-z]:', value, re.I):
-        raise WriteError('write_path_invalid')
-    return str(path)
+    return _write_rpc('overleaf_mcp.writes_validate_path', {'value': value})
 
 
 @dataclass
@@ -78,20 +79,19 @@ class WriteReceipts:
         self._retry = self.client._retry_push
         self._current = ContextVar('overleaf_write', default=None)
         self._active = None
-        # Install once before serving. The pinned private seam is confined here.
         self.client._retry_push = self._push
         upstream._tofu_write_receipts = self
 
     def tools(self, tools):
         result = []
         for tool in tools:
-            if tool.name in contract()['x-mcp-write-tools']:
-                inputs = dict(tool.input_schema)
-                inputs['properties'] = {**inputs.get('properties', {}),
-                    CONTROL: definition('OverleafWriteControlV1')}
-                tool = tool.model_copy(update={'input_schema': inputs,
-                    'output_schema': definition('OverleafWriteReceiptV1'),
-                    'meta': {**(tool.meta or {}), META: {'schema_version': 1, 'source': 'overleaf'}}})
+            aug = _write_rpc('overleaf_mcp.writes_augment_tool', {
+                'name': tool.name, 'input_schema': dict(tool.input_schema), 'meta': dict(tool.meta or {}),
+            })
+            if aug['augmented']:
+                tool = tool.model_copy(update={
+                    'input_schema': aug['input_schema'], 'output_schema': aug['output_schema'], 'meta': aug['meta'],
+                })
             result.append(tool)
         return result
 
@@ -123,11 +123,9 @@ class WriteReceipts:
             branch = repo.head.reference
             commit = branch.commit
             tracking = branch.tracking_branch()
-            # Refuse to publish older unacknowledged local work with this write.
             if tracking is None or len(commit.parents) != 1 or commit.parents[0] != tracking.commit:
                 raise WriteError('write_cache_unpublished')
-            entry = {'changeId': hashlib.sha256((state.request_id + state.path + commit.hexsha).encode()).hexdigest()[:32],
-                     'path': state.path, 'action': state.action}
+            source_hash = None
             if state.action != 'deleted':
                 blob = commit.tree / state.path
                 if blob.type != 'blob' or blob.mode == 0o120000 or blob.size > contract()['x-resource-limits']['overleaf_file_bytes']:
@@ -137,7 +135,11 @@ class WriteReceipts:
                 for _ in range((blob.size + 65535) // 65536):
                     state.check()
                     digest.update(stream.read(65536))
-                entry['sourceHash'] = digest.hexdigest()
+                source_hash = digest.hexdigest()
+            entry = _write_rpc('overleaf_mcp.writes_build_change_entry', {
+                'request_id': state.request_id, 'path': state.path,
+                'commit_hexsha': commit.hexsha, 'action': state.action, 'source_hash': source_hash,
+            })
             target = branch.path
             def push_exact_commit():
                 state.check()
@@ -152,27 +154,20 @@ class WriteReceipts:
     async def invoke(self, name, arguments):
         if self._active is not None:
             raise WriteError('write_busy')
-        args = dict(arguments)
-        control = args.pop(CONTROL, None)
-        if control is not None:
-            Draft202012Validator(definition('OverleafWriteControlV1')).validate(control)
-        project_id = args.get('project_id')
-        if not isinstance(project_id, str) or not re.fullmatch('[0-9a-f]{24}', project_id):
-            raise WriteError('write_project_invalid')
-        path = _path(args.get('file_path'))
-        maximum = contract()['x-resource-limits']['overleaf_file_bytes']
-        for key in ('content', 'old_string', 'new_string', 'new_content'):
-            if key in args and (not isinstance(args[key], str) or len(args[key].encode()) > maximum):
-                raise WriteError('write_file_limit')
-        if name == 'upload_file':
-            source = Path(args.get('source_path', '')).expanduser()
-            if not source.is_file() or source.stat().st_size > maximum:
-                raise WriteError('write_file_limit')
-        seconds = contract()['x-resource-limits']['overleaf_write_seconds']
-        state = _Write(project_id, path, contract()['x-mcp-write-tools'][name],
-                       control['request_id'] if control else uuid.uuid4().hex,
-                       control['owner_user_id'] if control else None, time.monotonic() + seconds,
-                       process_group_owned=self.process_group_owned)
+        try:
+            validated = _write_rpc('overleaf_mcp.writes_validate_invoke', {
+                'name': name, 'arguments': dict(arguments),
+                'home_dir': str(Path.home()), 'cwd': os.getcwd(),
+            })
+        except WriteError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise WriteError('git_arguments_invalid') from exc
+        args, seconds = validated['args'], validated['seconds']
+        state = _Write(validated['project_id'], validated['path'], validated['action'],
+                       validated['request_id'] or uuid.uuid4().hex, validated['owner_user_id'],
+                       time.monotonic() + seconds, process_group_owned=self.process_group_owned)
+
         async def run():
             token = self._current.set(state)
             try:
@@ -186,11 +181,11 @@ class WriteReceipts:
                     output = 'File committed; supplementary result formatting failed.'
                 if state.proof is None:
                     raise WriteError('write_push_unconfirmed')
-                result = {**state.proof, 'output': str(output)[:4096]}
-                Draft202012Validator(definition('OverleafWriteReceiptV1')).validate(result)
-                return result
+                return _write_rpc('overleaf_mcp.writes_finalize_receipt',
+                                  {'proof': state.proof, 'output': str(output)})
             finally:
                 self._current.reset(token)
+
         pending = asyncio.create_task(run())
         self._active = pending
         def retired(done):
@@ -202,7 +197,6 @@ class WriteReceipts:
             return await asyncio.wait_for(asyncio.shield(pending), seconds)
         except (asyncio.CancelledError, TimeoutError):
             state.cancel.set()
-            # The slot remains owned until the upstream thread actually retires.
             raise
 
 

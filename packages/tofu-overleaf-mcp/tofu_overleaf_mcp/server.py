@@ -1,9 +1,4 @@
-"""MCP stdio composition: upstream project tools plus typed artifact export.
-
-create_server is the transport-neutral entry point for authenticated deployments.
-The caller owns transport authentication and project authorization. Artifact tool
-metadata describes a capability; it grants no authority to execute it.
-"""
+"""MCP stdio composition: upstream project tools plus typed artifact export."""
 from __future__ import annotations
 
 import asyncio
@@ -15,8 +10,8 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, PaginatedRequestParams, ListToolsResult, TextContent, Tool, ToolAnnotations
 
-from . import __version__
-from .contract import ExportError, definition, schema
+from . import __version__, _ops_rust_bridge as _ops_bridge
+from .contract import ExportError, schema
 from .export import ExportStore
 from .transport import OverleafTransport
 
@@ -25,12 +20,9 @@ logger = logging.getLogger(__name__)
 
 def export_tools() -> list[Tool]:
     return [Tool(name=row['name'], description=row['description'],
-                 inputSchema=definition(row['input']), outputSchema=definition(row['output']),
-                 annotations=ToolAnnotations(readOnlyHint=role == 'read',
-                                             destructiveHint=False, idempotentHint=role != 'build'),
-                 _meta={'tofu/paper-build': {'schema_version': 1, 'role': role,
-                         'version_verified': False, 'remote_cancel': False}})
-            for role, row in schema()['x-mcp-tools'].items()]
+                 inputSchema=row['inputSchema'], outputSchema=row['outputSchema'],
+                 annotations=ToolAnnotations(**row['annotations']), _meta=row['_meta'])
+            for row in _ops_bridge.call('overleaf_mcp.server_export_tool_specs', {})]
 
 
 def create_server(store: ExportStore, upstream, *, writes=None, git_operations=None) -> Server:
@@ -77,18 +69,20 @@ def create_server(store: ExportStore, upstream, *, writes=None, git_operations=N
             return CallToolResult(content=[TextContent(type='text', text=result['output'] if file_write else 'Paper artifact result')],
                                   structured_content=result)
         except (ExportError, WriteError) as exc:
-            code = str(exc)
+            err = _ops_bridge.call('overleaf_mcp.server_format_error', {
+                'kind': 'export_or_write', 'code': str(exc),
+                'file_write': file_write, 'git_operation': git_operation,
+            })
         except TimeoutError:
-            code = 'write_timeout' if file_write else 'git_timeout' if git_operation else 'export_timeout'
+            err = _ops_bridge.call('overleaf_mcp.server_format_error', {
+                'kind': 'timeout', 'file_write': file_write, 'git_operation': git_operation,
+            })
         except Exception as exc:
-            kind = 'write' if file_write else 'Git read' if git_operation else 'export'
-            logger.warning('Overleaf %s failed (%s)', kind, type(exc).__name__)
-            code = 'write_unconfirmed' if file_write else 'git_operation_unconfirmed' if git_operation else 'export_unavailable'
-        # CancelledError deliberately escapes so SDK cancellation retires HTTP.
-        recovery = (' Read remote state before retrying.' if file_write and code in {
-            'write_unconfirmed', 'write_timeout', 'git_operation_unconfirmed',
-            'git_worker_failed', 'git_memory_limit', 'git_workspace_limit', 'git_response_limit'} else '')
-        return CallToolResult(content=[TextContent(type='text', text='Error: ' + code + recovery)], is_error=True)
+            err = _ops_bridge.call('overleaf_mcp.server_format_error', {
+                'kind': 'unexpected', 'file_write': file_write, 'git_operation': git_operation,
+            })
+            logger.warning('Overleaf %s failed (%s)', err['log_kind'], type(exc).__name__)
+        return CallToolResult(content=[TextContent(type='text', text=err['text'])], is_error=True)
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -105,9 +99,9 @@ def main():
     from overleaf_mcp.config import OVERLEAF_BASE_URL
 
     logging.basicConfig(level=logging.INFO)
-    # Additional origins are deployment configuration, never compile response data.
-    origins = tuple(value.strip() for value in os.environ.get(
-        'TOFU_OVERLEAF_OUTPUT_ORIGINS', 'https://compiles.overleaf.com').split(',') if value.strip())
+    origins = tuple(_ops_bridge.call('overleaf_mcp.server_parse_origins', {
+        'raw': os.environ.get('TOFU_OVERLEAF_OUTPUT_ORIGINS', 'https://compiles.overleaf.com'),
+    }))
 
     async def run():
         from .git_operations import GitOperations

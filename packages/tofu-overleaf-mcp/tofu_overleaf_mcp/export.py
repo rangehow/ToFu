@@ -1,9 +1,4 @@
-"""Demand-owned artifact leases over anonymous temporary files.
-
-Independent cloud requests start immediately; duplicate request identities
-share one result. The host scheduler owns subscribers and retries. Identity and lease tokens scope every artifact access.
-Anonymous files are removed by the OS even when the MCP process is killed.
-"""
+"""Demand-owned artifact leases over anonymous temporary files."""
 from __future__ import annotations
 
 import asyncio
@@ -12,14 +7,12 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 import hashlib
 import hmac
-import json
-import math
 import secrets
 import tempfile
 import time
 from typing import BinaryIO
 
-from .contract import ExportError, limit, validate
+from .contract import ExportError, limit, _export_rpc
 from .main_file import compiled_main_file
 
 
@@ -38,8 +31,6 @@ class _Entry:
 
     def close(self):
         for stream in self.files.values():
-            # Buffered close can report a disk/flush error after closing its
-            # descriptor. One such failure must not retain the other artifacts.
             with suppress(OSError):
                 stream.close()
 
@@ -47,28 +38,29 @@ class _Entry:
 class ExportStore:
     def __init__(self, transport, *, clock=time.monotonic, cache_bytes=None,
                  compile_seconds=None, file_factory=tempfile.TemporaryFile):
-        self.transport = transport
-        self.clock = clock
-        self.file_factory = file_factory
-        # Retained for old embedding callers; this hint grants no quota or
-        # refusal. Real anonymous-file errors remain ordinary export failures.
-        if cache_bytes is not None and (type(cache_bytes) is not int or cache_bytes < 0):
-            raise ExportError('export_configuration')
+        self.transport, self.clock, self.file_factory = transport, clock, file_factory
         self.compile_seconds = compile_seconds
-        if compile_seconds is not None and (type(compile_seconds) not in (int, float)
-                or not math.isfinite(compile_seconds) or compile_seconds <= 0):
-            raise ExportError('export_configuration')
+        try:
+            _export_rpc('overleaf_mcp.export_validate_config',
+                        {'cache_bytes': cache_bytes, 'compile_seconds': compile_seconds})
+        except ExportError:
+            raise
+        except (ValueError, TypeError) as exc:
+            raise ExportError('export_configuration') from exc
         self.entries: dict[tuple, _Entry] = {}
         self.closed = False
         self.retirement: asyncio.Task | None = None
 
     @staticmethod
-    def _key(value):
-        return value['owner_user_id'], value['project_id'], value['request_id']
-
-    @staticmethod
-    def _identity(value):
-        return {key: value[key] for key in ('schema_version', 'owner_user_id', 'project_id', 'request_id')}
+    def _lease_info(request, schema_name=None):
+        try:
+            info = _export_rpc('overleaf_mcp.export_lease_identity',
+                               {'request': request, 'schema_name': schema_name})
+        except ExportError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ExportError('export_contract') from exc
+        return info['identity'], tuple(info['key'])
 
     def _prune(self):
         now = self.clock()
@@ -98,22 +90,19 @@ class ExportStore:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        # Producers are quiescent before their borrowed streams are closed.
         for entry in self.entries.values():
             entry.close()
         self.entries.clear()
 
     def _manifest(self, entry):
-        result = json.loads(json.dumps(entry.manifest))
-        result['expires_in_seconds'] = max(1, math.ceil(entry.expires - self.clock()))
-        return validate(result, 'PaperMcpManifestV1')
+        return _export_rpc('overleaf_mcp.export_refresh_manifest',
+                           {'manifest': entry.manifest, 'expires': entry.expires, 'now': self.clock()})
 
     async def build(self, request: dict) -> dict:
-        validate(request, 'PaperMcpBuildRequestV1')
+        identity, key = self._lease_info(request, 'PaperMcpBuildRequestV1')
         self._prune()
         if self.closed:
             raise ExportError('export_closed')
-        key = self._key(request)
         previous = self.entries.get(key)
         if previous is not None:
             if previous.expected_main != request.get('main_file'):
@@ -124,10 +113,8 @@ class ExportStore:
                     raise ExportError('export_lease_missing')
             return self._manifest(previous)
         completion = asyncio.get_running_loop().create_future()
-        # Retain failure for duplicate awaiters without an unobserved-Future
-        # warning when a request has only its original caller.
         completion.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-        entry = _Entry(self._identity(request), expected_main=request.get('main_file'),
+        entry = _Entry(identity, expected_main=request.get('main_file'),
                        task=asyncio.current_task(), completion=completion)
         self.entries[key] = entry
 
@@ -138,8 +125,7 @@ class ExportStore:
                 raise ExportError('export_artifact')
             stream = self.file_factory(mode='w+b')
             entry.files[name] = stream
-            digest = hashlib.sha256()
-            size = 0
+            digest, size = hashlib.sha256(), 0
             async for chunk in chunks:
                 if self.closed:
                     raise ExportError('export_closed')
@@ -159,29 +145,20 @@ class ExportStore:
                 build_id, status = await self.transport.compile(request['project_id'], write_artifact)
             if self.closed:
                 raise ExportError('export_closed')
-            if status == 'success' and 'document.pdf' not in entry.files:
-                raise ExportError('export_artifact')
-            if status == 'failed' and 'document.pdf' in entry.files:
-                raise ExportError('export_artifact')
             main_file = None
-            try:
-                log = entry.files.get('build.log')
-                if log is not None:
-                    log.seek(0)
+            log = entry.files.get('build.log')
+            if log is not None:
+                log.seek(0)
+                with suppress(ExportError):
                     main_file = compiled_main_file(log)
-            except ExportError:
-                if status == 'success':
-                    raise
-            if status == 'success' and main_file is None:
-                raise ExportError('overleaf_main_file_unavailable')
-            if entry.expected_main and main_file is not None and main_file != entry.expected_main:
-                raise ExportError('overleaf_main_file_changed')
-            entry.expires = self.clock() + limit('mcp_export_lease_seconds')
-            entry.manifest = validate({**entry.identity, 'lease_token': entry.token,
-                'remote_build_id': build_id, 'compile_status': status, 'version_verified': False,
-                'main_file': main_file,
-                'source_digest': None, 'expires_in_seconds': limit('mcp_export_lease_seconds'),
-                'artifacts': entry.artifacts}, 'PaperMcpManifestV1')
+            lease_seconds = limit('mcp_export_lease_seconds')
+            entry.manifest = _export_rpc('overleaf_mcp.export_build_manifest', {
+                'identity': entry.identity, 'lease_token': entry.token, 'build_id': build_id,
+                'status': status, 'files': list(entry.files), 'artifacts': entry.artifacts,
+                'main_file': main_file, 'expected_main': entry.expected_main,
+                'lease_seconds': lease_seconds,
+            })
+            entry.expires = self.clock() + lease_seconds
             entry.task = None
             completion.set_result(None)
             return self._manifest(entry)
@@ -202,36 +179,37 @@ class ExportStore:
                 raise error from original_error
             raise
 
-    def _lookup(self, request):
+    def _lookup(self, key, lease_token):
         self._prune()
-        entry = self.entries.get(self._key(request))
+        entry = self.entries.get(key)
         if (self.closed or entry is None or entry.manifest is None
-                or not hmac.compare_digest(entry.token, request['lease_token'])):
+                or not hmac.compare_digest(entry.token, lease_token)):
             raise ExportError('export_lease_missing')
         return entry
 
     def read(self, request: dict) -> dict:
-        validate(request, 'PaperMcpReadRequestV1')
-        entry = self._lookup(request)
-        name, offset = request['artifact'], request['offset']
-        artifact = next((row for row in entry.artifacts if row['name'] == name), None)
-        if artifact is None or offset > artifact['size_bytes']:
-            raise ExportError('export_artifact_range')
-        stream = entry.files[name]
-        stream.seek(offset)
+        _, key = self._lease_info(request, 'PaperMcpReadRequestV1')
+        entry = self._lookup(key, request['lease_token'])
+        prepared = _export_rpc('overleaf_mcp.export_prepare_read',
+                               {'request': request, 'artifacts': entry.artifacts})
+        stream = entry.files[prepared['artifact']]
+        stream.seek(prepared['offset'])
         chunk = stream.read(limit('transfer_chunk_bytes'))
-        return validate({**entry.identity, 'artifact': name, 'offset': offset,
-                         'data': base64.b64encode(chunk).decode('ascii'),
-                         'eof': offset + len(chunk) == artifact['size_bytes']}, 'PaperMcpChunkV1')
+        return _export_rpc('overleaf_mcp.export_build_chunk', {
+            'identity': entry.identity, 'artifact': prepared['artifact'],
+            'offset': prepared['offset'], 'data_b64': base64.b64encode(chunk).decode('ascii'),
+            'chunk_len': len(chunk), 'size_bytes': prepared['size_bytes'],
+        })
 
     def release(self, request: dict) -> dict:
-        validate(request, 'PaperMcpLeaseV1')
+        identity, key = self._lease_info(request, 'PaperMcpLeaseV1')
         try:
-            entry = self._lookup(request)
+            entry = self._lookup(key, request['lease_token'])
         except ExportError:
             released = False
         else:
-            self.entries.pop(self._key(request))
+            self.entries.pop(key)
             entry.close()
             released = True
-        return validate({**self._identity(request), 'released': released}, 'PaperMcpReleaseResultV1')
+        return _export_rpc('overleaf_mcp.export_build_release',
+                           {'identity': identity, 'released': released})

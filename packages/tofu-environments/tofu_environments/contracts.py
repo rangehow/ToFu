@@ -1,27 +1,39 @@
 """Provider API v1, scoped identity, bounded JSON and canonical plan seals."""
 from __future__ import annotations
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Protocol, Any, Callable
-import hashlib
-import json
+from . import _ops_rust_bridge as _ops_bridge
+
 
 class EnvironmentError(RuntimeError):
     def __init__(self, code: str, message: str, *, uncertain: bool = False):
         self.code, self.uncertain = code, uncertain
         super().__init__(message)
 
-class ContractBreach(EnvironmentError):
-    """A status read proved the owned operation left its sealed plan for good.
 
-    The evidence is closed (attempts the plan never admits, allocation above its
-    budget), so no later read can admit the operation, which may still hold its
-    resources. Never uncertain: the embedding ends what waits on the operation and
-    stops it under its exact plan (docs/ENVIRONMENT_PROVIDERS.md, "A finished job
-    reads finished; a breached plan ends its wait").
-    """
+class ContractBreach(EnvironmentError):
+    """A status read proved the owned operation left its sealed plan for good."""
     def __init__(self, code: str, message: str):
         super().__init__(code, message)
+
+
+def _rpc(op: str, payload: dict[str, Any] | None = None) -> Any:
+    try:
+        return _ops_bridge.call(op, payload)
+    except _ops_bridge.RustRpcError as exc:
+        if exc.error_type == "EnvironmentError":
+            details = exc.extra.get("details")
+            uncertain = bool(details.get("uncertain", False)) if isinstance(details, dict) else False
+            raise EnvironmentError(str(exc.extra.get("code") or "invalid"), exc.message, uncertain=uncertain) from None
+        raise
+
+
+def _rpc_json(op: str, payload: dict[str, Any]) -> Any:
+    try:
+        return _rpc(op, payload)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise EnvironmentError("invalid_json", "Finite JSON data is required") from exc
+
 
 @dataclass(frozen=True)
 class Actor:
@@ -29,13 +41,13 @@ class Actor:
     tenant_id: str = ""
     project_root: str = ""
     def __post_init__(self):
-        if type(self.owner_id) is not int or self.owner_id <= 0:
+        if type(self.owner_id) is not int or not isinstance(self.tenant_id, str):
             raise EnvironmentError("owner_required", "Authenticated owner is required")
-        if len(self.tenant_id) > 128:
-            raise EnvironmentError("invalid_scope", "Tenant identity is too long")
+        _rpc("environments.validate_actor", {"owner_id": self.owner_id, "tenant_id": self.tenant_id})
     @property
     def scope(self) -> str:
-        return hashlib.sha256(canonical([self.tenant_id, self.owner_id])).hexdigest()
+        return _rpc("environments.validate_actor", {"owner_id": self.owner_id, "tenant_id": self.tenant_id})["scope"]
+
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -43,19 +55,13 @@ class Snapshot:
     connection: dict[str, Any] = field(default_factory=dict)
     message: str = ""
     def __post_init__(self):
-        if self.state not in {"waiting", "ready", "failed"}:
+        if not isinstance(self.state, str) or not isinstance(self.message, str):
             raise EnvironmentError("provider_protocol", "Invalid provider status")
-        canonical(self.connection)
-        if len(self.message) > 2048:
-            raise EnvironmentError("provider_protocol", "Provider message exceeds bound")
+        _rpc_json("environments.validate_snapshot",
+                  {"state": self.state, "connection": self.connection, "message": self.message})
+
 
 class Provider(Protocol):
-    """One provider instance belongs to one actor and explicit configuration.
-
-    Mutators must return stable external identifiers; a timeout/lost response
-    raises EnvironmentError(uncertain=True), never a replayable generic error.
-    poll methods are read-only. Reconciliation must prove the exact operation.
-    """
     provider_id: str
     def catalog(self, actor: Actor, project: str, query: str) -> dict: ...
     def validate(self, actor: Actor, spec: dict) -> dict: ...
@@ -67,28 +73,17 @@ class Provider(Protocol):
     def workspace_status(self, actor: Actor, spec: dict, workspace_id: str, operation_id: str) -> Snapshot: ...
     def reconcile(self, actor: Actor, record: dict) -> dict | None: ...
 
+
 ProviderResolver = Callable[[Actor, str], Provider]
 
+
 def canonical(value: Any) -> bytes:
-    try:
-        raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    except (ValueError, TypeError, RecursionError) as exc:
-        raise EnvironmentError("invalid_json", "Finite JSON data is required") from exc
-    if len(raw) > 262144:
-        raise EnvironmentError("record_too_large", "Environment record exceeds 256 KiB")
-    return raw
+    return _rpc_json("environments.canonical", {"value": value}).encode("utf-8")
+
 
 def seal(value: Any) -> str:
-    return hashlib.sha256(canonical(value)).hexdigest()
+    return _rpc_json("environments.seal", {"value": value})
+
 
 def validate_spec(value: dict) -> dict:
-    from jsonschema import Draft202012Validator
-    schema = json.loads(Path(__file__).with_name("spec.schema.json").read_text())
-    try:
-        Draft202012Validator(schema).validate(value)
-    except Exception as exc:
-        raise EnvironmentError("invalid_spec", "Environment specification does not match API v1") from exc
-    clean = json.loads(canonical(value))
-    if clean["workspace"].get("gpu_count", 0) and not clean["workspace"].get("gpu_type"):
-        raise EnvironmentError("invalid_spec", "GPU type is required when requesting GPUs")
-    return clean
+    return _rpc_json("environments.validate_spec", {"value": value})

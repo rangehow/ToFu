@@ -1,21 +1,14 @@
-"""Rootfs assembly (README §5): ubuntu-base, pinned packages, script effects.
-
-Entry points: ``assemble_rootfs`` (fills a ``Tree``) and
-``configure_ca_certificates`` (what ca-certificates' postinst and
-``update-ca-certificates --hooksdir ""`` do on a fresh install, computed on
-the build host). Dependencies: stdlib, the ``openssl`` executable (subject
-hashes, the algorithm of ``openssl rehash``).
-"""
+"""Rootfs assembly (README §5): ubuntu-base, pinned packages, script effects."""
 from __future__ import annotations
 
-import hashlib
-from pathlib import PurePosixPath
+import base64
+import os
 import shutil
-import ssl
 import subprocess
 import tarfile
 
 from . import debs
+from .elf import _call_rust
 from .tree import Tree, TreeError
 
 ARCHITECTURE = 'arm64'
@@ -29,7 +22,6 @@ CA_LOCAL_DIR = 'usr/local/share/ca-certificates'
 CA_CONF = 'etc/ca-certificates.conf'
 CA_CERTS_DIR = 'etc/ssl/certs'
 CA_BUNDLE = 'ca-certificates.crt'
-# Verbatim header the postinst writes before the certificate list.
 CA_CONF_HEADER = """\
 # This file lists certificates that you wish to use or to ignore to be
 # installed in /etc/ssl/certs.
@@ -43,15 +35,8 @@ CA_CONF_HEADER = """\
 # line begins with ! is certificate filename to be deselected.
 #
 """
-# Suffixes `openssl rehash` scans (apps/rehash.c).
 REHASH_SUFFIXES = ('.pem', '.crt', '.cer', '.crl')
 
-# Every maintainer script of the pinned packages, reviewed against what a
-# fresh install (or the perl-base upgrade) would do. Only ca-certificates'
-# configure step has an effect, and configure_ca_certificates reproduces it.
-# Packages whose only script is `activate-noawait ldconfig` are omitted: the
-# new libraries live in /usr/lib/aarch64-linux-gnu, which the arm64 loader
-# searches by default, so a stale /etc/ld.so.cache only costs a lookup.
 MAINTAINER_SCRIPT_REVIEW = {
     'ca-certificates': 'postinst configure: writes /etc/ca-certificates.conf (all certificates '
                        'trusted, the debconf default), creates /usr/local/share/ca-certificates and '
@@ -73,8 +58,7 @@ def assemble_rootfs(tree: Tree, base_tarball: str, packages: list[tuple[str, str
     """ubuntu-base plus pinned packages; returns the report fields."""
     with tarfile.open(base_tarball) as archive:
         tree.import_tar(archive)
-    base_status = tree.get(debs.DPKG_STATUS)
-    with open(base_status.source, encoding='utf-8') as handle:
+    with open(tree.get(debs.DPKG_STATUS).source, encoding='utf-8') as handle:
         base_versions = debs.installed_from_status(handle.read()).versions
     installed = debs.unpack_packages(tree, packages, ARCHITECTURE)
     configure_ca_certificates(tree)
@@ -82,10 +66,9 @@ def assemble_rootfs(tree: Tree, base_tarball: str, packages: list[tuple[str, str
     for mount_point in MOUNT_POINTS:
         tree.ensure_dir(mount_point)
     return {
-        'added': {package.name: package.version for package in installed
-                  if package.name not in base_versions},
-        'upgraded': {package.name: [base_versions[package.name], package.version]
-                     for package in installed if package.name in base_versions},
+        'added': {p.name: p.version for p in installed if p.name not in base_versions},
+        'upgraded': {p.name: [base_versions[p.name], p.version]
+                     for p in installed if p.name in base_versions},
         'maintainer_scripts': MAINTAINER_SCRIPT_REVIEW,
     }
 
@@ -99,11 +82,7 @@ def _content(tree: Tree, path: str) -> bytes:
 
 
 def _pem_name(certificate: str) -> str:
-    """update-ca-certificates' add(): spaces to '_', parentheses to '=', commas to '_'."""
-    stem = PurePosixPath(certificate).name
-    if stem.endswith('.crt'):
-        stem = stem[:-4]
-    return stem.replace(' ', '_').replace('(', '=').replace(')', '=').replace(',', '_') + '.pem'
+    return _call_rust('android.pem_name', {'certificate': certificate})
 
 
 def subject_hash(pem: bytes) -> str:
@@ -119,47 +98,17 @@ def subject_hash(pem: bytes) -> str:
 
 
 def configure_ca_certificates(tree: Tree) -> None:
-    """The fresh-install configure step of ca-certificates, without debconf.
-
-    The debconf default trusts every available certificate, so the generated
-    configuration lists all of them, sorted in the C locale as the postinst's
-    ``sort`` does. ``update-ca-certificates`` then links each one into
-    /etc/ssl/certs, concatenates the bundle in configuration order (adding a
-    missing final newline) and lets ``openssl rehash`` add ``<hash>.<n>``
-    links over the sorted file names.
-    """
+    """The fresh-install configure step of ca-certificates, without debconf."""
     if tree.get(CA_LOCAL_DIR) is None:
         tree.add_dir(CA_LOCAL_DIR, tree.get('usr/local').mode)
     prefix = CA_SOURCE_DIR + '/'
-    certificates = sorted(
-        (path[len(prefix):] for path, entry in tree.entries.items()
-         if path.startswith(prefix) and path.endswith('.crt') and entry.type == 'file'),
-        key=lambda name: name.encode('utf-8'))
-    if not certificates:
-        raise TreeError('ca-certificates shipped no certificates')
-    configuration = CA_CONF_HEADER + ''.join(f'{name}\n' for name in certificates)
-    tree.add_bytes(CA_CONF, configuration.encode('utf-8'), 0o644)
-
-    bundle = bytearray()
-    linked: dict[str, bytes] = {}
-    for name in certificates:
-        content = _content(tree, f'{CA_SOURCE_DIR}/{name}')
-        pem = _pem_name(name)
-        tree.add_symlink(f'{CA_CERTS_DIR}/{pem}', f'/{CA_SOURCE_DIR}/{name}')
-        linked[pem] = content
-        bundle += content if content.endswith(b'\n') or not content else content + b'\n'
-
-    buckets: dict[str, list[str]] = {}
-    for filename in sorted(linked, key=lambda name: name.encode('utf-8')):
-        if not filename.endswith(REHASH_SUFFIXES):
-            continue
-        content = linked[filename]
-        fingerprint = hashlib.sha1(ssl.PEM_cert_to_DER_cert(content.decode('ascii'))).hexdigest()
-        bucket = buckets.setdefault(subject_hash(content), [])
-        if fingerprint in (row.split('\0')[1] for row in bucket):
-            continue
-        bucket.append(f'{filename}\0{fingerprint}')
-    for hash_value, rows in buckets.items():
-        for index, row in enumerate(rows):
-            tree.add_symlink(f'{CA_CERTS_DIR}/{hash_value}.{index}', row.split('\0')[0])
-    tree.add_bytes(f'{CA_CERTS_DIR}/{CA_BUNDLE}', bytes(bundle), 0o644)
+    certs = [
+        {'path': path, 'source': os.fspath(entry.source), 'subject_hash': subject_hash(_content(tree, path))}
+        for path, entry in tree.entries.items()
+        if path.startswith(prefix) and path.endswith('.crt') and entry.type == 'file'
+    ]
+    plan = _call_rust('android.plan_ca_certificates', {'certs': certs}, error_cls=TreeError)
+    tree.add_bytes(CA_CONF, plan['conf_text'].encode('utf-8'), 0o644)
+    for link_path, target in plan['symlinks']:
+        tree.add_symlink(link_path, target)
+    tree.add_bytes(f'{CA_CERTS_DIR}/{CA_BUNDLE}', base64.b64decode(plan['bundle_b64']), 0o644)

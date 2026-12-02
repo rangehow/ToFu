@@ -34,7 +34,7 @@ from lib.app.app_factory import create_base_app
 from lib.http_transport.body_policy import HttpBodyPolicy
 from lib.http_transport.error_handlers import register_http_error_handlers
 from lib.http_transport.request_lifecycle import register_request_lifecycle
-from lib.storage_authority_sql.schema import SCHEMA_VERSION
+from tests.support.rust_sql_authority import SCHEMA_VERSION
 from lib.version import __version__
 from routes import ALL_BLUEPRINTS
 from routes.api_v4.bootstrap import api_v4_bp

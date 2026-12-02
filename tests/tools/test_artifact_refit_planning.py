@@ -9,9 +9,6 @@ from uuid import uuid4
 import pytest
 
 from lib.tasks_pkg.handlers import tool_result_artifacts as handler
-from lib.storage_authority_sql.operations_pkg._artifacts import (
-    _tool_result_artifact_put, _tool_result_artifact_read, _tool_result_artifact_search,
-)
 from lib.tool_results.tool_result_query_contract import MEDIA_TYPE
 from tests.tools.test_artifact_decoded_results import artifact_store as artifact_store, save
 
@@ -27,7 +24,7 @@ def segmented(store, bodies):
     document = {'resultId': str(uuid4()), 'executionStatus': 'ok',
         'sourceCoverage': 'complete', 'retentionCoverage': 'complete',
         'parts': [{'kind': 'text', 'text': body} for body in bodies], 'children': []}
-    return _tool_result_artifact_put(store, {'user_id': 17,
+    return store.put({'user_id': 17,
         'content': json.dumps(document, ensure_ascii=False), 'media_type': MEDIA_TYPE,
         'created_at_ms': 1, 'expires_at_ms': 1000})['artifactRef']
 
@@ -43,15 +40,15 @@ def test_large_page_fits_with_few_source_queries_and_exact_continuation(artifact
     else:
         reference = segmented(artifact_store, [
             f'part {i} needle ' + 'distinct evidence 中🙂 ' * 50 + '\n' for i in range(20)])
-    query_source = _tool_result_artifact_read if is_read else _tool_result_artifact_search
+    query_source = artifact_store.read if is_read else artifact_store.search
     arguments = {'artifact_ref': reference, 'limit': 65536 if is_read else 20,
                  **({} if is_read else {'query': 'needle'})}
-    original = query_source(artifact_store, {**arguments, 'user_id': 17, 'now_ms': 2})
+    original = query_source({**arguments, 'user_id': 17, 'now_ms': 2})
     calls, pages, snapshots = [], [], []
 
     def query(**values):
         calls.append(dict(values))
-        page = query_source(artifact_store, {**values, 'now_ms': 2})
+        page = query_source({**values, 'now_ms': 2})
         pages.append(page)
         snapshots.append(deepcopy(page))
         return page
@@ -65,12 +62,12 @@ def test_large_page_fits_with_few_source_queries_and_exact_continuation(artifact
     assert result == {'status': 'ok', **pages[-1]}
     assert pages == snapshots, 'Planning must not mutate authority pages'
     assert result['nextCursor'].startswith('trq3.')
-    remainder = query_source(artifact_store, {**arguments,
+    remainder = query_source({**arguments,
         'user_id': 17, 'now_ms': 2,
         'offset' if is_read else 'cursor': result['nextCursor']})
     field = 'content' if is_read else 'items'
     assert result[field] + remainder[field] == original[field]
-    replay = query_source(artifact_store, {**arguments, 'user_id': 17, 'now_ms': 2,
+    replay = query_source({**arguments, 'user_id': 17, 'now_ms': 2,
         'limit': calls[-1]['limit'], 'offset' if is_read else 'cursor': result['resumeCursor']})
     assert replay == pages[-1]
 
@@ -123,7 +120,7 @@ def test_irregular_token_density_and_unknown_metadata_keep_exact_evidence(
 
     def query(**values):
         calls.append(dict(values))
-        page = _tool_result_artifact_read(artifact_store, {**values, 'now_ms': 2})
+        page = artifact_store.read({**values, 'now_ms': 2})
         page['requiredEvidence'] = {'version': 2, 'origins': ['retained source'],
                                     'policy': 'Preserve this evidence field.'}
         if shape == 'future-provenance':
@@ -142,6 +139,6 @@ def test_irregular_token_density_and_unknown_metadata_keep_exact_evidence(
     assert result['requiredEvidence'] == pages[0]['requiredEvidence']
     assert len(calls) <= arguments['limit'].bit_length() + 2
     assert all(after['limit'] < before['limit'] for before, after in zip(calls, calls[1:]))
-    rest = _tool_result_artifact_read(artifact_store, {**arguments,
+    rest = artifact_store.read({**arguments,
         'user_id': 17, 'now_ms': 2, 'offset': result['nextCursor']})
     assert result['content'] + rest['content'] == body

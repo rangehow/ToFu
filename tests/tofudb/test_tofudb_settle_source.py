@@ -7,27 +7,18 @@ import sqlite3
 
 import pytest
 
-from lib.storage_authority_sql.adapters.sqlite import SQLiteBackend
-from lib.storage_authority_sql.config import SidecarConfig
 from scripts.tofudb_settle_source import SettlementRefused, settle_source
+from tests.support.rust_sql_authority import init_sqlite_db
 
 pytestmark = pytest.mark.unit
 
 
 def _authority(tmp_path):
-    data, logs = tmp_path / 'data', tmp_path / 'logs'
+    data = tmp_path / 'data'
     data.mkdir()
-    logs.mkdir()
-    config = SidecarConfig(
-        project_root=tmp_path, data_dir=data, logs_dir=logs, backend='sqlite',
-        deployment_mode='personal', process_role='all', replica_id=None,
-        token='test-token-' * 4, sqlite_path=data / 'tofu.db',
-        postgres_dsn='', redis_url='', allow_schema_migration=True,
-        read_pool_size=1, write_pool_size=1)
-    backend = SQLiteBackend(config)
-    backend.start()
-    backend.close()
-    return data / 'tofu.db'
+    db_path = data / 'tofu.db'
+    init_sqlite_db(db_path)
+    return db_path
 
 
 def _running_turn(path):

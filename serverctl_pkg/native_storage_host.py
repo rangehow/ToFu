@@ -115,13 +115,20 @@ def prepare_plan(supervisor) -> dict:
     identity = hashlib.sha256(json.dumps(environment, sort_keys=True).encode())
     if backend != 'tofudb':
         from lib.runtime.pinned_import_source import _importable_sources
+        from lib.storage.supervisor import _resolve_sql_authority_binary
         sources = {ROOT / 'runtime_guards.py', ROOT / 'runtime_path_policy.py'}
-        for relative in ('lib/storage', 'lib/storage_authority_sql'):
-            sources.update(Path(path) for path in _importable_sources(
-                str(ROOT / relative), recurse=True, ignore_errors=False))
+        sources.update(Path(path) for path in _importable_sources(
+            str(ROOT / 'lib/storage'), recurse=True, ignore_errors=False))
         for source in sorted(sources):
             identity.update(str(source.relative_to(ROOT)).encode())
             identity.update(source.read_bytes())
+        rust_binary = _resolve_sql_authority_binary()
+        if rust_binary:
+            binary_path = Path(rust_binary)
+            if binary_path.is_file():
+                identity.update(b'tofu-sql-authority')
+                with binary_path.open('rb') as stream:
+                    identity.update(hashlib.file_digest(stream, 'sha256').digest())
         # Secret-file replacement is an explicit authority configuration
         # change. Only its hash reaches the manager's private plan.
         for key in ('TOFU_POSTGRES_DSN_FILE', 'TOFU_REDIS_URL_FILE',

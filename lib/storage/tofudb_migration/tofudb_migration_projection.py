@@ -5,7 +5,7 @@ and patch heads belong to the running source's bounded recovery/settlement path;
 never discard or synthesize them in an importer that only reads inline bodies.
 """
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql.turn_projection_head import projection_head_state
+from lib.storage.tofudb_migration.codecs import projection_head_state
 
 
 def require_materialized_turns(source):

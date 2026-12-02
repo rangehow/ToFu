@@ -22,7 +22,7 @@ mod pages;
 pub(crate) mod patch;
 mod pyjson;
 mod read;
-mod recover;
+pub(crate) mod recover;
 mod replay;
 mod segments;
 mod taskevents;

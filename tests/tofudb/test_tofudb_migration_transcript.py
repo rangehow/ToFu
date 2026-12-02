@@ -6,7 +6,7 @@ import tracemalloc
 import pytest
 
 from lib.storage.tofudb_migration import tofudb_migration_transcript as transcript
-from lib.storage_authority_sql.archived_message_codec import encode_archived_message_sequence_with_metrics
+from lib.storage.tofudb_migration.codecs import encode_archived_message_sequence_with_metrics
 from lib.storage.tofudb_migration.tofudb_migration_source import MigrationSourceError, SQLiteMigrationSource
 
 pytestmark = pytest.mark.unit

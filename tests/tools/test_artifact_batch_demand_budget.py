@@ -13,9 +13,6 @@ import pytest
 
 from lib.tasks_pkg.handlers import tool_result_artifacts as handler
 from lib.agent_core.storage_errors import StorageError
-from lib.storage_authority_sql.operations_pkg._artifacts import (
-    _tool_result_artifact_read, _tool_result_artifact_search,
-)
 from tests.tools.test_artifact_decoded_results import artifact_store as artifact_store, save
 from tests.tools.test_tool_result_artifact_batch import _invoke
 
@@ -31,12 +28,12 @@ def counted_repository(store, calls):
     def read(**arguments):
         with store.lock:
             calls.append(('read', dict(arguments)))
-            return _tool_result_artifact_read(store, {**arguments, 'now_ms': 2})
+            return store.read({**arguments, 'now_ms': 2})
 
     def search(**arguments):
         with store.lock:
             calls.append(('search', dict(arguments)))
-            return _tool_result_artifact_search(store, {**arguments, 'now_ms': 2})
+            return store.search({**arguments, 'now_ms': 2})
 
     return SimpleNamespace(read_range=read, search=search)
 
@@ -55,9 +52,9 @@ def test_mixed_batch_returns_every_requested_page_when_the_aggregate_fits(
     if not is_read:
         first['query'] = other['query'] = 'needle'
     arguments = [first] + [dict(other) for _ in range(7)]
-    query = _tool_result_artifact_read if is_read else _tool_result_artifact_search
+    query = artifact_store.read if is_read else artifact_store.search
     expected = {'status': 'ok', 'items': [
-        {'index': index, 'status': 'ok', **query(artifact_store, {
+        {'index': index, 'status': 'ok', **query({
             **item, 'user_id': 17, 'now_ms': 2, 'offset': 0, 'cursor': 0})}
         for index, item in enumerate(arguments)]}
     assert handler._model_tokens(operation, expected, '') < handler._RESPONSE_TOKEN_BUDGET
@@ -140,7 +137,7 @@ def test_refits_overlap_and_do_not_retry_or_reclassify_source_failures(
                  for reference in (good, failing, tiny, missing)]
     rendezvous, lock = Barrier(2), Lock()
     entered, calls = set(), []
-    query_source = _tool_result_artifact_read if is_read else _tool_result_artifact_search
+    query_source = artifact_store.read if is_read else artifact_store.search
 
     def query(**values):
         reference = values['artifact_ref']
@@ -155,8 +152,7 @@ def test_refits_overlap_and_do_not_retry_or_reclassify_source_failures(
             code = ('database_timeout' if retryable else
                     handler.CONTRACT['failures']['invalid_cursor']['storageCode'])
             raise StorageError(code, 'injected source failure', retryable=retryable)
-        with artifact_store.lock:
-            return query_source(artifact_store, {**values, 'now_ms': 2})
+        return query_source({**values, 'now_ms': 2})
 
     monkeypatch.setattr(handler, '_RESPONSE_TOKEN_BUDGET', 6000)
     result = _invoke(monkeypatch, operation,

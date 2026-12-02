@@ -34,7 +34,7 @@ from lib.storage.generated_tofudb_migration import (
     MAX_ATTEMPT_EVENT_DOCUMENT_BYTES, MAX_TURN_PRESENTATION_ID_CHARACTERS, OPERATOR_SESSION,
 )
 from lib.storage.generated_worker_job_contract import WORKER_JOB_STATES
-from lib.storage_authority_sql.schema import SCHEMA_VERSION
+from lib.storage.tofudb_migration.sql_schema import SCHEMA_VERSION
 from lib.storage.tofudb_migration.tofudb_migration_checkpoint import (
     MigrationBinding,
     MigrationCheckpoint,
@@ -2373,7 +2373,7 @@ def _turn_document(row: dict[str, Any]) -> dict[str, Any]:
     kind = _text(row['kind'])
     run_id = _text(row['run_id'] or '')
     status = _text(row['status'])
-    from lib.storage_authority_sql.projection_codec import (
+    from lib.storage.tofudb_migration.codecs import (
         ProjectionCodecError, decode_projection_from_storage,
     )
 
@@ -6067,7 +6067,7 @@ def _import_command_receipts_v2(source, session, checkpoint, *, batch_rows, afte
 
 def _storage_event_document(session, row: dict[str, Any]) -> dict[str, Any]:
     from lib.storage.errors import StorageError
-    from lib.storage_authority_sql.task_event_codec import decode_task_event_payload
+    from lib.storage.tofudb_migration.codecs import decode_task_event_payload
 
     try:
         # Large task events are stored in the SQL authority's private zlib
@@ -6185,8 +6185,9 @@ def _conversation_sync_event_envelope(source, row: dict[str, Any]) -> dict[str, 
     # An attempt.event row stores only an exact reference (`{}` plus the
     # sequence) to the imported Attempt event; the live reader rebuilds the
     # same envelope. The native restore needs that envelope, not the reference.
-    from lib.storage_authority_sql.operations_pkg._turns_core import (
-        _conversation_change_envelope)
+    from lib.storage.tofudb_migration.codecs import (
+        conversation_change_envelope as _conversation_change_envelope,
+    )
     sequence = _nonneg_int(attempt_sequence)
     turn_id = _text(row['turn_id']) if row['turn_id'] is not None else ''
     attempt_id = _text(row['attempt_id']) if row['attempt_id'] is not None else ''
@@ -6523,10 +6524,10 @@ def _import_attempts(source, session, checkpoint, *, batch_rows, after_verified_
 
 
 def _compaction_archive_document(row: dict[str, Any]) -> dict[str, Any]:
-    from lib.storage_authority_sql.archived_message_codec import (
+    from lib.storage.tofudb_migration.codecs import (
+        ProjectionCodecError,
         decode_archived_message_sequence_from_storage,
     )
-    from lib.storage_authority_sql.projection_codec import ProjectionCodecError
 
     if row['archive_scope']:
         raise MigrationImportError('child archive migration requires its invocation adapter')
@@ -6781,8 +6782,8 @@ def _import_chat_artifacts(
 def _tool_result_document(row: dict[str, Any]) -> dict[str, Any]:
     content = _text(row['content'])
     content_sha256 = _text(row['content_sha256'])
-    from lib.storage_authority_sql.operations_pkg._artifacts import (
-        _tool_result_content_digest,
+    from lib.storage.tofudb_migration.codecs import (
+        tool_result_content_digest as _tool_result_content_digest,
     )
     media_type = _text(row['media_type'] or 'text/plain')
     if _tool_result_content_digest(

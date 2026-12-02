@@ -24,11 +24,32 @@ import re
 import time
 from typing import Any, Iterator, Mapping
 
-from lib.storage_authority_sql.operations_pkg._project_brain import (
-    _empty_projection,
-    _fold_event,
-)
 from lib.storage.tofudb_migration.tofudb_migration_source import SQLiteMigrationSource
+
+_PROJECT_BRAIN_VERSION = 1
+
+
+def _empty_projection(owner_user_id: int, project_key: str) -> dict[str, Any]:
+    return {
+        'version': _PROJECT_BRAIN_VERSION,
+        'ownerUserId': owner_user_id,
+        'projectKey': project_key,
+        'headSequence': 0,
+        'checkpointSequence': 0,
+        'workItems': [],
+        'narratives': [],
+        'charter': {'decisions': []},
+        'checkers': [],
+        'watch': [],
+        'cursors': {},
+    }
+
+
+def _fold_legacy_migrated(
+    projection: dict[str, Any], sequence: int, watch: list[dict[str, Any]],
+) -> None:
+    projection['watch'] = [dict(item) for item in watch if isinstance(item, Mapping)]
+    projection['headSequence'] = sequence
 
 # Retired legacy authorities the fold consumes. ``storage_watch_runs`` is part
 # of the same retired family but carried no durable intent; it is listed so the
@@ -144,12 +165,7 @@ def _synthesize_document(
 ) -> dict[str, Any]:
     """Fold one watch bucket into the exact settled projection document."""
     projection = _empty_projection(owner_user_id, project_key)
-    _fold_event(projection, {
-        'projectSequence': 1,
-        'kind': 'legacy_migrated',
-        'timestamp': timestamp,
-        'payload': {'watch': list(watch)},
-    })
+    _fold_legacy_migrated(projection, 1, list(watch))
     canonical = json.dumps(projection, sort_keys=True, separators=(',', ':'))
     return {
         'owner_user_id': owner_user_id,

@@ -1,4 +1,4 @@
-"""Project-local checksum and fsync primitives for maintenance artifacts."""
+"""Project-local checksum and fsync primitives for offline migration artifacts."""
 
 from __future__ import annotations
 
@@ -118,6 +118,10 @@ def load_manifest(path: Path) -> dict[str, Any] | None:
 
 
 __all__ = [
-    'durable_tree_manifest', 'fsync_directory', 'fsync_file', 'load_manifest',
-    'sha256_file', 'write_json_durable',
+    'durable_tree_manifest',
+    'fsync_directory',
+    'fsync_file',
+    'load_manifest',
+    'sha256_file',
+    'write_json_durable',
 ]

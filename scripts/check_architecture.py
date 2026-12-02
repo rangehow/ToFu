@@ -173,10 +173,8 @@ _STORAGE_IMPORT_ROOTS = ("lib.storage",)
 _STORAGE_IMPORT_EXCLUDED_PREFIXES = ("lib.storage.tofudb_migration",)
 _STORAGE_LOAD_ROOTS = (
     "lib.storage",
-    "lib.storage_authority_sql.operations_pkg._archives",
-    "lib.storage_authority_sql.operations_pkg._turns_core",
 )
-_STORAGE_LAZY_ENTRY = "lib.storage_authority_sql.operations_pkg._archives"
+_STORAGE_LAZY_ENTRY = None
 
 # Deliberate runtime seams, not load-time edges. Storage metrics and warmup
 # use the shared instrumented executor; observability imports the agent worker
@@ -195,22 +193,6 @@ _STORAGE_RUNTIME_APPROVED_EDGES = {
     ("lib.storage.v2_client", "lib.observability"): (
         "lazy storage RPC metric recording; observability imports no execution at load",
         frozenset(),
-    ),
-    # Explicit child-invocation archive scopes are validated against the
-    # record authority. `_records` imports shared task-result/swarm contract
-    # projections at load; duplicating a narrower record read here would
-    # create a second record-access path. The edge is lazy (only an explicit
-    # archive_scope reaches it), so the exact targets are registered rather
-    # than hidden; any new execution target still fails the gate.
-    ("lib.storage_authority_sql.operations_pkg._archives",
-     "lib.storage_authority_sql.operations_pkg._invocations"): (
-        "child-invocation archive scope validation reuses the record authority",
-        frozenset({
-            "lib.swarm.message_contract",
-            "lib.swarm.persistence_contract",
-            "lib.task_replay.persistence_projection",
-            "lib.task_replay.task_result_checkpoint_contract",
-        }),
     ),
 }
 

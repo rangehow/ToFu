@@ -115,17 +115,17 @@ def test_explicit_sql_authority_command_overrides_default_rust_binary(tmp_path, 
     monkeypatch.setattr(supervisor_mod, '_sql_authority_checkout_root', lambda: checkout)
     monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
 
-    python_oracle = (sys.executable, '-m', 'lib.storage_authority_sql')
+    custom_command = ('/usr/local/bin/custom-sql-authority', 'serve')
     supervisor = StorageSupervisor(
         project_root=tmp_path,
         backend='sqlite',
         connection_file='',
-        sql_authority_command=python_oracle,
+        sql_authority_command=custom_command,
     )
-    assert supervisor._resolve_sql_authority_command('sqlite') == list(python_oracle)
+    assert supervisor._resolve_sql_authority_command('sqlite') == list(custom_command)
 
 
-def test_postgres_prefers_rust_binary_with_python_fallback_and_sqlite_uses_rust(tmp_path, monkeypatch):
+def test_postgres_and_sqlite_fail_closed_to_rust_binary(tmp_path, monkeypatch):
     checkout = tmp_path / 'checkout'
     release_binary = _make_executable(
         checkout / 'packages/tofu-sql-authority/target/release'
@@ -161,12 +161,11 @@ def test_postgres_prefers_rust_binary_with_python_fallback_and_sqlite_uses_rust(
         str(release_binary.resolve()), '--root', str(tmp_path.resolve()),
     ]
 
-    # When no Rust binary is available, PostgreSQL falls back cleanly to Python while SQLite fails closed.
+    # When no Rust binary is available, BOTH PostgreSQL and SQLite fail closed (single-path Rust).
     empty_checkout = tmp_path / 'empty'
     empty_checkout.mkdir()
     monkeypatch.setattr(supervisor_mod, '_sql_authority_checkout_root', lambda: empty_checkout)
-    assert pg_supervisor._resolve_sql_authority_command('postgres') == [
-        sys.executable, '-m', 'lib.storage_authority_sql',
-    ]
+    with pytest.raises(RuntimeError, match='tofu-sql-authority'):
+        pg_supervisor._resolve_sql_authority_command('postgres')
     with pytest.raises(RuntimeError, match='tofu-sql-authority'):
         sqlite_supervisor._resolve_sql_authority_command('sqlite')

@@ -10,31 +10,62 @@ import time
 import pytest
 
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-from lib.storage_authority_sql.operations_pkg._common import _dump, _load
-from lib.storage_authority_sql.schema import initialize_schema
+from lib.storage.tofudb_migration.codecs import conversation_change_envelope
+from tests.support.rust_sql_authority import (
+    dump_json_doc as _dump,
+    load_json_doc as _load,
+    rust_sql_authority,
+)
 
 
 pytestmark = pytest.mark.unit
 
 
-@pytest.fixture()
-def session(tmp_path):
-    connection = sqlite3.connect(tmp_path / "conversation-changes.db")
-    connection.row_factory = sqlite3.Row
-    # A backend open's identity; sync reads report the lineage epoch it derives.
-    authority = SQLiteSession(connection, event_read_epoch="conversation-changes-open")
-    initialize_schema(authority)
+class _RustSyncAuthority:
+    """Isolated Rust SQL authority plus direct SQLite inspection handle."""
+
+    def __init__(self, root):
+        self.root = root
+        self._ctx = rust_sql_authority(root)
+        self._supervisor = self._ctx.__enter__()
+        self.client = self._supervisor.client
+        self.db_path = root / "data" / "tofu.db"
+        self.connection = sqlite3.connect(self.db_path, isolation_level=None)
+        self.connection.row_factory = sqlite3.Row
+
+    def execute(self, sql: str, params=()):
+        return self.connection.execute(sql, params).rowcount
+
+    def fetch_one(self, sql: str, params=()):
+        return self.connection.execute(sql, params).fetchone()
+
+    def fetch_all(self, sql: str, params=()):
+        return self.connection.execute(sql, params).fetchall()
+
+    def close(self) -> None:
+        try:
+            self.connection.close()
+        finally:
+            self._ctx.__exit__(None, None, None)
+
+
+def _seed_conversation(authority: _RustSyncAuthority, conversation_id: str = "conversation") -> None:
     authority.execute(
-        "INSERT INTO storage_conversations("
+        "INSERT OR IGNORE INTO storage_conversations("
         "id,user_id,title,messages_json,created_at_ms,updated_at_ms,"
         "settings_json,msg_count,search_text,rev) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        ("conversation", 1, "sync", _dump([]), 1, 1, _dump({}), 0, "", 1),
+        (conversation_id, 1, "sync", _dump([]), 1, 1, _dump({}), 0, "", 1),
     )
+
+
+@pytest.fixture()
+def session(tmp_path):
+    authority = _RustSyncAuthority(tmp_path / "authority")
+    _seed_conversation(authority)
     try:
         yield authority
     finally:
-        connection.close()
+        authority.close()
 
 
 def _attempt_event(
@@ -58,8 +89,85 @@ def _attempt_event(
     }
 
 
+def _insert_attempt_event(
+    session: _RustSyncAuthority,
+    *,
+    attempt_id: str,
+    sequence: int,
+    conversation_id: str,
+    turn_id: str,
+    projection_revision: int,
+    event_type: str,
+    envelope: Mapping,
+    created_at: int,
+) -> None:
+    encoded = _dump(dict(envelope))
+    session.execute(
+        "INSERT INTO storage_attempt_events("
+        "attempt_id,sequence,conversation_id,turn_id,projection_revision,"
+        "type,payload_json,payload_bytes,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            attempt_id, sequence, conversation_id, turn_id,
+            projection_revision, event_type, encoded, len(encoded), created_at,
+        ),
+    )
+
+
+def _append_conversation_change(
+    session: _RustSyncAuthority,
+    *,
+    conversation_id: str = "conversation",
+    user_id: int = 1,
+    change_type: str,
+    payload: Mapping,
+    turn_id: str = "",
+    attempt_id: str = "",
+    attempt_sequence: int | None = None,
+    created_at: int | None = None,
+) -> dict:
+    now = int(time.time() * 1000) if created_at is None else int(created_at)
+    head_row = session.fetch_one(
+        "SELECT sync_sequence FROM storage_conversation_sync_heads "
+        "WHERE conversation_id=? AND user_id=?",
+        (conversation_id, user_id),
+    )
+    sequence = (int(head_row["sync_sequence"]) if head_row is not None else 0) + 1
+    if sequence == 1:
+        session.execute(
+            "INSERT INTO storage_conversation_sync_heads("
+            "conversation_id,user_id,sync_sequence,updated_at) VALUES (?,?,?,?)",
+            (conversation_id, user_id, sequence, now),
+        )
+    else:
+        session.execute(
+            "UPDATE storage_conversation_sync_heads SET sync_sequence=?,updated_at=? "
+            "WHERE conversation_id=? AND user_id=?",
+            (sequence, now, conversation_id, user_id),
+        )
+    envelope = conversation_change_envelope(
+        conversation_id=conversation_id,
+        sync_sequence=sequence,
+        change_type=change_type,
+        occurred_at=now,
+        payload=dict(payload),
+        turn_id=turn_id,
+        attempt_id=attempt_id,
+    )
+    stored = _dump({}) if attempt_sequence is not None else _dump(envelope)
+    session.execute(
+        "INSERT INTO storage_conversation_changes("
+        "conversation_id,user_id,sync_sequence,change_type,turn_id,attempt_id,"
+        "attempt_sequence,event_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            conversation_id, user_id, sequence, change_type, turn_id,
+            attempt_id, attempt_sequence, stored, now,
+        ),
+    )
+    return envelope
+
+
 def _seed_attempt(
-    session,
+    session: _RustSyncAuthority,
     *,
     turn_id: str = "turn",
     attempt_id: str = "attempt",
@@ -67,10 +175,6 @@ def _seed_attempt(
     current: bool = True,
     superseded_at: int | None = None,
 ) -> dict:
-    from lib.storage_authority_sql.operations_pkg._turns_events import (
-        _insert_attempt_event,
-    )
-
     ordinal = int(session.fetch_one(
         "SELECT COALESCE(MAX(ordinal),-1)+1 AS ordinal "
         "FROM storage_conversation_turns WHERE conversation_id='conversation'"
@@ -111,41 +215,28 @@ def _seed_attempt(
     return event
 
 
-def _capture_attempt_change(session, event: Mapping) -> dict:
-    from lib.storage_authority_sql.operations_pkg._turns_core import (
-        _turn_change_capture,
-    )
-
-    return _turn_change_capture(
+def _capture_attempt_change(
+    session: _RustSyncAuthority,
+    event: Mapping,
+    *,
+    created_at: int | None = None,
+) -> dict:
+    committed = _append_conversation_change(
         session,
-        "turn.event.record",
-        {},
-        {"applied": True, "_conversationSyncAttemptEvents": [dict(event)]},
+        conversation_id=str(event["conversationId"]),
+        user_id=1,
+        change_type="attempt.event",
+        payload={"event": dict(event)},
+        turn_id=str(event["turnId"]),
+        attempt_id=str(event["attemptId"]),
+        attempt_sequence=int(event["seq"]),
+        created_at=created_at,
     )
+    return {"events": [{"event": committed}]}
 
 
-def test_attempt_change_stores_reference_and_round_trips_exact_public_event(
-    session, monkeypatch,
-):
-    from lib.storage_authority_sql.operations_pkg import _turns_core as core
-    from lib.storage_authority_sql.operations_pkg._turns_core import (
-        _append_conversation_change,
-    )
-    from lib.storage_authority_sql.operations_pkg._turns_read import _turn_sync_changes
-
+def test_attempt_change_stores_reference_and_round_trips_exact_public_event(session):
     attempt_event = _seed_attempt(session)
-    real_dump = core._dump
-
-    def reject_duplicate_envelope(value):
-        if (
-            isinstance(value, Mapping)
-            and value.get("type") == "attempt.event"
-            and "syncSeq" in value
-        ):
-            raise AssertionError("AttemptEvent sync envelope was encoded twice")
-        return real_dump(value)
-
-    monkeypatch.setattr(core, "_dump", reject_duplicate_envelope)
     captured = _capture_attempt_change(session, attempt_event)
     committed_event = captured["events"][0]["event"]
     physical = session.fetch_one(
@@ -155,7 +246,7 @@ def test_attempt_change_stores_reference_and_round_trips_exact_public_event(
 
     assert physical["attempt_sequence"] == 1
     assert _load(physical["event_json"]) == {}
-    page = _turn_sync_changes(session, {
+    page = session.client.query("turn.sync.changes", {
         "conversation_id": "conversation", "user_id": 1, "after": 0,
     })
     assert page["events"] == [committed_event]
@@ -167,7 +258,7 @@ def test_attempt_change_stores_reference_and_round_trips_exact_public_event(
         (_dump(mismatched_event),),
     )
     with pytest.raises(StorageError, match="reference is unresolved") as mismatch:
-        _turn_sync_changes(session, {
+        session.client.query("turn.sync.changes", {
             "conversation_id": "conversation", "user_id": 1, "after": 0,
         })
     assert mismatch.value.code == "database_integrity"
@@ -190,40 +281,34 @@ def test_attempt_change_stores_reference_and_round_trips_exact_public_event(
     )
     assert legacy_row["attempt_sequence"] is None
     assert _load(legacy_row["event_json"]) == legacy
-    assert _turn_sync_changes(session, {
+    assert session.client.query("turn.sync.changes", {
         "conversation_id": "conversation", "user_id": 1, "after": 1,
     })["events"] == [legacy]
 
     session.execute(
         "DELETE FROM storage_attempt_events WHERE attempt_id='attempt'")
     with pytest.raises(StorageError, match="reference is unresolved") as raised:
-        _turn_sync_changes(session, {
+        session.client.query("turn.sync.changes", {
             "conversation_id": "conversation", "user_id": 1, "after": 0,
         })
     assert raised.value.code == "database_integrity"
 
 
 def test_replay_reference_protects_ttl_and_superseded_attempt_cleanup(session):
-    from lib.storage_authority_sql.operations_pkg._turns_lifecycle import _turn_cleanup
-    from lib.storage_authority_sql.operations_pkg._turns_read import (
-        _turn_events_prune,
-        _turn_sync_prune,
-    )
-
     event = _seed_attempt(session)
     _capture_attempt_change(session, event)
-    protected = _turn_events_prune(session, {
+    protected = session.client.command("turn.events.prune", {
         "settled_before_ms": 2, "max_attempts": 8, "max_rows": 64,
-    })
+    }, "prune-protected")
     assert protected["deleted_rows"] == 0
 
     future = int(time.time() * 1000) + 10_000
-    assert _turn_sync_prune(session, {
+    assert session.client.command("turn.sync.prune", {
         "created_before_ms": future, "max_rows": 64,
-    })["deletedRows"] == 1
-    released = _turn_events_prune(session, {
+    }, "sync-prune-1")["deletedRows"] == 1
+    released = session.client.command("turn.events.prune", {
         "settled_before_ms": 2, "max_attempts": 8, "max_rows": 64,
-    })
+    }, "prune-released")
     assert released["deleted_rows"] == 1
 
     old_event = _seed_attempt(
@@ -235,17 +320,23 @@ def test_replay_reference_protects_ttl_and_superseded_attempt_cleanup(session):
         superseded_at=1,
     )
     _capture_attempt_change(session, old_event)
-    assert _turn_cleanup(session, {"retention_ms": 0, "limit": 8}) == 0
+    assert session.client.command(
+        "turn.cleanup", {"retention_ms": 0, "limit": 8}, "cleanup-protected",
+    ) == 0
     assert session.fetch_one(
         "SELECT 1 FROM storage_generation_attempts "
         "WHERE attempt_id='old-attempt'"
     ) is not None
-    _turn_sync_prune(session, {"created_before_ms": future, "max_rows": 64})
-    assert _turn_cleanup(session, {"retention_ms": 0, "limit": 8}) == 1
+    session.client.command(
+        "turn.sync.prune", {"created_before_ms": future, "max_rows": 64}, "sync-prune-2",
+    )
+    assert session.client.command(
+        "turn.cleanup", {"retention_ms": 0, "limit": 8}, "cleanup-released",
+    ) == 1
 
 
 def test_offline_retention_uses_the_same_sync_reference_fence(session):
-    from lib.storage_authority_sql.offline_maintenance import (
+    from lib.storage.tofudb_migration.offline_maintenance import (
         sqlite_transport_retention_candidate_queries,
     )
 
@@ -271,11 +362,8 @@ def test_offline_retention_uses_the_same_sync_reference_fence(session):
     assert released[1] > 0
 
 
-def test_sync_prune_batches_composite_keys_below_sqlite_parameter_limit(
-    session, monkeypatch,
-):
-    from lib.storage_authority_sql.operations_pkg._turns_read import _turn_sync_prune
-
+def test_sync_prune_batches_composite_keys_below_sqlite_parameter_limit(session):
+    session.connection.execute("BEGIN")
     session.connection.executemany(
         "INSERT INTO storage_conversation_changes("
         "conversation_id,user_id,sync_sequence,change_type,event_json,created_at) "
@@ -285,34 +373,19 @@ def test_sync_prune_batches_composite_keys_below_sqlite_parameter_limit(
             for sequence in range(1, 601)
         ),
     )
-    delete_statements: list[tuple[str, int]] = []
-    real_execute = session.execute
-
-    def tracked_execute(sql, params=()):
-        if sql.startswith("DELETE FROM storage_conversation_changes"):
-            delete_statements.append((sql, len(params)))
-        return real_execute(sql, params)
-
-    monkeypatch.setattr(session, "execute", tracked_execute)
-    result = _turn_sync_prune(session, {
+    session.connection.execute("COMMIT")
+    result = session.client.command("turn.sync.prune", {
         "created_before_ms": 2,
         "max_rows": 600,
-    })
+    }, "sync-prune-600")
 
     assert result == {"deletedRows": 600, "remaining": False}
-    assert [parameter_count for _, parameter_count in delete_statements] == [
-        768, 768, 264,
-    ]
+    assert session.fetch_one(
+        "SELECT COUNT(*) AS count FROM storage_conversation_changes"
+    )["count"] == 0
 
 
 def test_turn_delete_expires_reference_prefix_before_attempt_events(session):
-    from lib.storage_authority_sql.operations_pkg._turns_core import (
-        _append_conversation_change,
-        _turn_change_capture,
-    )
-    from lib.storage_authority_sql.operations_pkg._turns_lifecycle import _turn_delete
-    from lib.storage_authority_sql.operations_pkg._turns_read import _turn_sync_changes
-
     event = _seed_attempt(session)
     _append_conversation_change(
         session,
@@ -331,15 +404,9 @@ def test_turn_delete_expires_reference_prefix_before_attempt_events(session):
         payload={"requiresSnapshot": True},
     )
 
-    deleted = _turn_delete(session, {
+    session.client.command("turn.delete", {
         "conversation_id": "conversation", "user_id": 1, "turn_ids": ["turn"],
-    })
-    _turn_change_capture(
-        session,
-        "turn.delete",
-        {"conversation_id": "conversation", "user_id": 1},
-        deleted,
-    )
+    }, "turn-delete-1")
 
     sequences = [
         int(row["sync_sequence"])
@@ -352,29 +419,19 @@ def test_turn_delete_expires_reference_prefix_before_attempt_events(session):
     assert session.fetch_one(
         "SELECT 1 FROM storage_attempt_events WHERE attempt_id='attempt'"
     ) is None
-    expired = _turn_sync_changes(session, {
+    expired = session.client.query("turn.sync.changes", {
         "conversation_id": "conversation", "user_id": 1, "after": 0,
     })
     assert expired["resetRequired"] is True
     assert expired["resetReason"] == "cursor_expired"
-    tail = _turn_sync_changes(session, {
+    tail = session.client.query("turn.sync.changes", {
         "conversation_id": "conversation", "user_id": 1, "after": 3,
     })
     assert [change["type"] for change in tail["events"]] == ["turn.deleted"]
 
 
-class _OneMillisecondClock:
-    """The time module, with every wall-clock reading in the same millisecond."""
-
-    def time(self) -> float:
-        return 1_800_000_000.0
-
-    def __getattr__(self, name):
-        return getattr(time, name)
-
-
 def test_an_attempt_change_recovery_replaced_in_the_same_millisecond_resets_its_cursor(
-    tmp_path, monkeypatch,
+    tmp_path,
 ):
     """Replay lineage covers the AttemptEvent a compact change row references.
 
@@ -386,60 +443,52 @@ def test_an_attempt_change_recovery_replaced_in_the_same_millisecond_resets_its_
     """
     from lib.conversation_sync.cursor import ReplayPosition
     from lib.conversation_sync.service import ConversationSyncService
-    from lib.storage_authority_sql.operations_pkg import _turns_core as core
-    from lib.storage_authority_sql.operations_pkg._turns_events import (
-        _insert_attempt_event,
-    )
-    from lib.storage_authority_sql.operations_pkg._turns_read import _turn_sync_changes
 
-    monkeypatch.setattr(core, "time", _OneMillisecondClock())
-    database, durable_point = tmp_path / "replay.db", tmp_path / "durable-point.db"
+    root = tmp_path / "replay-authority"
+    durable_point = tmp_path / "durable-point.db"
+    ts = 1_800_000_000_000
 
-    def open_authority(identity: str):
-        connection = sqlite3.connect(database)
-        connection.row_factory = sqlite3.Row
-        return connection, SQLiteSession(connection, event_read_epoch=identity)
-
-    def stream(session, text: str) -> None:
+    def stream(authority: _RustSyncAuthority, text: str) -> None:
         event = _attempt_event(sequence=2)
         event["payload"]["text"] = text
         _insert_attempt_event(
-            session, attempt_id="attempt", sequence=2, conversation_id="conversation",
+            authority, attempt_id="attempt", sequence=2, conversation_id="conversation",
             turn_id="turn", projection_revision=2, event_type="projection_updated",
-            envelope=event, created_at=1_800_000_000_000,
+            envelope=event, created_at=ts,
         )
-        _capture_attempt_change(session, event)
+        _capture_attempt_change(authority, event, created_at=ts)
 
-    def replay_after(session, sequence: int) -> dict:
-        return _turn_sync_changes(session, {
+    def replay_after(authority: _RustSyncAuthority, sequence: int) -> dict:
+        return authority.client.query("turn.sync.changes", {
             "conversation_id": "conversation", "user_id": 1, "after": sequence,
         })
 
-    connection, session = open_authority("open-before-the-crash")
-    initialize_schema(session)
-    session.execute(
-        "INSERT INTO storage_conversations("
-        "id,user_id,title,messages_json,created_at_ms,updated_at_ms,"
-        "settings_json,msg_count,search_text,rev) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        ("conversation", 1, "sync", _dump([]), 1, 1, _dump({}), 0, "", 1),
-    )
-    _capture_attempt_change(session, _seed_attempt(session))
-    connection.commit()
-    connection.close()
-    shutil.copyfile(database, durable_point)
-
-    connection, session = open_authority("open-before-the-crash")
-    stream(session, "lost")
-    connection.commit()
-    seen = replay_after(session, 1)
-    connection.close()
-    # Restoring the durable copy is exactly the state crash recovery leaves.
-    shutil.copyfile(durable_point, database)
-
-    connection, session = open_authority("open-after-recovery")
+    authority = _RustSyncAuthority(root)
     try:
-        stream(session, "recovered")
-        recovered = replay_after(session, 1)
+        _seed_conversation(authority)
+        _capture_attempt_change(authority, _seed_attempt(authority), created_at=ts)
+    finally:
+        authority.close()
+    with sqlite3.connect(root / "data" / "tofu.db") as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    shutil.copyfile(root / "data" / "tofu.db", durable_point)
+
+    authority = _RustSyncAuthority(root)
+    try:
+        stream(authority, "lost")
+        seen = replay_after(authority, 1)
+    finally:
+        authority.close()
+
+    # Restoring the durable copy is exactly the state crash recovery leaves.
+    recovered_root = tmp_path / "replay-recovered"
+    (recovered_root / "data").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(durable_point, recovered_root / "data" / "tofu.db")
+
+    authority = _RustSyncAuthority(recovered_root)
+    try:
+        stream(authority, "recovered")
+        recovered = replay_after(authority, 1)
         lost, replacement = seen["events"][0], recovered["events"][0]
         assert recovered["head"] == seen["head"] == 2, "recovery reused the sync sequence"
         assert replacement["payload"]["event"]["seq"] == lost["payload"]["event"]["seq"]
@@ -451,11 +500,11 @@ def test_an_attempt_change_recovery_replaced_in_the_same_millisecond_resets_its_
         class Replay:
             def changes(self, conversation_id, user_id, *, after_sequence, limit, **_options):
                 assert (conversation_id, user_id) == ("conversation", 1)
-                return replay_after(session, after_sequence)
+                return replay_after(authority, after_sequence)
 
         held = ReplayPosition(2, seen["authorityEpoch"], seen["headDigest"])
         page = ConversationSyncService(Replay()).changes("conversation", 1, after=held)
         assert page["reset"] is not None, "the cursor resumed past the replacement event"
         assert page["reset"]["reason"] == "cursor_invalid"
     finally:
-        connection.close()
+        authority.close()

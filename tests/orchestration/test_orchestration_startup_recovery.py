@@ -41,42 +41,15 @@ def test_startup_recovery_uses_cross_owner_maintenance_operation():
 
 
 def test_cross_owner_recovery_is_maintenance_not_user_command():
-    from lib.storage_authority_sql.operation_domains.workflows import OPERATIONS
+    from tests.support.rust_sql_authority import operations_for_domain
 
+    OPERATIONS = operations_for_domain('workflows')
     system_recovery = OPERATIONS[
         'orchestration.run.retire_interrupted_all']
     owner_recovery = OPERATIONS['orchestration.run.retire_interrupted']
     assert system_recovery.kind == 'maintenance'
     assert system_recovery.receipt_required is False
     assert owner_recovery.kind == 'command'
-
-
-def test_cross_owner_handler_has_no_synthetic_personal_owner():
-    from lib.storage_authority_sql.operations_pkg._runs import (
-        _orchestration_run_retire_all,
-    )
-
-    class Session:
-        statement = ''
-        params = ()
-
-        def fetch_all(self, statement, params):
-            self.statement = statement
-            self.params = params
-            return []
-
-        def execute(self, statement, params):
-            self.statement = statement
-            self.params = params
-            return 3
-
-    session = Session()
-    assert _orchestration_run_retire_all(
-        session, {'error': {'kind': 'restart'}}) == {'retired': 0, 'candidates': []}
-    assert 'user_id = ?' not in session.statement
-    assert 'tenant_id = ?' not in session.statement
-    assert 'continuity_pending = 1' in session.statement
-    assert not any(value == 1 for value in session.params)
 
 
 def test_real_sidecar_retires_active_runs_across_owner_and_tenant_boundaries(

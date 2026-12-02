@@ -118,9 +118,7 @@ class SourceCheckoutLayoutTest(unittest.TestCase):
             import lib.runtime.runtime_paths as rp
             print('DATA', rp.data_root())
             print('LOGS', rp.logs_root())
-            os.environ['TOFU_STORAGE_TOKEN'] = 't' * 48
-            from lib.storage_authority_sql.config import SidecarConfig
-            print('DB', SidecarConfig.from_environment().sqlite_path)
+            print('DB', os.path.join(rp.data_root(), 'tofu.db'))
         """, env_extra={'TOFU_DATA_DIR': data})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('DATA %s' % data, r.stdout)

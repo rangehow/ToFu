@@ -55,6 +55,16 @@ enum Command {
         dsn_file: Option<PathBuf>,
         json_output: bool,
     },
+    InitSqlite {
+        db: PathBuf,
+        json_output: bool,
+    },
+    SettleSource {
+        db: PathBuf,
+        execute: bool,
+        max_rows: i64,
+        json_output: bool,
+    },
     ResolveSqliteAuthority {
         root: Option<PathBuf>,
         data_dir: Option<PathBuf>,
@@ -278,6 +288,54 @@ where
                 return Err("pg-migrate requires --dsn or --dsn-file".into());
             }
             return Ok(Command::PgMigrate { dsn, dsn_file, json_output });
+        }
+        "init-sqlite" => {
+            let mut db = None;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(v) = parse_flag_value(&items, &mut index, "--db")? {
+                    db = Some(PathBuf::from(v));
+                } else if items[index] == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {:?}", items[index]));
+                }
+            }
+            let Some(db) = db else {
+                return Err("init-sqlite requires --db".into());
+            };
+            return Ok(Command::InitSqlite { db, json_output });
+        }
+        "settle-source" => {
+            let mut db = None;
+            let mut execute = false;
+            let mut max_rows: i64 = 8;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(v) = parse_flag_value(&items, &mut index, "--db")? {
+                    db = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--max-rows")? {
+                    max_rows = v.trim().parse::<i64>().map_err(|_| "--max-rows must be a positive integer")?;
+                    if max_rows < 1 {
+                        return Err("--max-rows must be a positive integer".into());
+                    }
+                } else if items[index] == "--execute" {
+                    execute = true;
+                    index += 1;
+                } else if items[index] == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {:?}", items[index]));
+                }
+            }
+            let Some(db) = db else {
+                return Err("settle-source requires --db".into());
+            };
+            return Ok(Command::SettleSource { db, execute, max_rows, json_output });
         }
         "resolve-sqlite-authority" => {
             let mut root = None;
@@ -1169,6 +1227,10 @@ fn main() {
                 .map(|version| json!({"ok": true, "backend": "postgres", "schema_version": version}));
             emit_maintenance_result(outcome, json_output)
         }
+        Command::InitSqlite { db, json_output } => emit_maintenance_result(maintenance::init_sqlite(&db), json_output),
+        Command::SettleSource { db, execute, max_rows, json_output } => {
+            emit_maintenance_result(maintenance::settle_source(&db, execute, max_rows), json_output)
+        }
         Command::ResolveSqliteAuthority { root, data_dir, db, json_output } => {
             let outcome = if let Some(explicit) = db {
                 let resolved = std::fs::canonicalize(&explicit).unwrap_or(explicit);
@@ -1383,6 +1445,19 @@ mod tests {
             Ok(Command::PgMigrate {
                 dsn: Some("postgresql://127.0.0.1/tofu".into()),
                 dsn_file: None,
+                json_output: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["init-sqlite", "--db", "/tmp/p/data/tofu.db", "--json"]),
+            Ok(Command::InitSqlite { db: PathBuf::from("/tmp/p/data/tofu.db"), json_output: true })
+        );
+        assert_eq!(
+            parse_args(["settle-source", "--db", "/tmp/p/data/tofu.db", "--execute", "--max-rows", "16", "--json"]),
+            Ok(Command::SettleSource {
+                db: PathBuf::from("/tmp/p/data/tofu.db"),
+                execute: true,
+                max_rows: 16,
                 json_output: true,
             })
         );

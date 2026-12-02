@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from lib.storage_authority_sql import durability
+from lib.storage.tofudb_migration import durability
 from lib.storage.generated_tofudb_migration import MAX_CURSOR_BYTES, MAX_DOMAINS
 from lib.storage.tofudb_migration.tofudb_migration_checkpoint import (
     MigrationBinding, MigrationCheckpoint, MigrationCheckpointError,
@@ -185,7 +185,7 @@ def test_process_exit_without_cleanup_resumes_verified_progress(tmp_path, bindin
     script = '''
 import json, os, sys
 from pathlib import Path
-from lib.storage_authority_sql import durability
+from lib.storage.tofudb_migration import durability
 from lib.storage.tofudb_migration.tofudb_migration_checkpoint import MigrationBinding, MigrationCheckpoint
 checkpoint = MigrationCheckpoint(Path(sys.argv[1]), MigrationBinding(**json.loads(sys.argv[2])))
 phase = sys.argv[3]

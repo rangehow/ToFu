@@ -198,37 +198,21 @@ if __name__ == '__main__':
     unittest.main()
 
 
-def test_payloads_are_accepted_by_the_real_authority_and_emit_no_warnings(caplog):
-    """The declared warm-up reads pass the authority's own admission.
+def test_payloads_are_accepted_by_the_real_authority_and_emit_no_warnings(caplog, tmp_path):
+    """The declared warm-up reads pass the real Rust SQL authority's admission.
 
-    The acceptance evidence for the owner-identity fix: the real operation
-    handlers (not a fake client) must warm every declared family and emit no
+    The acceptance evidence for the owner-identity fix: the real Rust authority
+    (not a fake client) must warm every declared family and emit no
     ``warm-up read failed`` WARNING.
     """
     import logging
-    import sqlite3
 
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql.operations import resolve_operation_contract
-    from lib.storage_authority_sql.schema import initialize_schema
+    from tests.support.rust_sql_authority import rust_sql_authority
 
-    connection = sqlite3.connect(':memory:', check_same_thread=False)
-    connection.row_factory = sqlite3.Row
-    session = SQLiteSession(connection)
-    initialize_schema(session)
-
-    class _AuthorityClient:
-        def query(self, operation, payload, deadline=None):
-            _receipt, execute, _timeout = resolve_operation_contract(
-                operation, 'query', payload)
-            return execute(session)
-
-    try:
+    with rust_sql_authority(tmp_path) as authority:
         with caplog.at_level(logging.WARNING, logger='lib.storage.warmup'):
             stats = warmup.run_warmup_pass(
-                _AuthorityClient(), deadline_seconds=10.0, budget_seconds=60.0)
-    finally:
-        connection.close()
+                authority.client, deadline_seconds=10.0, budget_seconds=60.0)
     assert stats['failed'] == []
     assert len(stats['warmed']) == len(warmup._operations(1))
     assert not [record for record in caplog.records

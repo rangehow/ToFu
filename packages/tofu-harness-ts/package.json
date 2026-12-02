@@ -1,0 +1,46 @@
+{
+  "name": "@tofu/harness-db",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript/Node.js SDK for tofu-harness-db — O(1) COW writable agent branches, atomic execution frames, certified O(delta) context cursors, crash frontier recovery, and transactional BM25+HNSW hybrid memory",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "keywords": [
+    "tofu",
+    "harness-db",
+    "ai-agents",
+    "agent-harness",
+    "agent-memory",
+    "hybrid-search",
+    "bm25",
+    "hnsw",
+    "cow-btree",
+    "checkpoints",
+    "langgraph",
+    "claude-agent-sdk",
+    "vercel-ai-sdk",
+    "mastra",
+    "sse"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/integration.test.mjs"
+  }
+}

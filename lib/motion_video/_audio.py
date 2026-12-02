@@ -1,60 +1,23 @@
-"""lib/motion_video/_audio.py — TTS narration + audio/video mux (P2 音画合成).
-
-The audio half of the motion-video pipeline, reusing :mod:`lib.tts` (the
-paper-podcast chain's provider-agnostic TTS) and :mod:`._gates` probing:
-
-  * :func:`synthesize_scene_narrations` — per-scene narration WAVs with
-    sentence-boundary chunking, per-chunk retry, cooperative abort, and the
-    **alignment** contract (parameterized so the strategy is a config flip,
-    not a rewrite):
-
-      - ``'loose'`` (default, audio-led): each scene's *target* duration is
-        ``max(srt_duration, audio_duration + tail_pad)`` — short audio is
-        silence-padded to the SRT duration; long audio EXTENDS the scene
-        (the caller re-renders that scene with the adjusted
-        ``data-duration``; trailing time renders as hold/outro per the
-        composition contract).
-      - ``'strict'`` (srt-led): the scene duration is fixed to the SRT span;
-        audio longer than the span is reported as ``overflow`` (the caller
-        shortens the scene text or raises the TTS speed) — we never
-        time-stretch audio.
-
-  * :func:`concat_narrations` — scene WAVs → one narration WAV. Scene WAVs
-    already fill their complete program spans, so the engine adds no second
-    inter-scene pause (callers may still request one explicitly).
-  * :func:`mux_audio_video` — final silent MP4 + narration → final MP4 with
-    an AAC track (optional loudnorm single pass), atomic write, probe
-    verified (audio present, duration preserved).
-
-Graceful degrade (owner directive, same as podcast): with no tts-capable
-slot the narration step reports ``degraded`` and the pipeline ships the
-silent video instead of dying.
-"""
+"""lib/motion_video/_audio.py — TTS narration + audio/video mux (Rust-backed contracts/chunking/planning; thin TTS/FFmpeg I/O)."""
 
 from __future__ import annotations
 
 import hashlib
 import math
 import os
-import re
 import threading
 
 from lib.log import get_logger
+from lib.slides._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
 __all__ = ['NarrationAborted', 'synthesize_scene_narrations',
            'concat_narrations', 'mux_audio_video']
 
-#: Silence appended after each scene's narration (loose mode) so the audio
-#: never hard-cuts against the scene boundary.
 _DEFAULT_TAIL_PAD = 0.35
-#: Scene WAVs already include tail padding up to ``target_duration``. Adding a
-#: second pause here lengthens the audio beyond the video and breaks alignment.
 _SCENE_PAUSE_MS = 0
-#: Pause inserted between chunks within one scene.
 _CHUNK_PAUSE_MS = 150
-#: Per-chunk synthesis attempts (transient provider hiccups).
 _CHUNK_RETRIES = 2
 _MAX_NARRATION_SCENES = 16
 _MAX_NARRATION_CHUNKS = 64
@@ -63,8 +26,6 @@ _MAX_SCENE_AUDIO_BYTES = 32 * 1024 * 1024
 _MAX_NARRATION_DISK_BYTES = 192 * 1024 * 1024
 _MAX_SCENE_ID_CHARS = 128
 _NARRATION_MANIFEST_VERSION = 2
-
-_SENTENCE_END_RE = re.compile(r'[。！？!?；;…\n]|\.(?:\s|$)')
 
 
 class NarrationAborted(Exception):
@@ -75,57 +36,36 @@ class _NarrationBudgetExceeded(Exception):
     """Raised when provider output exceeds a declared narration boundary."""
 
 
+def _json_safe_num(val):
+    if isinstance(val, float) and not math.isfinite(val):
+        return str(val)
+    return val
+
+
 def _manifest_request_contract(*, voice, speed, alignment: str,
                                tail_pad: float) -> dict:
     """Canonical inputs that decide whether persisted narration is reusable."""
-    try:
-        normalised_speed = None if speed is None else float(speed)
-        normalised_tail_pad = float(tail_pad)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError('speed and tail_pad must be finite numbers') from exc
-    if normalised_speed is not None and not math.isfinite(normalised_speed):
-        raise ValueError('speed must be finite')
-    if not math.isfinite(normalised_tail_pad) or normalised_tail_pad < 0:
-        raise ValueError('tail_pad must be a finite non-negative number')
-    return {
-        'voice': str(voice or ''),
-        'speed': normalised_speed,
+    return dict(_rust_call('motion_audio_manifest_request_contract', {
+        'voice': voice,
+        'speed': _json_safe_num(speed),
         'alignment': str(alignment),
-        'tail_pad': normalised_tail_pad,
-    }
+        'tail_pad': _json_safe_num(tail_pad),
+    }))
 
 
 def _scene_text_sha256(text) -> str:
     """Hash the exact normalised text sent to TTS (never persist the text)."""
-    return hashlib.sha256(
-        str(text or '').strip().encode('utf-8')).hexdigest()
+    return str(_rust_call('motion_audio_scene_text_sha256', {
+        'text': '' if text is None else str(text),
+    }))
 
 
 def _chunk_text(text: str, max_chars: int) -> list[str]:
-    """Split narration text on sentence boundaries, ≤ ``max_chars`` per chunk.
-
-    Long sentences with no boundary are hard-split at ``max_chars``.
-    Mirrors the podcast chain's chunking contract (same provider input
-    limit), kept local so motion_video doesn't import from lib.paper.
-    """
-    text = (text or '').strip()
-    if not text:
-        return []
-    chunks: list[str] = []
-    rest = text
-    while rest:
-        if len(rest) <= max_chars:
-            chunks.append(rest)
-            break
-        window = rest[:max_chars]
-        cut = -1
-        for m in _SENTENCE_END_RE.finditer(window):
-            cut = m.end()
-        if cut <= 0:
-            cut = max_chars
-        chunks.append(rest[:cut].strip())
-        rest = rest[cut:].strip()
-    return [c for c in chunks if c]
+    """Split narration text on sentence boundaries, <= ``max_chars`` per chunk."""
+    return list(_rust_call('motion_audio_chunk_text', {
+        'text': str(text or ''),
+        'max_chars': int(max_chars),
+    }))
 
 
 def _atomic_write(path: str, data: bytes) -> None:
@@ -135,7 +75,7 @@ def _atomic_write(path: str, data: bytes) -> None:
 
 def _synth_chunk_with_retry(chunk: str, *, voice, fmt, speed,
                             abort_event=None, synthesize_fn=None) -> bytes:
-    import lib.tts as _tts  # facade — resolves through lib.tts for test seams
+    import lib.tts as _tts
     synthesize_fn = synthesize_fn or _tts.synthesize
     last: Exception | None = None
     for attempt in range(1, _CHUNK_RETRIES + 1):
@@ -162,23 +102,7 @@ def synthesize_scene_narrations(
         owner_user_id: int | None = None,
         tenant_id: str | None = None,
         _synthesize_fn=None) -> dict:
-    """Synthesize per-scene narration WAVs + the alignment manifest.
-
-    Args:
-        scenes: storyboard scenes (``id`` / ``start`` / ``end`` / ``text``).
-        out_dir: directory for ``<scene-id>.wav`` outputs (created).
-        voice / speed: TTS overrides (None → data/config/tts.json defaults).
-        alignment: ``'loose'`` (audio-led, default) or ``'strict'`` (srt-led).
-        tail_pad: seconds of silence appended after narration (loose mode).
-        abort_event: optional threading.Event — checked between chunks.
-        on_scene_done: optional ``fn(index, total, scene_id)`` called as each
-            scene's narration is settled (P-UX3 per-scene progress events).
-
-    Returns ``{'ok', 'degraded', 'alignment', 'scenes': [{scene_id, wav,
-    text_chars, audio_duration, srt_duration, target_duration, overflow}]}``.
-    Per-scene ``target_duration`` is what the scene's ``data-duration``
-    must become (== srt duration in strict mode or when audio fits).
-    """
+    """Synthesize per-scene narration WAVs + the alignment manifest."""
     import lib.tts as _tts
 
     if alignment not in ('loose', 'strict'):
@@ -205,14 +129,47 @@ def synthesize_scene_narrations(
                 'detail': 'no tts-capable slot configured (Settings → providers); '
                           'delivering the silent video path instead'}
 
+    if abort_event is not None and abort_event.is_set():
+        first_id = str((scenes[0] if isinstance(scenes[0], dict) else {}).get('id', '?'))
+        raise NarrationAborted('aborted before scene ' + first_id)
+
     os.makedirs(out_dir, exist_ok=True)
     max_chars = _tts.max_input_chars()
-    results: list[dict] = []
+
+    safe_scenes = []
+    for sc in scenes:
+        if isinstance(sc, dict):
+            cleaned = dict(sc)
+            for k in ('start', 'end'):
+                if k in cleaned:
+                    cleaned[k] = _json_safe_num(cleaned[k])
+            safe_scenes.append(cleaned)
+        else:
+            safe_scenes.append({})
+
+    plan_res = _rust_call('motion_audio_plan_scenes', {
+        'scenes': safe_scenes,
+        'max_chars': int(max_chars),
+    })
+    if not plan_res.get('ok'):
+        return {
+            'ok': False,
+            'degraded': bool(plan_res.get('degraded', False)),
+            'detail': str(plan_res.get('detail') or 'narration plan failed'),
+        }
+
+    results: list[dict] = list(plan_res.get('entries') or [])
     silent_entries: list[tuple[int, dict]] = []
-    voiced_plans = []
-    total_chunks = 0
+    for idx in plan_res.get('silent_indexes') or []:
+        entry = results[int(idx)]
+        logger.info('[MotionVideo] scene %s has no text — silence only', entry['scene_id'])
+        silent_entries.append((int(idx), entry))
+    voiced_plans = [
+        (int(vp['scene_index']), str(vp['scene_id']), float(vp['srt_dur']),
+         results[int(vp['scene_index'])], list(vp['chunks']))
+        for vp in (plan_res.get('voiced_plans') or [])
+    ]
     completed_count = 0
-    seen_scene_ids: set[str] = set()
 
     def _scene_settled(scene_id: str) -> None:
         nonlocal completed_count
@@ -223,48 +180,6 @@ def synthesize_scene_narrations(
             on_scene_done(completed_count, len(scenes), scene_id)
         except Exception as e:
             logger.debug('[MotionVideo] on_scene_done sink failed: %s', e)
-
-    for scene_index, sc in enumerate(scenes):
-        if abort_event is not None and abort_event.is_set():
-            raise NarrationAborted('aborted before scene '
-                                   + str(sc.get('id', '?')))
-        scene_id = str(sc.get('id') or f'scene-{len(results) + 1:03d}')
-        if (len(scene_id) > _MAX_SCENE_ID_CHARS or scene_id in ('.', '..')
-                or '/' in scene_id or '\\' in scene_id or '\x00' in scene_id):
-            return {'ok': False, 'degraded': False,
-                    'detail': f'unsafe narration scene id {scene_id!r}'}
-        if scene_id in seen_scene_ids:
-            return {'ok': False, 'degraded': False,
-                    'detail': f'duplicate narration scene id {scene_id!r}'}
-        seen_scene_ids.add(scene_id)
-        text = str(sc.get('text') or '').strip()
-        try:
-            srt_dur = float(sc.get('end') or 0) - float(sc.get('start') or 0)
-        except (TypeError, ValueError, OverflowError):
-            return {'ok': False, 'degraded': False,
-                    'detail': f'scene {scene_id} start/end must be finite numbers'}
-        if (not math.isfinite(srt_dur) or srt_dur < 0
-                or srt_dur > _MAX_SCENE_DURATION_S):
-            return {'ok': False, 'degraded': False,
-                    'detail': f'scene {scene_id} duration {srt_dur:.3f}s is '
-                              f'outside 0..{_MAX_SCENE_DURATION_S:.0f}s'}
-        entry = {'scene_id': scene_id, 'wav': '', 'text_chars': len(text),
-                 'text_sha256': _scene_text_sha256(text),
-                 'audio_duration': 0.0, 'srt_duration': round(srt_dur, 3),
-                 'target_duration': round(srt_dur, 3), 'overflow': 0.0}
-        results.append(entry)
-        if not text:
-            logger.info('[MotionVideo] scene %s has no text — silence only', scene_id)
-            silent_entries.append((scene_index, entry))
-            continue
-        chunks = _chunk_text(text, max_chars)
-        total_chunks += len(chunks)
-        voiced_plans.append((scene_index, scene_id, srt_dur, entry, chunks))
-
-    if total_chunks > _MAX_NARRATION_CHUNKS:
-        return {'ok': False, 'degraded': False,
-                'detail': f'narration requires {total_chunks} TTS chunks; '
-                          f'limit is {_MAX_NARRATION_CHUNKS}'}
 
     if max_workers is None:
         from runtime_guards import resolve_resource_budget
@@ -279,9 +194,6 @@ def synthesize_scene_narrations(
             raise ValueError('max_workers must be a positive integer')
         idle_reuse_hint = min(8, requested_workers)
 
-    # All scene/chunk/resource validation above runs before model-routing
-    # access. Share one owner route across owned demand workers; the session
-    # installs its hard pin independently in each synthesis thread.
     if owner_user_id is not None:
         try:
             with _tts.synthesis_session(owner_user_id, tenant_id) as session:
@@ -372,7 +284,7 @@ def synthesize_scene_narrations(
 
         if alignment == 'loose':
             target = max(srt_dur, audio_dur + tail_pad)
-        else:  # strict
+        else:
             target = srt_dur
             if audio_dur > srt_dur:
                 entry['overflow'] = round(audio_dur - srt_dur, 3)
@@ -409,8 +321,10 @@ def synthesize_scene_narrations(
     try:
         from lib.production.concurrency import owned_results
         failure = None
+
         def stopped():
             return failure is not None or bool(abort_event is not None and abort_event.is_set())
+
         with owned_results(voiced_plans, _render_voiced_scene, name='motion-narration-tts',
                            idle_reuse_hint=idle_reuse_hint, should_stop=stopped) as outcomes:
             for plan, future in outcomes:
@@ -445,9 +359,6 @@ def synthesize_scene_narrations(
                     'detail': 'TTS WAV parameter mismatch in scene(s): '
                               + ', '.join(mismatches)}
 
-    # Second pass: text-less scenes get silence in the PROVIDER's WAV params
-    # (falls back to the lib.tts default when no scene carries text at all),
-    # so concat_narrations never mixes framerates.
     for _scene_index, entry in silent_entries:
         dur = entry['target_duration']
         if dur <= 0:
@@ -511,15 +422,10 @@ def concat_narrations(wavs: list[str], out_path: str, *,
 def mux_audio_video(video_path: str, audio_path: str, output: str, *,
                     loudnorm: bool = True, timeout: int = 900,
                     abort_event=None) -> dict:
-    """Mux the silent final MP4 with the narration track → deliverable MP4.
-
-    Video stream is copied (no re-encode); audio → AAC (optionally through
-    a single-pass loudnorm). Atomic output; post-probe verifies an audio
-    track exists and the duration is preserved (±0.5s).
-    """
+    """Mux the silent final MP4 with the narration track -> deliverable MP4."""
     from lib.motion_video._env import ffmpeg_bin
     from lib.motion_video._gates import probe_video
-    from lib.motion_video._render import _run_cli  # shared timeout/abort runner
+    from lib.motion_video._render import _run_cli
 
     for p, label in ((video_path, 'video'), (audio_path, 'audio')):
         if not os.path.isfile(p):

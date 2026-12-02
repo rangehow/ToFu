@@ -1,16 +1,9 @@
-"""Motion-video job lifecycle, reusable scene helpers and revision workers.
-
-``run_motion_task`` enters the authored workflow in ``_film_workflow`` and
-settles its validated artifact through the existing TaskRuntime/job manifest.
-Scene authoring, media subprocesses and revisions retain their domain gates,
-no-regression commits, cancellation and facade patch seams.
-"""
+"""Motion-video job lifecycle, reusable scene helpers and revision workers (Rust-backed pure helpers)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 import time
@@ -18,6 +11,7 @@ import time
 from lib.agent_core.events import Phase, build_phase
 from lib.log import get_logger
 from lib.production.heartbeat import heartbeat
+from lib.slides._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -35,31 +29,17 @@ def _emit(task: dict, event: dict) -> None:
 
 
 def _plan_phases(task: dict) -> list:
-    """The projected phase list for this job (P-UX2 stepper vocabulary).
-
-    Computed up-front from the task config; a mid-run degrade (no TTS slot)
-    keeps the narrate phase (marked degraded) and simply skips mux — the
-    frontend marks skipped steps done as later phase_started events arrive.
-    """
-    phases: list = []
-    topic = (task.get('topic') or '').strip()
-    scenes_path = task.get('scenes_path') or ''
-    srt_path = task.get('srt_path') or ''
-    if topic and not (scenes_path and os.path.isfile(scenes_path)) \
-            and not (srt_path and os.path.isfile(srt_path)):
-        phases.append('research')
-    if srt_path and os.path.isfile(srt_path):
-        phases.append('parse')
-    phases.append('storyboard')
-    if task.get('narration'):
-        phases.append('narrate')
-    phases += ['compose', 'render', 'concat']
-    if task.get('burn_in'):
-        phases.append('burn_in')
-    if task.get('narration') or task.get('audio_plan') \
-            or task.get('audio_plan_path'):
-        phases.append('mux')
-    return phases
+    """The projected phase list for this job (P-UX2 stepper vocabulary)."""
+    slim = {
+        'topic': task.get('topic'),
+        'scenes_path': task.get('scenes_path'),
+        'srt_path': task.get('srt_path'),
+        'narration': bool(task.get('narration')),
+        'burn_in': bool(task.get('burn_in')),
+        'audio_plan': bool(task.get('audio_plan')),
+        'audio_plan_path': task.get('audio_plan_path'),
+    }
+    return list(_rust_call('motion_engine_plan_phases', {'task': slim}))
 
 
 def _phase_started(task: dict, phases: list, phase: str) -> None:
@@ -87,34 +67,7 @@ def _scene_gate_findings(mv, scene_dir: str, scene_id: str, *,
                          abort_event=None, scene: dict | None = None,
                          html: str = '',
                          fill: dict | None = None) -> list[str]:
-    """Run the REAL HyperFrames gates on one composed scene dir.
-
-    ``check_composition_html`` is a regex pass over the contract fields and the
-    determinism ban-list; it is structurally blind to the defects a viewer
-    actually sees — a font the renderer cannot resolve (silently swapped for
-    whatever fontconfig has), a WCAG contrast failure, a runtime console error,
-    or text spilling its container. ``hyperframes check`` catches exactly
-    those, costs no render, and each finding carries a fix hint.
-
-    ADVISORY by design: a finding means the frame is UGLY, not unrenderable, so
-    the caller records it on the quality axis rather than aborting a film that
-    would still play. ``env_missing`` / ``aborted`` / ``timeout`` / ``chrome``
-    are INFRASTRUCTURE outcomes, not composition defects, and return empty --
-    measured: a scene whose composition re-checks clean was rejected once
-    because Chrome hit memory pressure on that attempt, which charged an
-    infra flake to the author and degraded a good scene to the plain template.
-
-    ``fill`` is a measurement the caller already took (see
-    :func:`lib.motion_video._fill.measure_fill`); its findings are derived
-    purely, so the film boots ONE browser per scene rather than two and the
-    telemetry can never disagree with the verdict.
-
-    Never raises -- a gate crash must not take down a job.
-    """
-    # Text fidelity is judged on the HTML we already hold, so unlike the CLI
-    # gates it is unaffected by an env_missing / chrome outcome -- a corrupted
-    # headline is still corrupted when Chrome is out of memory. Collected
-    # FIRST for that reason, then merged with whatever the CLI reported.
+    """Run the REAL HyperFrames gates on one composed scene dir."""
     fidelity: list[str] = []
     if html and scene is not None:
         try:
@@ -125,10 +78,6 @@ def _scene_gate_findings(mv, scene_dir: str, scene_id: str, *,
         if fidelity:
             logger.warning('[MotionVideo] scene %s text fidelity: %.300s',
                            scene_id, ' | '.join(fidelity))
-    # Vertical fill rides the measurement the caller already took, so it is
-    # NOT swallowed by an env_missing / chrome outcome from the CLI gates. An
-    # unavailable measurement is None and yields no findings, on the same
-    # infrastructure-vs-defect rule.
     if html:
         try:
             from lib.motion_video._fill import findings_for_fill
@@ -172,12 +121,6 @@ def _render_one(mv, scene_dir: str, mp4_path: str, *, quality: str,
     return {'ok': True, 'elapsed': res.get('elapsed')}
 
 
-#: Task fields persisted to job.json so an interrupted job can be re-spawned
-#: verbatim after a server restart (crash-resume is a correctness contract).
-#: ``created_at`` is the job's TRUE start: ``resume_running_jobs`` re-creates
-#: the task via ``create_task()``, which mints a fresh one, so without the
-#: persisted value a resumed job's elapsed clock silently restarts at the
-#: restart instant.
 _MANIFEST_FIELDS = (
     'task_id', 'user_id', 'source_kind', 'created_at',
     'srt_path', 'scenes_path', 'workdir', 'voice', 'speed',
@@ -186,31 +129,14 @@ _MANIFEST_FIELDS = (
     'scene_author', 'author_token_budget', 'creative_mode', 'director',
     'review_storyboard',
     'audio_plan', 'audio_plan_path', 'audio_base_dir',
-    # The user-picked LLM model (paper panels). Persisted so a crash-resume
-    # keeps composing with the SAME model instead of silently falling back
-    # to the dispatcher default mid-film.
     'model', 'qa_model',
-    # Product-quality axis. Persisted because the paper panel's post-restart
-    # re-attach reads job.json and NOTHING else — without it a degraded film
-    # is laundered into a clean success by the next process restart.
     'artifact_quality', 'authored_scenes', 'total_scenes',
-    # Per-scene quality NUMBERS (span / bottom_dead / paint nodes / graphics /
-    # font faces) + their film-level roll-up. Persisted for the same reason the
-    # verdict is, plus one of its own: a verdict without the numbers behind it
-    # cannot be DIFFED across runs, so "did this film get better?" was only
-    # answerable by re-measuring every scene by hand in a browser.
     'scene_quality', 'quality_summary',
 )
 
 
 def write_job_manifest(task: dict, *, kind: str, state: str) -> None:
-    """Persist the job's params + lifecycle state to ``<workdir>/job.json``.
-
-    This is the disk anchor :func:`resume_interrupted_jobs` scans on startup:
-    a job whose manifest says ``running`` when the process died is re-spawned
-    (the stage-graph checkpoint + per-scene mp4 skip make the re-run resume
-    rather than restart).
-    """
+    """Persist the job's params + lifecycle state to ``<workdir>/job.json``."""
     from lib.production.jobs import write_manifest
     owner_user_id = int(task.get('_userId') or task.get('user_id') or 0)
     if owner_user_id < 1:
@@ -224,12 +150,7 @@ def write_job_manifest(task: dict, *, kind: str, state: str) -> None:
 
 
 def _subtitle_style_overrides(workdir: str) -> dict | None:
-    """User-pinned subtitle style for this job (``subtitle_style.json``).
-
-    Written by the set_subtitle_style op; every revision-path re-burn must
-    honor it, or a scene regen/edit would silently revert the user's chosen
-    subtitle look to the defaults. Missing/invalid → None (defaults win).
-    """
+    """User-pinned subtitle style for this job (``subtitle_style.json``)."""
     from lib.json_store import read_json
     record = read_json(os.path.join(workdir, 'subtitle_style.json'),
                        default=None)
@@ -237,12 +158,7 @@ def _subtitle_style_overrides(workdir: str) -> dict | None:
 
 
 def _drop_page_cache(workdir: str) -> None:
-    """fadvise-DONTNEED this job's media outputs (scene mp4s, finals, wavs).
-
-    Render intermediates are write-once GB-scale payloads; left in the page
-    cache they charge the shared cgroup long after the job finished (OOM
-    context in lib/cgroup_guard). Best-effort — never raises.
-    """
+    """fadvise-DONTNEED this job's media outputs (scene mp4s, finals, wavs)."""
     try:
         import glob as _glob
         from lib.cgroup_guard import drop_files_cache
@@ -261,140 +177,32 @@ def _drop_page_cache(workdir: str) -> None:
 def _reusable_manifest(audio_dir: str, scenes: list, *, voice=None, speed=None,
                        alignment: str = 'loose', tail_pad: float | None = None
                        ) -> dict | None:
-    """Return a persisted narration manifest iff it still matches the scenes.
-
-    The recipe's timeline stage writes ``<audio_dir>/manifest.json`` after it
-    synthesized narration to MEASURE durations. Reuse it here so the engine's
-    narrate phase doesn't re-run TTS (and a resumed job doesn't either) — but
-    ONLY when ordered scene text/timing, synthesis settings, and bounded WAV
-    content hashes still match. Older existence-only manifests fail closed and
-    are regenerated once rather than risking stale speech in a new film.
-    """
+    """Return a persisted narration manifest iff it still matches the scenes."""
     from lib.json_store import read_json
-    from lib.motion_video import _audio as narration_audio
 
     m = read_json(os.path.join(audio_dir, 'manifest.json'), default=None)
-    if (not isinstance(m, dict) or not m.get('ok')
-            or m.get('manifest_version')
-            != narration_audio._NARRATION_MANIFEST_VERSION):
+    if not isinstance(m, dict) or not isinstance(scenes, list):
         return None
-    resolved_tail_pad = (narration_audio._DEFAULT_TAIL_PAD
-                         if tail_pad is None else tail_pad)
-    try:
-        expected_request = narration_audio._manifest_request_contract(
-            voice=voice, speed=speed, alignment=alignment,
-            tail_pad=resolved_tail_pad)
-    except ValueError:
+    if any(not isinstance(scene, dict) for scene in scenes):
         return None
-    if m.get('request') != expected_request:
+    import math
+    if isinstance(speed, float) and not math.isfinite(speed):
         return None
-
-    if (not isinstance(scenes, list)
-            or any(not isinstance(scene, dict) for scene in scenes)):
+    if isinstance(tail_pad, float) and not math.isfinite(tail_pad):
         return None
-    expected_scenes = [scene for scene in scenes
-                       if scene.get('spoken', True) is not False]
-    entries = m.get('scenes')
-    if not isinstance(entries, list) or len(entries) != len(expected_scenes):
-        return None
-    expected_ids = [str(scene.get('id') or '') for scene in expected_scenes]
-    manifest_ids = [str(entry.get('scene_id') or '')
-                    for entry in entries if isinstance(entry, dict)]
-    if (len(manifest_ids) != len(entries) or manifest_ids != expected_ids
-            or len(set(manifest_ids)) != len(manifest_ids)):
-        return None
-
-    audio_root = os.path.realpath(audio_dir)
-    retained_bytes = 0
-    for scene, entry in zip(expected_scenes, entries, strict=True):
-        if entry.get('text_sha256') != narration_audio._scene_text_sha256(
-                scene.get('text')):
-            return None
-        try:
-            scene_duration = (float(scene.get('end') or 0)
-                              - float(scene.get('start') or 0))
-            source_duration = float(entry.get('srt_duration'))
-            target_duration = float(entry.get('target_duration'))
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if (not all(math.isfinite(value) for value in (
-                scene_duration, source_duration, target_duration))
-                or (abs(scene_duration - source_duration) > 0.002
-                    and abs(scene_duration - target_duration) > 0.002)):
-            return None
-
-        wav_value = str(entry.get('wav') or '')
-        if not wav_value:
-            if target_duration <= 0 and not str(scene.get('text') or '').strip():
-                continue
-            return None
-        wav_path = (wav_value if os.path.isabs(wav_value)
-                    else os.path.join(audio_dir, wav_value))
-        wav_path = os.path.realpath(wav_path)
-        try:
-            if os.path.commonpath((audio_root, wav_path)) != audio_root:
-                return None
-        except ValueError:
-            return None
-        try:
-            declared_bytes = int(entry.get('wav_bytes'))
-        except (TypeError, ValueError, OverflowError):
-            return None
-        try:
-            actual_bytes = os.path.getsize(wav_path)
-        except OSError:
-            return None
-        if (declared_bytes <= 0
-                or declared_bytes > narration_audio._MAX_SCENE_AUDIO_BYTES
-                or not os.path.isfile(wav_path)
-                or actual_bytes != declared_bytes):
-            return None
-        retained_bytes += declared_bytes
-        if retained_bytes > narration_audio._MAX_NARRATION_DISK_BYTES:
-            return None
-        digest = hashlib.sha256()
-        read_bytes = 0
-        try:
-            with open(wav_path, 'rb') as wav_file:
-                while read_bytes <= declared_bytes:
-                    chunk = wav_file.read(min(
-                        1024 * 1024, declared_bytes - read_bytes + 1))
-                    if not chunk:
-                        break
-                    read_bytes += len(chunk)
-                    if read_bytes > declared_bytes:
-                        return None
-                    digest.update(chunk)
-        except OSError:
-            return None
-        if (read_bytes != declared_bytes
-                or digest.hexdigest() != str(entry.get('wav_sha256') or '')):
-            return None
-        entry['wav'] = wav_path
-    return m
+    return _rust_call('motion_engine_verify_reusable_manifest', {
+        'audio_dir': str(audio_dir or ''),
+        'manifest': m,
+        'scenes': scenes,
+        'voice': voice,
+        'speed': speed,
+        'alignment': str(alignment),
+        'tail_pad': float(tail_pad) if tail_pad is not None else None,
+    })
 
 
 def _composition_contract_findings(html: str, scene_dir: str) -> list[str]:
-    """Contract violations that make an on-disk composition STALE, not merely
-    old — the things a re-run must not silently inherit.
-
-    ``_existing_composition`` used to ask only two questions: is this the
-    fallback card, and does the duration still match. Both are about the
-    composition's IDENTITY, neither about whether it still meets the quality
-    contract this pipeline enforces TODAY. So a composition authored before a
-    contract existed was adopted verbatim for ever, and the telemetry recorded
-    it as ``authored`` with no complaint.
-
-    Measured 2026-07-29 on the target film: five of six scenes were authored on
-    07-28, before the CJK font channel existed. They ship no ``@font-face``, so
-    their Chinese is drawn by whatever face the render host happens to own —
-    while the one scene re-authored today ships its own. One film, two
-    typographies, and ``job.json`` called it 6/6 clean.
-
-    Kept deliberately NARROW: only defects that (a) a re-author would actually
-    fix and (b) are invisible to the duration/marker checks. Cosmetic drift is
-    not a reason to re-spend an agent loop.
-    """
+    """Contract violations that make an on-disk composition STALE."""
     findings: list[str] = []
     try:
         from lib.motion_video._fonts import cjk_fallback_findings
@@ -410,28 +218,7 @@ def _existing_composition(index_path: str, duration: float,
                           width: int = 1080, height: int = 1440,
                           scene_index: int = 1, total_scenes: int = 1,
                           theme=None) -> str | None:
-    """Return an on-disk composition iff it matches this scene's duration.
-
-    Resume path for the compose stage: a scene authored before a crash must
-    NOT be re-authored (that would re-spend an agent loop per restart). The
-    duration check guards against a stale composition from a run whose
-    timeline changed — that one is discarded and re-made.
-
-    **A degraded FALLBACK card is never reused.** Measured 2026-07-28: this
-    function compared only ``data-duration``, so it could not tell an authored
-    composition from the zero-LLM template. A scene degraded by a transient
-    network blip therefore had the gradient card written to ``index.html``, and
-    every later resume/regen adopted it — pinning that scene to the fallback
-    FOREVER, so re-running the job could never retry its authoring.
-
-    Detection is by :func:`lib.motion_video._template.matches_template`, NOT by
-    the marker alone. Measured 2026-07-29: the marker was introduced that day,
-    so every fallback card written before it is marker-LESS — including
-    scene-004 of the film that started this whole effort, whose 2,398-byte
-    gradient card was therefore adopted as a finished authored composition on
-    every re-run. A marker-only test cannot see the exact population it was
-    introduced to rescue.
-    """
+    """Return an on-disk composition iff it matches this scene's duration."""
     if not os.path.isfile(index_path):
         return None
     try:
@@ -447,21 +234,11 @@ def _existing_composition(index_path: str, duration: float,
         logger.info('[MotionVideo] %s holds a degraded fallback card — '
                     're-authoring instead of adopting it', index_path)
         return None
-    import re as _re
-    m = _re.search(r'data-duration="([0-9.]+)"', html)
-    if not m:
+    if not _rust_call('motion_scene_author_check_draft_duration', {
+        'html': html,
+        'duration': float(duration),
+    }):
         return None
-    try:
-        if abs(float(m.group(1)) - float(duration)) > 0.01:
-            return None
-    except ValueError as _e:
-        logger.debug('existing composition: unparseable (%s)', _e)
-        return None
-    # Identity is settled; now the CONTRACT. A composition authored before a
-    # quality contract existed is stale even though it is neither a fallback
-    # card nor mistimed — adopting it ships a film whose scenes disagree with
-    # each other (measured: 5 of 6 scenes with no CJK face beside one that has
-    # it, reported as 6/6 clean).
     stale = _composition_contract_findings(html, os.path.dirname(index_path))
     if stale:
         logger.info('[MotionVideo] %s predates the current quality contract '
@@ -473,11 +250,7 @@ def _existing_composition(index_path: str, duration: float,
 
 def _scene_already_rendered(mv, mp4_path: str, *, width: int, height: int,
                             fps: int, expect_dur: float) -> bool:
-    """True when a scene's mp4 already exists on disk and passes verify_spec.
-
-    Lets a re-spawned job skip scenes that were fully rendered before the
-    crash — the owner's 'already-rendered shots are not re-rendered' contract.
-    """
+    """True when a scene's mp4 already exists on disk and passes verify_spec."""
     if not os.path.isfile(mp4_path) or os.path.getsize(mp4_path) == 0:
         return False
     try:
@@ -493,21 +266,7 @@ def _commit_scene_html(index_path: str, html: str, scene: dict,
                        scene_dir: str, *, width: int, height: int,
                        duration: float, scene_index: int,
                        total_scenes: int, theme=None) -> str:
-    """Write ``html`` to ``index_path`` unless doing so would LOSE quality.
-
-    Returns the HTML that is now on disk — the new one when it was committed,
-    the PRESERVED one when the new composition was a regression. The caller
-    must use the return value for its gates and telemetry, or it would report
-    a composition that is not the one the renderer will read.
-
-    The comparison is a single ordered grade (see
-    :func:`lib.motion_video._quality.scene_grade`), so "worse" means exactly
-    one thing everywhere rather than being re-derived per caller.
-
-    A rejected composition is NOT thrown away: it is kept as the scene's draft,
-    so the next attempt continues repairing it instead of starting from a blank
-    page — the same contract the author's own transient-fault path uses.
-    """
+    """Write ``html`` to ``index_path`` unless doing so would LOSE quality."""
     from lib.motion_video._quality import is_regression, scene_grade
     from lib.motion_video._template import matches_template
 
@@ -526,15 +285,10 @@ def _commit_scene_html(index_path: str, html: str, scene: dict,
             logger.debug('[MotionVideo] cannot read %s for grading: %s',
                          index_path, e)
     if old_html:
-        # A stale composition (wrong duration) is not a candidate to preserve —
-        # it would render at the wrong length, which is worse than any grade.
-        import re as _re
-        m = _re.search(r'data-duration="([0-9.]+)"', old_html)
-        fresh = False
-        try:
-            fresh = bool(m) and abs(float(m.group(1)) - float(duration)) <= 0.01
-        except ValueError as _e:
-            logger.debug('[MotionVideo] old duration unparseable: %s', _e)
+        fresh = bool(_rust_call('motion_scene_author_check_draft_duration', {
+            'html': old_html,
+            'duration': float(duration),
+        }))
         if fresh:
             old_mode = ('template' if matches_template(
                 old_html, scene, width=width, height=height,
@@ -568,16 +322,7 @@ def _visual_qa_round(task: dict, sc: dict, scene_dir: str,
                      index_path: str, html: str, *, width: int, height: int,
                      duration: float, scene_index: int, total_scenes: int,
                      theme=None, author_prompt_context_provider=None) -> str:
-    """One screenshot → VLM-checklist → author-repair round for a scene.
-
-    Returns the html that should stand on disk afterwards (the repair when it
-    survived the no-regression commit, else the original). NEVER raises: QA
-    is an enhancement layer, and an outage here must not touch the film.
-
-    Skips (all logged, all silent to the film): template fallbacks (already
-    reported on the quality axis), missing playwright/Chromium, no
-    vision-capable slot, VLM dispatch failure, unparseable replies.
-    """
+    """One screenshot -> VLM-checklist -> author-repair round for a scene."""
     try:
         from lib.motion_video._template import matches_template
         if matches_template(html, sc, width=width, height=height,
@@ -666,7 +411,7 @@ def _visual_qa_round(task: dict, sc: dict, scene_dir: str,
                     sc.get('id'), len(actionable))
         if _aborted(task):
             return html
-        save_draft(scene_dir, html)   # the repair resumes FROM this frame
+        save_draft(scene_dir, html)
         repair = author_scene(
             sc, scene_dir, width=width, height=height, duration=duration,
             scene_index=scene_index, total_scenes=total_scenes,
@@ -679,9 +424,6 @@ def _visual_qa_round(task: dict, sc: dict, scene_dir: str,
             transient_attempts=1)
         if repair.get('mode') != 'authored':
             return html
-        # A QA repair may inherit a CDN example from its draft.  Seal it
-        # *before* the sole guarded commit: writing the localised result after
-        # the commit would bypass the no-regression guarantee.
         from lib.motion_video._runtime_assets import localise_gsap_html
         repair_html = localise_gsap_html(repair['html'], scene_dir)
         return _commit_scene_html(index_path, repair_html, sc, scene_dir,
@@ -700,8 +442,10 @@ def _run_scene_authors(jobs: list[dict], *, run_author, accept_result,
     from lib.production.concurrency import owned_results
     failure = None
     aborted = bool(abort_check())
+
     def stopped():
         return aborted or failure is not None or bool(abort_check())
+
     with owned_results(jobs, run_author, name='motion-scene-author',
                        idle_reuse_hint=max_workers, should_stop=stopped) as outcomes:
         for job, future in outcomes:
@@ -724,27 +468,12 @@ def _run_scene_authors(jobs: list[dict], *, run_author, accept_result,
 
 def _revise_storyboard_with_feedback(task: dict, scenes: list, span,
                                      feedback: str) -> list:
-    """ONE bounded revision pass over scenes.json (C4).
-
-    Current storyboard + the user's change request → a re-validated
-    storyboard (same zero-LLM gates the engine enforces: contiguity against
-    the narration span + the shot-plan contract). Any failure keeps the
-    ORIGINAL board — a confusing revision is never better than the plan the
-    user just reviewed.
-    """
-    import json as _json
-    current = _json.dumps(
-        [{'id': sc.get('id'), 'start': sc.get('start'), 'end': sc.get('end'),
-          'text': sc.get('text'), 'visual': sc.get('visual') or ''}
-         for sc in scenes], ensure_ascii=False)
-    topic = str(task.get('topic') or '')
-    prompt = (
-        '这是视频分镜故事板的当前 JSON（口播时长不可变,各镜头 start/end '
-        '必须保持连续且总时长不变）:\n```json\n' + current + '\n```\n\n'
-        + (f'视频主题:{topic}\n' if topic else '')
-        + '用户的修改意见:\n' + feedback[:1200] + '\n\n'
-        '请按意见修改故事板,输出同样的 JSON 数组(每镜头 id/start/end/text/'
-        'visual),只输出 JSON。')
+    """ONE bounded revision pass over scenes.json (C4)."""
+    prompt = str(_rust_call('motion_engine_revise_storyboard_prompt', {
+        'scenes': list(scenes or []),
+        'topic': str(task.get('topic') or ''),
+        'feedback': str(feedback or ''),
+    }))
     try:
         from lib.llm_dispatch.api import dispatch_chat
         from lib.production.llm_policy import (
@@ -757,24 +486,12 @@ def _revise_storyboard_with_feedback(task: dict, scenes: list, span,
                 abort_check=lambda: _aborted(task),
                 max_429_attempts=production_llm_max_429_attempts()),
             log_prefix='[MotionVideo:storyboard-gate]')
-        match = re.search(r'\[[\s\S]*\]', content or '')
-        if not match:
-            raise ValueError('revision reply has no JSON array')
-        revised = _json.loads(match.group(0))
-        if not isinstance(revised, list) or len(revised) < 2:
-            raise ValueError('revision is not a scenes array')
-        from lib import motion_video as mv
-        errors = mv.check_storyboard(revised, span)
-        if errors:
-            raise ValueError('revised storyboard fails its gate: '
-                             + ' | '.join(errors[:3]))
-        from lib.motion_video._creative_plan import normalise_film_plan
-        normalise_film_plan(revised)
-        from lib.motion_video._shot_recipes import shot_contract_errors
-        shot_errors = shot_contract_errors(revised)
-        if shot_errors:
-            raise ValueError('revised shot plan failed its contract: '
-                             + ' | '.join(shot_errors[:3]))
+        span_start, span_end = span
+        revised = list(_rust_call('motion_engine_parse_revised_storyboard', {
+            'content': str(content or ''),
+            'span_start': float(span_start),
+            'span_end': float(span_end),
+        }))
         logger.info('[MotionVideo] storyboard gate: revision accepted '
                     '(%d scenes)', len(revised))
         return revised
@@ -789,15 +506,7 @@ def _revise_storyboard_with_feedback(task: dict, scenes: list, span,
 
 def _interactive_storyboard_gate(task: dict, workdir: str,
                                  scenes: list, span) -> list | None:
-    """C4 — a job whose requester asked to review the storyboard parks
-    before the expensive narrate/compose/render fan-out.
-
-    Mirrors the slides outline gate through the SAME shared human-gate
-    registry and workUnit projection (``pendingGate``). The decision
-    persists to ``storyboard_gate.json`` so a crash-respawned job never
-    re-asks a question the user already answered. Returns the (possibly
-    revised) scenes, or None when the task aborted at the gate.
-    """
+    """C4 — review storyboard before the expensive narrate/compose/render fan-out."""
     if not task.get('review_storyboard'):
         return scenes
     from lib.json_store import read_json, write_json_atomic
@@ -895,91 +604,19 @@ def run_motion_task(task: dict) -> None:
 def _quality_verdict(*, degraded_narration: bool, scene_gate_issues: dict,
                      authoring: bool, authored: int, total: int,
                      scene_records: list | None = None) -> dict:
-    """The film's PRODUCT-quality verdict: ``{'degraded': bool, 'reason': str}``.
-
-    Separate from ``status`` on purpose (lib/agent_core/task_runtime.py): all
-    four inputs below describe a film that PLAYS, so the lifecycle is a
-    legitimate 'done' — the question this answers is whether it is the film
-    that was asked for.
-
-    Four ways a playable film is still a failed artifact:
-
-    * **silent-degraded narration** — narration was REQUESTED but no TTS slot
-      existed, so durations are char-estimated rather than measured from real
-      audio. That is how "8 shots all pinned at the 15.0s ceiling" ships green.
-    * **scenes that failed the REAL gates** — those frames carry an
-      unresolvable font, failing contrast, or text outside its container:
-      exactly what a viewer calls "no formatting".
-    * **wholesale fallback** — ONE scene degrading to the template is the
-      designed local degrade, but when authoring was requested and EVERY scene
-      fell back, the user received the plain card deck that prompted this work.
-    * **an image-less authored scene** — ANY authored scene that shipped
-      without a single real graphic. Measured 2026-07-29: with imagery merely
-      PERMITTED by the prompt and required by nothing, the water-line was one
-      background image per scene and some scenes with none. This is judged
-      PER SCENE, not per film: the first version only fired when EVERY authored
-      scene was bare, so a film with one text-only frame among five rich ones
-      passed silently — which is precisely the "materials are scarce" defect
-      a viewer notices. A text-only beat is still allowed, but it has to be
-      DECLARED (``text_only_reason`` / the reserved ``sources`` marker) rather
-      than left as an accident.
-
-    A pure function rather than an inline block so it can be driven with real
-    inputs: while it lived inside ``run_motion_task`` the only way to check it
-    was to grep the function's source for a literal, which stops matching the
-    moment the expression is reformatted — a guard that reports formatting,
-    not behaviour.
-    """
-    reasons = []
-    if degraded_narration:
-        reasons.append(
-            'narration requested but no TTS slot was available — shipped '
-            'the silent video with burned-in subtitles; scene durations '
-            'are char-estimated, not measured from audio')
-    if scene_gate_issues:
-        first = next(iter(scene_gate_issues.values()))[:2]
-        reasons.append(
-            f'{len(scene_gate_issues)} of {total} scene(s) failed the '
-            f'renderer quality gates '
-            f'({", ".join(sorted(scene_gate_issues))}): ' + '; '.join(first))
-    all_fell_back = bool(authoring and total and authored == 0)
-    if all_fell_back:
-        reasons.append(
-            f'boutique quality was requested but all {total} scene(s) fell '
-            f'back to the plain template card — the film shipped, but not '
-            f'at the quality asked for')
-    # The asset floor at FILM level, judged PER SCENE. Only authored scenes
-    # that are not declared text-only are eligible: a template fallback is
-    # already reported above, and repeating it here would bury the distinct
-    # signal that the authored scenes themselves carry no imagery.
-    bare = [rec.get('scene_id') or '?' for rec in (scene_records or [])
-            if rec.get('mode') == 'authored'
-            and not rec.get('text_only_exempt')
-            and int(rec.get('graphics') or 0) == 0]
-    if bare:
-        reasons.append(
-            f'{len(bare)} authored scene(s) shipped with NO real graphic — no '
-            f'image/video asset and no inline SVG that draws anything '
-            f'({", ".join(sorted(bare))}). Imagery is available and was not '
-            f'used; a text-only beat must declare a text_only_reason')
-    return {
-        'degraded': bool(degraded_narration or scene_gate_issues
-                         or all_fell_back or bare),
-        'reason': ' | '.join(reasons),
-    }
+    """The film's PRODUCT-quality verdict: ``{'degraded': bool, 'reason': str}``."""
+    return dict(_rust_call('motion_engine_quality_verdict', {
+        'degraded_narration': bool(degraded_narration),
+        'scene_gate_issues': dict(scene_gate_issues or {}),
+        'authoring': bool(authoring),
+        'authored': int(authored),
+        'total': int(total),
+        'scene_records': list(scene_records or []),
+    }))
 
 
 def resume_interrupted_jobs() -> int:
-    """Re-spawn motion jobs left ``running`` on disk by a crashed process.
-
-    Scans ``<motion_root>/jobs/*/job.json``; any manifest in the ``running``
-    state whose task is not live in the runtime is re-spawned with its
-    persisted params. The stage-graph checkpoint (pipeline_state.json) and the
-    per-scene mp4 skip make the re-run resume rather than restart — the
-    owner's crash-resume correctness contract. Returns the count re-spawned.
-
-    Best-effort and idempotent: called once at startup. Never raises.
-    """
+    """Re-spawn motion jobs left ``running`` on disk by a crashed process."""
     from lib.motion_video._env import motion_root
     from lib.motion_video.runtime import _motion_runtime, _new_motion_task
     from lib.production.jobs import resume_running_jobs
@@ -1005,13 +642,10 @@ def resume_interrupted_jobs() -> int:
                   'audio_plan_path', 'audio_base_dir'):
             if m.get(k) is not None:
                 task[k] = m[k]
-        # Old manifests used `kind` for the source, never the task registry.
         legacy_kind = m.get('kind')
         if legacy_kind not in ('topic', 'scenes', 'paper'):
             legacy_kind = 'topic' if m.get('topic') else 'scenes'
         task['source_kind'] = m.get('source_kind') or legacy_kind
-        # Restore the ORIGINAL start so the resumed job's elapsed clock
-        # continues instead of restarting at the process-restart instant.
         if m.get('created_at') is not None:
             task['created_at'] = m['created_at']
         _motion_runtime.spawn(task_id, run_motion_task, task)
@@ -1023,15 +657,7 @@ def resume_interrupted_jobs() -> int:
 
 
 def resolve_revision_parent(task_id: str, owner_user_id: int):
-    """Resolve a scene-revision (regen/edit) parent job: live task first,
-    then the on-disk manifest (P-UX4 — a job that finished before a restart
-    must stay revisable, exactly like its file serving).
-
-    Returns ``(params, workdir, error)`` where ``error`` is '' on success,
-    ``'not_found'`` when the job is unknown/not owned, or ``'not_done'``
-    when it exists but has not finished (a running job's scenes are still
-    moving under the re-render).
-    """
+    """Resolve a scene-revision (regen/edit) parent job."""
     from lib.motion_video.runtime import _motion_runtime
     task = _motion_runtime.get(task_id)
     if task and int(task.get('_userId') or 0) == owner_user_id:
@@ -1039,8 +665,7 @@ def resolve_revision_parent(task_id: str, owner_user_id: int):
             return None, '', 'not_done'
         result = task.get('result') or {}
         return task, (result.get('workdir') or task.get('workdir') or ''), ''
-    import re as _re
-    if not _re.fullmatch(r'[A-Za-z0-9_-]{1,64}', task_id or ''):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', task_id or ''):
         return None, '', 'not_found'
     from lib.motion_video._env import motion_root
     from lib.production.jobs import read_manifest
@@ -1058,16 +683,7 @@ def spawn_scene_revision(task_id: str, scene_id: str, params: dict,
                          workdir: str, *, owner_user_id: int,
                          instruction: str = '', op: str = 'rewrite',
                          style: dict | None = None):
-    """Create + spawn the regen/edit sub-task from resolved parent params
-    (live task dict or disk manifest — both carry the same field names).
-    ``op`` ∈ ``rewrite`` (instruction-driven composition rewrite) |
-    ``set_narration`` (deterministic TTS swap; instruction carries the new
-    narration text) | ``revert`` (restore a composition snapshot;
-    ``instruction`` carries the version number) | ``set_subtitle_style``
-    (job-level deterministic subtitle restyle; ``style`` carries the
-    validated overrides). Returns ``(sub_task_id, kind)`` with kind ∈
-    ``regen|edit|narration_edit|revert|subtitle_style``.
-    """
+    """Create + spawn the regen/edit sub-task from resolved parent params."""
     from lib.motion_video.runtime import (
         _motion_runtime as rt,
         _motion_task_id,
@@ -1124,12 +740,7 @@ def spawn_scene_revision(task_id: str, scene_id: str, params: dict,
 
 
 def _load_scene_for_revision(workdir: str, scene_id: str) -> tuple:
-    """Shared regen/edit prelude: storyboard row + composition + duration.
-
-    Raises ValueError with a user-meaningful message when the scene or its
-    composition is missing. Returns ``(scenes, target, scene_dir,
-    index_html, expect_dur)``.
-    """
+    """Shared regen/edit prelude: storyboard row + composition + duration."""
     scenes_file = os.path.join(workdir, 'scenes.json')
     with open(scenes_file, encoding='utf-8') as f:
         scenes = json.load(f)
@@ -1140,9 +751,8 @@ def _load_scene_for_revision(workdir: str, scene_id: str) -> tuple:
     index_html = os.path.join(scene_dir, 'index.html')
     if not os.path.isfile(index_html):
         raise ValueError(f'scene {scene_id!r} has no composition to re-render')
-    import re as _re
     with open(index_html, encoding='utf-8') as f:
-        m = _re.search(r'data-duration="([0-9.]+)"', f.read())
+        m = re.search(r'data-duration="([0-9.]+)"', f.read())
     expect_dur = float(m.group(1)) if m else (
         float(target['end']) - float(target['start']))
     return scenes, target, scene_dir, index_html, expect_dur
@@ -1151,12 +761,7 @@ def _load_scene_for_revision(workdir: str, scene_id: str) -> tuple:
 def _render_scene_and_reassemble(task: dict, workdir: str, scenes: list,
                                  scene_id: str, scene_dir: str,
                                  expect_dur: float) -> dict:
-    """Regen/edit tail: re-render ONE scene, then rebuild the deliverable.
-
-    Re-concat with unchanged siblings → re-burn → re-mix/re-mux → atomic
-    ``final.mp4`` replacement at the job's stable URL. Returns the result
-    dict; raises on any stage failure (the caller owns the error envelope).
-    """
+    """Regen/edit tail: re-render ONE scene, then rebuild the deliverable."""
     from lib import motion_video as mv
 
     if _aborted(task):
@@ -1176,7 +781,6 @@ def _render_scene_and_reassemble(task: dict, workdir: str, scenes: list,
     if _aborted(task):
         return {}
 
-    # Re-assemble with the unchanged siblings.
     ordered = []
     for sc in scenes:
         p = os.path.join(workdir, 'scenes', sc['id'], f"{sc['id']}.mp4")
@@ -1199,7 +803,8 @@ def _render_scene_and_reassemble(task: dict, workdir: str, scenes: list,
     from lib.motion_video.revision_media import finalize_revision_media
     narration_wav = (os.path.join(workdir, 'audio', 'narration.wav')
                      if task.get('narration') else '')
-    assembled = finalize_revision_media(task, scenes=scenes,
+    assembled = finalize_revision_media(
+        task, scenes=scenes,
         video_path=silent_final, narration_wav=narration_wav,
         style_overrides=_subtitle_style_overrides(workdir), media=mv,
         pulse=lambda: heartbeat(task, lambda t, ev: _emit(t, ev), 'regen'),
@@ -1210,17 +815,7 @@ def _render_scene_and_reassemble(task: dict, workdir: str, scenes: list,
 
 
 def run_scene_edit_task(task: dict) -> None:
-    """Worker entry — rewrite ONE scene from a user instruction, re-render.
-
-    Task shape: ``workdir`` (the finished job's dir), ``scene_id``,
-    ``instruction`` (plain language), ``edit_of`` (the original task id),
-    plus the usual width/height/quality/narration/burn_in fields and an
-    optional ``model``. The scene's CURRENT composition seeds the author
-    loop as its draft; the instruction frames the revision request; the
-    no-regression commit refuses a rewrite that grades worse than what the
-    user already has. An unchanged composition finishes honestly with
-    ``applied: False`` instead of burning a re-render.
-    """
+    """Worker entry — rewrite ONE scene from a user instruction, re-render."""
     from lib.motion_video.runtime import _motion_runtime
 
     task_id = task['task_id']
@@ -1241,12 +836,11 @@ def run_scene_edit_task(task: dict) -> None:
             _motion_runtime.finish(task_id)
             return
 
-        # ── Instruction-driven rewrite (seeds from the CURRENT frame) ──
         from lib.motion_video._scene_author import author_scene, save_draft
         from lib.motion_video.scene_versions import snapshot_scene
         version = snapshot_scene(scene_dir, op='edit',
                                  summary=instruction[:200])
-        save_draft(scene_dir, original_html)   # the edit resumes FROM this frame
+        save_draft(scene_dir, original_html)
         theme = None
         try:
             from lib.design_sys.themes import get_theme
@@ -1299,7 +893,7 @@ def run_scene_edit_task(task: dict) -> None:
         assembled = _render_scene_and_reassemble(
             task, workdir, scenes, scene_id, scene_dir, expect_dur)
         if not assembled:
-            _motion_runtime.finish(task_id)   # aborted mid-flight
+            _motion_runtime.finish(task_id)
             return
         result = {'applied': True, 'edit_of': task.get('edit_of'),
                   'scene_id': scene_id, 'instruction': instruction[:400],
@@ -1316,16 +910,7 @@ def run_scene_edit_task(task: dict) -> None:
 
 
 def run_scene_narration_edit_task(task: dict) -> None:
-    """Worker entry — replace ONE scene's narration text (deterministic op).
-
-    Task shape: ``workdir``, ``scene_id``, ``instruction`` (the NEW narration
-    text), ``edit_of``, plus the usual narration/burn_in fields. Pipeline:
-    TTS-synthesize the single scene in a staging dir → require the new audio
-    to FIT the scene's existing visual duration (the frame is frozen; an
-    overflow is an honest rejection, never a silently re-timed film) → swap
-    the scene WAV atomically → rebuild the concatenated track, the sidecar
-    SRT cue and the storyboard text → re-burn/re-mux → atomic final.mp4.
-    """
+    """Worker entry — replace ONE scene's narration text (deterministic op)."""
     from lib.motion_video.runtime import _motion_runtime
 
     task_id = task['task_id']
@@ -1359,7 +944,6 @@ def run_scene_narration_edit_task(task: dict) -> None:
             _motion_runtime.finish(task_id)
             return
 
-        # Synthesize the single scene in staging (never over the live WAV).
         import tempfile
         staged_scene = dict(target, text=new_text)
         with tempfile.TemporaryDirectory(
@@ -1371,7 +955,7 @@ def run_scene_narration_edit_task(task: dict) -> None:
                 tail_pad=expected.get('tail_pad'),
                 abort_event=task.get('abort_event'),
                 owner_user_id=int(task.get('_userId')
-                                or task.get('user_id') or 0) or None)
+                                  or task.get('user_id') or 0) or None)
             if not res.get('ok') or res.get('degraded'):
                 raise RuntimeError(
                     'TTS synthesis failed or degraded: '
@@ -1380,8 +964,6 @@ def run_scene_narration_edit_task(task: dict) -> None:
             audio_dur = float(entry.get('audio_duration') or 0)
             if audio_dur <= 0:
                 raise RuntimeError('TTS produced no audio for the new text')
-            # The visual frame is frozen: speech must FIT the existing span
-            # (a longer read is a rewrite job, not a narration swap).
             if audio_dur > expect_dur + 0.05:
                 raise ValueError(
                     f'the new narration reads {audio_dur:.1f}s but the scene '
@@ -1394,8 +976,6 @@ def run_scene_narration_edit_task(task: dict) -> None:
             _motion_runtime.finish(task_id)
             return
 
-        # Swap the scene WAV + update the manifest entry atomically.
-        import hashlib
         scene_wav = os.path.join(audio_dir, f'{scene_id}.wav')
         from lib.json_store import write_bytes_atomic
         write_bytes_atomic(scene_wav, wav_bytes)
@@ -1412,7 +992,6 @@ def run_scene_narration_edit_task(task: dict) -> None:
                 m_entry['overflow'] = 0.0
         write_json_atomic(manifest_path, manifest, sort_keys=True)
 
-        # Rebuild the concatenated narration track.
         ordered_wavs = []
         for sc in scenes:
             p = os.path.join(audio_dir, f"{sc['id']}.wav")
@@ -1428,32 +1007,21 @@ def run_scene_narration_edit_task(task: dict) -> None:
             raise RuntimeError('narration concat failed: '
                                + cc.get('detail', ''))
 
-        # Storyboard + sidecar SRT carry the new text (timing unchanged).
         target['text'] = new_text
         from lib.json_store import write_text_atomic
-        import json as _json
         write_text_atomic(os.path.join(workdir, 'scenes.json'),
-                          _json.dumps(scenes, ensure_ascii=False, indent=1))
+                          json.dumps(scenes, ensure_ascii=False, indent=1))
         sidecar = os.path.join(workdir, 'final.srt')
         if os.path.isfile(sidecar):
-            from lib import motion_video as mv
-            cursor = float(scenes[0]['start'])
-            lines: list[str] = []
-            for i, sc in enumerate(scenes, 1):
-                dur = float(sc.get('_content_duration')
-                            or sc.get('content_duration_s')
-                            or (float(sc['end']) - float(sc['start'])))
-                lines.append(str(i))
-                lines.append(f"{mv.format_timestamp(cursor)} --> "
-                             f"{mv.format_timestamp(cursor + dur)}")
-                lines.append(sc.get('text') or '')
-                lines.append('')
-                cursor += dur
-            write_text_atomic(sidecar, '\n'.join(lines))
+            srt_text = str(_rust_call('motion_engine_build_sidecar_srt', {
+                'scenes': scenes,
+            }))
+            write_text_atomic(sidecar, srt_text)
 
         from lib import motion_video as mv
         from lib.motion_video.revision_media import finalize_revision_media
-        assembled = finalize_revision_media(task, scenes=scenes,
+        assembled = finalize_revision_media(
+            task, scenes=scenes,
             video_path=os.path.join(workdir, 'final_silent.mp4'),
             narration_wav=narration_wav,
             style_overrides=_subtitle_style_overrides(workdir), media=mv,
@@ -1477,10 +1045,6 @@ def run_scene_narration_edit_task(task: dict) -> None:
                                error_context='motion-video:narration-edit')
 
 
-_SCENE_MEDIA_SRC_RE = re.compile(
-    r'src="([^"]+?\.(?:png|jpe?g|webp|gif|mp4|webm))"', re.IGNORECASE)
-
-
 def _scene_media_refs(index_html_path: str) -> list:
     """Local media references in a composition (remote/data: excluded)."""
     try:
@@ -1488,29 +1052,11 @@ def _scene_media_refs(index_html_path: str) -> list:
             html = f.read()
     except OSError:
         return []
-    refs = []
-    for match in _SCENE_MEDIA_SRC_RE.finditer(html):
-        ref = match.group(1).strip()
-        if re.match(r'^(?:https?://|data:|//)', ref):
-            continue
-        if os.path.isabs(ref) or '..' in ref.split('/'):
-            continue
-        if ref not in refs:
-            refs.append(ref)
-    return refs
+    return list(_rust_call('motion_engine_scene_media_refs', {'html': html}))
 
 
 def run_scene_asset_swap_task(task: dict) -> None:
-    """Worker entry — swap ONE scene's media asset (deterministic op).
-
-    Task shape: ``workdir``, ``scene_id``, ``query`` (what to fetch/create),
-    ``kind`` (``stock`` default | ``generate``), optional ``target`` (the
-    composition's current media path — required when the scene references
-    more than one). The new asset lands at the SAME scene-relative path
-    when the format matches (composition untouched) or replaces the src
-    reference honestly (format changed); then only that scene re-renders
-    and the film re-assembles at its stable URL.
-    """
+    """Worker entry — swap ONE scene's media asset (deterministic op)."""
     from lib.motion_video.runtime import _motion_runtime
 
     task_id = task['task_id']
@@ -1582,7 +1128,6 @@ def run_scene_asset_swap_task(task: dict) -> None:
                 new_rel = target
             else:
                 from lib.motion_video._assets import scene_asset_dir
-                import hashlib
                 name = (f'stock_{hashlib.sha256(data).hexdigest()[:20]}'
                         f'{new_suffix}')
                 write_bytes_atomic(
@@ -1596,7 +1141,7 @@ def run_scene_asset_swap_task(task: dict) -> None:
                                             width=1024, height=1024)
             new_html = original_html.replace(f'src="{target}"',
                                              f'src="{new_rel}"')
-        else:  # t2v — a fresh clip replaces the video asset's bytes
+        else:
             from lib.production.t2v_media import resolve_t2v_clip
             clip = resolve_t2v_clip(
                 query, abort_check=lambda: _aborted(task))
@@ -1610,7 +1155,6 @@ def run_scene_asset_swap_task(task: dict) -> None:
                 new_rel = target
             else:
                 from lib.motion_video._assets import scene_asset_dir
-                import hashlib
                 name = (f't2v_{hashlib.sha256(clip["data"]).hexdigest()[:20]}'
                         f'{clip_suffix}')
                 write_bytes_atomic(
@@ -1623,7 +1167,6 @@ def run_scene_asset_swap_task(task: dict) -> None:
             _motion_runtime.finish(task_id)
             return
 
-        # Persist the composition honestly (gate + no-regression commit).
         if new_html != original_html:
             from lib import motion_video as mv
             errs = mv.check_composition_html(new_html)
@@ -1640,7 +1183,6 @@ def run_scene_asset_swap_task(task: dict) -> None:
                      if sc.get('id') == scene_id), 1),
                 total_scenes=len(scenes))
 
-        # The scene asset manifest tracks the new provenance.
         try:
             from lib.motion_video._asset_preflight import _load, _save
             records = [r for r in _load(scene_dir)
@@ -1673,15 +1215,7 @@ def run_scene_asset_swap_task(task: dict) -> None:
 
 
 def run_subtitle_style_task(task: dict) -> None:
-    """Worker entry — pin a subtitle style for the job and re-burn/re-mux.
-
-    Task shape: ``workdir``, ``style`` (the validated override dict),
-    ``edit_of``. The overrides persist to ``subtitle_style.json`` FIRST (so
-    every later revision path honors them), then the existing silent master
-    is re-burned with the current SRT and re-muxed atomically. Requires a
-    burn_in job and a finished silent master — anything else is an honest
-    rejection, never a silent restyle.
-    """
+    """Worker entry — pin a subtitle style for the job and re-burn/re-mux."""
     from lib.motion_video.runtime import _motion_runtime
 
     task_id = task['task_id']
@@ -1697,7 +1231,6 @@ def run_subtitle_style_task(task: dict) -> None:
         if not os.path.isfile(silent) or not os.path.isfile(sidecar):
             raise ValueError('job has no silent master / sidecar srt to '
                              're-burn')
-        # Validate + persist FIRST (subsequent revision paths read the file).
         from lib.motion_video._subtitle import (
             apply_style_overrides, style_for_frame)
         apply_style_overrides(
@@ -1720,7 +1253,8 @@ def run_subtitle_style_task(task: dict) -> None:
         scenes = read_json(os.path.join(workdir, 'scenes.json'), default=[])
         narration_wav = (os.path.join(workdir, 'audio', 'narration.wav')
                          if task.get('narration') else '')
-        assembled = finalize_revision_media(task, scenes=scenes,
+        assembled = finalize_revision_media(
+            task, scenes=scenes,
             video_path=silent, narration_wav=narration_wav,
             style_overrides=overrides, media=mv,
             pulse=lambda: heartbeat(task, lambda t, ev: _emit(t, ev), 'regen'),
@@ -1743,14 +1277,7 @@ def run_subtitle_style_task(task: dict) -> None:
 
 
 def run_scene_revert_task(task: dict) -> None:
-    """Worker entry — restore ONE scene's composition to a snapshot version,
-    then re-render only that scene and re-assemble the film.
-
-    Task shape: ``workdir``, ``scene_id``, ``version``, ``edit_of`` (the
-    original task id), plus the usual width/height/quality/narration/burn_in
-    fields. The composition restore is atomic; narration and storyboard are
-    deliberately out of scope (composition snapshots are visual-only).
-    """
+    """Worker entry — restore ONE scene's composition to a snapshot version."""
     from lib.motion_video.runtime import _motion_runtime
 
     task_id = task['task_id']
@@ -1792,17 +1319,8 @@ def run_scene_revert_task(task: dict) -> None:
 
 
 def run_scene_regen_task(task: dict) -> None:
-    """Worker entry — re-render ONE scene of a finished job, then re-assemble.
-
-    Task shape: ``workdir`` (the finished job's dir), ``scene_id``,
-    ``regen_of`` (the original task id, echoed into the result), plus the
-    usual width/height/quality/narration/burn_in fields. The scene's
-    EXISTING composition (index.html — agent- or template-authored) is
-    re-rendered as-is; durations, narration and storyboard are untouched,
-    so re-concat / re-burn / re-mux produce a drop-in replacement
-    ``final.mp4`` at the original job's stable URL.
-    """
-    from lib import motion_video as mv  # noqa: F401 — kept for _render_one
+    """Worker entry — re-render ONE scene of a finished job, then re-assemble."""
+    from lib import motion_video as mv  # noqa: F401
     from lib.motion_video.runtime import _motion_runtime
 
     task_id = task['task_id']

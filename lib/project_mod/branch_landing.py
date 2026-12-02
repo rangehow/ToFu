@@ -64,13 +64,13 @@ use; generation uses the shared lib.project_mod.generated_integration owner.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
 import time
@@ -80,6 +80,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lib.git_runtime import GIT_STALL_SECONDS  # noqa: E402 - after the path setup above
+from lib.project_mod import _rust_bridge  # noqa: E402 - after the path setup above
 from lib.project_mod.checkout_landing import (  # noqa: E402 - after the path setup above
     IndexBusy, LandingError, Refused, Replan as _Replan, git as _git, git_paths as _git_paths,
     operations_in_progress as _operations_in_progress, plan as _plan, publish as _publish_plan,
@@ -173,106 +174,53 @@ def _all_generated(top: Path, paths: list[str]) -> bool:
     return len(values) == len(paths) and all(value in ('true', 'set') for value in values)
 
 
-_JSONC_PATHS = frozenset({'tsconfig.json', 'pyrightconfig.json'})
-_CONFLICT_OPEN = re.compile(rb'^<{7} ', re.M)
-_CONFLICT_MID = re.compile(rb'^={7}$', re.M)
-_CONFLICT_CLOSE = re.compile(rb'^>{7} ', re.M)
-
-
-def _has_conflict_triplet(data: bytes) -> bool:
-    """True only when a full Git conflict block (<<< ... === ... >>>) appears."""
-    opened = _CONFLICT_OPEN.search(data)
-    if opened is None:
-        return False
-    mid = _CONFLICT_MID.search(data, opened.end())
-    if mid is None:
-        return False
-    return _CONFLICT_CLOSE.search(data, mid.end()) is not None
-
-
-def _is_jsonc_path(path: str) -> bool:
-    return path in _JSONC_PATHS or path.startswith('.vscode/')
-
-
 def _read_blobs(top: Path, oids: list[str]) -> dict[str, bytes]:
-    """Read Git blobs in one cat-file --batch invocation."""
+    """Read Git blobs in one cat-file --batch invocation (Rust parser)."""
     unique = list(dict.fromkeys(oid for oid in oids if oid))
     if not unique:
         return {}
     raw = _git(top, 'cat-file', '--batch', binary=True,
                stdin=(''.join(oid + '\n' for oid in unique)).encode('ascii')).stdout
-    blobs: dict[str, bytes] = {}
-    offset = 0
-    for oid in unique:
-        end = raw.index(b'\n', offset)
-        header = raw[offset:end].decode('ascii', 'replace').split()
-        offset = end + 1
-        if len(header) >= 3 and header[1] == 'blob':
-            size = int(header[2])
-            blobs[oid] = raw[offset:offset + size]
-            offset += size + 1
-    return blobs
+    decoded = _rust_bridge.call('bl_parse_blobs_batch', {
+        'raw_b64': base64.b64encode(raw).decode('ascii'), 'unique_oids': unique,
+    })
+    return {k: base64.b64decode(v) for k, v in decoded.items()}
 
 
 def _blob_defect(path: str, data: bytes) -> str:
-    """Sub-second structural validation for one changed text blob."""
-    if b'\0' in data:
-        return ''
-    is_test = path.startswith('tests/') or '/tests/' in path
-    if not is_test and _has_conflict_triplet(data):
-        return 'unresolved merge conflict markers'
-    if path.endswith('.py'):
+    """Sub-second structural validation for one changed text blob (Rust + Python compile)."""
+    res = _rust_bridge.call('bl_blob_defect_check', {
+        'path': path, 'data_b64': base64.b64encode(data).decode('ascii'),
+    })
+    if res['defect']:
+        return res['defect']
+    if res['need_py_compile']:
         try:
-            text = data.decode('utf-8')
-        except UnicodeDecodeError as error:
-            return f'invalid UTF-8: {error}'
-        try:
-            compile(text, path, 'exec')
+            compile(data.decode('utf-8'), path, 'exec')
         except SyntaxError as error:
             return f'Python syntax error at line {error.lineno}: {error.msg}'
-    elif path.endswith('.json') and not _is_jsonc_path(path):
-        try:
-            json.loads(data.decode('utf-8'))
-        except (UnicodeDecodeError, ValueError) as error:
-            return f'invalid JSON: {error}'
     return ''
 
 
 def _sanity_check_tree(top: Path, head: str, tree: str) -> None:
     """Fast object-only sanity check on newly changed blobs (zero checkout)."""
-    tokens = _git(top, 'diff', '--raw', '-z', '--no-renames', '--no-abbrev',
-                  '--no-ext-diff', head, tree).stdout.split('\0')
-    candidates: list[tuple[str, str, str]] = []
-    for meta, path in zip(tokens[0::2], tokens[1::2]):
-        if not meta or not path:
-            continue
-        old_mode, new_mode, old_oid, new_oid, _status = meta.lstrip(':').split(' ')
-        if new_mode not in ('100644', '100755'):
-            continue
-        is_test = path.startswith('tests/') or '/tests/' in path
-        if path.endswith('.py') or (path.endswith('.json') and not _is_jsonc_path(path)) or not is_test:
-            candidates.append((path, '' if old_mode == '000000' else old_oid, new_oid))
+    diff_out = _git(top, 'diff', '--raw', '-z', '--no-renames', '--no-abbrev',
+                    '--no-ext-diff', head, tree).stdout
+    candidates = _rust_bridge.call('bl_sanity_candidates', {'diff_stdout': diff_out})
     if not candidates:
         return
     new_blobs = _read_blobs(top, [new_oid for _, _, new_oid in candidates])
-    broken: list[tuple[str, str, str]] = []
-    for path, old_oid, new_oid in candidates:
-        data = new_blobs.get(new_oid)
-        if data is None:
-            continue
-        defect = _blob_defect(path, data)
-        if defect:
-            broken.append((path, old_oid, defect))
+    broken = [(path, old_oid, defect)
+              for path, old_oid, new_oid in candidates
+              if (data := new_blobs.get(new_oid)) is not None
+              and (defect := _blob_defect(path, data))]
     if not broken:
         return
-    # Never refuse a pre-existing defect on HEAD that this landing did not introduce.
     old_blobs = _read_blobs(top, [old_oid for _, old_oid, _ in broken if old_oid])
-    newly_broken = []
-    for path, old_oid, defect in broken:
-        old_data = old_blobs.get(old_oid)
-        if old_data is not None and _blob_defect(path, old_data):
-            continue
-        newly_broken.append(f'{path}: {defect}')
+    newly_broken = [
+        f'{path}: {defect}' for path, old_oid, defect in broken
+        if not ((old_data := old_blobs.get(old_oid)) is not None and _blob_defect(path, old_data))
+    ]
     if newly_broken:
         raise Refused(
             'the merged result failed fast structural checks',
@@ -283,17 +231,17 @@ def _sanity_check_tree(top: Path, head: str, tree: str) -> None:
 def _resolve_in_memory_conflicts(top: Path, source: str, partial_tree: str,
                                  stage_records: list[str]) -> str:
     """Resolve deterministic merge conflicts in a private index (zero worktree)."""
-    paths = sorted({rec.split('\t', 1)[1] for rec in stage_records if '\t' in rec})
+    cplan = _rust_bridge.call('bl_conflict_plan', {
+        'partial_tree': partial_tree, 'stage_records': list(stage_records),
+    })
+    paths = cplan['paths']
     with tempfile.TemporaryDirectory(prefix='git-land-merge-idx-') as directory:
         idx_env = {'GIT_INDEX_FILE': str(Path(directory) / 'index')}
         _git(top, 'read-tree', partial_tree, env=idx_env)
-        zero = '0' * len(partial_tree)
-        removals = ''.join(f'0 {zero}\t{path}\0' for path in paths)
-        if removals:
-            _git(top, 'update-index', '-z', '--index-info', stdin=removals, env=idx_env)
-        if stage_records:
-            _git(top, 'update-index', '-z', '--index-info',
-                 stdin=''.join(rec + '\0' for rec in stage_records), env=idx_env)
+        if cplan['removals']:
+            _git(top, 'update-index', '-z', '--index-info', stdin=cplan['removals'], env=idx_env)
+        if cplan['stage_stdin']:
+            _git(top, 'update-index', '-z', '--index-info', stdin=cplan['stage_stdin'], env=idx_env)
         if paths:
             from lib.project_mod.insertion_conflicts import resolve_insertion_conflicts
             paths = resolve_insertion_conflicts(
@@ -315,38 +263,39 @@ def _resolve_in_memory_conflicts(top: Path, source: str, partial_tree: str,
                     return _git(top, 'write-tree', env=idx_env).stdout.strip()
             except GeneratedOutputError as error:
                 raise Refused('generated outputs could not be rebuilt', paths, str(error)) from error
-        advice = ('Merge the current branch into the worktree branch, resolve and '
-                  'commit there, then rerun.')
-        if paths and _all_generated(top, paths):
-            advice = ('Only generated files conflict. Merge the current branch into the '
-                      'worktree branch, regenerate these files from the merged sources '
-                      'with their generators (never hand-merge them), run their checks, '
-                      'commit there, then rerun.')
+        advice = _rust_bridge.call('bl_conflict_advice', {
+            'all_generated': bool(paths and _all_generated(top, paths)),
+        })
         raise Refused('the branch conflicts with the current branch', paths, advice)
 
 
 def _merge_tree_in_memory(top: Path, head: str, source: str) -> str | None:
-    """Compute a three-way merged tree entirely in memory via Git 2.38+ ORT merge-tree.
-
-    Returns None only when the installed Git predates ``merge-tree --write-tree``
-    so the caller can fall back to the scratch-checkout path.
-    """
+    """Compute a three-way merged tree entirely in memory via Git 2.38+ ORT merge-tree."""
     merged = _git(top, 'merge-tree', '--write-tree', '--no-messages', '-z',
                   head, source, check=False)
-    if merged.returncode == 0:
-        return merged.stdout.split('\0', 1)[0].strip()
-    if merged.returncode == 1:
-        tokens = [token for token in merged.stdout.split('\0') if token]
-        if not tokens:
-            raise LandingError('git merge-tree reported a conflict with empty output')
-        return _resolve_in_memory_conflicts(top, source, tokens[0].strip(), tokens[1:])
-    stderr = (merged.stderr or merged.stdout).strip()
-    lower = stderr.lower()
-    if 'unrelated histories' in lower:
+    cls = _rust_bridge.call('bl_classify_merge_tree', {
+        'returncode': int(merged.returncode), 'stdout': merged.stdout or '',
+        'stderr': merged.stderr or '',
+    })
+    st = cls['status']
+    if st == 'ok':
+        return cls['tree']
+    if st == 'conflict':
+        return _resolve_in_memory_conflicts(top, source, cls['partial_tree'], cls['stage_records'])
+    if st == 'unrelated':
         raise Refused('the branch shares no history with the current branch')
-    if merged.returncode == 129 or 'unknown option' in lower:
+    if st == 'unsupported':
         return None
-    raise LandingError(f'git merge-tree failed: {stderr[:800]}')
+    raise LandingError(cls['detail'])
+
+
+def _verdict_dict(verdict) -> dict:
+    return _rust_bridge.call('bl_verdict_dict', {
+        'status': verdict.status, 'reason': verdict.reason,
+        'regressions': list(verdict.regressions), 'preexisting': list(verdict.preexisting),
+        'flaky': list(verdict.flaky), 'selected': list(verdict.selected),
+        'seconds': float(verdict.seconds), 'evidence': verdict.evidence or '',
+    })
 
 
 def _verify_tree(top: Path, head: str, source: str, tree: str, result: dict) -> None:
@@ -356,15 +305,7 @@ def _verify_tree(top: Path, head: str, source: str, tree: str, result: dict) -> 
         invalidate_bytecode(scratch, source)
         _materialize_merged(scratch, tree)
         verdict = verify_merge(top, head, source, scratch, tree)
-        result['verification'] = {
-            'status': verdict.status, 'reason': verdict.reason,
-            'regressions': list(verdict.regressions),
-            'preexisting': list(verdict.preexisting),
-            'flaky': list(verdict.flaky),
-            'selected': list(verdict.selected),
-            'seconds': verdict.seconds,
-            'evidence': verdict.evidence[-4000:],
-        }
+        result['verification'] = _verdict_dict(verdict)
         if verdict.status == 'regressed':
             raise VerificationRegressed(verdict)
 
@@ -414,15 +355,7 @@ def _merge_tree(top: Path, head: str, source: str, *, head_ref: str = '',
             _materialize_merged(scratch, tree)
             from lib.project_mod.landing_verification import verify_merge
             verdict = verify_merge(top, head, source, scratch, tree)
-            result['verification'] = {
-                'status': verdict.status, 'reason': verdict.reason,
-                'regressions': list(verdict.regressions),
-                'preexisting': list(verdict.preexisting),
-                'flaky': list(verdict.flaky),
-                'selected': list(verdict.selected),
-                'seconds': verdict.seconds,
-                'evidence': verdict.evidence[-4000:],
-            }
+            result['verification'] = _verdict_dict(verdict)
             if verdict.status == 'regressed':
                 raise VerificationRegressed(verdict)
         return tree
@@ -468,18 +401,12 @@ def _merge_in(top: Path, scratch: Path, head: str, source: str, bases: list[str]
                     return tree
             except GeneratedOutputError as error:
                 raise Refused('generated outputs could not be rebuilt', paths, str(error)) from error
-        advice = ('Merge the current branch into the worktree branch, resolve and '
-                  'commit there, then rerun.')
-        if paths and _all_generated(top, paths):
-            advice = ('Only generated files conflict. Merge the current branch into the '
-                      'worktree branch, regenerate these files from the merged sources '
-                      'with their generators (never hand-merge them), run their checks, '
-                      'commit there, then rerun.')
-        raise Refused(
-            'the branch conflicts with the current branch',
-            paths or [line for line in merged.stdout.splitlines()
-                      if line.startswith('CONFLICT')],
-            advice)
+        conflict = _rust_bridge.call('bl_merge_conflict_advice', {
+            'unmerged_stdout': '', 'merged_stdout': merged.stdout,
+            'all_generated': bool(paths and _all_generated(top, paths)), 'paths_override': paths,
+        })
+        raise Refused('the branch conflicts with the current branch',
+                      conflict['paths'], conflict['advice'])
     if merged.returncode:
         raise LandingError('git merge-recursive failed: '
                            + (merged.stderr or merged.stdout).strip()[:800])
@@ -487,60 +414,27 @@ def _merge_in(top: Path, scratch: Path, head: str, source: str, bases: list[str]
 
 
 def _open_holders(path: Path) -> list[str] | None:
-    """PIDs (visible to this user) holding ``path`` open; None without /proc."""
-    proc = Path('/proc')
-    if not proc.is_dir():
-        return None
-    target = os.path.realpath(path)
-    holders = []
-    for process in proc.iterdir():
-        if not process.name.isdigit():
-            continue
-        try:
-            if any(os.readlink(fd) == target for fd in (process / 'fd').iterdir()):
-                holders.append(process.name)
-        except OSError:
-            continue  # exited, or not ours to inspect
-    return holders
+    """PIDs (visible to this user) holding ``path`` open; None without /proc (Rust)."""
+    return _rust_bridge.call('bl_open_holders', {'path': str(path)})
 
 
-# A live index.lock holder is another publication in this checkout (another
-# landing). Its critical section is delta-sized, so wait for it under the
-# shared Git liveness window instead of failing the caller; a lock with no live
-# holder is stale and still refuses with the manual-removal advice.
 PUBLISH_LOCK_WAIT_SECONDS = GIT_STALL_SECONDS
 
 
 def _busy_lock(lock_path: Path) -> tuple[Refused | None, bool]:
-    """``(refusal, live_holder)`` for an existing index.lock.
-
-    ``(None, False)``: the lock was released while it was examined, so
-    publication can be planned again at once.
-    """
+    """``(refusal, live_holder)`` for an existing index.lock (Rust)."""
     try:
         info = lock_path.stat()
     except FileNotFoundError:
         return None, False
-    age = time.time() - info.st_mtime
     holders = _open_holders(lock_path)
-    if holders == []:
-        # Git closes its lock descriptor just before renaming the lock over
-        # the index; a lock that left during the scan was busy, not stale.
-        try:
-            again = lock_path.stat()
-        except FileNotFoundError:
-            return None, False
-        if (again.st_ino, again.st_mtime_ns) != (info.st_ino, info.st_mtime_ns):
-            return None, False
-    if holders is None or holders:
-        owner = f'process {", ".join(holders)}' if holders else 'another Git process'
-        return Refused(f'{lock_path} is held by {owner}: Git is busy in this checkout',
-                       advice='Rerun when it finishes.'), True
-    return Refused(
-        f'{lock_path} exists ({age:.0f} s old) but no process of this user holds it open; '
-        'a Git process probably exited while holding it',
-        advice='Confirm no Git command is running in this checkout, remove that file '
-               '(Git requires the same manual step), and rerun.'), False
+    res = _rust_bridge.call('bl_busy_lock_decision', {
+        'lock_path': str(lock_path), 'now_s': time.time(), 'initial_ino': info.st_ino,
+        'initial_mtime_ns': info.st_mtime_ns, 'initial_mtime_s': info.st_mtime, 'holders': holders,
+    })
+    if res['action'] == 'replan':
+        return None, False
+    return Refused(res['reason'], advice=res['advice']), bool(res['live_holder'])
 
 
 @contextlib.contextmanager
@@ -569,45 +463,38 @@ def _branch_land_lock(top: Path, label: str):
 
 def _commit_message(top: Path, label: str, target: str, is_branch: bool,
                     source_ref: str) -> str:
-    """Build the merge commit message with structured owner trailers for Green Spine bisect."""
-    subject = (f"Merge branch '{label}' into {target}" if is_branch
-               else f"Merge commit '{label}' into {target}")
-    if not is_branch:
-        return subject
-    owner = ''
-    owner_user_id = 0
-    checkout = _worktree_of(top, source_ref)
-    if checkout is not None:
-        try:
-            from lib.project_mod import workspace_binding
-            binding = workspace_binding.binding_for_root(top, checkout)
-            if binding is not None:
-                owner = binding.conversation
-                owner_user_id = binding.user_id
-        except Exception:
-            pass
-    if not owner:
-        try:
-            from lib.project_mod import merge_queue
-            queued = merge_queue.branch_state(top, label)
-            if queued is not None:
-                owner = queued.owner
-                owner_user_id = owner_user_id or queued.owner_user_id
-        except Exception:
-            pass
-    if not owner:
-        owner = str(os.environ.get('TOFU_CONV_ID') or '').strip()
-    if owner_user_id <= 0:
-        try:
-            owner_user_id = int(os.environ.get('TOFU_USER_ID') or 0)
-        except ValueError:
-            owner_user_id = 0
-    trailers = [f'Tofu-Lane-Branch: {label}']
-    if owner:
-        trailers.append(f'Tofu-Lane-Owner: {owner}')
-    if owner_user_id > 0:
-        trailers.append(f'Tofu-Lane-User-Id: {owner_user_id}')
-    return subject + '\n\n' + '\n'.join(trailers)
+    """Build the merge commit message with structured owner trailers (Rust)."""
+    owner, owner_user_id = '', 0
+    if is_branch:
+        checkout = _worktree_of(top, source_ref)
+        if checkout is not None:
+            try:
+                from lib.project_mod import workspace_binding
+                binding = workspace_binding.binding_for_root(top, checkout)
+                if binding is not None:
+                    owner, owner_user_id = binding.conversation, binding.user_id
+            except Exception:
+                pass
+        if not owner:
+            try:
+                from lib.project_mod import merge_queue
+                queued = merge_queue.branch_state(top, label)
+                if queued is not None:
+                    owner = queued.owner
+                    owner_user_id = owner_user_id or queued.owner_user_id
+            except Exception:
+                pass
+        if not owner:
+            owner = str(os.environ.get('TOFU_CONV_ID') or '').strip()
+        if owner_user_id <= 0:
+            try:
+                owner_user_id = int(os.environ.get('TOFU_USER_ID') or 0)
+            except ValueError:
+                owner_user_id = 0
+    return _rust_bridge.call('bl_commit_message', {
+        'label': label, 'target': target, 'is_branch': bool(is_branch),
+        'owner': owner, 'owner_user_id': int(owner_user_id),
+    })
 
 
 def _publish(top: Path, branch_ref: str, head: str, commit: str, steps, reflog: str,
@@ -703,29 +590,15 @@ def _checkpoint_lane(top: Path, branch: str) -> str | None:
             'explicitly, then rerun.') from error
     except (lanes.LaneError, OSError) as error:
         detail = str(error)[:600]
-        reason = ('the lane checkout has an operation in progress'
-                  if 'operation in progress' in detail else
-                  'the lane has unresolved merge conflicts'
-                  if 'unresolved merge conflict' in detail else
-                  'the lane checkout could not be checkpointed')
+        reason = _rust_bridge.call('bl_classify_checkpoint_error', {'detail': detail})
         raise Refused(reason, [str(checkout)], detail) from error
 
 
 def _retriable(refusal: Refused) -> bool:
-    if isinstance(refusal, VerificationRegressed):
-        return True
-    reason = refusal.reason
-    return ('conflicts with the current branch' in reason
-            or 'generated outputs could not be rebuilt' in reason
-            or 'uncommitted work this landing would overwrite' in reason
-            or 'staged changes' in reason
-            or 'operation is in progress' in reason
-            or 'operation in progress' in reason
-            or 'working tree is stale' in reason
-            or 'reproduces an earlier state' in reason
-            or 'could not be checkpointed' in reason
-            or 'already being landed by another process' in reason
-            or 'index.lock' in reason)
+    return bool(_rust_bridge.call('bl_is_retriable', {
+        'is_verification_regressed': isinstance(refusal, VerificationRegressed),
+        'reason': refusal.reason,
+    }))
 
 
 def land(branch: str, *, into: str | None = None, keep: bool = False,
@@ -867,19 +740,7 @@ def _sweep_lanes(top: Path, *, skip=()) -> list[str]:
         result = lanes.cleanup_merged_lanes(top, skip_branches=set(skip), save_dirty=False)
     except Exception as error:  # noqa: BLE001 - the published landing is already durable
         return [f'lane sweep skipped: {error}']
-    notes = []
-    if result.get('busy'):
-        notes.append('lane sweep: another sweep is running; nothing changed')
-    for item in result.get('cleaned') or ():
-        notes.append(f"lane sweep: cleaned {item['branch']} ({item.get('outcome') or 'retired'})")
-    for item in result.get('saved') or ():
-        kept = ' (checkout kept)' if item.get('kept') else ''
-        notes.append(f"lane sweep: saved {item['branch']} at {item.get('wip') or '?'}{kept}; "
-                     f"restore with `lane.py restore {item['branch']}`")
-    for item in result.get('kept') or ():
-        extra = f" ({item['ahead']} ahead)" if item.get('ahead') else ''
-        notes.append(f"lane sweep: kept {item['branch']}: {item.get('reason')}{extra}")
-    return notes
+    return _rust_bridge.call('bl_format_sweep_notes', {'result': result})
 
 
 def _notify_concurrent_writers(top: Path, head: str, commit: str, label: str,
@@ -938,40 +799,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
-    status = result['status']
-    if status == 'queued':
-        print(f"Queued {result['branch']} for landing on {result['into']}: {result['reason']}.")
-        print('The merge queue retries automatically when the branch or shared branch moves; '
-              'the lane\'s conversation is asked to resolve a conflict or regression.')
-        for path in result.get('paths') or ():
-            print(f'  {path}')
-        return 0
-    if status == 'already-merged':
-        print(f"{result['branch']} is already merged into {result['into']} "
-              f"({result['preIntegration']}).")
-    elif status == 'landable':
-        print(f"{result['branch']} merges cleanly into {result['into']}: "
-              f"{result['paths']} paths would change.")
-    else:
-        print(f"Landed {result['branch']} on {result['into']}: merge {result['commit']}; "
-              f"pre-integration tip {result['preIntegration']}; {result['paths']} paths changed.")
-    verification = result.get('verification') or {}
-    if verification.get('status') == 'passed':
-        print('Merged-result verification passed' +
-              (f" ({verification['reason']})" if verification.get('reason') else '') + '.')
-    elif verification.get('status') == 'unavailable':
-        print('Merged-result verification was unavailable; the landing was published: '
-              + str(verification.get('reason') or 'no evidence'))
-    if result.get('carried'):
-        print('Carried forward uncommitted edits in: ' + ', '.join(result['carried']))
-    for item in result.get('notified', []):
-        who = f"\"{item['title']}\" ({item['writer']})" if item['title'] else item['writer']
-        print(f"Notified {who}, whose unlanded work in {item['checkout']} also changes: "
-              + ', '.join(item['paths']))
-    for note in result.get('cleanup', []):
-        print(note)
-    for note in result.get('laneSweep', []):
-        print(note)
+    for line in _rust_bridge.call('bl_format_cli_lines', {'result': result}):
+        print(line)
     return 0
 
 

@@ -16,55 +16,36 @@ import os
 import stat
 
 from lib.llm.llm_errors import AbortedError, ToolAdmissionRefused
+from . import _rust_bridge
 
 FILE_TOOLS = frozenset({'read_files', 'write_file', 'edit_file'})
 _CONSULT = {'mode': 'consult', 'tools': [], 'readPaths': [], 'writePaths': [], 'maxToolCalls': 0}
 _current = ContextVar('project_dispatch_file_scope', default=None)
-# The project root's runtime trees. File grants refuse these names at any depth;
-# a whole-project checkpoint may carry a nested source package of the same name,
-# as git_checkpoint_policy.FORBIDDEN_CHECKPOINT_ROOTS already admits.
-_RUNTIME_TREES = frozenset({'data', 'logs', 'uploads'})
-# Conventional build-output names. File grants refuse them; a project grant's
-# checkpoint is a commit already filtered by the project's own .gitignore and
-# git_checkpoint_policy, so tracked content under these names is project source.
-_BUILD_OUTPUT_PARTS = frozenset({'target', 'dist', 'build'})
-_METADATA_PARTS = frozenset({'.git', '.worktrees', 'write-intents-v1', 'modifications.json',
-                             'modifications.journal', 'modifications.journal.fold', 'project.json',
-                             '.env', '.venv', 'node_modules', '__pycache__', '.native'})
-_METADATA_PREFIXES = ('.tofu', '.env.')
-# Digests of exact profile contents already proven valid. The whole validation
-# is a pure function of the JSON value, so equal content never walks the schema
-# twice (every tool admission and dispatch ledger write re-derives the profile).
-# One entry per distinct profile content in this process.
 _VALID_PROFILE_DIGESTS: set[bytes] = set()
 
 
 def _relative(path, *, project_grant=False):
-    if (not isinstance(path, str) or not path or len(path) > 1024
-            or path != path.strip() or any(ord(char) < 32 for char in path)
-            or '\\' in path or ':' in path or '~' in path or '%' in path
-            or path.startswith('/') or any(part in ('', '.', '..') for part in path.split('/'))):
+    if not isinstance(path, str):
         raise ValueError('File scope requires an unaliased canonical project-relative path')
-    parts = path.split('/')
-    # Runtime authority, checkout control and undo evidence are never model files.
-    if parts[0].lower() in _RUNTIME_TREES:
-        raise ValueError(f"File scope cannot access root runtime tree {parts[0] + '/'!r}")
-    for part in parts:
-        name = part.lower()
-        if (name in _METADATA_PARTS or name.startswith(_METADATA_PREFIXES)
-                or (name in _RUNTIME_TREES or name in _BUILD_OUTPUT_PARTS) and not project_grant):
-            raise ValueError(f'File scope cannot access runtime or checkout metadata segment {part!r}')
-    return path
+    return _rust_bridge.call(
+        'pd_scope_relative', {'path': path, 'project_grant': bool(project_grant)}
+    )
 
 
 def relative_path_allowed(path, prefixes, *, project_grant=False):
     """Segment-prefix membership shared with checkpoint publication admission."""
-    try:
-        path = _relative(path, project_grant=project_grant)
-        return any(prefix == '.' or path == _relative(prefix) or path.startswith(_relative(prefix) + '/')
-                   for prefix in prefixes)
-    except (TypeError, ValueError):
+    if not isinstance(path, str):
         return False
+    try:
+        prefix_list = list(prefixes)
+    except TypeError:
+        return False
+    if not all(isinstance(p, str) for p in prefix_list):
+        return False
+    return _rust_bridge.call(
+        'pd_scope_relative_allowed',
+        {'path': path, 'prefixes': prefix_list, 'project_grant': bool(project_grant)},
+    )
 
 
 def validate_profile(request):
@@ -74,25 +55,13 @@ def validate_profile(request):
     try:
         canonical = json.dumps(profile, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
         copy = json.loads(canonical)
-        # Tuples and non-string keys encode like lists and string keys but
-        # validate differently; only a value equal to its decoded JSON is keyed.
         digest = sha256_holding_gil(canonical.encode('utf-8')).digest() if copy == profile else None
     except (TypeError, ValueError, RecursionError):
         digest = None
     if digest is not None and digest in _VALID_PROFILE_DIGESTS:
         return copy
     _validate_schema(profile, 'profile')
-    for path in profile['readPaths'] + profile['writePaths']:
-        if path != '.':
-            _relative(path)
-    if profile['mode'] == 'files':
-        if any(name not in FILE_TOOLS for name in profile['tools']):
-            raise ValueError('Only first-party explicit file tools have a file fence')
-        if any(name in profile['tools'] for name in ('write_file', 'edit_file')) and not profile['writePaths']:
-            raise ValueError('Write tools require an explicit write prefix')
-        if any(not ('.' in profile['readPaths'] if path == '.'
-                    else relative_path_allowed(path, profile['readPaths'])) for path in profile['writePaths']):
-            raise ValueError('Write prefixes must also permit their pre-image reads')
+    _rust_bridge.call('pd_scope_validate_profile_rules', {'profile': profile})
     if digest is None:
         return deepcopy(profile)
     _VALID_PROFILE_DIGESTS.add(digest)
@@ -104,16 +73,8 @@ def profile_for(assignment):
 
 
 def coordinator_grant_scope(assignment):
-    """The role conversation a Coordinator grant is bound to, or None for any other grant.
-
-    Read from the grant's immutable request and grant fields, so it is the scope
-    ``bind_account`` pins on the task and ``granted_tools`` names the role by.
-    """
-    request, grant = assignment['request'], assignment['grant']
-    if (request.get('profile') or {}).get('mode') != 'coordinator':
-        return None
-    return {'project_path': request['projectPath'], 'binding_revision': grant['bindingRevision'],
-            'conversation_id': request['coordinatorId'], 'user_id': grant['owner']}
+    """The role conversation a Coordinator grant is bound to, or None for any other grant."""
+    return _rust_bridge.call('pd_scope_coordinator_grant_scope', {'assignment': assignment})
 
 
 WORKSPACE_CHECKPOINT_TOOL, WORKSPACE_SUBMIT_TOOL = 'integration_checkpoint', 'integration_submit'
@@ -215,56 +176,13 @@ def _argument_refusal(name, error):
 
 
 def _paths(name, args):
-    if name == 'read_files':
-        _exact_fields(args, {'path', 'start_line', 'end_line', 'reads', 'bind_sources'})
-        if 'bind_sources' in args and type(args['bind_sources']) is not bool:
-            raise ValueError('bind_sources must be boolean')
-        if 'reads' in args:
-            reads = args['reads']
-            if not isinstance(reads, list) or not reads:
-                raise ValueError('Scoped reads must be a nonempty explicit file list')
-            # Do not hide a second path behind the batch shape.
-            if any(key in args for key in ('path', 'start_line', 'end_line')):
-                raise ValueError('Choose a single read or an explicit batch, not both')
-        else:
-            reads = [{key: value for key, value in args.items() if key != 'bind_sources'}]
-        for read in reads:
-            _exact_fields(read, {'path', 'start_line', 'end_line'})
-            for key in ('start_line', 'end_line'):
-                if key in read and (type(read[key]) is not int or read[key] < 1):
-                    raise ValueError('Read ranges must be positive line numbers')
-            if read.get('end_line', read.get('start_line', 1)) < read.get('start_line', 1):
-                raise ValueError('Read range is reversed')
-        return [read.get('path') for read in reads]
-    if name == 'write_file':
-        _exact_fields(args, {'path', 'content', 'description', 'append'})
-        if (not isinstance(args.get('content'), str)
-                or 'append' in args and type(args['append']) is not bool):
-            raise ValueError('Scoped writes require literal text and a boolean append flag')
-        return [args.get('path')]
-    _exact_fields(args, {'description', 'path', 'edits', 'atomic'})
-    if 'atomic' in args and type(args['atomic']) is not bool:
-        raise ValueError('Scoped edits require a boolean atomic flag')
-    batch_path = args.get('path')
-    if 'path' in args and (not isinstance(batch_path, str) or not batch_path.strip()):
-        raise ValueError('A scoped batch path must be a nonempty string')
-    edits = args.get('edits')
-    if not isinstance(edits, list) or not edits:
+    if not isinstance(args, dict):
+        raise ValueError('File scope refuses unknown/internal control fields and alternate transports')
+    if name == 'read_files' and 'reads' in args and not isinstance(args['reads'], list):
+        raise ValueError('Scoped reads must be a nonempty explicit file list')
+    if name not in ('read_files', 'write_file') and not isinstance(args.get('edits'), list):
         raise ValueError('Scoped edits require a nonempty explicit edit list')
-    targets = []
-    for edit in edits:
-        _exact_fields(edit, {'path', 'anchor', 'content', 'replace_all', 'description'})
-        if (not isinstance(edit.get('anchor'), str) or not edit['anchor']
-                or not isinstance(edit.get('content'), str)
-                or 'replace_all' in edit and type(edit['replace_all']) is not bool):
-            raise ValueError('Scoped edits require a literal anchor and content')
-        # An edit takes the batch path unless it overrides it; every edit must
-        # still resolve to an explicit file so the fence sees each target.
-        target = edit.get('path') or batch_path
-        if not isinstance(target, str) or not target.strip():
-            raise ValueError('Scoped edits require an explicit file per edit')
-        targets.append(target)
-    return targets
+    return _rust_bridge.call('pd_scope_paths', {'name': name, 'args': args})
 
 
 @dataclass(frozen=True)
@@ -471,15 +389,19 @@ def admit_call(task, name, args, project_path=None, *, admission=None):
         if type(environment) is not RunArtifactTools or environment.inherited is not None:
             raise ToolAdmissionRefused('Project dispatch authority cannot be shadowed by a custom tool environment',
                                        tool_name=name)
-    if profile['mode'] == 'coordinator':
-        if (name not in granted_tools(profile, assignment=assignment)
-                or project_path is not None and project_path != binding['projectPath']):
-            raise ToolAdmissionRefused('Coordinator call exceeds its original continuation policy', tool_name=name)
+    cfg = task.get('config') or {}
+    chk = _rust_bridge.call('pd_scope_admit_profile_check', {
+        'profile': profile, 'name': name, 'project_path': project_path,
+        'binding_project': binding['projectPath'],
+        'granted_tools': list(granted_tools(profile, assignment=assignment if profile['mode'] == 'coordinator' else None)),
+        'file_tools': sorted(FILE_TOOLS), 'cfg': cfg,
+    }, sanitize=True)
+    if not chk['ok']:
+        raise ToolAdmissionRefused(chk['error'], tool_name=name)
+    if chk['mode'] == 'coordinator':
         return None, admission
-    if profile['mode'] == 'project':
-        if name not in granted_tools(profile):
-            raise ToolAdmissionRefused('Worker tool is outside its original Coordinator capability ceiling', tool_name=name)
-        if name == 'execute' and 'execute' not in profile['tools']:
+    if chk['mode'] == 'project':
+        if chk.get('need_exec_lane'):
             from lib.tools.gateway import normalize_unified_execute_payload
             try:
                 lane = normalize_unified_execute_payload(args)
@@ -493,15 +415,7 @@ def admit_call(task, name, args, project_path=None, *, admission=None):
             raise ToolAdmissionRefused(
                 f'Worker call root {project_path!r} differs from its registered isolated '
                 f'workspace {row["workspace_path"]!r}', tool_name=name)
-        # Ordinary project, command, browser and MCP owners keep their own
-        # admission/approval/teardown. This profile is not a file sandbox claim.
         return None, admission
-    if profile['mode'] != 'files' or name not in granted_tools(profile) or name not in FILE_TOOLS:
-        raise ToolAdmissionRefused('Project dispatch has no authority for this exact tool', tool_name=name)
-    cfg = task.get('config') or {}
-    if any(cfg.get(key) for key in ('remoteWorktree', 'remoteWorktreeBinding', 'remoteWorkspace',
-                                   'workspaceRef', 'projectPaths', 'allowOutsideWorkspace')):
-        raise ToolAdmissionRefused('File dispatch cannot use remote or expanded workspace authority', tool_name=name)
     from lib.desktop.remote import remote_worktree_binding
     if remote_worktree_binding(cfg):
         raise ToolAdmissionRefused('File dispatch cannot use a remote transport', tool_name=name)

@@ -34,7 +34,6 @@ continuation (lazily), the Watchdog signal producers (lazily).
 from __future__ import annotations
 
 from collections.abc import Mapping
-import hashlib
 import threading
 import time
 import uuid
@@ -42,6 +41,7 @@ import uuid
 from lib.log import get_logger
 from lib.storage.errors import StorageError
 
+from . import _rust_bridge
 from .repository import CONTRACT, LIMITS, _validate_schema
 
 logger = get_logger(__name__)
@@ -63,35 +63,9 @@ def dependents_entry(assignment_id: str) -> str:
 
 
 def written_entries(changes):
-    """The entries whose pass reads a document a project document commit wrote.
-
-    A ``source:`` pass reads its request's rows, settlement and request budget;
-    ``recipient:`` its lane's rows (as recipient or Coordinator); ``dependents:``
-    the prerequisite's row and the rows naming it. A ``project`` pass discovers
-    from the order indexes, which only a head commit changes. Returns None (every
-    entry) for a change this cannot attribute.
-    """
-    names = set()
-    for change in changes:
-        record = (change.get('value') or {}).get('record')
-        collection = change.get('collection')
-        if collection == 'assignments' and isinstance(record, Mapping):
-            request = record['request']
-            delegation = request.get('delegation') or {}
-            if delegation:
-                names.add(source_entry(delegation['attemptId']))
-            names.update((recipient_entry(request['recipientId']), recipient_entry(request['coordinatorId']),
-                          dependents_entry(record['id'])))
-            names.update(dependents_entry(ref['assignmentId'])
-                         for ref in request.get('dependencies', []) + ([request['reworkOf']]
-                                                                      if request.get('reworkOf') else []))
-        elif collection == 'settlements' and isinstance(record, Mapping):
-            names.add(source_entry(record['sourceAttemptId']))
-        elif collection == 'requests' and isinstance(record, Mapping):
-            names.update(source_entry(account['attemptId']) for account in record['accounts'])
-        else:
-            return None
-    return frozenset(names)
+    """The entries whose pass reads a document a project document commit wrote."""
+    result = _rust_bridge.call('pd_wake_written_entries', {'changes': list(changes)})
+    return None if result is None else frozenset(result)
 
 
 def _client(client, *, write=False):
@@ -102,7 +76,7 @@ def _client(client, *, write=False):
 
 
 def _key(owner: int, project: str) -> str:
-    return f'{owner}:{hashlib.sha256(project.encode("utf-8")).hexdigest()}'
+    return _rust_bridge.call('pd_wake_key', {'owner': int(owner), 'project': project})
 
 
 class PendingWakes:
@@ -152,16 +126,18 @@ class PendingWakes:
         raise DispatchContention('Concurrent pending wake updates; retry the same wake') from last
 
     def retain(self, entry: str, kind: str, error: BaseException, **fields):
-        """Record the entry once; returns it when this call opened its episode."""
-        proposed = {'kind': kind, **{name: value for name, value in fields.items() if value},
-                    'since': self.clock(), 'error': f'{type(error).__name__}: {error}'[:256],
-                    'signalId': None}
-
+        """Record the entry once; returns it when this call opened its episode (Rust)."""
+        now_ms = self.clock()
         def add(wakes):
-            if entry in wakes:
+            res = _rust_bridge.call('pd_wake_retain_entry', {
+                'wakes': wakes, 'entry': entry, 'kind': kind,
+                'error_type': type(error).__name__, 'error_msg': str(error),
+                'fields': fields, 'now_ms': int(now_ms),
+            }, sanitize=True)
+            if not res['changed']:
                 return None, False
-            wakes[entry] = proposed
-            return dict(proposed), True
+            wakes[entry] = res['proposed']
+            return dict(res['proposed']), True
         return self._update(add)
 
     def note_signal(self, entry: str, since: int, signal_id: str) -> None:
@@ -296,36 +272,36 @@ def process(owner: int, project: str, *, client=None, repository=None, service=N
     store = PendingWakes(owner, project, client=client)
     entries = store.entries()
     _known((owner, project), entries)
-    if due is not None:
-        entries = {name: entry for name, entry in entries.items() if name in due}
-    if not entries:
+    plan = _rust_bridge.call('pd_wake_plan_process', {
+        'entries': entries, 'due': list(due) if due is not None else None,
+    })
+    if not plan['selected_count']:
         return bool(_PENDING.get((owner, project)))
     from .continuation import recover_coordinator
     from .recovery import recover_project_dispatch, recover_recipient
     if repository is None:
         from .repository import ProjectDispatchRepository
         repository = ProjectDispatchRepository(owner, project)
-    sources = [entry['sourceAttemptId'] for entry in entries.values() if entry['kind'] == 'source']
-    if sources:
-        recover_coordinator(repository, service=service, sources=sources)
-    for name, entry in entries.items():
-        if entry['kind'] == 'recipient':
+    if plan['sources']:
+        recover_coordinator(repository, service=service, sources=plan['sources'])
+    for act in plan['actions']:
+        kind, name = act['kind'], act['name']
+        if kind == 'recipient':
             try:
-                recover_recipient(owner, project, entry['recipientId'], repository=repository,
-                                  service=service)
+                recover_recipient(owner, project, act['recipientId'], repository=repository, service=service)
             except Exception:
-                logger.warning('[ProjectDispatch] retained settlement recovery failed again owner=%s '
-                               'entry=%s', owner, name, exc_info=True)
-        elif entry['kind'] == 'dependents':
+                logger.warning('[ProjectDispatch] retained settlement recovery failed again owner=%s entry=%s',
+                               owner, name, exc_info=True)
+        elif kind == 'dependents':
             try:
-                recover_project_dispatch(owner, project, prerequisite_id=entry['assignmentId'],
+                recover_project_dispatch(owner, project, prerequisite_id=act['assignmentId'],
                                          repository=repository, service=service, clock=repository.clock)
             except Exception:
                 logger.warning('[ProjectDispatch] retained dependent wake failed again owner=%s entry=%s',
                                owner, name, exc_info=True)
             else:
                 complete(owner, project, name, client=client)
-        elif entry['kind'] == 'project':
+        elif kind == 'project':
             try:
                 recover_coordinator(repository, service=service)
             except Exception:
@@ -401,23 +377,22 @@ def process_all(*, client=None) -> int:
     while True:
         page = _client(client).query('record.list', {'namespace': NAMESPACE, 'prefix': '',
                                                       'after_key': cursor, 'limit': limit})
-        if not isinstance(page, list) or len(page) > limit:
-            raise StorageError('database_integrity', 'Invalid pending wake page')
-        for item in page:
-            key, value = item.get('key'), item.get('value')
-            if not isinstance(key, str) or key <= cursor or not isinstance(value, Mapping):
-                raise StorageError('database_integrity', 'Invalid pending wake cursor')
-            cursor = key
-            if not value.get('wakes'):
-                continue
-            owner = require_user_id(value.get('owner'), context='pending project dispatch wake')
-            project = normalize_project_path(value.get('projectPath'))
-            if _key(owner, project) != key:
+        try:
+            validated = _rust_bridge.call('pd_wake_validate_page', {
+                'page': page, 'cursor': cursor, 'limit': limit,
+            }, sanitize=True)
+        except ValueError as err:
+            raise StorageError('database_integrity', str(err)) from err
+        cursor = validated['cursor']
+        for item in validated['items']:
+            owner = require_user_id(item['owner'], context='pending project dispatch wake')
+            project = normalize_project_path(item['projectPath'])
+            if _key(owner, project) != item['key']:
                 raise StorageError('database_integrity', 'Pending wake key differs from owner/project')
-            _known((owner, project), value['wakes'])
+            _known((owner, project), item['wakes'])
             _start((owner, project))
             started += 1
-        if len(page) < limit:
+        if validated['done']:
             return started
 
 

@@ -17,10 +17,11 @@ docs/modules/project_integration.md, "Stale residue never blocks a landing".
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import subprocess
 from typing import Any
+
+from lib.project_mod import _rust_bridge
 
 
 def _rust_readonly_status(
@@ -49,28 +50,11 @@ def _rust_readonly_status(
         check=False,
         timeout=30,
     )
-    if completed.returncode != 0:
-        error_kind = ''
-        message = ''
-        raw_err = (completed.stderr or '').strip()
-        if raw_err:
-            try:
-                parsed = json.loads(raw_err)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                error_kind = str(parsed.get('error') or '')
-                message = str(parsed.get('message') or '')
-        diagnostic = message or raw_err or 'tofu-sql-authority integration-status failed'
-        if error_kind == 'FileNotFoundError':
-            raise FileNotFoundError(diagnostic)
-        raise RuntimeError(diagnostic)
-    payload = json.loads(completed.stdout)
-    if (not isinstance(payload, dict)
-            or not isinstance(payload.get('rows'), list)
-            or not isinstance(payload.get('events'), list)):
-        raise RuntimeError('invalid integration-status response from tofu-sql-authority')
-    return payload
+    return _rust_bridge.call('oi_parse_status_result', {
+        'returncode': completed.returncode,
+        'stdout': completed.stdout or '',
+        'stderr': completed.stderr or '',
+    })
 
 
 def readonly_status(

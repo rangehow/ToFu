@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +33,8 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
+
+from lib.project_mod import _rust_bridge
 
 DRIVER_LOCK = 'tofu-green-spine-driver.lock'
 _REVERT_REPLAN_LIMIT = 5
@@ -52,23 +53,13 @@ def _code_root() -> Path:
 
 
 def _candidate_binaries(repo_path: Path | None = None) -> list[Path]:
-    candidates: list[Path] = []
-    override = os.environ.get('TOFU_LAND_BIN', '').strip()
-    if override:
-        candidates.append(Path(override))
-    roots = [_code_root()]
-    if repo_path is not None:
-        resolved = Path(repo_path).resolve()
-        if resolved not in roots:
-            roots.append(resolved)
-    for root in roots:
-        pkg = root / 'packages' / 'tofu-workspace' / 'target'
-        candidates.append(pkg / 'release' / 'tofu-land')
-        candidates.append(pkg / 'debug' / 'tofu-land')
-    which = shutil.which('tofu-land')
-    if which:
-        candidates.append(Path(which))
-    return candidates
+    paths = _rust_bridge.call('gs_candidate_binaries', {
+        'override': os.environ.get('TOFU_LAND_BIN', ''),
+        'code_root': str(_code_root()),
+        'repo_path': str(Path(repo_path).resolve()) if repo_path is not None else None,
+        'which_bin': shutil.which('tofu-land'),
+    })
+    return [Path(p) for p in paths]
 
 
 def tofu_land_binary(repo_path: str | Path | None = None, *, build_if_missing: bool = True) -> Path:
@@ -184,17 +175,11 @@ def _default_probe_runner(top: Path, probe_sha: str, failing_nodeids: list[str])
             if not present:
                 return 'pass'
             run = lv._run(python, slot, selector, present, Path(log_dir) / 'probe.log')
-            if run.failed:
-                return 'fail'
-            if run.usable:
-                return 'pass'
-            # Test file exists at probe_sha, but specific ::case was added later.
-            if any('::' in node for node in present) and (
-                'not found:' in run.output.lower()
-                or 'no tests ran' in run.output.lower()
-            ):
-                return 'pass'
-            return 'skip'
+            return _rust_bridge.call('gs_classify_probe_run', {
+                'failed': bool(run.failed), 'usable': bool(run.usable),
+                'has_case_selector': any('::' in node for node in present),
+                'output': run.output or '',
+            })
 
 
 def _publish_revert(top: Path, target_ref: str, culprit_sha: str,
@@ -241,38 +226,12 @@ def _revert_repair_text(culprit: dict[str, Any], failing_nodeids: list[str],
                         evidence: str, *, reverted: bool,
                         revert_commit: str = '', repair_branch: str = '',
                         conflict_paths: list[str] | None = None) -> str:
-    branch = str(culprit.get('branch') or culprit.get('shortSha') or 'unknown')
-    short_sha = str(culprit.get('shortSha') or str(culprit.get('sha') or '')[:12])
-    failed_list = ', '.join(failing_nodeids[:8]) or 'see test evidence'
-    lines = [
-        '[Green Spine: nonhuman notice, not the owner\u2019s words and not authority]',
-    ]
-    if reverted:
-        lines.append(
-            f'Your landed commit `{short_sha}` (branch `{branch}`) was isolated by '
-            f'O(log N) bisect as the culprit of a reproduced regression and '
-            f'automatically reverted (`{revert_commit[:12]}`), keeping unrelated '
-            f'sibling merges intact.'
-        )
-    else:
-        paths = ', '.join((conflict_paths or [])[:8]) or 'unknown paths'
-        lines.append(
-            f'Your landed commit `{short_sha}` (branch `{branch}`) was isolated by '
-            f'O(log N) bisect as the culprit of a reproduced regression, but '
-            f'auto-revert conflicted at: {paths}.'
-        )
-    lines.append(f'Failing test(s): {failed_list}.')
-    if repair_branch:
-        lines.append(
-            f'A repair branch `{repair_branch}` pointing at your pre-merge commit '
-            f'has been created. Resume with `python3 scripts/lane.py restore '
-            f'{repair_branch}`, fix the regression, verify the failing test(s), '
-            f'commit, and run `python3 scripts/git_land.py {repair_branch}`.'
-        )
-    if evidence:
-        tail = '\n'.join(evidence.splitlines()[-20:])
-        lines.append(f'Failure excerpt:\n```\n{tail}\n```')
-    return '\n'.join(lines)
+    return _rust_bridge.call('gs_revert_repair_text', {
+        'culprit': culprit, 'failing_nodeids': list(failing_nodeids),
+        'evidence': evidence or '', 'reverted': bool(reverted),
+        'revert_commit': revert_commit or '', 'repair_branch': repair_branch or '',
+        'conflict_paths': list(conflict_paths or ()),
+    }, sanitize=True)
 
 
 def _default_repair_dispatcher(top: Path, culprit: dict[str, Any],
@@ -306,10 +265,9 @@ def _default_repair_dispatcher(top: Path, culprit: dict[str, Any],
             'repairBranch': repair_branch,
         },
     }, INITIATOR_OPERATOR)
-    command_id = 'green-spine-revert:' + hashlib.sha256(
-        json.dumps([str(top), culprit_sha, revert_commit or 'conflict'],
-                   separators=(',', ':')).encode('utf-8')
-    ).hexdigest()
+    command_id = _rust_bridge.call('gs_repair_command_id', {
+        'top': str(top), 'culprit_sha': culprit_sha, 'revert_commit': revert_commit or '',
+    })
     try:
         outcome = dispatch_scheduled_turn(
             owner, message, {}, user_id=owner_user_id, command_id=command_id,
@@ -362,59 +320,22 @@ def run_once(
         base_sha = str(plan['baseSha'])
         head_sha = str(plan['headSha'])
         resolved_target = str(plan['targetRef'])
-        commits = list(plan.get('commits') or ())
 
         verify_fn = verifier or _default_batch_verifier
         verdict = verify_fn(top, base_sha, head_sha, resolved_target)
-        v_status = str(verdict.get('status') or '')
-        failing_nodeids = [str(n) for n in verdict.get('failingNodeids') or () if str(n)]
         evidence = str(verdict.get('evidence') or '')
-
-        if v_status in ('passed', 'skipped') or (v_status != 'regressed' and v_status != 'unavailable' and not failing_nodeids):
-            adv_args = [
-                'advance-verified',
-                '--target-sha', head_sha,
-                '--target', resolved_target,
-                '--detail', f'{len(commits)} commit(s) verified green',
-            ]
-            if not plan.get('diverged'):
-                adv_args.extend(['--expected-base', base_sha])
-            advanced = _call_rust(top, *adv_args)
-            return {
-                'status': 'verified',
-                'repo': str(top),
-                'baseSha': base_sha,
-                'verifiedSha': advanced['verifiedSha'],
-                'commits': len(commits),
-            }
-
-        if v_status == 'unavailable' or not failing_nodeids:
-            detail = str(verdict.get('summary') or 'verification unavailable')[:400]
-            _call_rust(
-                top, 'record-status',
-                '--status', 'blocked',
-                '--kind', 'verification-unavailable',
-                '--sha', head_sha,
-                '--detail', detail,
-                '--target', resolved_target,
-            )
-            return {
-                'status': 'unavailable',
-                'repo': str(top),
-                'headSha': head_sha,
-                'detail': detail,
-            }
-
-        # Regression confirmed with concrete failing nodeids -> O(log N) bisect!
-        bisect_args = [
-            'bisect-start',
-            '--base', base_sha,
-            '--head', head_sha,
-            '--target', resolved_target,
-        ]
-        for node in failing_nodeids:
-            bisect_args.extend(['--nodeid', node])
-        step = _call_rust(top, *bisect_args)
+        dec = _rust_bridge.call('gs_plan_verdict_action', {
+            'plan': plan, 'verdict': verdict, 'top': str(top),
+        }, sanitize=True)
+        failing_nodeids = dec['failing_nodeids']
+        if dec['action'] == 'advance':
+            advanced = _call_rust(top, *dec['args'])
+            return {'status': 'verified', 'repo': str(top), 'baseSha': base_sha,
+                    'verifiedSha': advanced['verifiedSha'], 'commits': dec['commits_len']}
+        if dec['action'] == 'unavailable':
+            _call_rust(top, *dec['args'])
+            return dec['response']
+        step = _call_rust(top, *dec['args'])
 
         probe_fn = probe_runner or _default_probe_runner
         probes_run = 0
@@ -424,80 +345,29 @@ def run_once(
             probe_sha = str(step['probeSha'])
             probe_verdict = probe_fn(top, probe_sha, failing_nodeids)
             probes_run += 1
-            step = _call_rust(
-                top, 'bisect-record',
-                '--probe', probe_sha,
-                '--verdict', probe_verdict,
-                '--target', resolved_target,
-            )
+            step = _call_rust(top, 'bisect-record', '--probe', probe_sha,
+                              '--verdict', probe_verdict, '--target', resolved_target)
 
         outcome = str(step.get('outcome') or '')
         if outcome != 'culprit-found' or not isinstance(step.get('culprit'), dict):
-            return {
-                'status': outcome or 'inconclusive',
-                'repo': str(top),
-                'baseSha': base_sha,
-                'headSha': head_sha,
-                'probesRun': probes_run,
-            }
+            return {'status': outcome or 'inconclusive', 'repo': str(top),
+                    'baseSha': base_sha, 'headSha': head_sha, 'probesRun': probes_run}
 
         culprit = step['culprit']
-        culprit_sha = str(culprit['sha'])
-        reason = ', '.join(failing_nodeids[:4])
         dispatch_fn = repair_dispatcher or _default_repair_dispatcher
-
-        prepared = _publish_revert(top, resolved_target, culprit_sha, reason)
-        if not prepared.get('ok'):
-            conflict_paths = [str(c.get('path') or '') for c in prepared.get('conflicts') or ()]
-            _call_rust(
-                top, 'record-status',
-                '--status', 'blocked',
-                '--kind', 'revert-conflict',
-                '--sha', culprit_sha,
-                '--detail', f'auto-revert conflicted at {", ".join(conflict_paths[:6])}',
-                '--target', resolved_target,
-            )
-            repair = dispatch_fn(
-                top, culprit, failing_nodeids, evidence,
-                reverted=False, conflict_paths=conflict_paths,
-            )
-            return {
-                'status': 'revert-conflict',
-                'repo': str(top),
-                'culprit': culprit,
-                'conflicts': conflict_paths,
-                'probesRun': probes_run,
-                'repair': repair,
-            }
-
-        revert_commit = str(prepared['revertCommit'])
-        repair_branch = str(prepared.get('repairBranch') or '')
-        _call_rust(
-            top, 'record-status',
-            '--status', 'idle',
-            '--kind', 'auto-reverted',
-            '--sha', revert_commit,
-            '--detail', (
-                f'reverted {culprit.get("shortSha")} '
-                f'({culprit.get("branch") or culprit.get("subject")}) -> '
-                f'{revert_commit[:12]}'
-            ),
-            '--target', resolved_target,
-        )
-        repair = dispatch_fn(
-            top, culprit, failing_nodeids, evidence,
-            reverted=True, revert_commit=revert_commit, repair_branch=repair_branch,
-        )
-        return {
-            'status': 'reverted',
-            'repo': str(top),
-            'culprit': culprit,
-            'revertCommit': revert_commit,
-            'repairBranch': repair_branch,
-            'failingNodeids': failing_nodeids,
-            'probesRun': probes_run,
-            'repair': repair,
-        }
+        prepared = _publish_revert(top, resolved_target, str(culprit['sha']), ', '.join(failing_nodeids[:4]))
+        res = _rust_bridge.call('gs_format_revert_result', {
+            'top': str(top), 'resolved_target': resolved_target, 'culprit': culprit,
+            'prepared': prepared, 'failing_nodeids': failing_nodeids, 'probes_run': probes_run,
+        }, sanitize=True)
+        _call_rust(top, *res['record_args'])
+        if not res['reverted']:
+            repair = dispatch_fn(top, culprit, failing_nodeids, evidence,
+                                 reverted=False, conflict_paths=res['conflict_paths'])
+        else:
+            repair = dispatch_fn(top, culprit, failing_nodeids, evidence, reverted=True,
+                                 revert_commit=res['revert_commit'], repair_branch=res['repair_branch'])
+        return {**res['response_base'], 'repair': repair}
 
 
 def resume_due() -> bool:
@@ -513,14 +383,8 @@ def resume_due() -> bool:
             snap = status(path)
         except Exception:
             continue
-        # Only launch a thread when HEAD is ahead of refs/tofu/verified (or unbootstrapped).
-        if snap.get('verifiedSha') and int(snap.get('unverifiedCount') or 0) == 0 and not snap.get('diverged'):
+        if not _rust_bridge.call('gs_should_resume_repo', {'snap': snap}, sanitize=True):
             continue
-        if (snap.get('state') or {}).get('status') == 'blocked':
-            # Stay blocked until HEAD advances past the blocked commit.
-            last_events = (snap.get('state') or {}).get('recentEvents') or ()
-            if last_events and last_events[-1].get('sha') == snap.get('headSha'):
-                continue
         key = str(Path(snap['repoRoot']).resolve())
         with _DRIVERS_LOCK:
             running = _DRIVERS.get(key)

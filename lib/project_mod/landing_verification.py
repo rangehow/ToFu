@@ -56,7 +56,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -67,33 +66,19 @@ import time
 import uuid
 from pathlib import Path
 
-from lib.project_mod import impact_selection
+from lib.project_mod import _rust_bridge, impact_selection
 from lib.project_mod.process_group import escaped_descendant_groups, retire_process_group
 from lib.runtime.work_process_priority import work_process_argv
 
-_SUMMARY_HEADER = re.compile(r'^=+ short test summary info =+$')
-_SUMMARY_LINE = re.compile(r'^(?:FAILED|ERROR) (\S.*)$')
 _EVIDENCE_LINES = 60
 _PLUGIN_MODULE = 'tofu_test_impact_plugin'
 _RUN_FLAGS = ('-rfE', '--continue-on-collection-errors')
-# Only these are inputs to a test run: who the user is, which host it runs on,
-# and the scenario controls a test or a landing sets for itself. The launcher's
-# application configuration, credentials and shell metadata are not inputs —
-# they were what split the evidence into one partition per conversation.
-# Toolchain homes locate host tools installed outside HOME; without them a
-# relocated Cargo is invisible and every Rust-backed suite records only skips.
-# The black-box target selectors name a server the caller already started:
-# tests/blackbox/conftest.py uses TOFU_BLACKBOX_URL verbatim and never boots an
-# in-repo server when it is set, so they state which server the tests target
-# rather than handing the suite the launcher's environment. Unset, they are absent.
 _INHERITED = ('HOME', 'USER', 'LOGNAME', 'HOSTNAME', 'CARGO_HOME', 'RUSTUP_HOME',
               'TOFU_STORAGE_TEST_POSTGRES', 'TOFU_STORAGE_TEST_POSTGRES_DSN_FILE',
               'TOFU_PERSONAL_STORAGE_BACKEND', 'TOFU_CHECKPOINT_SQL_TEST_LIBRARY',
               'TOFU_CHECKPOINT_SQL_TEST_SHA256', 'TOFU_NATIVE_TERMINAL_TEST_ARCHIVE',
               'TOFU_BLACKBOX_URL', 'TOFU_BLACKBOX_REFERENCE_URL')
 _SCENARIO_PREFIXES = ('LANDING_', 'EXERCISE_', 'TOFU_TEST_SCENARIO_')
-# Ignored state the warm checkout keeps between landings: caches their tools
-# validate against sources, and the dependency links.
 _WARM_KEEP = ('__pycache__', '/.venv', '/node_modules')
 
 
@@ -166,41 +151,14 @@ def _project_interpreter(top: Path) -> str:
 
 
 def _bridge(top: Path, root: Path) -> None:
-    """Link the receiving checkout's installed dependencies, as worktrees do."""
-    for name in ('node_modules', '.venv'):
-        source, target = top / name, root / name
-        if not source.exists():
-            continue
-        # The warm checkout serves every worktree of the repository: a link left
-        # by another (possibly removed) worktree would run this one's tests
-        # against foreign or dangling dependencies. Only links are replaced.
-        if target.is_symlink() and os.readlink(target) != str(source):
-            target.unlink()
-        if not os.path.lexists(target):
-            os.symlink(source, target)
+    """Link the receiving checkout's installed dependencies, as worktrees do (Rust)."""
+    _rust_bridge.call('lv_bridge_deps', {'top': str(top), 'root': str(root)})
 
 
 def _failed_ids(output: str, observations=()) -> tuple[str, ...]:
-    failed, in_summary = [], False
-    for line in output.splitlines():
-        if _SUMMARY_HEADER.match(line):
-            in_summary = True
-            continue
-        if in_summary:
-            match = _SUMMARY_LINE.match(line)
-            if match:
-                failed.append(match.group(1).split(' - ', 1)[0].strip())
-    recorded = {case for line in observations
-                if line.get('kind') in ('file', 'selection')
-                for case in line.get('failed') or ()}
-    collected, executed = _execution_coverage(observations)
-    known = recorded | collected | executed
-    if known:
-        # Background output can splice into pytest's human summary. Receipts
-        # retain exact identities; console-only worker failures still count
-        # when their identity belongs to this collection.
-        failed = [case for case in failed if case in known]
-    return tuple(dict.fromkeys([*sorted(recorded), *failed]))
+    return tuple(_rust_bridge.call('lv_failed_ids', {
+        'output': output, 'observations': list(observations),
+    }, sanitize=True))
 
 
 @contextlib.contextmanager
@@ -282,32 +240,24 @@ def _run(python: str, root: Path, selector, tests: list[str], log: Path) -> _Run
             usable = usable and returncode == 1 and bool(session_failed)
             evidence.append(f'[verification] the session in {package or "the repository"} '
                             f'exited {returncode}:\n{_tail(session_output)}')
-    if len(sessions) > 1 and evidence:
-        # Callers report the log's tail; a later session's output must not hide this one.
-        output += '\n' + '\n'.join(evidence) + '\n'
-    failed = tuple(dict.fromkeys(failed))
     observations = tuple(observations)
-    errors = sorted({line['observation_error'] for line in observations
-                     if line.get('observation_error')})
-    if errors:
-        output += '\nDependency observation unavailable: ' + ', '.join(errors) + '\n'
     collected, executed = _execution_coverage(observations)
-    requested = {test for test in tests if '::' in test}
-    missing = requested - (collected & executed)
-    if missing:
-        output += '\nRequested cases lack collection/execution receipts:\n' + '\n'.join(sorted(missing))
-        return _Run(False, failed, output, observations, unavailable)
-    return _Run(usable, failed, output, observations, unavailable)
+    fin = _rust_bridge.call('lv_finalize_run', {
+        'tests': list(tests), 'sessions_len': len(sessions), 'output': output,
+        'evidence': evidence, 'failed': failed,
+        'collected': sorted(collected), 'executed': sorted(executed),
+        'obs_errors': [str(line['observation_error']) for line in observations if line.get('observation_error')],
+        'usable': bool(usable),
+    })
+    return _Run(fin['usable'], tuple(fin['failed']), fin['output'], observations, unavailable)
 
 
 def _execution_coverage(observations) -> tuple[set[str], set[str]]:
-    """Union worker receipts without treating a partial selection as a whole-file run."""
-    collected, executed = set(), set()
-    for line in observations:
-        if line.get('kind') in ('file', 'selection'):
-            collected.update(line.get('collected') or ())
-            executed.update(line.get('executed') or ())
-    return collected, executed
+    """Union worker receipts without treating a partial selection as a whole-file run (Rust)."""
+    res = _rust_bridge.call('lv_execution_coverage', {
+        'observations': list(observations),
+    }, sanitize=True)
+    return set(res['collected']), set(res['executed'])
 
 
 def _check_snapshot(root: Path, tree: str, run: _Run) -> _Run:
@@ -324,18 +274,11 @@ def _check_snapshot(root: Path, tree: str, run: _Run) -> _Run:
 
 
 def _observations(directory: Path) -> list[dict]:
-    lines = []
-    for path in sorted(directory.glob('*.jsonl')) if directory.is_dir() else ():
-        for line in path.read_text(encoding='utf-8').splitlines():
-            try:
-                lines.append(json.loads(line))
-            except ValueError:
-                continue
-    return lines
+    return _rust_bridge.call('lv_read_observations', {'directory': str(directory)})
 
 
 def _tail(output: str) -> str:
-    return '\n'.join(output.splitlines()[-_EVIDENCE_LINES:])
+    return _rust_bridge.call('lv_tail', {'output': output, 'max_lines': _EVIDENCE_LINES})
 
 
 @contextlib.contextmanager
@@ -409,31 +352,22 @@ def warm_checkout_path(top) -> Path:
 
 
 def _test_environment(root: Path | None = None, *, python: str | None = None) -> dict[str, str]:
-    """The test environment and the evidence-key input are one fixed description.
-
-    Verification is launched by a conversation's ``make test`` or ``record``,
-    the CI candidate check in the execution host, or another agent's tool call,
-    and each launcher contributes its own interpreter, credentials, routing,
-    shell and session variables. Deriving PATH/VIRTUAL_ENV from the resolved
-    project test interpreter (PYTHON) instead of the launcher's sys.executable
-    keeps one canonical environment key across every caller.
-    """
+    """The test environment and the evidence-key input are one fixed description (Rust base)."""
     target_python = python or sys.executable
-    interpreter = os.path.realpath(target_python)
-    bins = list(dict.fromkeys([os.path.dirname(os.path.abspath(target_python)),
-                               os.path.dirname(interpreter)]))
     home = os.environ.get('HOME') or os.path.expanduser('~')
     from lib.tools.process_environment import apply_tool_paths
-    env = {name: os.environ[name] for name in _INHERITED if name in os.environ}
-    env.update({name: value for name, value in os.environ.items()
-                if name.startswith(_SCENARIO_PREFIXES)})
-    env['PATH'] = os.pathsep.join([*bins, '/usr/local/sbin', '/usr/local/bin',
-                                   '/usr/sbin', '/usr/bin', '/sbin', '/bin'])
+    filtered_env = {k: v for k, v in os.environ.items()
+                    if k in _INHERITED or k.startswith(_SCENARIO_PREFIXES)}
+    built = _rust_bridge.call('lv_build_base_test_env', {
+        'environ': filtered_env,
+        'target_python': target_python,
+    })
+    env = built['env']
     apply_tool_paths(env, cache_root=os.path.join(home, '.cache'))
     if root is not None:
         from lib.project_mod.toolchains import apply_project_toolchains
         apply_project_toolchains(env, str(root))
-    env.update(LANG='C.UTF-8', LC_ALL='C.UTF-8', TZ='UTC', VIRTUAL_ENV=os.path.dirname(bins[0]),
+    env.update(LANG='C.UTF-8', LC_ALL='C.UTF-8', TZ='UTC', VIRTUAL_ENV=built['virtual_env'],
                PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
     return env
 
@@ -460,12 +394,13 @@ def _native_test_engine(root: Path) -> tuple[str, str]:
     if not fingerprint:
         return '', ''
     common = _git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
-    checkouts = [Path(__file__).resolve().parents[2], *([Path(common).parent] if common else [])]
+    checkouts = [str(Path(__file__).resolve().parents[2]), *([str(Path(common).parent)] if common else [])]
     name = 'tofu-db.exe' if os.name == 'nt' else 'tofu-db'
-    candidates = [os.environ.get('TOFU_TEST_TOFUDB_BIN', ''), os.environ.get('TOFUDB_BIN', ''),
-                  *(str(checkout / 'packages/tofu-db/target' / build / name)
-                    for checkout in checkouts for build in ('certified', 'release')),
-                  shutil.which(name) or '']
+    candidates = _rust_bridge.call('lv_native_engine_candidates', {
+        'env_test_bin': os.environ.get('TOFU_TEST_TOFUDB_BIN', ''),
+        'env_bin': os.environ.get('TOFUDB_BIN', ''),
+        'checkouts': checkouts, 'which_bin': shutil.which(name) or '', 'is_nt': os.name == 'nt',
+    })
     seen = set()
     for candidate in filter(None, candidates):
         path = Path(candidate).expanduser().resolve()
@@ -530,22 +465,12 @@ def _records(store) -> dict:
 
 
 def invalidate_bytecode(root: Path, revision: str, previous: str | None = None) -> None:
-    """Drop only changed source caches before reusing a private checkout.
-
-    Timestamp pycs accept equal source size and integer-second mtime; different
-    Git blobs can satisfy both. Compare content before replacing sources, or
-    compare the before/after trees when a merge has already materialized them.
-    """
+    """Drop only changed source caches before reusing a private checkout (Rust unlink)."""
     revisions = (previous, revision) if previous else (revision,)
     changed = _git(root, 'diff', '--name-only', '--no-renames', '-z', *revisions, '--', '*.py')
     if changed.returncode:
         raise OSError(f'cannot validate warm bytecode: {changed.stderr.strip()}')
-    for name in _names(changed):
-        source = root / name
-        for cache in (source.parent / '__pycache__').glob('*.pyc'):
-            if cache.name.startswith(source.stem + '.'):
-                cache.unlink(missing_ok=True)
-        source.with_suffix('.pyc').unlink(missing_ok=True)
+    _rust_bridge.call('lv_invalidate_bytecode', {'root': str(root), 'py_paths': _names(changed)})
 
 
 def _reset_warm(top: Path, warm: Path, head: str) -> bool:
@@ -803,112 +728,48 @@ def _attribute(top: Path, head: str, python: str, selector, merged: _Run, merged
         if isinstance(compared, Verdict):
             return compared
         failing_at_tip |= compared
-    preexisting = tuple(test for test in merged.failed if test in failing_at_tip)
-    candidates = [test for test in merged.failed if test not in failing_at_tip]
-    if not candidates:
-        return Verdict('passed', 'only tests already failing on the current branch failed',
-                       preexisting=preexisting, **common)
+    step1 = _rust_bridge.call('lv_classify_attribution', {
+        'merged_failed': list(merged.failed), 'failing_at_tip': sorted(failing_at_tip),
+    })
+    if not step1['need_confirm']:
+        return Verdict(step1['status'], step1['reason'],
+                       preexisting=tuple(step1['preexisting']), **common)
     tree = _git(merged_root, 'write-tree').stdout.strip()
     confirm = _check_snapshot(merged_root, tree,
-        _run(python, merged_root, selector, candidates, logs / 'confirm.log'))
-    reproduced = set(confirm.failed) & set(candidates)
-    if not confirm.usable and not reproduced:
-        return Verdict('unavailable', 'the failing tests could not be rerun on the merged '
-                       'result', preexisting=preexisting,
-                       evidence=_tail(confirm.output), **common)
-    regressions = tuple(test for test in candidates if test in reproduced)
-    flaky = tuple(test for test in candidates if test not in reproduced) if confirm.usable else ()
-    if regressions:
-        return Verdict('regressed', 'tests that pass on the current branch tip fail on the '
-                       'merged result', regressions=regressions, preexisting=preexisting,
-                       flaky=flaky, evidence=_tail(confirm.output), **common)
-    return Verdict('passed', 'failures on the merged result did not reproduce',
-                   preexisting=preexisting, flaky=flaky, **common)
+        _run(python, merged_root, selector, step1['candidates'], logs / 'confirm.log'))
+    step2 = _rust_bridge.call('lv_classify_attribution', {
+        'merged_failed': list(merged.failed), 'failing_at_tip': sorted(failing_at_tip),
+        'confirm_failed': list(confirm.failed), 'confirm_usable': bool(confirm.usable),
+    })
+    ev = _tail(confirm.output) if step2.get('use_confirm_evidence') else ''
+    return Verdict(step2['status'], step2['reason'],
+                   regressions=tuple(step2['regressions']),
+                   preexisting=tuple(step2['preexisting']),
+                   flaky=tuple(step2['flaky']), evidence=ev, **common)
 
 
 # ─── Recording ahead of landings ───────────────────────────────────────────
 
-# The suite's unambiguous native TofuDB CLI prerequisite skip reasons. These
-# are pytest reasons, not words searched in a node id, traceback or xfail marker.
-# Some other reasons also cover missing private libraries or source pins; those
-# cannot establish which prerequisite failed and stay generic.
-_NATIVE_ENGINE_SKIP_REASONS = frozenset({
-    'set tofudb_bin to a source-matched native engine',
-    'set tofudb_bin to a source-matched engine',
-    'set tofudb_bin to the source-matched pair',
-    'set tofudb_bin to a matched native artifact',
-    'set tofudb_bin to the matched native artifact for backup verification',
-    'set tofudb_bin to the tested native binary for this contract lane',
-    'explicit native test engine unavailable',
-    'native engine unavailable',
-    'native engine binary unavailable',
-    'native tofu-db binary is unavailable',
-    'tofu-db engine binary not built (packages/tofu-db)',
-    'no tofu-db engine binary resolvable',
-    'no tofu-db binary available (set tofudb_differential_bin)',
-    'no tofu-db binary available (set tofudb_differential_bin or install cargo)',
-    'no tofu-db binary available',
-    'native tofudb cli required',
-    'native binary not supplied; no native build is allowed here',
-    'requires an explicitly source-certified tofu_test_tofudb_bin',
-})
-_NATIVE_ENGINE_SKIP_PREFIXES = (
-    'inherited native storage engine cannot serve this checkout:',
-    'explicit native test engine unavailable:',
-    'explicit matching native test engine unavailable:',
-)
-
-
 def _native_engine_skip(reason: str) -> bool:
-    reason = reason.strip().lower()
-    return reason in _NATIVE_ENGINE_SKIP_REASONS or reason.startswith(_NATIVE_ENGINE_SKIP_PREFIXES)
+    return bool(_rust_bridge.call('lv_native_engine_skip', {'reason': reason}))
 
 
 def _native_engine_gap(run: _Run, missing: list[str]) -> dict | None:
-    """The missing files' real native-prerequisite skips, if no matching engine was admitted."""
-    if not run.native_engine_unavailable:
-        return None
-    cases = sorted({case for line in run.observations
-                    if line.get('kind') == 'file' and line.get('test') in missing
-                    for case, reasons in (line.get('skip_reasons') or {}).items()
-                    if any(_native_engine_skip(reason) for reason in reasons)})
-    return {'fingerprint': run.native_engine_unavailable, 'cases': cases} if cases else None
+    """The missing files' real native-prerequisite skips (Rust)."""
+    return _rust_bridge.call('lv_native_engine_gap', {
+        'unavailable': run.native_engine_unavailable,
+        'observations': list(run.observations),
+        'missing': list(missing),
+    }, sanitize=True)
 
 
 def _missing_evidence(missing: list[str], native_gap: dict | None, observations=()) -> str:
-    """Why MISSING files stayed unrecorded; a missing native engine is named by source identity."""
-    counts: dict[str, int] = {}
-    collections = set()
-    for case in (native_gap or {}).get('cases', ()):
-        test = case.split('::', 1)[0]
-        if '::' in case:
-            counts[test] = counts.get(test, 0) + 1
-        else:
-            collections.add(test)
-    reasons = []
-    native_files = set(counts) | collections
-    if native_files:
-        descriptions = []
-        for test in sorted(native_files):
-            details = []
-            if test in counts:
-                count = counts[test]
-                details.append(f"{count} case{'' if count == 1 else 's'}")
-            if test in collections:
-                details.append('collection skipped')
-            descriptions.append(f"{test} ({', '.join(details)})")
-        reasons.append(f"native engine unavailable for {native_gap['fingerprint']}: "
-                       + ', '.join(descriptions))
-    native_cases = set((native_gap or {}).get('cases', ()))
-    other_skipped = {line.get('test') for line in observations if line.get('kind') == 'file'
-                     and (set(line.get('skipped') or ()) - native_cases
-                          or any(not _native_engine_skip(reason)
-                                 for skip_reasons in (line.get('skip_reasons') or {}).values()
-                                 for reason in skip_reasons))}
-    other = [test for test in missing if test not in native_files or test in other_skipped]
-    if other:
-        reasons.append('some selected files lack complete non-skipped evidence: ' + ', '.join(other))
-    return '; '.join(reasons)
+    """Why MISSING files stayed unrecorded (Rust)."""
+    return _rust_bridge.call('lv_missing_evidence', {
+        'missing': list(missing),
+        'native_gap': native_gap,
+        'observations': list(observations),
+    }, sanitize=True)
 
 
 def _record_batch(top: Path, head: str, python: str, selector, chosen: list[str],
@@ -920,25 +781,21 @@ def _record_batch(top: Path, head: str, python: str, selector, chosen: list[str]
         _run(python, checkout, selector, chosen, logs))
     records, record_error = _remember(store, run, chosen, tree, tree_id, index,
                                       _global_inputs(selector))
-    recorded = {record.test for record in records}
-    missing = [test for test in chosen if test not in recorded]
-    native_gap = _native_engine_gap(run, missing) if run.usable else None
-    if not run.usable:
-        record_error = record_error or 'the test runner did not complete:\n' + _tail(run.output)
-    elif not _execution_coverage(run.observations)[1]:
-        record_error = record_error or 'no selected test cases executed'
-        if native_gap:
-            record_error += '; ' + _missing_evidence(missing, native_gap, run.observations)
-    elif missing:
-        record_error = record_error or _missing_evidence(missing, native_gap, run.observations)
     if run.failed:
-        # The private log is retired by the caller; keep its diagnostic in the
-        # caller's output so a failure does not require a rerun.
         print(_tail(run.output), file=sys.stderr, flush=True)
-    failed_files = {test.split('::', 1)[0] for test in run.failed}
-    failed_files.update(record.test for record in records if record.outcome == 'failed')
-    return {'tests': len(chosen), 'recorded': len(records), 'failed': len(failed_files),
-            'failed_cases': run.failed, 'error': record_error, 'native_engine_unavailable': native_gap}
+    summary = _rust_bridge.call('lv_record_batch_summary', {
+        'chosen': list(chosen),
+        'recorded_tests': [r.test for r in records],
+        'failed_recorded_tests': [r.test for r in records if r.outcome == 'failed'],
+        'run_usable': bool(run.usable),
+        'run_failed': list(run.failed),
+        'run_output': run.output,
+        'observations': list(run.observations),
+        'native_unavailable': run.native_engine_unavailable,
+        'record_error': record_error,
+    }, sanitize=True)
+    summary['failed_cases'] = run.failed
+    return summary
 
 
 def record_tests(top, paths: list[str] | None = None) -> dict:
@@ -1007,11 +864,7 @@ def record_pending(top) -> dict:
             totals['already_fresh'] = fresh
             print(f'[verification] recording {len(pending)} of {len(index)} test files; '
                   f'{fresh} already have current evidence', file=sys.stderr, flush=True)
-            groups: dict[str, list[str]] = {}
-            for test in pending:
-                groups.setdefault(test.split('/')[1] if '/' in test else '', []).append(test)
-            for group in sorted(groups):
-                chosen = groups[group]
+            for group, chosen in _rust_bridge.call('lv_group_pending_tests', {'pending': pending}):
                 with tempfile.TemporaryDirectory(prefix='git-land-record-') as logs:
                     result = _record_batch(top, head, python, selector, chosen, checkout, index,
                                            store, Path(logs) / 'record.log')
@@ -1033,20 +886,10 @@ def record_pending(top) -> dict:
             if store is not None:
                 store.close()
     totals['seconds'] = round(time.monotonic() - started, 1)
-    totals['error'] = '; '.join(next(iter(item)) for item in totals['errors'])
-    gap = totals['native_engine_unavailable']
-    if gap:
-        files = {case.split('::', 1)[0] for case in gap['cases']}
-        cases = sum('::' in case for case in gap['cases'])
-        collections = len(gap['cases']) - cases
-        counts = []
-        if cases:
-            counts.append(f"{cases} case{'' if cases == 1 else 's'}")
-        if collections:
-            counts.append(f"{collections} collection skip{'' if collections == 1 else 's'}")
-        totals['error'] = (f"native engine unavailable for {gap['fingerprint']}: "
-                           f"{' and '.join(counts)} in {len(files)} "
-                           f"file{'' if len(files) == 1 else 's'}; " + totals['error'])
+    totals['error'] = _rust_bridge.call('lv_record_pending_finalize', {
+        'error_groups': [next(iter(item)) for item in totals['errors']],
+        'native_gap': totals['native_engine_unavailable'],
+    })
     return totals
 
 
@@ -1113,23 +956,17 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(error))
         if args.json:
             print(json.dumps(result, ensure_ascii=False))
-        else:
-            print(f"Incremental verification {result['status']} at {result['revision'][:12]}: "
-                  f"{len(result['selected'])} files executed, {result['skipped_files']} reused; "
-                  f"{result['reason']}")
-            if result['evidence']:
-                print(result['evidence'], file=sys.stderr)
-        return 0 if result['status'] in ('passed', 'skipped') else 1
-    result = record_pending(root) if args.pending else record_tests(root, args.paths)
-    print(f"Recorded {result['recorded']} of {result['tests']} test files "
-          f"({result['failed']} failing) in {result['seconds']} s "
-          f"at {result['head'][:12]} from {root}.")
-    for case in result.get('failed_cases', ()):
-        print(f'Failing case: {case}', file=sys.stderr)
-    if result['error']:
-        print(f"Verification incomplete: {result['error']}")
-        return 1
-    return 1 if result['failed'] else 0
+    else:
+        result = record_pending(root) if args.pending else record_tests(root, args.paths)
+    fmt = _rust_bridge.call('lv_format_cli_output', {
+        'command': args.command, 'root': str(root), 'result': result,
+        'json_mode': bool(getattr(args, 'json', False)),
+    }, sanitize=True)
+    for line in fmt['stdout_lines']:
+        print(line)
+    for line in fmt['stderr_lines']:
+        print(line, file=sys.stderr)
+    return int(fmt['exit_code'])
 
 
 if __name__ == '__main__':

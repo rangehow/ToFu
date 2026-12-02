@@ -38,6 +38,8 @@ pub struct RpcState {
     globs: HashMap<u64, ProjectGlob>,
     grep_circuit: GrepTimeoutCircuit,
     gitignore_registry: GitignoreSuggestionRegistry,
+    pub(crate) ccdb_cache: crate::post_edit_checks::CcdbCache,
+    pub(crate) rule_store: crate::ignore_coverage::RuleStore,
 }
 
 impl RpcState {
@@ -1452,9 +1454,19 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ProjectRe
             )
         }
 
-        _ => Err(ProjectError::value(format!(
-            "unknown tofu-project op: {op}"
-        ))),
+        other => {
+            if let Some(res) = crate::rpc_part2::dispatch_op_part2(state, other, payload) {
+                res
+            } else if let Some(res) =
+                crate::rpc_dispatch::dispatch_op_dispatch(state, other, payload)
+            {
+                res
+            } else {
+                Err(ProjectError::value(format!(
+                    "unknown tofu-project op: {other}"
+                )))
+            }
+        }
     }
 }
 

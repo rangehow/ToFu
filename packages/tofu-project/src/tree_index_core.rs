@@ -1,0 +1,399 @@
+//! Pure-Rust binary `.tfix` persistence, prefix queries, freshness/refresh
+//! calculations, and disk retention scanning for `tree_index.py` and
+//! `tree_index_storage.py`.
+
+use serde_json::{json, Value};
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use crate::error::{ProjectError, ProjectResult};
+use crate::glob_match;
+
+pub const DISK_MAGIC: &[u8; 8] = b"TFIX003\n";
+const HEADER_SIZE: usize = 8 + 8 + 4 + 2; // <8sdIH = 22 bytes
+
+fn encode_tfix_bytes(
+    root: &str,
+    built_at: f64,
+    paths: &[String],
+    sizes: &[i64],
+    mtimes: &[i64],
+    partial_dirs: &[String],
+) -> ProjectResult<Vec<u8>> {
+    if paths.len() != sizes.len() || paths.len() != mtimes.len() {
+        return Err(ProjectError::value("column length mismatch"));
+    }
+    let root_b = root.as_bytes();
+    if root_b.len() > u16::MAX as usize {
+        return Err(ProjectError::value("root path exceeds u16 length"));
+    }
+    let count =
+        u32::try_from(paths.len()).map_err(|_| ProjectError::value("path count exceeds u32"))?;
+    let paths_joined = paths.join("\n");
+    let paths_b = paths_joined.as_bytes();
+    let paths_len =
+        u32::try_from(paths_b.len()).map_err(|_| ProjectError::value("paths blob exceeds u32"))?;
+    let mut sorted_partials: Vec<&str> = partial_dirs.iter().map(String::as_str).collect();
+    sorted_partials.sort_unstable();
+    let partial_joined = sorted_partials.join("\n");
+    let partial_b = partial_joined.as_bytes();
+    let partial_len = u32::try_from(partial_b.len())
+        .map_err(|_| ProjectError::value("partial_dirs blob exceeds u32"))?;
+
+    let total_len =
+        HEADER_SIZE + root_b.len() + paths.len() * 16 + 4 + paths_b.len() + 4 + partial_b.len();
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(DISK_MAGIC);
+    buf.extend_from_slice(&built_at.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&(root_b.len() as u16).to_le_bytes());
+    buf.extend_from_slice(root_b);
+    for &s in sizes {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    for &m in mtimes {
+        buf.extend_from_slice(&m.to_le_bytes());
+    }
+    buf.extend_from_slice(&paths_len.to_le_bytes());
+    buf.extend_from_slice(paths_b);
+    buf.extend_from_slice(&partial_len.to_le_bytes());
+    buf.extend_from_slice(partial_b);
+    Ok(buf)
+}
+
+/// Compute exact TFIX003 byte length without allocating the full payload.
+pub fn tfix_blob_size(root: &str, paths: &[String], partial_dirs: &[String]) -> usize {
+    let paths_len: usize = if paths.is_empty() {
+        0
+    } else {
+        paths.iter().map(String::len).sum::<usize>() + paths.len() - 1
+    };
+    let partial_len: usize = if partial_dirs.is_empty() {
+        0
+    } else {
+        partial_dirs.iter().map(String::len).sum::<usize>() + partial_dirs.len() - 1
+    };
+    HEADER_SIZE + root.len() + paths.len() * 16 + 4 + paths_len + 4 + partial_len
+}
+
+/// Encode a TFIX003 blob into raw bytes for atomic persistence.
+pub fn encode_blob(
+    root: &str,
+    built_at: f64,
+    paths: &[String],
+    sizes: &[i64],
+    mtimes: &[i64],
+    partial_dirs: &[String],
+) -> ProjectResult<Vec<u8>> {
+    encode_tfix_bytes(root, built_at, paths, sizes, mtimes, partial_dirs)
+}
+
+/// Write a TFIX003 blob directly to `tmp_path` and return its byte length.
+pub fn persist_write(
+    root: &str,
+    built_at: f64,
+    paths: &[String],
+    sizes: &[i64],
+    mtimes: &[i64],
+    partial_dirs: &[String],
+    tmp_path: &str,
+) -> ProjectResult<usize> {
+    let blob = encode_tfix_bytes(root, built_at, paths, sizes, mtimes, partial_dirs)?;
+    let mut f = File::create(tmp_path)
+        .map_err(|e| ProjectError::os(format!("cannot create {tmp_path}: {e}")))?;
+    f.write_all(&blob)
+        .map_err(|e| ProjectError::os(format!("cannot write {tmp_path}: {e}")))?;
+    Ok(blob.len())
+}
+
+/// Read and validate a TFIX003 snapshot on disk. Returns `None` on missing,
+/// corrupt, magic-mismatched, or root-mismatched blobs.
+pub fn load_disk(path: &str, expected_root: &str) -> Option<Value> {
+    let blob = fs::read(path).ok()?;
+    if blob.len() < HEADER_SIZE {
+        return None;
+    }
+    if &blob[0..8] != DISK_MAGIC {
+        return None;
+    }
+    let built_at = f64::from_le_bytes(blob[8..16].try_into().ok()?);
+    let count = u32::from_le_bytes(blob[16..20].try_into().ok()?) as usize;
+    let root_len = u16::from_le_bytes(blob[20..22].try_into().ok()?) as usize;
+    let mut off = HEADER_SIZE;
+    if blob.len() < off + root_len {
+        return None;
+    }
+    let disk_root = std::str::from_utf8(&blob[off..off + root_len]).ok()?;
+    if disk_root != expected_root {
+        return None;
+    }
+    off += root_len;
+    let nbytes = count.checked_mul(8)?;
+    let two_nbytes = nbytes.checked_mul(2)?;
+    if blob.len() < off.checked_add(two_nbytes)?.checked_add(4)? {
+        return None;
+    }
+    let mut sizes = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = off + i * 8;
+        sizes.push(i64::from_le_bytes(blob[start..start + 8].try_into().ok()?));
+    }
+    off += nbytes;
+    let mut mtimes = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = off + i * 8;
+        mtimes.push(i64::from_le_bytes(blob[start..start + 8].try_into().ok()?));
+    }
+    off += nbytes;
+    let paths_len = u32::from_le_bytes(blob[off..off + 4].try_into().ok()?) as usize;
+    off += 4;
+    if off.checked_add(paths_len)?.checked_add(4)? > blob.len() {
+        return None;
+    }
+    let paths: Vec<String> = if count > 0 {
+        let s = std::str::from_utf8(&blob[off..off + paths_len]).ok()?;
+        s.split('\n').map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+    off += paths_len;
+    let partial_len = u32::from_le_bytes(blob[off..off + 4].try_into().ok()?) as usize;
+    off += 4;
+    if off.checked_add(partial_len)? != blob.len() {
+        return None;
+    }
+    let partial_dirs: Vec<String> = if partial_len > 0 {
+        let s = std::str::from_utf8(&blob[off..]).ok()?;
+        s.split('\n').map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+    if paths.len() != count {
+        return None;
+    }
+    if count > 0 && (paths.is_empty() || (paths[0].is_empty() && count > 1)) {
+        return None;
+    }
+    Some(json!({
+        "built_at": built_at,
+        "paths": paths,
+        "sizes": sizes,
+        "mtimes": mtimes,
+        "partial_dirs": partial_dirs,
+    }))
+}
+
+pub fn prefix_bounds(paths: &[String], rel_prefix: &str) -> (usize, usize) {
+    if rel_prefix.is_empty() || rel_prefix == "." {
+        return (0, paths.len());
+    }
+    let trimmed = rel_prefix.trim_end_matches('/');
+    let prefix = format!("{trimmed}/");
+    let upper = format!("{trimmed}0"); // '0' == '/' + 1
+    let lo = paths.partition_point(|p| p.as_str() < prefix.as_str());
+    let hi = paths.partition_point(|p| p.as_str() < upper.as_str());
+    (lo, hi)
+}
+
+pub fn covers(paths: &[String], partial_dirs: &[String], rel_prefix: &str) -> bool {
+    let (lo, hi) = prefix_bounds(paths, rel_prefix);
+    if hi <= lo {
+        return false;
+    }
+    if !partial_dirs.is_empty() && !rel_prefix.is_empty() && rel_prefix != "." {
+        let parts: Vec<&str> = rel_prefix.trim_matches('/').split('/').collect();
+        for depth in 1..=parts.len() {
+            let candidate = parts[..depth].join("/");
+            if partial_dirs.iter().any(|p| p == &candidate) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn find_matching(
+    paths: &[String],
+    sizes: &[i64],
+    rel_prefix: &str,
+    pattern: &str,
+    cap: usize,
+    case_sensitive: bool,
+) -> ProjectResult<Vec<(String, i64)>> {
+    let (lo, hi) = prefix_bounds(paths, rel_prefix);
+    let matcher = glob_match::ProjectGlob::compile(pattern, case_sensitive)?;
+    let mut out = Vec::new();
+    for (i, p) in paths.iter().enumerate().take(hi).skip(lo) {
+        if matcher.matches(p) {
+            out.push((p.clone(), sizes.get(i).copied().unwrap_or(0)));
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn grep_candidates(
+    root: &str,
+    paths: &[String],
+    sizes: &[i64],
+    rel_prefix: &str,
+    include: Option<&str>,
+) -> ProjectResult<(Vec<String>, i64)> {
+    let (lo, hi) = prefix_bounds(paths, rel_prefix);
+    let matcher = match include {
+        Some(pat) if !pat.is_empty() => Some(glob_match::ProjectGlob::compile(pat, false)?),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut total: i64 = 0;
+    for (i, p) in paths.iter().enumerate().take(hi).skip(lo) {
+        if let Some(ref m) = matcher {
+            if !m.matches(p) {
+                continue;
+            }
+        }
+        out.push(format!("{root}/{p}"));
+        total += sizes.get(i).copied().unwrap_or(0);
+    }
+    Ok((out, total))
+}
+
+pub fn freshness_evidence(age_s: f64, base_s: f64, scheduled_refresh_s: f64) -> Option<Value> {
+    let age = age_s.max(0.0);
+    if age <= base_s {
+        return None;
+    }
+    Some(json!({
+        "ageSeconds": age,
+        "baseRefreshSeconds": base_s,
+        "scheduledRefreshSeconds": scheduled_refresh_s,
+    }))
+}
+
+pub fn refresh_schedule(
+    unchanged: bool,
+    prev_unchanged_refreshes: i64,
+    prev_refresh_after_s: f64,
+    stale_after_s: f64,
+    stable_refresh_max_s: f64,
+) -> Value {
+    if unchanged {
+        let count = prev_unchanged_refreshes + 1;
+        let next = stable_refresh_max_s.min(stale_after_s.max(prev_refresh_after_s * 2.0));
+        json!({"unchanged_refreshes": count, "refresh_after_s": next})
+    } else {
+        json!({"unchanged_refreshes": 0, "refresh_after_s": stale_after_s})
+    }
+}
+
+fn is_20_hex(s: &str) -> bool {
+    s.len() == 20 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_staging_pid(name: &str) -> Option<i64> {
+    let rest = name.strip_suffix("")?;
+    if rest.len() < 20 + 10 {
+        return None;
+    }
+    let (hex_part, tail) = rest.split_at(20);
+    if !is_20_hex(hex_part) {
+        return None;
+    }
+    let after = tail.strip_prefix(".tfix.tmp.")?;
+    let mut parts = after.split('.');
+    let pid_s = parts.next()?;
+    let tid_s = parts.next()?;
+    let ns_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if pid_s.is_empty()
+        || pid_s.starts_with('0')
+        || !pid_s.bytes().all(|b| b.is_ascii_digit())
+        || tid_s.is_empty()
+        || !tid_s.bytes().all(|b| b.is_ascii_digit())
+        || ns_s.is_empty()
+        || !ns_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    pid_s.parse::<i64>().ok()
+}
+
+fn is_blob_name(name: &str) -> bool {
+    name.len() == 25 && name.ends_with(".tfix") && is_20_hex(&name[..20])
+}
+
+/// Scan `parent_dir` for `tree_index_storage.prepare_write`.
+/// Returns `{ok, entries: [[mtime, name, size]], total, replacement, stale_staging: [[name, pid]]}`.
+pub fn storage_scan_dir(
+    parent_dir: &str,
+    target_name: &str,
+    owner_uid: Option<u32>,
+    now_s: f64,
+    orphan_age_s: f64,
+) -> Value {
+    let rd = match fs::read_dir(parent_dir) {
+        Ok(it) => it,
+        Err(_) => return json!({"ok": false}),
+    };
+    let mut entries: Vec<(f64, String, u64)> = Vec::new();
+    let mut stale_staging: Vec<(String, i64)> = Vec::new();
+    let mut total: u64 = 0;
+    let mut replacement: u64 = 0;
+
+    for item in rd {
+        let entry = match item {
+            Ok(e) => e,
+            Err(_) => return json!({"ok": false}),
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let complete = is_blob_name(&name);
+        let staging_pid = if !complete {
+            parse_staging_pid(&name)
+        } else {
+            None
+        };
+        if !complete && staging_pid.is_none() {
+            continue;
+        }
+        let info = match fs::symlink_metadata(entry.path()) {
+            Ok(m) => m,
+            Err(_) => return json!({"ok": false}),
+        };
+        let is_reg = (info.mode() & 0o170000) == 0o100000;
+        if !is_reg || info.nlink() != 1 || owner_uid.is_some_and(|u| info.uid() != u) {
+            continue;
+        }
+        let mtime = info.mtime() as f64 + (info.mtime_nsec() as f64 / 1_000_000_000.0);
+        if let Some(pid) = staging_pid {
+            if now_s - mtime > orphan_age_s {
+                stale_staging.push((name, pid));
+            }
+            continue;
+        }
+        let size = info.size();
+        total += size;
+        if name == target_name {
+            replacement = size;
+        }
+        entries.push((mtime, name, size));
+    }
+    entries.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let _ = Path::new(parent_dir);
+    json!({
+        "ok": true,
+        "entries": entries.into_iter().map(|(m, n, s)| json!([m, n, s])).collect::<Vec<_>>(),
+        "total": total,
+        "replacement": replacement,
+        "stale_staging": stale_staging.into_iter().map(|(n, p)| json!([n, p])).collect::<Vec<_>>(),
+    })
+}

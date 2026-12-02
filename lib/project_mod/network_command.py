@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 import socket
 import subprocess
 import sys
@@ -23,10 +22,10 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import PurePath
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlparse, urlsplit
 
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 from lib.project_mod.command_analysis import _split_pipeline
 from lib.project_mod.proxy_connect import (
     ProxyConnectError,
@@ -155,16 +154,7 @@ class PreparedNetworkCommand:
 
 
 def _route_target_key(url: str) -> str:
-    try:
-        parsed = urlparse(url)
-        scheme = (parsed.scheme or "").lower()
-        host = (parsed.hostname or "").lower()
-        port = parsed.port or _DEFAULT_PORTS.get(scheme, 0)
-    except (TypeError, ValueError):
-        return ""
-    if not scheme or not host or not port:
-        return ""
-    return f"{scheme}://{host}:{port}"
+    return _rust_bridge.call('netcmd_route_target_key', {'url': str(url or '')})
 
 
 def _probe_http(url: str, route: Route) -> ProbeResult:
@@ -188,23 +178,13 @@ def _probe_http(url: str, route: Route) -> ProbeResult:
         content_type = str(headers.get("Content-Type", "")).lower()
         response.close()
         latency_ms = (time.monotonic() - started) * 1000.0
-        if status == 407:
-            return ProbeResult("proxy_auth", latency_ms, status)
-        # Authentication redirects/401/403 prove that the target application
-        # was reached. They are command outcomes, not broken network paths.
-        if status > 0:
-            quality = 1
-            if "service=git-upload-pack" in urlsplit(url).query:
-                if 300 <= status < 400 and _AUTH_REDIRECT_RE.search(location):
-                    quality = 1
-                elif content_type.startswith(
-                    "application/x-git-upload-pack-advertisement"
-                ):
-                    quality = 3
-                else:
-                    quality = 2
-            return ProbeResult("ok", latency_ms, status, quality)
-        return ProbeResult("network_fail", latency_ms, status)
+        verdict = _rust_bridge.call('netcmd_classify_http_probe', {
+            'status': status, 'query': urlsplit(url).query,
+            'location': location, 'content_type_lower': content_type,
+        })
+        if verdict['quality'] is not None:
+            return ProbeResult(verdict['kind'], latency_ms, status, int(verdict['quality']))
+        return ProbeResult(verdict['kind'], latency_ms, status)
     except requests.exceptions.ProxyError as error:
         # Squid commonly surfaces CONNECT 407 only inside ProxyError rather
         # than as a response. Preserve the actionable credential verdict
@@ -288,20 +268,15 @@ _observed_proxy_topology_epoch: "int | None" = None
 def _observe_proxy_topology(routes: list[Route]) -> None:
     """Discard command health when the central proxy topology changes."""
     global _observed_proxy_topology_epoch
-    epochs = []
-    for route in routes:
-        match = re.search(r":g(\d+)$", route.route_id)
-        if match:
-            epochs.append(int(match.group(1)))
-    if not epochs:
+    current_epoch = _rust_bridge.call('netcmd_proxy_topology_epoch', {
+        'route_ids': [r.route_id for r in routes],
+    })
+    if current_epoch is None:
         return
-    current_epoch = max(epochs)
     should_reset = False
     with _tracked_targets_lock:
-        if (
-            _observed_proxy_topology_epoch is not None
-            and current_epoch != _observed_proxy_topology_epoch
-        ):
+        if (_observed_proxy_topology_epoch is not None
+                and current_epoch != _observed_proxy_topology_epoch):
             _tracked_targets.clear()
             should_reset = True
         _observed_proxy_topology_epoch = current_epoch
@@ -328,120 +303,28 @@ def _touch_target(route_key: str) -> None:
 
 
 def _effective_mode() -> str:
-    raw = os.environ.get("TOFU_RUN_NETWORK_ROUTE", "auto").strip().lower()
-    if raw in ("0", "off", "false", "no", "inherit"):
-        return "inherit"
-    if raw in ("direct", "proxy"):
-        return raw
-    return "auto"
+    return _rust_bridge.call('netcmd_effective_mode', {
+        'raw': os.environ.get("TOFU_RUN_NETWORK_ROUTE", "auto"),
+    })
 
 
 def _split_command_words(segment: str) -> tuple[list[str], dict[str, str]]:
-    try:
-        words = shlex.split(segment, posix=(os.name != "nt"))
-    except ValueError:
-        return [], {}
-    assignments: dict[str, str] = {}
-    index = 0
-    if words and PurePath(words[0]).name == "env":
-        index = 1
-        while index < len(words) and words[index].startswith("-"):
-            index += 1
-    while index < len(words):
-        match = _ASSIGNMENT_RE.match(words[index])
-        if not match:
-            break
-        assignments[match.group(1)] = match.group(2)
-        index += 1
-    return words[index:], assignments
+    res = _rust_bridge.call('netcmd_split_command_words', {
+        'segment': segment,
+        'posix': os.name != "nt",
+    })
+    return list(res[0]), dict(res[1])
 
 
 def _contains_explicit_route(words: list[str], assignments: dict[str, str]) -> bool:
-    for name in assignments:
-        if name.lower() in _ROUTE_ASSIGNMENT_NAMES:
-            return True
-    # An inline GIT_SSH_COMMAND wins over the child environment at shell
-    # evaluation time. Even when it only carries benign options, silently
-    # claiming a proxy route would be dishonest because our environment
-    # overlay could not append its ProxyCommand.
-    if "GIT_SSH_COMMAND" in assignments:
-        return True
-    ssh_command = assignments.get("GIT_SSH_COMMAND", "")
-    ssh_lower = ssh_command.lower()
-    if (
-        "proxycommand" in ssh_lower
-        or "proxyjump" in ssh_lower
-        or re.search(r"(?:^|\s)-j(?:\s|$)", ssh_lower)
-    ):
-        return True
-
-    lowered = [str(word).lower() for word in words]
-    for index, word in enumerate(lowered):
-        if word in (
-            "--proxy",
-            "--preproxy",
-            "--noproxy",
-            "--resolve",
-            "--connect-to",
-            "--interface",
-            "--unix-socket",
-            "--bind-address",
-            "--no-proxy",
-        ):
-            return True
-        if word.startswith(
-            (
-                "--proxy=",
-                "--preproxy=",
-                "--noproxy=",
-                "--resolve=",
-                "--connect-to=",
-                "--interface=",
-                "--unix-socket=",
-                "--socks4=",
-                "--socks4a=",
-                "--socks5=",
-                "--socks5-hostname=",
-            )
-        ):
-            return True
-        if word == "-x" and words and PurePath(words[0]).name in _HTTP_EXECUTABLES:
-            return True
-        if word in ("-j", "--proxyjump"):
-            return True
-        if word.startswith("proxycommand=") or word.startswith("proxyjump="):
-            return True
-        if (
-            word == "-c"
-            and index + 1 < len(lowered)
-            and lowered[index + 1].startswith("http.proxy")
-        ):
-            return True
-        if word.startswith("-c") and "http.proxy" in word:
-            return True
-    return False
+    return bool(_rust_bridge.call('netcmd_contains_explicit_route', {
+        'words': list(words),
+        'assignments': dict(assignments),
+    }))
 
 
 def _ssh_command_port(command: str) -> "int | None":
-    if not command:
-        return None
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return None
-    for index, word in enumerate(words):
-        if word == "-p" and index + 1 < len(words):
-            try:
-                return int(words[index + 1])
-            except ValueError:
-                return None
-        lower = word.lower()
-        if lower.startswith("-oport="):
-            try:
-                return int(word.split("=", 1)[1])
-            except ValueError:
-                return None
-    return None
+    return _rust_bridge.call('netcmd_ssh_command_port', {'command': command or ''})
 
 
 def _resolve_ssh_endpoint(
@@ -466,114 +349,65 @@ def _resolve_ssh_endpoint(
         )
     except (OSError, subprocess.SubprocessError):
         return host.lower(), int(effective_port or 22), False
+    res = _rust_bridge.call('netcmd_parse_ssh_g', {
+        'stdout': result.stdout or '',
+        'host': host,
+        'effective_port': effective_port,
+    })
+    return str(res[0]), int(res[1]), bool(res[2])
 
-    values = {}
-    for line in (result.stdout or "").splitlines():
-        key, separator, value = line.partition(" ")
-        if separator and key in ("hostname", "port", "proxycommand", "proxyjump"):
-            values[key] = value.strip()
-    resolved_host = values.get("hostname") or host
-    try:
-        resolved_port = int(effective_port or values.get("port") or 22)
-    except ValueError:
-        resolved_port = int(effective_port or 22)
-    proxy_command = (values.get("proxycommand") or "").strip().lower()
-    proxy_jump = (values.get("proxyjump") or "").strip().lower()
-    config_owns_route = bool(proxy_command and proxy_command != "none") or bool(
-        proxy_jump and proxy_jump != "none"
+
+def _target_from_dict(d: dict) -> NetworkTarget:
+    return NetworkTarget(
+        d['command_kind'], d['scheme'], d['host'], int(d['port']), d['probe_url'],
     )
-    return resolved_host.lower(), resolved_port, config_owns_route
 
 
 def _sanitized_http_probe_url(raw_url: str, command_kind: str) -> NetworkTarget:
-    parsed = urlsplit(raw_url)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    port = parsed.port or _DEFAULT_PORTS[scheme]
-    hostport = f"[{host}]" if ":" in host else host
-    if port != _DEFAULT_PORTS[scheme]:
-        hostport += f":{port}"
-    path = parsed.path or "/"
-    if command_kind.startswith("git:"):
-        path = path.rstrip("/") + "/info/refs"
-        query = "service=git-upload-pack"
-    else:
-        # Probe only the origin for generic HTTP commands. Signed query/path
-        # material is neither needed for reachability nor safe to multiply.
-        path = "/"
-        query = ""
-    probe_url = urlunsplit((scheme, hostport, path, query, ""))
-    return NetworkTarget(command_kind, scheme, host, port, probe_url)
+    res = _rust_bridge.call('netcmd_sanitized_http_probe_url', {
+        'raw_url': raw_url,
+        'command_kind': command_kind,
+    })
+    return _target_from_dict(res)
+
+
+def _finalize_extraction(extracted: dict) -> tuple["NetworkTarget | None", bool]:
+    kind = extracted.get('kind')
+    if kind == 'http':
+        return _target_from_dict(extracted['target']), False
+    if kind == 'ssh':
+        host, port, configured = _resolve_ssh_endpoint(
+            extracted['host'], extracted.get('port'), extracted.get('ssh_command', ''),
+        )
+        return (
+            NetworkTarget(extracted['command_kind'], "ssh", host, port, f"ssh://{host}:{port}/"),
+            configured,
+        )
+    return None, False
 
 
 def _target_from_url(
     token: str, command_kind: str, ssh_command: str = ""
 ) -> tuple["NetworkTarget | None", bool]:
-    try:
-        parsed = urlsplit(token)
-    except (TypeError, ValueError):
-        return None, False
-    scheme = (parsed.scheme or "").lower()
-    if scheme in ("http", "https") and parsed.hostname:
-        return _sanitized_http_probe_url(token, command_kind), False
-    if scheme == "ssh" and parsed.hostname:
-        host, port, configured = _resolve_ssh_endpoint(
-            parsed.hostname, parsed.port, ssh_command
-        )
-        target = NetworkTarget(command_kind, "ssh", host, port, f"ssh://{host}:{port}/")
-        return target, configured
-
-    match = _SCP_REMOTE_RE.match(token)
-    if not match:
-        return None, False
-    host = match.group("host") or ""
-    # Avoid treating ordinary relative ``name:path`` operands as SSH remotes.
-    if not match.group("user") and "." not in host and host != "localhost":
-        return None, False
-    host, port, configured = _resolve_ssh_endpoint(host, None, ssh_command)
-    target = NetworkTarget(command_kind, "ssh", host, port, f"ssh://{host}:{port}/")
-    return target, configured
+    return _finalize_extraction(_rust_bridge.call('netcmd_extract_url_target', {
+        'token': token,
+        'command_kind': command_kind,
+        'ssh_command': ssh_command,
+    }))
 
 
 def _git_target(
     words: list[str], assignments: dict[str, str]
 ) -> tuple["NetworkTarget | None", bool]:
-    if not words or PurePath(words[0]).name != "git":
-        return None, False
-    subcommand = ""
-    subcommand_index = -1
-    for index, word in enumerate(words[1:], 1):
-        if word in _GIT_NETWORK_SUBCOMMANDS:
-            subcommand = word
-            subcommand_index = index
-            break
-    if not subcommand:
-        return None, False
-    # Recursive clone/submodule commands may discover additional destinations
-    # after spawn, so one environment-level route cannot honestly cover them.
-    if any(
-        word in ("--recurse-submodules", "--recursive")
-        for word in words[subcommand_index + 1 :]
-    ):
-        return None, False
-    ssh_command = assignments.get("GIT_SSH_COMMAND", "")
-    for token in words[subcommand_index + 1 :]:
-        target, configured = _target_from_url(token, f"git:{subcommand}", ssh_command)
-        if target is not None:
-            return target, configured
-    return None, False
+    return _finalize_extraction(_rust_bridge.call('netcmd_extract_git_target', {
+        'words': list(words),
+        'assignments': dict(assignments),
+    }))
 
 
 def _http_command_targets(words: list[str]) -> list[NetworkTarget]:
-    if not words or PurePath(words[0]).name not in _HTTP_EXECUTABLES:
-        return []
-    command_kind = PurePath(words[0]).name
-    targets = []
-    for token in words[1:]:
-        target, _configured = _target_from_url(token, command_kind)
-        if target is not None and target.scheme in ("http", "https"):
-            targets.append(target)
-    return targets
+    rows = _rust_bridge.call('netcmd_extract_http_targets', {'words': list(words)})
+    return [_target_from_dict(r) for r in rows]
 
 
 def detect_network_target(
@@ -620,29 +454,17 @@ def prepare_network_command(
     is_package = target.command_kind.startswith('package:')
     if target.scheme == "ssh":
         inherited_ssh_command = str(child_env.get("GIT_SSH_COMMAND") or "")
-        inherited_lower = inherited_ssh_command.lower()
-        try:
-            inherited_ssh_words = shlex.split(inherited_ssh_command)
-        except ValueError:
+        allowed, inherited_port = _rust_bridge.call('netcmd_inherited_ssh_allows_proxy', {
+            'inherited_ssh_command': inherited_ssh_command,
+        })
+        if not allowed:
             return None
-        if inherited_ssh_words and (
-            PurePath(inherited_ssh_words[0]).name != "ssh"
-            or "-F" in inherited_ssh_words
-        ):
-            return None
-        if (
-            "proxycommand" in inherited_lower
-            or "proxyjump" in inherited_lower
-            or re.search(r"(?:^|\s)-j(?:\s|$)", inherited_lower)
-        ):
-            return None
-        inherited_port = _ssh_command_port(inherited_ssh_command)
         if inherited_port and inherited_port != target.port:
             target = NetworkTarget(
                 target.command_kind,
                 target.scheme,
                 target.host,
-                inherited_port,
+                int(inherited_port),
                 f"ssh://{target.host}:{inherited_port}/",
             )
 
@@ -657,48 +479,17 @@ def prepare_network_command(
         limit=4,
     )
     _observe_proxy_topology(routes)
-    direct = next((route for route in routes if route.mode == "direct"), None)
-    proxies = [route for route in routes if route.mode == "proxy"]
     attempted = tuple(route.route_id for route in routes)
-
-    if mode == "direct":
-        if direct is None:
-            return PreparedNetworkCommand(
-                target,
-                None,
-                "forced_direct",
-                0.0,
-                attempted,
-                "No direct route is eligible for this destination.",
-            )
-        return PreparedNetworkCommand(target, direct, "forced_direct", 0.0, attempted)
-    if mode == "proxy":
-        if not proxies:
-            return PreparedNetworkCommand(
-                target,
-                None,
-                "forced_proxy",
-                0.0,
-                attempted,
-                "No configured proxy route is eligible for this destination.",
-            )
-        return PreparedNetworkCommand(
-            target, proxies[0], "forced_proxy", 0.0, attempted
-        )
-
-    # With no alternative there is nothing to race; preserve the historical
-    # inherited shell path and add zero probe latency.
-    if direct is None or not proxies:
+    dec = _rust_bridge.call('netcmd_decide_route', {
+        'mode': mode, 'route_modes': [r.mode for r in routes],
+        'aborted': bool(task and task.get("aborted")),
+    })
+    if dec['action'] == 'none':
         return None
-    if task and task.get("aborted"):
-        return PreparedNetworkCommand(
-            target,
-            None,
-            "aborted",
-            0.0,
-            attempted,
-            "Command aborted before network route selection.",
-        )
+    if dec['action'] == 'select':
+        return PreparedNetworkCommand(target, routes[dec['index']], dec['reason'], 0.0, attempted)
+    if dec['action'] == 'error':
+        return PreparedNetworkCommand(target, None, dec['reason'], 0.0, attempted, dec['error'])
 
     _touch_target(target.route_key)
     cached = _route_manager.cached_candidates(target.probe_url, routes)
@@ -748,148 +539,51 @@ def apply_network_environment(
     """Apply one selected route to one child env; never mutate ``os.environ``."""
     if prepared is None or not prepared.selected:
         return
-    route = prepared.route
-    target = prepared.target
+    route, target = prepared.route, prepared.target
     assert route is not None
-
-    if target.scheme in ("http", "https"):
-        if route.mode == "direct":
-            for name in _PROXY_ENV_NAMES:
-                child_env.pop(name, None)
-            if not target.command_kind.startswith('package:'):
-                for name in _NO_PROXY_ENV_NAMES:
-                    child_env[name] = "*"
-        else:
-            for name in _PROXY_ENV_NAMES:
-                child_env[name] = route.proxy_url
-            if not target.command_kind.startswith('package:'):
-                for name in _NO_PROXY_ENV_NAMES:
-                    child_env[name] = ""
-        return
-
-    if target.scheme == "ssh" and route.mode == "proxy":
-        connector = (
-            shlex.join([sys.executable, "-I", "-S", _PROXY_CONNECTOR.path()]) + " %h %p"
-        )
-        existing = str(child_env.get("GIT_SSH_COMMAND") or "ssh").strip()
-        child_env["GIT_SSH_COMMAND"] = (
-            existing + " -o " + shlex.quote("ProxyCommand=" + connector)
-        )
-        child_env["TOFU_COMMAND_PROXY_URL"] = route.proxy_url
-        child_env["TOFU_COMMAND_PROXY_CONNECT_TIMEOUT"] = str(_CONNECT_TIMEOUT_S)
-
-
-_OUTCOME_PATTERNS = (
-    (
-        "dns_failure",
-        re.compile(
-            r"could not resolve host|temporary failure in name resolution|"
-            r"name or service not known",
-            re.I,
-        ),
-    ),
-    (
-        "connect_timeout",
-        re.compile(
-            r"connection timed out|connect(?:ion)? timeout|operation timed out", re.I
-        ),
-    ),
-    ("connection_refused", re.compile(r"connection refused", re.I)),
-    ("network_unreachable", re.compile(r"network is unreachable", re.I)),
-    (
-        "proxy_connect",
-        re.compile(
-            r"proxy connector failed|proxy error|proxy connect|"
-            r"could not connect to proxy|http 407|"
-            r"407 proxy authentication required",
-            re.I,
-        ),
-    ),
-    (
-        "connection_reset",
-        re.compile(r"connection reset by peer|remote end hung up", re.I),
-    ),
-    (
-        "tls_handshake",
-        re.compile(
-            r"certificate verify failed|ssl certificate problem|tls handshake", re.I
-        ),
-    ),
-    (
-        "client_configuration",
-        re.compile(
-            r"unsupported option|bad configuration option|unknown option|"
-            r"host key verification failed",
-            re.I,
-        ),
-    ),
-    (
-        "authentication_required",
-        re.compile(
-            r"unable to update url base from redirection|/sson/login|"
-            r"permission denied \(publickey|authentication failed|"
-            r"could not read username|terminal prompts disabled",
-            re.I,
-        ),
-    ),
-    (
-        "repository_access",
-        re.compile(
-            r"repository not found|does not appear to be a git repository|"
-            r"could not read from remote repository",
-            re.I,
-        ),
-    ),
-)
-_NETWORK_FAILURE_OUTCOMES = frozenset(
-    {
-        "dns_failure",
-        "connect_timeout",
-        "connection_refused",
-        "network_unreachable",
-        "proxy_connect",
-        "tls_handshake",
-        "connection_reset",
-    }
-)
+    plan = _rust_bridge.call('netcmd_apply_env_plan', {
+        'scheme': target.scheme, 'route_mode': route.mode,
+        'proxy_url': route.proxy_url or '', 'command_kind': target.command_kind,
+        'existing_ssh': str(child_env.get("GIT_SSH_COMMAND") or ""),
+        'connector_path': _PROXY_CONNECTOR.path() if (target.scheme == "ssh" and route.mode == "proxy") else '',
+        'python_exe': sys.executable, 'connect_timeout_s': float(_CONNECT_TIMEOUT_S),
+    })
+    for name in plan['unset']:
+        child_env.pop(name, None)
+    child_env.update(plan['set'])
 
 
 def _classify_network_output(output: str) -> str:
-    classified_text = output or ""
-    if classified_text.startswith("$ ") and "\n" in classified_text:
-        classified_text = classified_text.split("\n", 1)[1]
-    for outcome, pattern in _OUTCOME_PATTERNS:
-        if pattern.search(classified_text):
-            return outcome
-    match = re.search(r"\[exit code: (-?\d+)\]\s*$", output or "")
-    if match and match.group(1) == "0":
-        return "success"
-    return "command_failure"
+    return _rust_bridge.call('netcmd_classify_output', {'output': output or ''})
 
 
 def _insert_annotations(output: str, annotations: list[str]) -> str:
-    if not annotations:
-        return output
-    marker = "\n".join(annotations) + "\n"
-    first_newline = output.find("\n")
-    if first_newline < 0:
-        return output + "\n" + marker.rstrip()
-    return output[: first_newline + 1] + marker + output[first_newline + 1 :]
+    return _rust_bridge.call('netcmd_insert_annotations', {
+        'output': output,
+        'annotations': list(annotations),
+    })
 
 
 def finalize_network_command(
     prepared: "PreparedNetworkCommand | None", output: str
 ) -> str:
-    """Report the real outcome and add credential-free model diagnostics."""
+    """Report the real outcome and add credential-free model diagnostics (Rust engine)."""
     if prepared is None or not prepared.selected:
         return output
     route = prepared.route
     assert route is not None
-    outcome = _classify_network_output(output)
-    route_ok = outcome not in _NETWORK_FAILURE_OUTCOMES
     is_package = prepared.target.command_kind.startswith('package:')
-    # Index preparation cannot attribute a resolver/CDN/build-backend failure
-    # to that origin. The lightweight probe remains its health evidence.
+    fin = _rust_bridge.call('netcmd_finalize_output', {
+        'mode': route.mode,
+        'route_id': route.route_id,
+        'display_origin': prepared.target.display_origin,
+        'decision_reason': prepared.decision_reason,
+        'probe_ms': float(prepared.probe_ms),
+        'is_package': is_package,
+        'output': output or '',
+    })
+    outcome = fin['outcome']
+    route_ok = bool(fin['route_ok'])
     if not is_package:
         try:
             _route_manager.report(
@@ -900,49 +594,22 @@ def finalize_network_command(
             )
             if route.pool_id:
                 from lib.proxy import pool_note_outcome
-
                 pool_note_outcome(route.pool_id, route_ok)
         except Exception as error:
             logger.debug("[CommandNet] outcome report failed (%s)", type(error).__name__)
-
-    annotations = [
-        "[network route: mode=%s route=%s target=%s decision=%s probe_ms=%d]"
-        % (
-            route.mode,
-            route.route_id,
-            prepared.target.display_origin,
-            prepared.decision_reason,
-            round(prepared.probe_ms),
-        ),
-    ]
-    if is_package:
-        annotations.append('[network scope: package-index probe; artifact/build destinations unverified]')
-    if outcome != "success":
-        annotations.append(
-            "[network outcome: %s; command_attempts=1; automatic_replay=false]"
-            % outcome
-        )
-        if re.search(r"\[exit code: 0\]\s*$", output or ""):
-            annotations.append(
-                "[network warning: shell pipeline exit code masked an "
-                "upstream network-command failure]"
-            )
-    return _insert_annotations(output, annotations)
+    return fin['rendered']
 
 
 def format_network_preflight_failure(
     command: str, prepared: PreparedNetworkCommand
 ) -> str:
     """Return a normal run-command refusal (no fake process exit marker)."""
-    attempted = ", ".join(prepared.attempted_route_ids) or "none"
-    return (
-        f"$ {command}\n\n"
-        f"Error: Network route unavailable for "
-        f"{prepared.target.display_origin}. {prepared.error} "
-        f"Routes checked: {attempted}. The command was not started and the "
-        f"same command should not be retried until network or proxy "
-        f"configuration changes."
-    )
+    return _rust_bridge.call('netcmd_format_preflight_failure', {
+        'command': command,
+        'display_origin': prepared.target.display_origin,
+        'error': prepared.error,
+        'attempted_route_ids': list(prepared.attempted_route_ids),
+    })
 
 
 def reset_for_test() -> None:

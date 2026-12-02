@@ -36,26 +36,16 @@ def execution_root_scope(key, policy):
 
 def build_root_policy(primary, extras=None, readonly_paths=None):
     """Build collision-safe labels with the same exact-root access contract."""
-    # Declared roots and readonly fences must expand user paths before comparison.
-    declared = [os.path.abspath(os.path.expanduser(path))
-                for path in [primary, *(extras or [])]]
-    primary = declared[0]
-    readonly = {os.path.realpath(path) for path in _normalise_readonly_set(readonly_paths)}
-    declared_real = {os.path.realpath(path) for path in declared}
-    roots = {}
-    for path in declared:
-        if any(state['path'] == path for state in roots.values()):
-            continue
-        original = os.path.basename(path) or 'root'
-        name, suffix = original, 2
-        while name.lower() in {label.lower() for label in roots}:
-            name, suffix = f'{original}_{suffix}', suffix + 1
-        real = os.path.realpath(path)
-        protected = real in readonly or any(
-            real.startswith(fence.rstrip(os.sep) + os.sep) and fence not in declared_real
-            for fence in readonly)
-        roots[name] = _make_root_state(path, 'ro' if protected else 'rw')
-    return {'primaryPath': primary, 'roots': roots}
+    from lib.project_mod import _rust_bridge
+    res = _rust_bridge.call('cfg_build_root_policy', {
+        'primary': str(primary),
+        'extras': [str(p) for p in (extras or [])],
+        'readonly_paths': [str(p) for p in (readonly_paths or []) if p],
+        'cwd': os.getcwd(),
+        'home': os.environ.get('HOME'),
+    })
+    roots = {name: _make_root_state(path, access) for name, path, access in res['entries']}
+    return {'primaryPath': res['primaryPath'], 'roots': roots}
 
 
 def register_root_policy(key, policy):
@@ -332,13 +322,11 @@ def get_root_path(name, conv_id=None):
 
 
 def _normalise_readonly_set(readonly_paths):
-    """Return a set of abspath'd, expanduser'd read-only root paths."""
-    out = set()
-    for p in (readonly_paths or []):
-        if not p:
-            continue
-        out.add(os.path.abspath(os.path.expanduser(p)))
-    return out
+    """Return a set of abspath'd, expanduser'd read-only root paths (Rust)."""
+    from lib.project_mod import _rust_bridge
+    return set(_rust_bridge.call('cfg_normalise_readonly_set', {
+        'paths': list(readonly_paths or ()),
+    }, sanitize=True))
 
 
 def set_conv_roots(conv_id, primary_path, extras=None, readonly_paths=None):
@@ -371,73 +359,31 @@ def set_conv_roots(conv_id, primary_path, extras=None, readonly_paths=None):
 
 
 def add_conv_root(conv_id, path, name=None, access='rw'):
-    """Add ONE extra root into a conversation's OWN scoped registry.
-
-    The per-conv equivalent of :func:`add_project_root` for the global
-    ``_roots``. Used by the absolute-path-write auto-register path so a root
-    the running task just expanded into is resolvable via a subsequent
-    ``newroot:rel/path`` namespaced write IN THE SAME TASK — otherwise the
-    conv-scoped resolver (which, per the 2026-05-05 isolation fix, does NOT
-    fall through to the global ``_roots``) would raise
-    ``UnknownWorkspaceRootError`` for a root that only landed in the global
-    registry.
-
-    Isolation invariants (deliberately conservative):
-      * Only the conversation named by ``conv_id`` is touched — never another
-        conv's map, never the global ``_roots``.
-      * A registry is only MUTATED, never CREATED here: if the conv has no
-        existing entry the call is a no-op (returns ``None``). A background
-        task must not conjure a conv registry — that would flip the
-        conv-scoped resolver into strict-isolation mode for a conv the UI
-        never wired a project to.
-      * Re-adding the same path refreshes its access flag and returns the
-        existing name (idempotent), mirroring ``add_project_root``.
-
-    Args:
-        conv_id: Conversation identifier (must already own a registry).
-        path:    Directory path to add (abspath'd / expanduser'd here).
-        name:    Preferred short name. Defaults to the directory basename.
-            Honoured when free in the conv map so the conv-registry name
-            agrees with the global-registry name the ``workspace_root_added``
-            event advertises; deduped with a ``_N`` suffix on collision.
-        access:  ``'rw'`` (default) or ``'ro'`` write policy for this root.
-
-    Returns:
-        The assigned root name (str), or ``None`` when there is nothing to do
-        (no conv_id, conv has no registry, or path invalid).
-    """
+    """Add ONE extra root into a conversation's OWN scoped registry (Rust plan)."""
+    from lib.project_mod import _rust_bridge
     if not conv_id:
         return None
     abs_path = os.path.abspath(os.path.expanduser(path))
     if not os.path.isdir(abs_path):
         return None
-    _access = 'ro' if access == 'ro' else 'rw'
     with _lock:
         view = _scoped_root_policy(conv_id)
         conv_map = view[3]['roots'] if view is not None else _conv_roots.get(conv_id)
         if conv_map is None:
-            # No conv registry → nothing to extend. The global registry (which
-            # the write path already updated) covers the legacy/no-project
-            # resolution fallback; creating a registry here would wrongly
-            # engage strict isolation for this conv.
             return None
-        # Idempotent: same path already present → refresh access, return name.
-        for rn, rs in conv_map.items():
-            if os.path.abspath(rs['path']) == abs_path:
-                rs['access'] = _access
-                if view is not None:
-                    _execution_root_view.set(_freeze_root_policy(conv_id, view[3]))
-                return rn
-        rname = name or os.path.basename(abs_path) or 'root'
-        orig = rname
-        counter = 2
-        while rname.lower() in {label.lower() for label in conv_map}:
-            rname = f'{orig}_{counter}'
-            counter += 1
-        conv_map[rname] = _make_root_state(abs_path, access=_access)
+        plan = _rust_bridge.call('cfg_add_root_plan', {
+            'existing_map': {k: {'path': v['path']} for k, v in conv_map.items()},
+            'abs_path': abs_path, 'preferred_name': name, 'access': access,
+        })
+        rname = plan['name']
+        if plan['action'] == 'existing':
+            conv_map[rname]['access'] = plan['access']
+            if view is not None:
+                _execution_root_view.set(_freeze_root_policy(conv_id, view[3]))
+            return rname
+        conv_map[rname] = _make_root_state(abs_path, access=plan['access'])
         if view is not None:
             _execution_root_view.set(_freeze_root_policy(conv_id, view[3]))
-        # Eviction of a projection must not discard the acknowledged policy.
         if conv_id in _conv_roots:
             _conv_roots.move_to_end(conv_id)
     logger.info('[Config] add_conv_root conv=%s [%s] %s',
@@ -557,87 +503,47 @@ def is_readonly_path(abs_target, conv_id=None):
 
 def readonly_in_roots(abs_target, roots):
     """One deepest-root access decision for binding and every write boundary."""
-    target = os.path.realpath(abs_target)
-    candidates = [state for state in roots
-                  if target == os.path.realpath(state['path']) or
-                  target.startswith(os.path.realpath(state['path']).rstrip(os.sep) + os.sep)]
-    best = max(candidates, key=lambda state: len(os.path.realpath(state['path'])), default=None)
-    return best is not None and best.get('access') == 'ro'
+    from lib.project_mod import _rust_bridge
+    return bool(_rust_bridge.call('cfg_readonly_in_roots', {
+        'abs_target': str(abs_target),
+        'roots': [[state['path'], state.get('access', 'rw')] for state in roots],
+    }))
 
 
 def resolve_namespaced_path(rel_path, conv_id=None):
-    """Parse ``rootname:some/rel/path`` → ``(abs_base, rel)``.
-
-    Resolution order:
-      1. If ``conv_id`` is given and that conv has registered roots,
-         look there first.
-      2. Fall back to the shared global ``_roots`` registry (single-user
-         UI / legacy code paths).
-      3. If no ':' prefix is present, fall back to the conv's primary
-         (if any), else to the global primary.
-
-    Raises ``ValueError`` if the named root cannot be resolved in
-    either registry, or if no primary is known.
-    """
+    """Parse ``rootname:some/rel/path`` → ``(abs_base, rel)``."""
+    from lib.project_mod import _rust_bridge
     view = _scoped_root_policy(conv_id)
     if view is not None:
-        if ':' in rel_path and not os.path.isabs(rel_path.split(':')[0]):
-            name, _, rest = rel_path.partition(':')
-            for label, state in view[2].items():
-                if label.lower() == name.lower():
-                    return state['path'], rest or '.'
-            raise UnknownWorkspaceRootError(
-                f'Unknown workspace root: {name} (available: {", ".join(view[2])})')
-        if not view[1]:
-            raise ValueError('No project path set for this task')
-        return view[1], rel_path
-    with _lock:
-        if ':' in rel_path and not os.path.isabs(rel_path.split(':')[0]):
-
-            if conv_id and conv_id not in _conv_roots:
-                raise UnknownWorkspaceRootError('No roots registered for this conversation')
-            name, _, rest = rel_path.partition(':')
-            # 1) Conv-specific registry — STRICT isolation when the conv has
-            #    registered roots.  If a conv has its own registry, we do
-            #    NOT fall through to the global one; otherwise a concurrent
-            #    task's roots could leak into this conv's namespace and
-            #    cause write misrouting (silent clobber).
+        roots_map = {label: state['path'] for label, state in view[2].items()}
+        primary = view[1]
+        scoped_view = True
+        no_reg = False
+    else:
+        with _lock:
+            scoped_view = False
+            no_reg = bool(conv_id and conv_id not in _conv_roots)
             if conv_id and conv_id in _conv_roots:
-                conv_map = _conv_roots[conv_id]
-                r = conv_map.get(name)
-                if r:
-                    logger.debug('[Config] conv=%s namespaced resolve: %s → base=%s',
-                                 conv_id, rel_path, r['path'])
-                    return r['path'], rest or '.'
-                # Case-insensitive within conv registry
-                for rn, rs in conv_map.items():
-                    if rn.lower() == name.lower():
-                        return rs['path'], rest or '.'
-                # Strict isolation: do NOT consult the global _roots here.
-                avail = ', '.join(conv_map.keys()) or 'none'
-                raise UnknownWorkspaceRootError(
-                    f'Unknown workspace root: {name}  (available: {avail})')
-            # 2) Global registry (no conv_id, or conv has no registry) —
-            #    legacy / single-user UI path.
-            r = _roots.get(name)
-            if r:
-                return r['path'], rest or '.'
-            for rn, rs in _roots.items():
-                if rn.lower() == name.lower():
-                    logger.debug('[Config] Case-insensitive root match: %s → %s', name, rn)
-                    return rs['path'], rest or '.'
-            avail = ', '.join(_roots.keys()) or 'none'
-            raise UnknownWorkspaceRootError(
-                f'Unknown workspace root: {name}  (available: {avail})')
-        # Fallback: primary (prefer conv-specific, else global).
-        primary = None
-        if conv_id:
-            primary = _conv_primary.get(conv_id)
-        else:
-            primary = _state['path']
-        if not primary:
-            raise ValueError('No project path set')
-        return primary, rel_path
+                roots_map = {rn: rs['path'] for rn, rs in _conv_roots[conv_id].items()}
+            elif conv_id:
+                roots_map = {}
+            else:
+                roots_map = {rn: rs['path'] for rn, rs in _roots.items()}
+            primary = _conv_primary.get(conv_id) if conv_id else _state['path']
+    try:
+        res = _rust_bridge.call('cfg_resolve_namespaced', {
+            'rel_path': rel_path,
+            'roots_map': roots_map,
+            'primary': primary,
+            'scoped_view': scoped_view,
+            'conv_id_without_registry': no_reg,
+        })
+        return res[0], res[1]
+    except ValueError as err:
+        msg = str(err)
+        if msg.startswith('UNKNOWN_ROOT:'):
+            raise UnknownWorkspaceRootError(msg[len('UNKNOWN_ROOT:'):]) from err
+        raise
 
 
 class ReadOnlyRootError(ValueError):
@@ -666,34 +572,17 @@ class UnknownWorkspaceRootError(ValueError):
 
 
 def get_state():
+    from lib.project_mod import _rust_bridge
     with _lock:
-        s = dict(_state)
-        # Include modification count for undo
-        s['modificationsCount'] = len(_state.get('modifications', []))
-        # Never serialize the raw undo log to clients. Each entry stores the
-        #   full pre-image (originalContent) of every edited file, so a
-        #   long-running project can balloon this response to tens of MB
-        #   (Lighthouse flagged /api/v1/project/set at 28MB). The frontend only
-        #   consumes modificationsCount; drop the heavy blobs from the payload.
-        s.pop('modifications', None)
-        # Always include extra roots so the frontend stays in sync
-        extra = []
-        primary = _state.get('path')
-        for rn, rs in _roots.items():
-            if rs['path'] != primary:
-                extra.append({'path': rs['path'], 'name': rn,
-                              'fileCount': rs['fileCount'],
-                              'scanning': rs['scanning'],
-                              'readOnly': rs.get('access') == 'ro'})
-        s['extraRoots'] = extra
-        # Primary root's own access flag (the primary may itself be RO).
-        if primary:
-            for rs in _roots.values():
-                if rs['path'] == primary:
-                    s['readOnly'] = rs.get('access') == 'ro'
-                    break
-    # Cross-DC and git probes do path I/O and spawn git: never under _lock,
-    # which every tool admission takes.
+        base_snap = {k: v for k, v in _state.items() if k != 'modifications'}
+        mods_count = len(_state.get('modifications', []))
+        roots_snap = {rn: {'path': rs['path'], 'fileCount': rs['fileCount'],
+                           'scanning': rs['scanning'], 'access': rs.get('access', 'rw')}
+                      for rn, rs in _roots.items()}
+    s = _rust_bridge.call('cfg_project_global_state', {
+        'base_state': base_snap, 'roots': roots_snap, 'mods_count': mods_count,
+    }, sanitize=True)
+    primary = s.get('path')
     try:
         from lib.cross_dc import get_cluster_for_path, get_latency_class, get_latency_s
         if primary:
@@ -711,86 +600,27 @@ def get_state():
 
 
 def get_state_for_conv(conv_id, held_roots=()):
-    """Return project state scoped to *conv_id*'s OWN root registry.
-
-    ``get_state()`` builds ``extraRoots`` from the PROCESS-GLOBAL ``_roots``,
-    which every conversation shares. A background task's absolute-path write
-    (or a prior conversation's extras) lands in that global registry, so
-    ``get_state()`` would paint those roots onto whatever conversation happens
-    to be reading ``/api/v1/project/status`` — the "extra paths appear on a
-    conv that never had them" leak.
-
-    This variant sources the primary + extras from the conversation's SCOPED
-    registry (``_conv_roots`` / ``_conv_primary``) when it owns one, so a
-    background task touching the global registry can never bleed onto another
-    conv's bar. When the conv has no scoped registry (legacy / single-user UI
-    path, or a conv the UI never wired a project to) it degrades to the global
-    :func:`get_state` — byte-identical to today.
-
-    ``held_roots`` is the caller's own durable root list for this conversation
-    (``projectPath`` first, then ``projectPaths``). The scoped registry is an
-    EPHEMERAL cache — it is cold until a turn registers roots — so a freshly
-    opened conversation falls back to the roots its caller already holds
-    instead of the process-global ``_state``. That keeps the fields the browser
-    reads (notably ``gitBranch``/``gitBranches``, which are probed from the
-    roots themselves) available before any turn has run. Without it a reloaded
-    conversation showed no branch at all.
-
-    Non-root fields (modificationsCount, crossDC, git branches) are still
-    measured here: file counts and scan state are cache-only and read as zero.
-    """
+    """Return project state scoped to *conv_id*'s OWN root registry (Rust projection)."""
+    from lib.project_mod import _rust_bridge
     if not conv_id:
         return get_state()
-    held = []
-    for path in (held_roots or ()):
-        if not isinstance(path, str) or not path.strip():
-            continue
-        absolute = os.path.abspath(os.path.expanduser(path))
-        if absolute not in held:
-            held.append(absolute)
     with _lock:
+        state_snap = {k: v for k, v in _state.items() if k != 'modifications'}
+        state_snap['modifications'] = [None] * len(_state.get('modifications', []))
         conv_map = _conv_roots.get(conv_id)
-        if not conv_map:
-            if held:
-                s = dict(_state)
-                s['path'] = held[0]
-                # Same payload contract as get_state(): undo pre-images never ship.
-                s['modificationsCount'] = len(_state.get('modifications', []))
-                s.pop('modifications', None)
-                s['extraRoots'] = [
-                    {'path': path, 'name': os.path.basename(path) or 'root',
-                     'fileCount': 0, 'scanning': False, 'readOnly': False}
-                    for path in held[1:]
-                ]
-        else:
-            primary = _conv_primary.get(conv_id) or (held[0] if held else '')
-            s = dict(_state)
-            # The conv's own primary is authoritative for its bar — NOT the
-            # global _state['path'] (which may be another conv's project).
-            if primary:
-                s['path'] = primary
-            s['modificationsCount'] = len(_state.get('modifications', []))
-            s.pop('modifications', None)
-            extra = []
-            for rn, rs in conv_map.items():
-                if rs['path'] != primary:
-                    extra.append({'path': rs['path'], 'name': rn,
-                                  'fileCount': rs['fileCount'],
-                                  'scanning': rs['scanning'],
-                                  'readOnly': rs.get('access') == 'ro'})
-            s['extraRoots'] = extra
-            # Primary root's own access flag (the primary may itself be RO).
-            if primary:
-                for rs in conv_map.values():
-                    if rs['path'] == primary:
-                        s['readOnly'] = rs.get('access') == 'ro'
-                        break
-    # Git probes spawn processes: they run after _lock, which every tool
-    # admission takes, is released.
-    if not conv_map:
-        # No scoped registry and no held root — legacy global view.
-        return _attach_git_branches(s, held[0]) if held else get_state()
-    # Cross-DC latency indicator (outside _lock — cross_dc has its own cache).
+        conv_snap = ({rn: {'path': rs['path'], 'fileCount': rs['fileCount'],
+                           'scanning': rs['scanning'], 'access': rs.get('access', 'rw')}
+                      for rn, rs in conv_map.items()} if conv_map else None)
+        conv_prim = _conv_primary.get(conv_id) if conv_map else None
+    projected = _rust_bridge.call('cfg_project_state_for_conv', {
+        'base_state': state_snap, 'conv_map': conv_snap,
+        'conv_primary': conv_prim, 'held_roots': list(held_roots or ()),
+    }, sanitize=True)
+    if projected['mode'] == 'global':
+        return get_state()
+    s, primary = projected['state'], projected['primary']
+    if projected['mode'] == 'held':
+        return _attach_git_branches(s, primary)
     try:
         from lib.cross_dc import get_cluster_for_path, get_latency_class, get_latency_s
         if primary:
@@ -809,33 +639,17 @@ def get_state_for_conv(conv_id, held_roots=()):
 
 
 def _attach_git_branches(state, primary):
-    """Attach ``gitBranch`` / ``gitBranches`` to a project state payload.
-
-    Probes the primary root (and each extra root) for its enclosing git work
-    tree's checked-out branch so the frontend's per-turn context rail can
-    show — and live-update — the branch a turn's writes actually land on.
-    Best-effort: a path outside any repo, a detached HEAD, or a missing git
-    binary simply yields an empty branch string, never an exception. Mirrors
-    the {path, branch} pairs under ``gitBranches`` (primary first) so a
-    multi-root rail can label each chip with its own branch.
-    """
+    """Attach ``gitBranch`` / ``gitBranches`` to a project state payload (Rust path collect)."""
+    from lib.project_mod import _rust_bridge
     try:
         from lib.project_mod.scanner import git_current_branch
     except Exception as e:  # pragma: no cover - import-time cycle guard
         logger.debug('[Config] git branch probe unavailable: %s', e)
         return state
-    branches = []
-    seen = set()
-    paths = ([primary] if primary else []) + [
-        r.get('path') for r in (state.get('extraRoots') or []) if r.get('path')
-    ]
-    for path in paths:
-        if not path or path in seen:
-            continue
-        seen.add(path)
-        branch = git_current_branch(path)
-        if branch:
-            branches.append({'path': path, 'branch': branch})
+    paths = _rust_bridge.call('cfg_collect_branch_paths', {
+        'primary': primary, 'extra_roots': list(state.get('extraRoots') or ()),
+    })
+    branches = [{'path': p, 'branch': b} for p in paths if (b := git_current_branch(p))]
     if branches:
         state['gitBranch'] = branches[0]['branch']
         state['gitBranches'] = branches

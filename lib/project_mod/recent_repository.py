@@ -60,25 +60,15 @@ class RecentProjectRepository:
         return dict(result) if isinstance(result, dict) else {}
 
     def touch_many(self, project_paths: list[str] | tuple[str, ...]) -> int:
-        if (
-            not isinstance(project_paths, (list, tuple))
-            or not project_paths
-        ):
+        from lib.project_mod import _rust_bridge
+        if not isinstance(project_paths, (list, tuple)):
             raise ValueError("project_paths must be a non-empty list")
-        paths: list[str] = []
-        seen: set[str] = set()
-        for candidate in project_paths:
-            path = self._path(candidate)
-            if path not in seen:
-                seen.add(path)
-                paths.append(path)
+        paths = _rust_bridge.call("rr_normalize_paths", {
+            "paths": list(project_paths), "max_chars": RECENT_PROJECT_PATH_MAX_CHARS,
+        }, sanitize=True)
         result = self._client(write=True).command(
             "project.recent.touch_many",
-            {
-                "user_id": self.owner_user_id,
-                "project_paths": paths,
-                "last_used": int(time.time()),
-            },
+            {"user_id": self.owner_user_id, "project_paths": paths, "last_used": int(time.time())},
             f"project.recent.touch_many:{uuid.uuid4().hex}",
         )
         return int((result or {}).get("touched") or 0)

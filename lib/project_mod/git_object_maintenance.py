@@ -8,9 +8,7 @@ inside commands"). Dependencies: Git policy environment, workspace leases.
 """
 from __future__ import annotations
 
-import json
 import os
-import re
 import subprocess
 import threading
 import time
@@ -19,6 +17,7 @@ from pathlib import Path
 from lib.git_checkpoint_policy import git_policy_environment
 from lib.git_runtime import git_executable
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 from lib.tools.process_environment import inherited_child_environment
 from lib.project_mod.workspace_lease import (
     WorkspaceBusyError, workspace_git_metadata_lease, workspace_lease_fds,
@@ -28,7 +27,6 @@ logger = get_logger(__name__)
 
 MINIMUM_EXPIRE_DAYS = 1
 LEASE_BUSY_EXIT = 3
-_SPLIT_GRAPH_FILE = re.compile(r'commit-graph-chain|graph-[0-9a-f]{40,64}\.graph')
 
 
 class MaintenanceError(RuntimeError):
@@ -46,18 +44,13 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _object_counts(repo: Path) -> dict[str, int]:
-    counts = {}
-    for line in _git(repo, 'count-objects', '-v').stdout.splitlines():
-        key, _, value = line.partition(':')
-        if value.strip().isdigit():
-            counts[key] = int(value)
-    return counts
+    return _rust_bridge.call('gom_parse_object_counts', {
+        'stdout': _git(repo, 'count-objects', '-v').stdout,
+    })
 
 
 def _report_counts(label: str, counts: dict[str, int], emit=print) -> None:
-    emit(f'{label}: loose={counts.get("count", 0)} '
-          f'loose_kib={counts.get("size", 0)} packs={counts.get("packs", 0)} '
-          f'pack_kib={counts.get("size-pack", 0)} garbage={counts.get("garbage", 0)}')
+    emit(_rust_bridge.call('gom_format_counts', {'label': label, 'counts': counts}))
 
 
 def _shallow(repo: Path) -> bool:
@@ -65,19 +58,7 @@ def _shallow(repo: Path) -> bool:
 
 
 def _remove_unused_commit_graph(common: Path) -> list[str]:
-    info = common / 'objects' / 'info'
-    split = info / 'commit-graphs'
-    files = [info / 'commit-graph']
-    if split.is_dir():
-        files += [path for path in split.iterdir() if _SPLIT_GRAPH_FILE.fullmatch(path.name)]
-    removed = []
-    for path in files:
-        if path.is_file():
-            path.unlink()
-            removed.append(str(path.relative_to(common)))
-    if split.is_dir() and not any(split.iterdir()):
-        split.rmdir()
-    return removed
+    return _rust_bridge.call('gom_remove_unused_commit_graph', {'common_dir': str(common)})
 
 
 def _commit_graph_status(repo: Path) -> str:
@@ -89,18 +70,16 @@ def _commit_graph_status(repo: Path) -> str:
 
 
 def _report(repo: Path, expiry: str) -> None:
-    _report_counts('objects', _object_counts(repo))
-    worktrees = _git(repo, 'worktree', 'list', '--porcelain').stdout.split('\n\n')
-    worktrees = [entry for entry in worktrees if entry.startswith('worktree ')]
-    missing = sum('\nprunable ' in entry for entry in worktrees)
-    print(f'worktrees: {len(worktrees)} (directory missing, still kept as roots: {missing})')
-    candidates = _git(repo, 'prune', '--dry-run', f'--expire={expiry}').stdout.split()
-    kinds = {}
-    for kind in candidates[1::2]:
-        kinds[kind] = kinds.get(kind, 0) + 1
-    print(f'prune --expire={expiry} would remove {len(candidates) // 2} loose objects {kinds}')
-    shallow = ' (shallow repository: --apply removes it, Git cannot use it)' if _shallow(repo) else ''
-    print(f'commit-graph: {_commit_graph_status(repo)}{shallow}')
+    lines = _rust_bridge.call('gom_format_report', {
+        'counts': _object_counts(repo),
+        'worktrees_stdout': _git(repo, 'worktree', 'list', '--porcelain').stdout,
+        'prune_stdout': _git(repo, 'prune', '--dry-run', f'--expire={expiry}').stdout,
+        'expiry': expiry,
+        'graph_status': _commit_graph_status(repo),
+        'shallow': _shallow(repo),
+    })
+    for line in lines:
+        print(line)
 
 
 def _apply(repo: Path, common: Path, expiry: str, *, fsck: bool,
@@ -158,39 +137,27 @@ def _git_threshold(repo: Path, name: str) -> int:
 
 
 def read_record(common: Path) -> dict | None:
-    try:
-        return json.loads((common / RECORD_NAME).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return None
+    return _rust_bridge.call('gom_read_record', {'common_dir': str(common)})
 
 
 def record_pass(common: Path, after: dict[str, int], expire_days: int, *,
                 now: float | None = None) -> None:
-    record = {'finishedAt': time.time() if now is None else now,
-              'looseAfter': int(after.get('count', 0)), 'packsAfter': int(after.get('packs', 0)),
-              'expireDays': expire_days}
-    staged = common / f'.{RECORD_NAME}.{os.getpid()}'
-    staged.write_text(json.dumps(record) + '\n', encoding='utf-8')
-    os.replace(staged, common / RECORD_NAME)
+    _rust_bridge.call('gom_record_pass', {
+        'common_dir': str(common), 'after': after,
+        'expire_days': int(expire_days),
+        'now_s': float(time.time() if now is None else now),
+        'pid': os.getpid(),
+    })
 
 
 def due_reason(counts: dict[str, int], record: dict | None, *, loose_limit: int,
                pack_limit: int, now: float) -> str:
-    """Why a pass is due now, or '' when it would only repeat the last one."""
-    loose, packs = int(counts.get('count', 0)), int(counts.get('packs', 0))
-    if pack_limit > 0 and packs > pack_limit:
-        return f'{packs} packs > gc.autoPackLimit {pack_limit}'
-    if loose_limit <= 0:
-        return ''
-    residue = int(record.get('looseAfter', 0)) if record else 0
-    if loose - residue > loose_limit:
-        return f'{loose - residue} loose objects since the last pass > gc.auto {loose_limit}'
-    if record and residue > loose_limit and loose > loose_limit:
-        expires = float(record.get('finishedAt', 0)) + 86400 * int(
-            record.get('expireDays', MINIMUM_EXPIRE_DAYS))
-        if now >= expires:
-            return f'the last pass left {residue} loose objects and their expiry has passed'
-    return ''
+    """Why a pass is due now, or '' when it would only repeat the last one (Rust)."""
+    return _rust_bridge.call('gom_due_reason', {
+        'counts': counts, 'record': record, 'loose_limit': int(loose_limit),
+        'pack_limit': int(pack_limit), 'now_s': float(now),
+        'min_expire_days': MINIMUM_EXPIRE_DAYS,
+    })
 
 
 def run_when_due(root: Path, *, expire_days: int = MINIMUM_EXPIRE_DAYS) -> bool:

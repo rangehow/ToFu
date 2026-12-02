@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 
+from lib.project_mod import _rust_bridge
 from lib.project_mod import impact_selection as impact
 from lib.project_mod import landing_verification as landing
 from lib.project_mod import lanes
@@ -76,26 +77,24 @@ def _snapshot(root):
 
 
 def _plan(result, tree, records, store, root):
-    reused = []
+    entries = {}
     for test in result.selected:
         record = records.get(test)
         if record is None:
-            reason = 'no complete recorded evidence'
-        elif not {'scripts/test_select.py', 'scripts/test_execution.py'} & record.deps.keys():
-            reason = 'record lacks execution-policy evidence'
-        elif record.outcome != 'passed':
-            reason = 'previous failure requires current execution'
-        elif record.opaque:
-            reason = 'unobserved external inputs require execution'
-        else:
-            changed = impact.affected(record, tree, store, root)
-            reason = f'recorded input changed: {changed}' if changed else ''
-        result.reasons[test] = reason or 'complete passing evidence; recorded inputs unchanged'
-        if not reason:
-            reused.append(test)
-    result.reused = tuple(reused)
-    reused_set = set(reused)
-    return [test for test in result.selected if test not in reused_set]
+            continue
+        has_policy = bool({'scripts/test_select.py', 'scripts/test_execution.py'} & record.deps.keys())
+        affected = (impact.affected(record, tree, store, root)
+                    if has_policy and record.outcome == 'passed' and not record.opaque else '')
+        entries[test] = {
+            'has_policy': has_policy, 'outcome': record.outcome,
+            'opaque': bool(record.opaque), 'affected': affected or '',
+        }
+    plan = _rust_bridge.call('ver_plan_select', {
+        'selected': list(result.selected), 'entries': entries,
+    })
+    result.reasons.update(plan['reasons'])
+    result.reused = tuple(plan['reused'])
+    return plan['chosen']
 
 
 def _changed_paths(root, result, base):
@@ -246,25 +245,15 @@ def main(argv=None) -> int:
         return 2
     if args.json:
         print(json.dumps(dataclasses.asdict(result), ensure_ascii=False))
-    else:
-        print(f'Verification {result.status}: {len(result.executed)} files executed, '
-              f'{len(result.reused)} reused, {len(result.unverified)} incomplete; '
-              f'tree {result.tree[:12]} in {result.seconds["total"]:.2f}s')
-        print('Phases: ' + ', '.join(f'{name}={seconds:.3f}s' for name, seconds in result.seconds.items()))
-        if args.command == 'plan':
-            for test, reason in result.reasons.items():
-                scope = result.selection_reasons.get(test)
-                print(f'  {test}: {scope + "; " if scope else ""}{reason}')
-        if result.scope == 'changed':
-            print(f'Affected scope: {len(result.changed)} changed paths against {result.base[:12]}; '
-                  'domain and release gates remain required')
-        for case in result.failed_cases:
-            print(f'Failing case: {case}', file=sys.stderr)
-        if result.cache_error:
-            print(f'Evidence cache: {result.cache_error}', file=sys.stderr)
-        if result.evidence:
-            print(result.evidence, file=sys.stderr)
-    return 0 if result.status in ('passed', 'planned', 'unchanged', 'unselected') else 1
+        return 0 if result.status in ('passed', 'planned', 'unchanged', 'unselected') else 1
+    formatted = _rust_bridge.call('ver_format_cli_output', {
+        'result': dataclasses.asdict(result), 'command': args.command,
+    })
+    for line in formatted['stdout_lines']:
+        print(line)
+    for line in formatted['stderr_lines']:
+        print(line, file=sys.stderr)
+    return int(formatted['exit_code'])
 
 
 if __name__ == '__main__':

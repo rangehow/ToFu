@@ -20,6 +20,7 @@ import uuid
 from jsonschema import Draft202012Validator
 from lib.identity import PrincipalContext, require_user_id
 from lib.storage.errors import StorageError
+from . import _rust_bridge
 from .repository import ProjectDispatchRepository, evidence_owner_matches
 from .scope import _relative, relative_path_allowed
 
@@ -141,23 +142,20 @@ class ProjectSharedFiles:
 
     def _check(self, value, principal):
         validate(value, 'record')
-        if (value['owner'] != self.owner or value['projectPath'] != self.project
-                or value['tenant'] != principal.tenant_id):
-            raise PermissionError('Shared-file owner/project/tenant mismatch')
-        if len(_json(value)) > LIMITS['maxRecordBytes']:
-            raise ProjectSharedFilesError('Shared-file record capacity exceeded; no evidence evicted')
-        ids, commands = set(), set()
-        for stored in value['entries']:
-            entry = stored['entry']
-            _path(entry['path'])
-            if entry['replacementPath'] is not None:
-                _path(entry['replacementPath'])
-            if stored['tenant'] != principal.tenant_id:
-                raise PermissionError('Shared-file tenant mismatch')
-            if entry['id'] in ids or stored['commandId'] in commands:
-                raise ProjectSharedFilesError('Duplicate shared-file reference or command')
-            ids.add(entry['id'])
-            commands.add(stored['commandId'])
+        try:
+            _rust_bridge.call(
+                'pd_sf_check_record',
+                {
+                    'value': value,
+                    'owner': self.owner,
+                    'project': self.project,
+                    'tenant': principal.tenant_id,
+                    'max_bytes': LIMITS['maxRecordBytes'],
+                    'max_path_bytes': LIMITS['maxPathBytes'],
+                },
+            )
+        except ValueError as exc:
+            raise ProjectSharedFilesError(str(exc)) from exc
 
     def _change(self, principal, update):
         for _ in range(LIMITS['casAttempts']):
@@ -212,10 +210,10 @@ class ProjectSharedFiles:
             if assignment['grant']['tenant'] != principal.tenant_id:
                 raise PermissionError('Candidate grant tenant mismatch')
             row = self.dispatch.get_workspace(self.project, source['taskId'], user_id=self.owner)
-            if (not isinstance(row, dict) or row.get('user_id') != self.owner
-                    or row.get('project_root') != self.project or row.get('task_id') != source['taskId']
-                    or row.get('workspace_path') != stored['root'] or row.get('state') == 'discarded'):
-                raise PermissionError('Candidate workspace ownership changed')
+            _rust_bridge.call('pd_sf_check_candidate_workspace', {
+                'row': row if isinstance(row, dict) else None, 'owner': self.owner,
+                'project': self.project, 'task_id': source['taskId'], 'stored_root': stored['root'],
+            }, sanitize=True)
 
     def _delivered(self, evidence, principal, path, content):
         from .publication import delivery_view
@@ -234,19 +232,13 @@ class ProjectSharedFiles:
         delivery = delivery_view(assignment, attempt, workspace_get)
         from .admission import KEY
         workspace = observed[0] if observed and isinstance(observed[0], dict) else {}
-        origin = workspace.get('origin') or {}
-        receipt = origin.get('delivery') or {}
-        if (not isinstance(attempt, dict) or not evidence_owner_matches(attempt, self.owner)
-                or origin.get(KEY) != self.dispatch._admission(assignment)
-                or workspace.get('state') == 'discarded'
-                or workspace.get('checkpoint_sha') != evidence['checkpointSha']
-                or receipt.get('checkpointSha') != evidence['checkpointSha']
-                or (assignment.get('publication') or {}).get('grantRevision') != assignment['grant']['revision']
-                or not delivery or delivery['status'] != 'delivered'
-                or delivery['taskId'] != evidence['taskId']
-                or delivery['checkpointSha'] != evidence['checkpointSha']
-                or (assignment.get('publication') or {}).get('checkpointSha') != evidence['checkpointSha']):
-            raise PermissionError('Actual canonical delivery evidence required')
+        _rust_bridge.call('pd_sf_validate_delivered', {
+            'assignment': assignment, 'evidence': evidence, 'attempt': attempt,
+            'workspace': workspace, 'delivery': delivery, 'owner': self.owner,
+            'expected_admission': self.dispatch._admission(assignment),
+            'admission_key': KEY,
+            'evidence_owner_ok': bool(isinstance(attempt, dict) and evidence_owner_matches(attempt, self.owner)),
+        }, sanitize=True)
         validate(delivery['targetSha'], 'sha')
         # Delivery is project-level. THIS file must match the immutable delivered
         # tree, not a current arbitrary docs path or a model's adoption label.
@@ -309,35 +301,35 @@ class ProjectSharedFiles:
                               taskId=evidence['taskId'])
                 checkpoint, state = evidence['checkpointSha'], 'adopted'
             identity_key = _digest(_json([self.key, principal.tenant_id, root, path]))
-            old = next((s for s in value['entries'] if s['entry']['id'] == identity_key), None)
-            expected = old['entry']['revision'] if old else 0
-            if request['expectedRevision'] != expected:
-                raise ProjectSharedFilesError('Stale shared-file expected revision')
-            if old is None and len(value['entries']) >= LIMITS['entriesPerProject']:
-                raise ProjectSharedFilesError('Shared-file capacity reached; no evidence evicted')
-            entry = {'id': identity_key, 'revision': expected + 1, 'path': path,
-                     'purpose': request['purpose'], 'digest': _digest(content), 'byteLength': len(content),
-                     'source': source, 'checkpointSha': checkpoint, 'knowledgeState': state,
-                     'status': 'current', 'observedDigest': _digest(content), 'replacementPath': None,
-                     'updatedAt': self.clock()}
-            stored = {'entry': entry, 'root': root, 'rootIdentity': identity,
-                      'commandId': command_id, 'requestDigest': request_digest, 'tenant': principal.tenant_id}
-            if old:
-                value['entries'][value['entries'].index(old)] = stored
+            try:
+                built = _rust_bridge.call('pd_sf_build_register_entry', {
+                    'entries': value['entries'], 'identity_key': identity_key,
+                    'expected_revision': request['expectedRevision'],
+                    'max_entries': LIMITS['entriesPerProject'], 'path': path,
+                    'purpose': request['purpose'], 'content_digest': _digest(content),
+                    'content_len': len(content), 'source': source, 'checkpoint': checkpoint,
+                    'knowledge_state': state, 'now': self.clock(), 'root': root,
+                    'root_identity': identity, 'command_id': command_id,
+                    'request_digest': request_digest, 'tenant_id': principal.tenant_id,
+                }, sanitize=True)
+            except ValueError as exc:
+                raise ProjectSharedFilesError(str(exc)) from exc
+            if built['replace_index'] is not None:
+                value['entries'][built['replace_index']] = built['stored']
             else:
-                value['entries'].append(stored)
-            return entry
+                value['entries'].append(built['stored'])
+            return built['entry']
         return self._change(principal, add)
 
     @staticmethod
     def _find(value, reference):
         validate(reference, 'reference')
-        stored = next((s for s in value['entries'] if s['entry']['id'] == reference['id']), None)
-        if stored is None:
-            raise ProjectSharedFilesError('Shared-file reference not found in owned project')
-        if any(stored['entry'][k] != reference[k] for k in ('revision', 'digest')):
-            raise ProjectSharedFilesError('Stale shared-file version reference')
-        return stored
+        try:
+            found = _rust_bridge.call('pd_sf_find_reference', {'value': value, 'reference': reference})
+        except ValueError as exc:
+            raise ProjectSharedFilesError(str(exc)) from exc
+        # Return live reference from value['entries'] for in-place refresh updates.
+        return next(s for s in value['entries'] if s['entry']['id'] == found['entry']['id'])
 
     def _probe(self, stored):
         entry = deepcopy(stored['entry'])
@@ -352,24 +344,34 @@ class ProjectSharedFiles:
         if type(limit) is not int or not 1 <= limit <= LIMITS['pageEntries']:
             raise ProjectSharedFilesError('Invalid shared-file page size')
         value, version = self._load(principal)
-        start = 0
-        if cursor is not None:
-            if not isinstance(cursor, str) or len(cursor) > 256:
-                raise ProjectSharedFilesError('Invalid shared-file cursor')
-            parts = cursor.split(':')
-            if (len(parts) != 3 or parts[0] != _digest(_json([self.key, principal.tenant_id]))[:24]
-                    or not all(p.isdigit() for p in parts[1:]) or int(parts[1]) != version):
-                raise ProjectSharedFilesError('Stale/foreign shared-file cursor; restart page')
-            start = int(parts[2])
-            if not 0 < start < len(value['entries']):
-                raise ProjectSharedFilesError('Invalid shared-file cursor offset')
+        try:
+            start = _rust_bridge.call(
+                'pd_sf_parse_cursor',
+                {
+                    'cursor': cursor,
+                    'repo_key': self.key,
+                    'tenant': principal.tenant_id,
+                    'version': version,
+                    'total_entries': len(value['entries']),
+                },
+            )
+        except ValueError as exc:
+            raise ProjectSharedFilesError(str(exc)) from exc
         entries = []
         for stored in value['entries'][start:start + limit]:
             self._access(stored, principal)
             entries.append(self._probe(stored))
         end = start + len(entries)
-        next_cursor = (f'{_digest(_json([self.key, principal.tenant_id]))[:24]}:{version}:{end}'
-                       if end < len(value['entries']) else None)
+        next_cursor = _rust_bridge.call(
+            'pd_sf_next_cursor',
+            {
+                'repo_key': self.key,
+                'tenant': principal.tenant_id,
+                'version': version,
+                'end': end,
+                'total_entries': len(value['entries']),
+            },
+        )
         page = {'projectPath': self.project, 'revision': version, 'entries': entries, 'nextCursor': next_cursor}
         validate(page, 'page')
         if len(_json(page)) > LIMITS['maxPageBytes']:

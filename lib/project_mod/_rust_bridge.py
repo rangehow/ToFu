@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Mapping
+import itertools
 import json
 import math
 import os
@@ -51,7 +52,7 @@ _daemon_bin: str = ''
 _daemon_pid: int = 0
 _daemon_gen: int = 0
 _daemon_proc: subprocess.Popen | None = None
-_next_req_id = 0
+_req_counter = itertools.count(1)
 
 
 def daemon_generation() -> int:
@@ -257,6 +258,50 @@ def _raise_rpc_error(resp: dict[str, Any], op: str) -> None:
     if error_type == 'WorkspaceBusyError':
         from lib.project_mod.workspace_lease import WorkspaceBusyError
         raise WorkspaceBusyError(message)
+    if error_type == 'ProjectDispatchError':
+        from lib.project_dispatch.repository import ProjectDispatchError
+        raise ProjectDispatchError(message)
+    if error_type == 'AcceptanceRefused':
+        from lib.project_dispatch.acceptance import AcceptanceRefused
+        raise AcceptanceRefused(
+            str(resp.get('code') or ''),
+            message,
+            resp.get('details') if isinstance(resp.get('details'), dict) else {},
+            str(resp.get('recovery') or ''),
+        )
+    if error_type == 'PublicationRefused':
+        from lib.project_dispatch.publication import PublicationRefused
+        raise PublicationRefused(
+            str(resp.get('reason') or message),
+            str(resp.get('recovery') or ''),
+        )
+    if error_type == 'ToolchainRegistryError':
+        from lib.project_mod.toolchains import ToolchainRegistryError
+        raise ToolchainRegistryError(message)
+    if error_type == 'WorkspacePolicyError':
+        from lib.project_mod.workspace_policy import WorkspacePolicyError
+        raise WorkspacePolicyError(message)
+    if error_type == 'IntentError':
+        from lib.project_mod.write_intents import IntentError
+        raise IntentError(message)
+    if error_type == 'FileReceiptError':
+        from lib.project_mod.receipts import FileReceiptError
+        raise FileReceiptError(message)
+    if error_type == 'AbsPathDenied':
+        from lib.project_mod.abs_path_guard import AbsPathDenied
+        raise AbsPathDenied(message)
+    if error_type == 'OutsideWorkspaceError':
+        from lib.project_mod.write_tools._paths import OutsideWorkspaceError
+        raise OutsideWorkspaceError(message, str(resp.get('path') or ''))
+    if error_type == 'AbortedError':
+        from lib.llm.llm_errors import AbortedError
+        raise AbortedError(message)
+    if error_type == 'FileNotFoundError':
+        raise FileNotFoundError(message)
+    if error_type == 'OSError':
+        raise OSError(message)
+    if error_type == 'PermissionError':
+        raise PermissionError(message)
     if error_type == 'TypeError':
         raise TypeError(message)
     if error_type == 'KeyError':
@@ -273,25 +318,30 @@ def call(
     sanitize: bool = False,
     strict: bool = False,
 ) -> Any:
-    """Execute one pure-Rust `tofu-project-cli jsonl` operation."""
-    global _next_req_id
+    """Execute one pure-Rust `tofu-project-cli jsonl` operation.
+
+    GC-safe locking discipline: `_lock` is held strictly around pipe I/O and
+    daemon lifecycle only — never across `sanitize_json`, `json.dumps`,
+    `json.loads`, or exception construction.
+    """
     body = sanitize_json(payload) if sanitize and payload is not None else (payload or {})
-    with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        frame = {'id': req_id, 'op': op, 'payload': body}
-        try:
-            line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
-            line.encode('utf-8')
-        except (TypeError, ValueError, UnicodeEncodeError):
-            if strict:
-                raise
-            line = json.dumps(sanitize_json(frame), ensure_ascii=False, allow_nan=False)
-        for attempt in range(2):
+    req_id = next(_req_counter)
+    frame = {'id': req_id, 'op': op, 'payload': body}
+    try:
+        line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
+        line.encode('utf-8')
+    except (TypeError, ValueError, UnicodeEncodeError):
+        if strict:
+            raise
+        line = json.dumps(sanitize_json(frame), ensure_ascii=False, allow_nan=False)
+    payload_line = line + '\n'
+    raw = ''
+    for attempt in range(2):
+        with _lock:
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                proc.stdin.write(line + '\n')
+                proc.stdin.write(payload_line)
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
             except (BrokenPipeError, OSError):
@@ -304,11 +354,13 @@ def call(
                 if attempt == 0:
                     continue
                 raise RuntimeError(f'tofu-project-cli exited while executing op={op}')
-            resp = json.loads(raw)
-            if not resp.get('ok'):
-                _raise_rpc_error(resp, op)
-            return resp.get('result')
-    raise RuntimeError(f'tofu-project-cli failed for op={op}')
+            break
+    if not raw:
+        raise RuntimeError(f'tofu-project-cli failed for op={op}')
+    resp = json.loads(raw)
+    if not resp.get('ok'):
+        _raise_rpc_error(resp, op)
+    return resp.get('result')
 
 
 bridge = sys.modules[__name__]

@@ -1,30 +1,16 @@
 """Process-group records for foreground commands, retired after owner death.
 
-Responsibility: a foreground ``run_command`` subprocess owns a POSIX process
-group whose output only its tool call can read. Graceful shutdown retires it,
-but a crash, the shutdown hard deadline or an in-place ``execv`` restart can
-leave it running unobserved, still holding inherited workspace leases, while a
-resumed agent may start the same work again. Each spawn writes one small
-record; settlement removes it. At boot, a dead owner's records are retired
-through ``process_group``: a live leader must match its recorded start time,
-and with the leader gone the group id is still referenced only by survivors
-of the recorded group. Background commands keep their own durable records and
-reattach after a restart; they are never recorded here.
-
-Entry points: ``record_foreground_command`` / ``release_foreground_command``
-(command runners), ``retire_orphaned_foreground_commands`` (boot), and
-``surviving_foreground_commands`` (swarm restart recovery).
-Dependencies: ``lib.boot_identity``, ``lib.process_owner``,
-``lib.project_mod.process_group``, ``lib.runtime.runtime_paths``.
+Record I/O, owner classification, leader-starttime verification, and surviving
+record scans live in Rust (`proc_pycache_core.rs`).
 """
 from __future__ import annotations
 
-import json
 import os
 import time
 from typing import Any
 
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 from lib.project_mod.command_log import command_log_fields
 
 logger = get_logger(__name__)
@@ -39,11 +25,6 @@ def _records_root() -> str:
 
 
 def _current_owner() -> dict | None:
-    """Host/boot/namespace/PID identity plus the per-exec instance id.
-
-    ``execv`` keeps PID and start time, so only ``BOOT_ID`` distinguishes a
-    restarted server from the incarnation that spawned a recorded group.
-    """
     from lib.boot_identity import BOOT_ID
     from lib.process_owner import process_owner
     owner = process_owner()
@@ -60,11 +41,7 @@ def _start_time_token(pid: int) -> str | None:
 
 def record_foreground_command(proc: Any, *, task: dict | None = None,
                               runtime_context: Any = None, command: str = '') -> str | None:
-    """Persist the spawned group before callbacks run; best effort, never blocks.
-
-    Returns the record path, or None when the platform, background ownership
-    or an I/O failure leaves nothing to record.
-    """
+    """Persist the spawned group before callbacks run; best effort, never blocks."""
     if os.name != 'posix' or (task is not None and task.get('_background_detached')):
         return None
     pgid = getattr(proc, '_tofu_owned_pgid', None)
@@ -83,10 +60,7 @@ def record_foreground_command(proc: Any, *, task: dict | None = None,
     root = _records_root()
     path = os.path.join(root, f"{owner['instance']}-{pgid}.json")
     try:
-        os.makedirs(root, exist_ok=True)
-        with open(path + '.tmp', 'w', encoding='utf-8') as handle:
-            json.dump(record, handle)
-        os.replace(path + '.tmp', path)
+        _rust_bridge.call('fcr_write_record', {'root': root, 'path': path, 'record': record})
     except OSError as exc:
         logger.warning('[ForegroundCommand] record for pgid=%s unavailable: %s', pgid, exc)
         return None
@@ -105,52 +79,19 @@ def release_foreground_command(path: str | None) -> None:
         logger.warning('[ForegroundCommand] record %s not released: %s', path, exc)
 
 
-def _read_record(path: str) -> dict | None:
-    try:
-        with open(path, encoding='utf-8') as handle:
-            record = json.load(handle)
-    except (OSError, ValueError):
-        return None
-    return record if isinstance(record, dict) and isinstance(record.get('owner'), dict) else None
-
-
-def _record_paths() -> list[str]:
-    """Record files, including a crash-interrupted ``.tmp`` publication."""
-    root = _records_root()
-    try:
-        names = sorted(os.listdir(root))
-    except FileNotFoundError:
-        return []
-    return [os.path.join(root, name) for name in names
-            if name.endswith('.json') or name.endswith('.json.tmp')]
-
-
 def _owner_state(owner: dict, current: dict) -> str:
-    """``dead``, ``alive``, ``unknown``, ``previous_boot`` or ``foreign``."""
-    if (owner.get('host') != current['host']
-            or owner.get('pid_namespace') != current['pid_namespace']):
-        return 'foreign'
-    if owner.get('boot') != current['boot']:
-        return 'previous_boot'
-    if owner.get('pid') == current['pid'] and owner.get('started') == current['started']:
-        return 'dead'  # This process before execv; the instance id differs.
-    from lib.process_owner import owner_state
-    return owner_state(owner)
+    state = _rust_bridge.call('fcr_classify_owner', {'owner': owner, 'current': current})
+    if state == 'probe':
+        from lib.process_owner import owner_state
+        return owner_state(owner)
+    return state
 
 
 def _leader_state(pid: int, token: str) -> str:
-    try:
-        from lib.project_mod.process_group import ProcessGroupRetirementError, read_process_fields
-        fields = read_process_fields(pid)
-    except (FileNotFoundError, ProcessLookupError):
-        return 'gone'
-    except (OSError, ProcessGroupRetirementError):
-        return 'unknown'
-    return 'same' if fields[19].decode('ascii', 'replace') == token else 'other'
+    return _rust_bridge.call('fcr_leader_state', {'pid': int(pid), 'token': str(token)})
 
 
 def _retire_record_group(record: dict) -> str:
-    """``retired``, ``gone`` (nothing of ours is left), ``invalid`` or ``failed``."""
     from lib.project_mod.process_group import (
         ProcessGroupRetirementError, group_has_live_members, retire_process_group,
     )
@@ -162,12 +103,10 @@ def _retire_record_group(record: dict) -> str:
         return 'invalid'
     leader = _leader_state(pid, token)
     if leader == 'other':
-        return 'gone'  # The number was reused, so the recorded group has ended.
+        return 'gone'
     if leader == 'unknown':
         return 'failed'
     try:
-        # A dead leader's group id stays allocated while any member lives, so
-        # surviving members can only belong to the recorded group.
         if leader == 'gone' and not group_has_live_members(pgid):
             return 'gone'
         retire_process_group(pgid, leader_alive=(
@@ -176,29 +115,23 @@ def _retire_record_group(record: dict) -> str:
         logger.warning('[ForegroundCommand] orphaned group pgid=%d not retired: %s', pgid, exc)
         return 'failed'
     try:
-        os.waitpid(pid, os.WNOHANG)  # After execv the old leader is our own child.
+        os.waitpid(pid, os.WNOHANG)
     except ChildProcessError:
         pass
     return 'retired'
 
 
 def retire_orphaned_foreground_commands() -> dict[str, int]:
-    """Boot sweep: retire command groups whose owning server process is gone.
-
-    Live owners (another process) and other hosts are left alone; records from
-    an earlier OS boot are dropped because their processes cannot survive it.
-    A record whose group could not be proven retired stays for swarm recovery
-    to see and for the next sweep. Returns counts per outcome.
-    """
+    """Boot sweep: retire command groups whose owning server process is gone."""
     counts = {'retired': 0, 'gone': 0, 'kept': 0}
     current = _current_owner()
     if current is None:
         return counts
-    for path in _record_paths():
-        record = _read_record(path)
+    for item in _rust_bridge.call('fcr_list_records', {'root': _records_root()}):
+        path, name, record = item['path'], item['name'], item['record']
         if record is None:
-            if not os.path.basename(path).startswith(current['instance']):
-                release_foreground_command(path)  # Unreadable and not ours: no authority.
+            if not name.startswith(current['instance']):
+                release_foreground_command(path)
             continue
         owner = record['owner']
         if owner.get('instance') == current['instance']:
@@ -226,21 +159,12 @@ def retire_orphaned_foreground_commands() -> dict[str, int]:
 
 
 def surviving_foreground_commands(*, conv_id: str, tool_call_ids: list[str]) -> list[dict]:
-    """Records naming these tool calls; after the boot sweep each may still run.
-
-    Raises ``OSError`` when the records cannot be listed: absence of evidence
-    is not proof that no command survives.
-    """
-    wanted = {str(call_id) for call_id in tool_call_ids if call_id}
-    if not wanted:
-        return []
-    found = []
-    for path in _record_paths():
-        record = _read_record(path)
-        if (record is not None and record.get('tool_call_id') in wanted
-                and (not conv_id or not record.get('conv_id') or record['conv_id'] == conv_id)):
-            found.append(record)
-    return found
+    """Records naming these tool calls; after the boot sweep each may still run (Rust)."""
+    return _rust_bridge.call('fcr_surviving', {
+        'root': _records_root(),
+        'conv_id': str(conv_id or ''),
+        'tool_call_ids': [str(c) for c in tool_call_ids if c],
+    })
 
 
 __all__ = [

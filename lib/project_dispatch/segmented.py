@@ -21,6 +21,7 @@ import uuid
 
 from lib.storage.errors import StorageError
 from lib.storage.generated_project_dispatch_contract import SPEC
+from . import _rust_bridge
 
 FORMAT = 'tofu.project-dispatch-cutover/v2'
 FIELDS = {'assignments': 'assignments', 'batches': 'batches',
@@ -35,7 +36,7 @@ def digest(value):
 
 
 def key(identity):
-    return hashlib.sha256(identity.encode()).hexdigest()
+    return _rust_bridge.call('pd_seg_key', {'identity': identity})
 
 
 def identity(field, row):
@@ -44,25 +45,20 @@ def identity(field, row):
 
 def _recovery_metadata(request):
     """Immutable selection hints; never a grant or evidence of lane readiness."""
-    delegation = request.get('delegation') or {}
-    return {'recipientKey': key(request['recipientId']),
-            'continuation': bool(delegation.get('policy', {}).get('continuation'))}
+    return _rust_bridge.call('pd_seg_recovery_metadata', {'request': request})
 
 
 def _recovery_candidates(page, recipient_key, seen):
-    for item in page:
-        ident = item['id']
-        if ident in seen:
-            raise StorageError('database_integrity', 'Duplicate dispatch assignment index')
-        seen.add(ident)
-        # Old index rows are unknown, not negative evidence. Coordinator
-        # requests are project-wide even when this Worker pass is not.
-        metadata = item.get('recovery')
-        if (recipient_key is None or not isinstance(metadata, dict)
-                or metadata.get('continuation') is not False
-                or not isinstance(metadata.get('recipientKey'), str)
-                or metadata['recipientKey'] == recipient_key):
-            yield item
+    try:
+        res = _rust_bridge.call(
+            'pd_seg_recovery_candidates',
+            {'page': list(page), 'recipient_key': recipient_key, 'seen': list(seen)},
+        )
+    except ValueError as exc:
+        raise StorageError('database_integrity', str(exc)) from exc
+    seen.clear()
+    seen.update(res['seen'])
+    return iter(res['candidates'])
 
 
 @dataclass
@@ -118,17 +114,19 @@ class SegmentedDispatch:
         row = self.query('get', collection='head', id='root')
         if row is None:
             return None
-        value = row.get('value') or {}
-        if (value.get('format') != SPEC['format'] or value.get('owner') != self.repo.owner
-                or value.get('projectPath') != self.repo.project or not isinstance(value.get('state'), dict)
-                or type(row.get('version')) is not int or row['version'] < 1):
-            raise StorageError('database_integrity', 'Invalid owned dispatch head')
-        state = value['state']
-        if (state.get('format') != FORMAT or state.get('phase') not in ('copying', 'copied', 'ready')
-                or type(state.get('nextSequence')) is not int or state['nextSequence'] < 0
-                or not isinstance(state.get('counts'), dict) or set(state['counts']) != set(FIELDS)
-                or any(type(count) is not int or count < 0 for count in state['counts'].values())):
-            raise StorageError('database_integrity', 'Invalid dispatch migration state')
+        try:
+            _rust_bridge.call(
+                'pd_seg_validate_head',
+                {
+                    'row': row,
+                    'owner': self.repo.owner,
+                    'project': self.repo.project,
+                    'spec_format': SPEC['format'],
+                    'format_str': FORMAT,
+                },
+            )
+        except ValueError as exc:
+            raise StorageError('database_integrity', str(exc)) from exc
         return row
 
     def pages(self, prefix):
@@ -141,15 +139,16 @@ class SegmentedDispatch:
         while True:
             page = self.query('list', collection='indexes', prefix=prefix, after_key=after,
                               limit=SPEC['limits']['pageRows'])
-            if not isinstance(page, list) or len(page) > SPEC['limits']['pageRows']:
-                raise StorageError('database_integrity', 'Invalid dispatch page')
-            if not page:
+            try:
+                checked = _rust_bridge.call('pd_seg_validate_index_page', {
+                    'page': page, 'after': after, 'max_rows': SPEC['limits']['pageRows'],
+                }, sanitize=True)
+            except ValueError as err:
+                raise StorageError('database_integrity', str(err)) from err
+            if not checked['values']:
                 return
-            for row in page:
-                if not isinstance(row.get('key'), str) or row['key'] <= after:
-                    raise StorageError('database_integrity', 'Invalid dispatch page cursor')
-                after = row['key']
-            yield [row['value'] for row in page]
+            after = checked['after']
+            yield checked['values']
 
     def latest_request_page(self, *, evidence_documents=None):
         """Passive first budget-index page; optionally retain its exact document envelopes."""
@@ -164,44 +163,47 @@ class SegmentedDispatch:
         budget_document = document
         if isinstance(document, StorageError):
             raise document
-        envelope = (document or {}).get('value') or {}
-        budget = envelope.get('record')
-        if (not isinstance(budget, dict) or budget.get('id') != ident
-                or type(envelope.get('sequence')) is not int or envelope['sequence'] < 1):
-            raise StorageError('database_integrity', 'Invalid dispatch request document')
+        try:
+            env_res = _rust_bridge.call('pd_seg_validate_doc_envelope', {
+                'ident': ident, 'expected_id': ((document or {}).get('value') or {}).get('record', {}).get('id', '')
+                if isinstance(((document or {}).get('value') or {}).get('record'), dict) else '',
+                'envelope': (document or {}).get('value') or {},
+                'err_msg': 'Invalid dispatch request document',
+            }, sanitize=True)
+        except ValueError as err:
+            raise StorageError('database_integrity', str(err)) from err
+        budget = env_res['record']
         _validate_stored_row(budget, 'coordinatorRequestBudget', ident, decoded=True)
         value = {'binding': deepcopy(self.repo.binding), **{field: [] for field in FIELDS}}
         value['requestBudgets'].append(budget)
         prefix = 'assignments:budget:' + key(budget['id']) + ':'
         page = self.query('list', collection='indexes', prefix=prefix, after_key='',
                           limit=SPEC['limits']['pageRows'])
-        if not isinstance(page, list) or len(page) > SPEC['limits']['pageRows']:
-            raise StorageError('database_integrity', 'Invalid dispatch page')
-        seen, after = set(), ''
-        for entry in page:
-            item = entry.get('value')
-            if (not isinstance(item, dict) or not isinstance(item.get('id'), str)
-                    or type(item.get('sequence')) is not int or item['sequence'] < 1
-                    or item['id'] in seen
-                    or entry.get('key') != self.repo.key + ':indexes:' + prefix + f"{item['sequence']:020d}"
-                    or entry['key'] <= after):
-                raise StorageError('database_integrity', 'Invalid dispatch budget index')
-            seen.add(item['id'])
-            after = entry['key']
-        documents = self.get_many(('assignments', entry['value']['id']) for entry in page)
-        for entry in page:
-            item = entry['value']
+        try:
+            items = _rust_bridge.call('pd_seg_validate_budget_index_page', {
+                'page': page, 'repo_key': self.repo.key, 'prefix': prefix,
+                'max_rows': SPEC['limits']['pageRows'],
+            }, sanitize=True)
+        except ValueError as err:
+            raise StorageError('database_integrity', str(err)) from err
+        documents = self.get_many(('assignments', item['id']) for item in items)
+        for item in items:
             document = documents['assignments', item['id']]
             if isinstance(document, StorageError):
                 raise document
-            envelope = (document or {}).get('value') or {}
-            record = envelope.get('record')
-            if (not isinstance(record, dict) or record.get('id') != item['id']
-                    or type(envelope.get('sequence')) is not int
-                    or envelope['sequence'] != item['sequence']):
-                raise StorageError('database_integrity', 'Dispatch index has dangling/changed evidence')
+            env = (document or {}).get('value') or {}
+            rec_id = env.get('record', {}).get('id', '') if isinstance(env.get('record'), dict) else ''
+            try:
+                parsed = _rust_bridge.call('pd_seg_validate_doc_envelope', {
+                    'ident': item['id'], 'expected_id': rec_id, 'envelope': env,
+                    'expected_seq': item['sequence'],
+                    'err_msg': 'Dispatch index has dangling/changed evidence',
+                }, sanitize=True)
+            except ValueError as err:
+                raise StorageError('database_integrity', str(err)) from err
+            record = parsed['record']
             _validate_stored_row(record, 'assignment', record['id'], decoded=True)
-            if record['request'].get('delegation', {}).get('policy', {}).get('requestBudgetId') != budget['id']:
+            if not _rust_bridge.call('pd_seg_index_check_fields', {'record': record, 'budget': budget['id']}):
                 raise StorageError('database_integrity', 'Dispatch index belongs to another request')
             value['assignments'].append(deepcopy(record))
         self.repo._check_record(value, segmented=True, decoded=True)
@@ -218,12 +220,13 @@ class SegmentedDispatch:
             return {'binding': deepcopy(self.repo.binding), 'assignments': []}, 0, None
         value = row['value']
         if isinstance(value, dict) and value.get('format') == FORMAT:
-            if value.get('binding') != self.repo.binding:
-                raise StorageError('database_integrity', 'Dispatch cutover owner changed')
-            original = value.get('original')
-            if original is not None and digest(original) != value.get('digest'):
-                raise StorageError('database_integrity', 'Dispatch frozen evidence changed')
-            return original, row['version'], value
+            try:
+                chk = _rust_bridge.call('pd_seg_check_legacy', {
+                    'value': value, 'binding': self.repo.binding, 'format_tag': FORMAT,
+                }, sanitize=True)
+            except ValueError as err:
+                raise StorageError('database_integrity', str(err)) from err
+            return chk['original'], row['version'], value
         self.repo._check_record(value)
         return value, row['version'], None
 
@@ -257,12 +260,13 @@ class SegmentedDispatch:
             if isinstance(row, StorageError):
                 raise row
             if row is not None:
-                envelope = row.get('value') or {}
-                record = envelope.get('record')
-                if (not isinstance(record, dict) or identity(field, record) != ident
-                        or type(envelope.get('sequence')) is not int or envelope['sequence'] < 1):
-                    raise StorageError('database_integrity', 'Dispatch document identity/order changed')
-                value[field].append(deepcopy(record))
+                try:
+                    record = _rust_bridge.call('pd_seg_validate_loaded_row', {
+                        'field': field, 'ident': ident, 'row': row,
+                    }, sanitize=True)
+                except ValueError as err:
+                    raise StorageError('database_integrity', str(err)) from err
+                value[field].append(record)
             documents[document_key] = row
             return row
 
@@ -274,12 +278,12 @@ class SegmentedDispatch:
 
         def indexed_row(field, item, *, budget=None, source=None):
             found = fetch(field, item['id'])
-            if not found or found['value']['sequence'] != item['sequence']:
-                incomplete('Dispatch index has dangling/changed evidence')
-            delegation = found['value']['record'].get('request', {}).get('delegation') or {}
-            if (budget is not None and delegation.get('policy', {}).get('requestBudgetId') != budget
-                    or source is not None and delegation.get('attemptId') != source):
-                incomplete('Dispatch index belongs to another request')
+            try:
+                _rust_bridge.call('pd_seg_check_indexed_row', {
+                    'found': found, 'item': item, 'budget': budget, 'source': source,
+                }, sanitize=True)
+            except ValueError as err:
+                incomplete(str(err))
 
         def indexed(field, prefix, *, budget=None, source=None):
             count = 0
@@ -310,18 +314,22 @@ class SegmentedDispatch:
                 for ident in selected.get('requestBudgets', []):
                     walked = True
                     count = indexed('assignments', 'assignments:budget:' + key(ident) + ':', budget=ident)
-                    budget = documents.get(('requestBudgets', ident))
-                    expected = budget['value'].get('assignmentCount') if budget else 0
-                    if type(expected) is not int or count != expected:
-                        incomplete('Request allowance index is incomplete')
+                    try:
+                        _rust_bridge.call('pd_seg_check_cohort_count', {
+                            'count': count, 'row': documents.get(('requestBudgets', ident)), 'kind': 'budget',
+                        }, sanitize=True)
+                    except ValueError as err:
+                        incomplete(str(err))
             for source in selected.get('sources', []):
                 walked = True
                 count = indexed('assignments', 'assignments:source:' + key(source) + ':', source=source)
                 source_row = self.query('get', collection='source_cohorts', id=key(source))
-                expected = source_row['value'].get('assignmentCount') if source_row else 0
-                if (type(expected) is not int or count != expected
-                        or source_row and source_row['value'].get('sourceAttemptId') != source):
-                    incomplete('Source allowance index is incomplete')
+                try:
+                    _rust_bridge.call('pd_seg_check_cohort_count', {
+                        'count': count, 'row': source_row, 'kind': 'source', 'source': source,
+                    }, sanitize=True)
+                except ValueError as err:
+                    incomplete(str(err))
                 fetch('coordinatorSettlements', source)
             for ident in selected.get('firstOfBudgets', []):
                 # Index keys order by sequence, so the first entry is the
@@ -340,22 +348,20 @@ class SegmentedDispatch:
         pending = list(value['assignments'])
         if selected is not None and not selected.get('dependencies', True):
             pending = []
+        include_policy = selected is None or selected.get('include_policy', True)
         for row in pending:
-            refs = list(row['request'].get('dependencies', []))
-            if row['request'].get('reworkOf'):
-                refs.append(row['request']['reworkOf'])
-            for ref in refs:
-                ident = ref['assignmentId']
+            fetches = _rust_bridge.call('pd_seg_collect_dep_fetches', {
+                'row': row, 'include_policy': include_policy,
+            }, sanitize=True)
+            for ident in fetches['assignments']:
                 if ('assignments', ident) not in documents:
                     found = fetch('assignments', ident)
                     if found:
                         pending.append(found['value']['record'])
-            delegation = row['request'].get('delegation') or {}
-            if delegation and (selected is None or selected.get('include_policy', True)):
-                fetch('coordinatorSettlements', delegation['attemptId'])
-                budget = delegation['policy'].get('requestBudgetId')
-                if budget:
-                    fetch('requestBudgets', budget)
+            if fetches['settlement']:
+                fetch('coordinatorSettlements', fetches['settlement'])
+            if fetches['budget']:
+                fetch('requestBudgets', fetches['budget'])
         for field in FIELDS:
             value[field].sort(key=lambda row: documents[field, identity(field, row)]['value']['sequence'])
         # Only a creation advances the head, so it invalidates a walk alone.
@@ -394,11 +400,12 @@ class SegmentedDispatch:
                 row = rows[('assignments', item['id'])]
                 if isinstance(row, StorageError):
                     raise row
-                envelope = (row or {}).get('value') or {}
-                record = envelope.get('record')
-                if (not isinstance(record, dict) or record.get('id') != item['id']
-                        or envelope.get('sequence') != item['sequence']):
-                    raise StorageError('database_integrity', 'Dispatch index has dangling/changed evidence')
+                try:
+                    record = _rust_bridge.call('pd_seg_validate_discover_row', {
+                        'item': item, 'row': row,
+                    }, sanitize=True)
+                except ValueError as err:
+                    raise StorageError('database_integrity', str(err)) from err
                 _validate_stored_row(record, 'assignment', record['id'], decoded=True)
                 if 'recovery' in item and item['recovery'] != _recovery_metadata(record['request']):
                     raise StorageError('database_integrity', 'Dispatch recovery metadata changed')
@@ -418,37 +425,29 @@ class SegmentedDispatch:
                     row = stops['coordinatorSettlements', item['id']]
                     if isinstance(row, StorageError):
                         raise row
-                    record = ((row or {}).get('value') or {}).get('record') or {}
-                    if record.get('sourceAttemptId') != item['id'] or not record.get('stopReport'):
-                        raise StorageError('database_integrity', 'Dispatch stop report evidence is missing')
-                    if not record.get('reportTurnId'):
+                    try:
+                        has_turn = _rust_bridge.call('pd_seg_validate_settled_stop', {
+                            'item': item, 'row': row,
+                        }, sanitize=True)
+                    except ValueError as err:
+                        raise StorageError('database_integrity', str(err)) from err
+                    if not has_turn:
                         continue
                 settled.add(item['id'])
         return settled, count
 
     def _changes(self, field, row, sequence, *, version=0, new=True, metadata=None):
-        ident = identity(field, row)
-        collection = FIELDS[field]
-        result = [{'collection': collection, 'id': key(ident), 'expected_version': version,
-                   'value': {**(metadata or {}), 'sequence': sequence, 'record': deepcopy(row)}}]
-        if new:
-            prefixes = [collection + ':order:']
-            if field == 'assignments':
-                delegation = row['request'].get('delegation') or {}
-                if delegation:
-                    prefixes.append('assignments:source:' + key(delegation['attemptId']) + ':')
-                    budget = delegation['policy'].get('requestBudgetId')
-                    if budget:
-                        prefixes.append('assignments:budget:' + key(budget) + ':')
-            for prefix in prefixes:
-                index = {'id': ident, 'sequence': sequence}
-                if prefix == 'assignments:order:':
-                    index['recovery'] = _recovery_metadata(row['request'])
-                if field == 'coordinatorSettlements' and row.get('stopReport') and not row.get('reportTurnId'):
-                    index['stopReport'] = True
-                result.append({'collection': 'indexes', 'id': prefix + f'{sequence:020d}',
-                               'expected_version': 0, 'value': index})
-        return result
+        return _rust_bridge.call(
+            'pd_seg_build_changes',
+            {
+                'field': field,
+                'row': row,
+                'sequence': sequence,
+                'version': version,
+                'is_new': bool(new),
+                'metadata': metadata or {},
+            },
+        )
 
     def command(self, revision, head, changes, command_id=None, *, turn_witnesses=None):
         result = self.repo.client(write=True).command('project.dispatch.commit', {**self.scope,
@@ -470,57 +469,26 @@ class SegmentedDispatch:
         return result
 
     def commit(self, original, value, snapshot, *, fence_documents=(), turn_witnesses=None):
-        state = deepcopy(snapshot.head)
-        changes = []
-        budget_additions, source_additions = {}, {}
-        for field in FIELDS:
-            old = {identity(field, row): row for row in original.get(field, [])}
-            updated = {identity(field, row): row for row in value.get(field, [])}
-            if old.keys() - updated.keys():
-                raise StorageError('database_integrity', 'Dispatch evidence cannot be removed')
-            for ident, row in updated.items():
-                if old.get(ident) == row:
-                    continue
-                stored = snapshot.documents.get((field, ident))
-                if stored:
-                    if field == 'assignments' and row['request'] != old[ident]['request']:
-                        raise StorageError('database_integrity', 'Dispatch assignment request is immutable')
-                    sequence, version = stored['value']['sequence'], stored['version']
-                else:
-                    state['nextSequence'] += 1
-                    state['counts'][field] += 1
-                    sequence, version = state['nextSequence'], 0
-                    if field == 'requestBudgets':
-                        state['latestBudgetId'] = ident
-                    if field == 'assignments' and (delegation := row['request'].get('delegation')):
-                        source = delegation['attemptId']
-                        source_additions[source] = source_additions.get(source, 0) + 1
-                        budget = delegation['policy'].get('requestBudgetId')
-                        if budget:
-                            budget_additions[budget] = budget_additions.get(budget, 0) + 1
-                metadata = stored['value'] if stored else {'assignmentCount': 0} if field == 'requestBudgets' else {}
-                changes.extend(self._changes(field, row, sequence, version=version, new=stored is None, metadata=metadata))
-        for budget, count in budget_additions.items():
-            old = snapshot.documents.get(('requestBudgets', budget))
-            if old is None:
-                raise StorageError('database_integrity', 'Delegation has no owned budget document')
-            existing = next((item for item in changes if item['collection'] == 'requests' and item['id'] == key(budget)), None)
-            if existing is None:
-                existing = {'collection': 'requests', 'id': key(budget), 'expected_version': old['version'], 'value': deepcopy(old['value'])}
-                changes.append(existing)
-            existing['value']['assignmentCount'] = old['value']['assignmentCount'] + count
-        for source, count in source_additions.items():
+        docs_map = {f'{f}\x1f{ident}': doc for (f, ident), doc in snapshot.documents.items()}
+        try:
+            plan = _rust_bridge.call(
+                'pd_seg_plan_commit',
+                {
+                    'original': original,
+                    'value': value,
+                    'snapshot_head': snapshot.head,
+                    'snapshot_docs': docs_map,
+                    'fence_docs': [[f, ident] for f, ident in fence_documents],
+                },
+            )
+        except ValueError as exc:
+            raise StorageError('database_integrity', str(exc)) from exc
+        state, changes = plan['state'], plan['changes']
+        for source, count in plan['source_additions'].items():
             old = self.query('get', collection='source_cohorts', id=key(source))
             changes.append({'collection': 'source_cohorts', 'id': key(source),
                 'expected_version': old['version'] if old else 0,
                 'value': {'sourceAttemptId': source, 'assignmentCount': (old['value']['assignmentCount'] if old else 0) + count}})
-        written = {(item['collection'], item['id']) for item in changes}
-        for field, ident in fence_documents:
-            collection, doc_id = FIELDS[field], key(ident)
-            if (collection, doc_id) not in written:
-                witness = snapshot.documents[field, ident]
-                changes.append({'collection': collection, 'id': doc_id,
-                                'expected_version': witness['version'], 'value': witness['value']})
         if turn_witnesses:
             self.command(snapshot.revision, state, changes, turn_witnesses=turn_witnesses)
         elif state != snapshot.head or snapshot.walked:
@@ -553,15 +521,15 @@ class SegmentedDispatch:
                         'key': self.repo.key, 'expected_version': version, 'value': marker},
                         'project-dispatch-freeze:' + uuid.uuid4().hex)
                     continue
-                if current and current['value']['state']['legacyDigest'] != marker['digest']:
-                    raise StorageError('database_integrity', 'Dispatch migration source changed')
-                state = (deepcopy(current['value']['state']) if current else {
-                    'format': FORMAT, 'phase': 'copying', 'legacyDigest': marker['digest'],
-                    'nextSequence': 0, 'copiedRows': 0, 'counts': {field: 0 for field in FIELDS}})
-                revision = current['version'] if current else 0
-                if state['phase'] == 'copied':
-                    # Durable v2 copies exist before the frozen transport copy
-                    # is dropped. Restart at either side of this fence is safe.
+                try:
+                    plan = _rust_bridge.call('pd_seg_ensure_ready_plan', {
+                        'current': current, 'marker': marker, 'has_original': original is not None,
+                        'format_tag': FORMAT, 'fields': list(FIELDS),
+                    }, sanitize=True)
+                except ValueError as err:
+                    raise StorageError('database_integrity', str(err)) from err
+                state, revision = plan['state'], plan['revision']
+                if plan['action'] == 'finish':
                     if original is not None:
                         compact = {**marker, 'original': None}
                         self.repo.client(write=True).command('record.put', {'namespace': NAMESPACE,
@@ -570,45 +538,15 @@ class SegmentedDispatch:
                     state['phase'] = 'ready'
                     self.command(revision, state, [])
                     return
-                if original is None:
-                    raise StorageError('database_integrity', 'Dispatch import lost frozen evidence')
-                records = [(field, row) for field in FIELDS for row in original.get(field, [])]
-                sources = {}
-                for row in original['assignments']:
-                    delegation = row['request'].get('delegation') or {}
-                    if delegation:
-                        source = delegation['attemptId']
-                        sources[source] = sources.get(source, 0) + 1
-                records.extend(('source_cohorts', {'sourceAttemptId': source, 'assignmentCount': count})
-                               for source, count in sources.items())
-                cursor = state['copiedRows']
-                if type(cursor) is not int or not 0 <= cursor <= len(records):
-                    raise StorageError('database_integrity', 'Dispatch import cursor changed')
-                changes, byte_count = [], 0
-                while cursor < len(records):
-                    field, row = records[cursor]
-                    if field == 'source_cohorts':
-                        proposed = [{'collection': field, 'id': key(row['sourceAttemptId']), 'expected_version': 0, 'value': row}]
-                    else:
-                        metadata = {}
-                        if field == 'requestBudgets':
-                            metadata['assignmentCount'] = sum(1 for item in original['assignments']
-                                if item['request'].get('delegation', {}).get('policy', {}).get('requestBudgetId') == row['id'])
-                        proposed = self._changes(field, row, state['nextSequence'] + 1, metadata=metadata)
-                    size = len(json.dumps(proposed, ensure_ascii=False).encode())
-                    if changes and (len(changes) + len(proposed) > SPEC['limits']['commitChanges']
-                                    or byte_count + size > SPEC['limits']['commitBytes'] - SPEC['limits']['headBytes']):
-                        break
-                    changes.extend(proposed); byte_count += size
-                    state['nextSequence'] += 1; cursor += 1
-                    if field in FIELDS:
-                        state['counts'][field] += 1
-                    if field == 'requestBudgets':
-                        state['latestBudgetId'] = row['id']
-                state['copiedRows'] = cursor
-                if cursor == len(records):
-                    state['phase'] = 'copied'
-                self.command(revision, state, changes)
+                try:
+                    batch = _rust_bridge.call('pd_seg_build_migration_batch', {
+                        'original': original, 'state': state, 'fields': list(FIELDS),
+                        'max_changes': SPEC['limits']['commitChanges'],
+                        'max_bytes': SPEC['limits']['commitBytes'] - SPEC['limits']['headBytes'],
+                    })
+                except ValueError as exc:
+                    raise StorageError('database_integrity', str(exc)) from exc
+                self.command(revision, batch['state'], batch['changes'])
             except StorageError as error:
                 if error.code != 'database_conflict' and not error.retryable:
                     raise

@@ -8,13 +8,12 @@ current content, tool completion, downstream effects, or task acceptance.
 """
 import os
 
-from lib.project_mod import journal_locks, modifications
+from lib.project_mod import _rust_bridge, journal_locks, modifications
 from lib.project_mod.write_intents import IntentStore, classify
 
 
 def reference_for(record):
-    return {'kind': 'project_file_write', **{key: record[key] for key in (
-        'changeId', 'basePath', 'path', 'taskId', 'rootIdentity', 'postDigest', 'postBytes')}}
+    return _rust_bridge.call('er_reference_for', {'record': record}, sanitize=True)
 
 
 def _bound_context():
@@ -73,16 +72,10 @@ def confirm_prepared_write(reference, record):
 
 
 def _matches(record, reference, conversation_id, *, committed=False):
-    if record.get('convId') != conversation_id:
-        return False
-    if any(record.get(key) != reference[key] for key in ('changeId', 'basePath', 'path', 'taskId')):
-        return False
-    if committed:
-        return record.get('type') == 'write_file' and record.get('postImage') == {
-            'kind': 'content', 'bytes': reference['postBytes'],
-            'digest': reference['postDigest'], 'root': reference['rootIdentity'],
-        }
-    return all(record.get(key) == reference[key] for key in ('rootIdentity', 'postDigest', 'postBytes'))
+    return bool(_rust_bridge.call('er_matches', {
+        'record': record, 'reference': reference,
+        'conversation_id': conversation_id, 'committed': bool(committed),
+    }, sanitize=True))
 
 
 def inspect_prepared_write(reference, *, conversation_id):
@@ -121,11 +114,6 @@ def inspect_prepared_write(reference, *, conversation_id):
             record = records[0]
             if len(records) != 1 or not _matches(record, reference, conversation_id):
                 return 'unknown', 'evidence_conflict'
-            status = classify(record)
-            if status == 'applied':
-                return 'file_published', 'prepared_file_applied'
-            if status == 'unpublished':
-                return 'file_not_published', 'prepared_file_unpublished'
-            return 'unknown', 'evidence_conflict'
+            return tuple(_rust_bridge.call('er_classify_verdict', {'status': classify(record)}))
     except (OSError, ValueError):
         return 'unknown', 'evidence_unavailable'

@@ -16,14 +16,13 @@ from __future__ import annotations
 import contextvars
 from copy import deepcopy
 from dataclasses import dataclass
-import hashlib
-import json
 import threading
 import uuid
 
 from lib.log import get_logger
 
-from .accounting import fold_settled_models, folded_model_event, holder_consumption, record_model_event
+from . import _rust_bridge
+from .accounting import fold_settled_models, folded_model_event, record_model_event
 
 logger = get_logger(__name__)
 
@@ -45,64 +44,50 @@ def spawn(body, name):
 
 
 def budget_row(value, identity):
-    row = next((row for row in value.get('requestBudgets', []) if row['id'] == identity), None)
-    if row is None:
-        raise PermissionError('Original request account is unavailable')
-    return row
+    # Return live reference inside `value['requestBudgets']` so CAS callbacks mutate it in place.
+    _rust_bridge.call('pd_budget_row', {'value': value, 'identity': identity})
+    return next(row for row in value['requestBudgets'] if row['id'] == identity)
 
 
 def validate_policy(repository, value, request):
     """Worker grants must belong to the request account they claim."""
-    delegation = request.get('delegation') or {}
-    policy = delegation.get('policy') or {}
-    identity = policy.get('requestBudgetId')
-    if not identity:
+    row = _rust_bridge.call('pd_budget_validate_policy', {'value': value, 'request': request})
+    if row is None:
         return None
-    row = budget_row(value, identity)
-    if (request['authorizationSource'] != row['authorizationSource']
-            or request['coordinatorId'] != row['coordinatorId']
-            or not any(account['attemptId'] == delegation['attemptId'] and account['taskId'] == delegation['taskId']
-                       and account['turnId'] == delegation['turnId'] for account in row['accounts'])):
-        raise PermissionError('Worker policy differs from its original request account')
     repository.validate_binding(row['coordinatorId'], row['bindingRevision'])
-    return row
+    return next(r for r in value['requestBudgets'] if r['id'] == row['id'])
 
 
 def usage(repository, value, identity):
     """Observed source + Worker usage. A missing receipt makes the total a lower bound."""
     source = budget_row(value, identity)
-    tokens, requests, complete = holder_consumption(source)
-    tools = sum(account['toolCalls'] for account in source['accounts'])
-    active = 0
+    attempts = {}
     for row in value['assignments']:
         if row['request'].get('delegation', {}).get('policy', {}).get('requestBudgetId') != identity:
             continue
-        amount, count, known = holder_consumption(row)
-        tokens += amount
-        requests += count
-        counter = row.get('toolReservations')
-        folded_tools = (row.get('settledToolUsage') or {}).get('calls', 0)
-        tools += counter['count'] if counter is not None else len(row.get('toolAttempts', [])) + folded_tools
-        complete = complete and known
         execution = row['execution']
-        attempt = repository.get_attempt(execution['attemptId']) if execution else None
-        terminal = bool(attempt and attempt.get('attemptId') == execution['attemptId']
-            and attempt.get('status') in ('completed', 'failed', 'interrupted', 'truncated', 'superseded'))
-        if not terminal and not row['grant']['revoked'] and row['request']['profile']['mode'] != 'coordinator':
-            active += 1
-    return {'tokens': tokens, 'modelRequests': requests, 'toolCalls': tools,
-            'usageComplete': complete, 'activeWorkers': active}
+        if execution and execution['attemptId'] not in attempts:
+            att = repository.get_attempt(execution['attemptId'])
+            if att is not None:
+                attempts[execution['attemptId']] = att
+    return _rust_bridge.call(
+        'pd_budget_usage',
+        {
+            'source': source,
+            'assignments': value['assignments'],
+            'identity': identity,
+            'attempts': attempts,
+        },
+    )
 
 
 def request_view(repository, value, identity):
     """One passive projection for the human interface and Coordinator planning."""
     source = budget_row(value, identity)
-    view = {'id': source['id'], 'sourceConversationId': source['coordinatorId'],
-            'sourceTurnId': source['authorizationSource']['turnId'], 'createdAt': source['createdAt'],
-            'usage': usage(repository, value, identity)}
-    if source.get('pendingDecision'):
-        view['pendingDecision'] = deepcopy(source['pendingDecision'])
-    return view
+    return _rust_bridge.call(
+        'pd_budget_request_view',
+        {'source': source, 'usage': usage(repository, value, identity)},
+    )
 
 
 def source_policy(repository, task):
@@ -129,7 +114,10 @@ def _stopped(task):
 
 def account_identity(binding_revision, source) -> str:
     """The request account of one human source Turn under one Coordinator binding."""
-    return hashlib.sha256(json.dumps([binding_revision, source], sort_keys=True).encode()).hexdigest()
+    return _rust_bridge.call(
+        'pd_budget_account_identity',
+        {'binding_revision': binding_revision, 'source': source},
+    )
 
 
 def bind_source_account(task, *, repository=None, expected_input=None):
@@ -189,15 +177,15 @@ def bind_source_account(task, *, repository=None, expected_input=None):
     def register(value):
         source_for_task(repository, task, for_budget=True)
         rows = value.setdefault('requestBudgets', [])
-        old = next((row for row in rows if row['id'] == identity), None)
-        if old is None:
-            rows.append(deepcopy(proposed)); return proposed
-        if any(old[key] != proposed[key] for key in ('coordinatorId', 'bindingRevision', 'authorizationSource', 'tenant', 'subject')):
-            raise PermissionError('Original request account identity changed')
-        prior = next((row for row in old['accounts'] if row['taskId'] == task['id']), None)
-        if prior is not None and prior != account:
-            raise PermissionError('A physical source account cannot be replenished')
-        if prior is None:
+        plan = _rust_bridge.call('pd_budget_register_account', {
+            'rows': rows, 'identity': identity, 'proposed': proposed,
+            'task_id': task['id'], 'account': account,
+        })
+        if plan['action'] == 'append_row':
+            rows.append(deepcopy(proposed))
+            return proposed
+        old = next(row for row in rows if row['id'] == identity)
+        if plan['action'] == 'append_account':
             old['accounts'].append(deepcopy(account))
         return old
     accepted = reread_on_contention(

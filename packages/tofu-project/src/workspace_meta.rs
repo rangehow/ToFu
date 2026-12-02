@@ -1,0 +1,1346 @@
+//! Pure-Rust workspace binding, managed repository discovery, worktree registry,
+//! verification index, file receipts, delivery acceptance, and stale residue helpers
+//! (`workspace_binding.py`, `managed_repository_discovery.py`, `worktree_registry.py`,
+//!  `verification_index.py`, `receipts.py`, `delivery_acceptance.py`, `stale_residue.py`).
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::error::{ProjectError, ProjectResult};
+use crate::shlex_compat;
+
+// ═══════════════════════════════════════════════════════
+//  Workspace Binding (`workspace_binding.py`)
+// ═══════════════════════════════════════════════════════
+
+const BINDING_SCHEMA_VERSION: i64 = 1;
+const BINDING_RECORD_DIR: &str = "tofu-workspaces";
+const BINDING_SUFFIX: &str = ".json";
+
+fn expand_resolve(raw: &str, home: Option<&str>) -> String {
+    let expanded = shlex_compat::expanduser_env(raw, home);
+    shlex_compat::posix_realpath(&expanded)
+}
+
+pub fn binding_common_dir(canonical: &str, home: Option<&str>) -> Option<String> {
+    let checkpoint = shlex_compat::expanduser_env(canonical, home);
+    let marker = shlex_compat::posix_join(&checkpoint, ".git");
+    let mp = Path::new(&marker);
+    if mp.is_dir() {
+        return Some(shlex_compat::posix_realpath(&marker));
+    }
+    if !mp.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(mp).ok()?;
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("gitdir:")?.trim();
+    let expanded_git = shlex_compat::expanduser_env(rest, home);
+    let git_dir = if expanded_git.starts_with('/') {
+        expanded_git
+    } else {
+        shlex_compat::posix_realpath(&shlex_compat::posix_join(&checkpoint, &expanded_git))
+    };
+    let common_file = shlex_compat::posix_join(&git_dir, "commondir");
+    let Ok(common_txt) = fs::read_to_string(&common_file) else {
+        return Some(git_dir);
+    };
+    let common = common_txt.trim();
+    if common.starts_with('/') {
+        Some(common.to_owned())
+    } else {
+        Some(shlex_compat::posix_realpath(&shlex_compat::posix_join(
+            &git_dir, common,
+        )))
+    }
+}
+
+pub fn binding_record_path(
+    canonical: &str,
+    conversation: &str,
+    home: Option<&str>,
+) -> Option<String> {
+    let common = binding_common_dir(canonical, home)?;
+    if conversation.trim().is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(conversation.as_bytes());
+    let digest = &hex::encode(h.finalize())[..16];
+    Some(shlex_compat::posix_join(
+        &shlex_compat::posix_join(&common, BINDING_RECORD_DIR),
+        &format!("{digest}{BINDING_SUFFIX}"),
+    ))
+}
+
+pub fn binding_read(canonical: &str, conversation: &str, home: Option<&str>) -> Option<Value> {
+    let path = binding_record_path(canonical, conversation, home)?;
+    let text = fs::read_to_string(&path).ok()?;
+    let payload: Value = serde_json::from_str(&text).ok()?;
+    let obj = payload.as_object()?;
+    let ver = obj
+        .get("version")
+        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })?;
+    if ver != BINDING_SCHEMA_VERSION {
+        return None;
+    }
+    if obj
+        .get("conversation")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        != conversation
+    {
+        return None;
+    }
+    let canonical_raw = obj.get("canonical")?.as_str()?;
+    let root_raw = obj.get("root")?.as_str()?;
+    let canonical_path = expand_resolve(canonical_raw, home);
+    let root_path = expand_resolve(root_raw, home);
+    if canonical_path != expand_resolve(canonical, home) {
+        return None;
+    }
+    if !Path::new(&root_path).is_dir() {
+        return None;
+    }
+    let user_id = obj
+        .get("userId")
+        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+        .filter(|&u| u > 0)
+        .unwrap_or(0);
+    let branch = obj.get("branch").and_then(Value::as_str).unwrap_or("");
+    Some(json!({
+        "conversation": conversation,
+        "canonical": canonical_path,
+        "root": root_path,
+        "branch": branch,
+        "user_id": user_id,
+    }))
+}
+
+pub fn binding_write(
+    canonical: &str,
+    conversation: &str,
+    root: &str,
+    branch: &str,
+    user_id: i64,
+    now_s: i64,
+    home: Option<&str>,
+) -> ProjectResult<String> {
+    let Some(path) = binding_record_path(canonical, conversation, home) else {
+        return Err(ProjectError::Value(
+            "workspace binding needs a canonical Git checkout and conversation".into(),
+        ));
+    };
+    let canonical_path = expand_resolve(canonical, home);
+    let root_path = expand_resolve(root, home);
+    if !Path::new(&root_path).is_dir() {
+        return Err(ProjectError::Value(format!(
+            "workspace binding root is not a directory: {root_path}"
+        )));
+    }
+    let mut payload = Map::new();
+    payload.insert("branch".into(), Value::String(branch.to_owned()));
+    payload.insert("canonical".into(), Value::String(canonical_path));
+    payload.insert(
+        "conversation".into(),
+        Value::String(conversation.to_owned()),
+    );
+    payload.insert("root".into(), Value::String(root_path));
+    payload.insert("updatedAt".into(), json!(now_s));
+    payload.insert(
+        "userId".into(),
+        json!(if user_id > 0 { user_id } else { 0 }),
+    );
+    payload.insert("version".into(), json!(BINDING_SCHEMA_VERSION));
+
+    let parent = Path::new(&path)
+        .parent()
+        .ok_or_else(|| ProjectError::Value("invalid workspace binding record path".into()))?;
+    fs::create_dir_all(parent)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".tmp-{}-{nanos}", std::process::id()));
+    let serialized = serde_json::to_string(&Value::Object(payload))
+        .map_err(|e| ProjectError::Value(e.to_string()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(serialized.as_bytes())?;
+        f.sync_all()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(ProjectError::from(e));
+    }
+    Ok(path)
+}
+
+pub fn binding_clear(canonical: &str, conversation: &str, home: Option<&str>) -> bool {
+    let Some(path) = binding_record_path(canonical, conversation, home) else {
+        return false;
+    };
+    fs::remove_file(&path).is_ok()
+}
+
+fn binding_files(canonical: &str, home: Option<&str>) -> Vec<std::path::PathBuf> {
+    let Some(common) = binding_common_dir(canonical, home) else {
+        return Vec::new();
+    };
+    let dir = Path::new(&common).join(BINDING_RECORD_DIR);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(BINDING_SUFFIX))
+        {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn binding_for_root(canonical: &str, root: &str, home: Option<&str>) -> Option<Value> {
+    let target = expand_resolve(root, home);
+    for p in binding_files(canonical, home) {
+        let Ok(txt) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let rec_root = val.get("root").and_then(Value::as_str).unwrap_or("");
+        if expand_resolve(rec_root, home) != target {
+            continue;
+        }
+        let conv = val
+            .get("conversation")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !conv.is_empty() {
+            return binding_read(canonical, conv, home);
+        }
+    }
+    None
+}
+
+pub fn binding_bound_roots(canonical: &str, excluding: &str, home: Option<&str>) -> Vec<String> {
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    for p in binding_files(canonical, home) {
+        let Ok(txt) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let conv = val
+            .get("conversation")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !excluding.is_empty() && conv == excluding {
+            continue;
+        }
+        let rec_root = val.get("root").and_then(Value::as_str).unwrap_or("");
+        let resolved = expand_resolve(rec_root, home);
+        if Path::new(&resolved).is_dir() {
+            roots.insert(resolved);
+        }
+    }
+    roots.into_iter().collect()
+}
+
+pub fn binding_clear_path_bindings(canonical: &str, root: &str, home: Option<&str>) -> usize {
+    let target = expand_resolve(root, home);
+    let mut removed = 0usize;
+    for p in binding_files(canonical, home) {
+        let Ok(txt) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let rec_root = val.get("root").and_then(Value::as_str).unwrap_or("");
+        if expand_resolve(rec_root, home) != target {
+            continue;
+        }
+        if fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+// ═══════════════════════════════════════════════════════
+//  Worktree Registry (`worktree_registry.py`)
+// ═══════════════════════════════════════════════════════
+
+const DOT_GIT: &str = "/.git";
+
+pub fn wt_main_worktree(common_dir: &str) -> String {
+    let common = shlex_compat::posix_realpath(common_dir);
+    common.strip_suffix(DOT_GIT).unwrap_or(&common).to_owned()
+}
+
+pub fn wt_has_main_checkout(common_dir: &str) -> bool {
+    shlex_compat::posix_realpath(common_dir).ends_with(DOT_GIT)
+}
+
+fn wt_admin_dirs(common_dir: &str) -> ProjectResult<Vec<std::path::PathBuf>> {
+    let wt_dir = Path::new(common_dir).join("worktrees");
+    match fs::read_dir(&wt_dir) {
+        Ok(rd) => {
+            let mut out = Vec::new();
+            for entry in rd {
+                out.push(entry?.path());
+            }
+            Ok(out)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(e) => Err(ProjectError::from(e)),
+    }
+}
+
+fn wt_recorded_checkout(admin: &Path) -> Option<String> {
+    let bytes = fs::read(admin.join("gitdir")).ok()?;
+    let mut recorded = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+    if let Some(stripped) = recorded.strip_suffix(DOT_GIT) {
+        recorded = stripped.to_owned();
+    }
+    if recorded.is_empty() {
+        return None;
+    }
+    if recorded.starts_with('/') {
+        Some(recorded)
+    } else {
+        Some(shlex_compat::posix_realpath(&shlex_compat::posix_join(
+            &admin.to_string_lossy(),
+            &recorded,
+        )))
+    }
+}
+
+pub fn wt_registered_worktrees(common_dir: &str) -> ProjectResult<Vec<String>> {
+    let mut linked: Vec<String> = wt_admin_dirs(common_dir)?
+        .iter()
+        .filter_map(|admin| wt_recorded_checkout(admin))
+        .collect();
+    linked.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut out = Vec::with_capacity(1 + linked.len());
+    out.push(wt_main_worktree(common_dir));
+    out.extend(linked);
+    Ok(out)
+}
+
+fn symlink_names(dir: &str) -> HashSet<String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    for entry in rd.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+            out.insert(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+pub fn wt_is_registered(common_dir: &str, path: &str) -> ProjectResult<bool> {
+    let target = shlex_compat::posix_realpath(path);
+    let mut parents: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+    for recorded in wt_registered_worktrees(common_dir)? {
+        let (parent, name) = match recorded.rfind('/') {
+            Some(0) => ("/", &recorded[1..]),
+            Some(pos) => (&recorded[..pos], &recorded[pos + 1..]),
+            None => ("", recorded.as_str()),
+        };
+        let resolved = if parent.is_empty() || matches!(name, "" | "." | "..") {
+            shlex_compat::posix_realpath(&recorded)
+        } else {
+            let (real_parent, links) = parents
+                .entry(parent.to_owned())
+                .or_insert_with(|| (shlex_compat::posix_realpath(parent), symlink_names(parent)));
+            if links.contains(name) {
+                shlex_compat::posix_realpath(&recorded)
+            } else {
+                shlex_compat::posix_join(real_parent, name)
+            }
+        };
+        if resolved == target {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn wt_symbolic_ref(head: &Path) -> Option<String> {
+    let bytes = fs::read(head).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    text.strip_prefix("ref:").map(|rest| rest.trim().to_owned())
+}
+
+pub fn wt_worktree_with_branch(
+    common_dir: &str,
+    branch_ref: &str,
+) -> ProjectResult<Option<String>> {
+    if wt_has_main_checkout(common_dir)
+        && wt_symbolic_ref(&Path::new(common_dir).join("HEAD")).as_deref() == Some(branch_ref)
+    {
+        return Ok(Some(wt_main_worktree(common_dir)));
+    }
+    let mut matches: Vec<String> = wt_admin_dirs(common_dir)?
+        .iter()
+        .filter(|admin| wt_symbolic_ref(&admin.join("HEAD")).as_deref() == Some(branch_ref))
+        .filter_map(|admin| wt_recorded_checkout(admin))
+        .collect();
+    matches.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    Ok(matches.into_iter().next())
+}
+
+// ═══════════════════════════════════════════════════════
+//  Managed Repository Discovery (`managed_repository_discovery.py`)
+// ═══════════════════════════════════════════════════════
+
+const DISCOVERY_KINDS: &[&str] = &[
+    "directory",
+    "repository",
+    "environment",
+    "project",
+    "unlisted",
+];
+
+pub fn disc_relative(path: &str) -> bool {
+    !path.starts_with('/')
+        && !path.contains('\0')
+        && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
+pub fn disc_valid_record(record: &Value) -> bool {
+    let Some(obj) = record.as_object() else {
+        return false;
+    };
+    let Some(k) = obj.get("k").and_then(Value::as_str) else {
+        return false;
+    };
+    if !DISCOVERY_KINDS.contains(&k) {
+        return false;
+    }
+    let Some(dir) = obj.get("d").and_then(Value::as_str) else {
+        return false;
+    };
+    if !dir.is_empty() && !disc_relative(dir) {
+        return false;
+    }
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    match obj.get("c") {
+        None => true,
+        Some(v) => {
+            let Some(arr) = v.as_array() else {
+                return false;
+            };
+            arr.iter().all(|c| {
+                c.as_str().is_some_and(|s| {
+                    s.starts_with(&prefix) && disc_relative(s) && !s[prefix.len()..].contains('/')
+                })
+            })
+        }
+    }
+}
+
+pub fn disc_ancestors_in(path: &str, paths: &HashSet<String>) -> Vec<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let mut out = Vec::new();
+    for i in 1..parts.len() {
+        let anc = parts[..i].join("/");
+        if paths.contains(&anc) {
+            out.push(anc);
+        }
+    }
+    out
+}
+
+pub fn disc_journal_load(path: &str, expected_header: &Value) -> ProjectResult<Value> {
+    let Ok(data) = fs::read(path) else {
+        return Ok(json!({}));
+    };
+    let mut records = Map::new();
+    let mut offset = 0usize;
+    let mut header: Option<Value> = None;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(nl) = data[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let line = &data[pos..pos + nl + 1];
+        pos += nl + 1;
+        let Ok(val) = serde_json::from_slice::<Value>(line) else {
+            break;
+        };
+        if header.is_none() {
+            let matches = val == *expected_header;
+            header = Some(val);
+            if !matches {
+                break;
+            }
+        } else if disc_valid_record(&val) {
+            if let Some(d) = val.get("d").and_then(Value::as_str) {
+                records.insert(d.to_owned(), val);
+            }
+        } else {
+            break;
+        }
+        offset += line.len();
+    }
+    if header.as_ref() != Some(expected_header) {
+        let _ = fs::remove_file(path);
+        return Ok(json!({}));
+    }
+    if offset != data.len() {
+        if let Ok(f) = OpenOptions::new().write(true).open(path) {
+            let _ = f.set_len(offset as u64);
+        }
+    }
+    Ok(Value::Object(records))
+}
+
+fn format_commas_usize(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+pub fn disc_summarize(order: &[String], records: &Map<String, Value>) -> Value {
+    let mut units = Map::new();
+    let mut projects_map: BTreeMap<String, usize> = BTreeMap::new();
+    for dir in order {
+        let Some(rec) = records.get(dir) else {
+            continue;
+        };
+        match rec.get("k").and_then(Value::as_str) {
+            Some("repository") => {
+                units.insert(dir.clone(), Value::String("nested repository".into()));
+            }
+            Some("environment") => {
+                units.insert(dir.clone(), Value::String("virtual environment".into()));
+            }
+            Some("project") => {
+                projects_map.insert(dir.clone(), 1);
+            }
+            _ => {}
+        }
+    }
+    let declared = records
+        .get("")
+        .and_then(|r| r.get("m"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let projects: Vec<String> = projects_map.keys().cloned().collect();
+    let mut dir_paths: Vec<&String> = order
+        .iter()
+        .filter(|p| {
+            !p.is_empty()
+                && records
+                    .get(*p)
+                    .and_then(|r| r.get("k"))
+                    .and_then(Value::as_str)
+                    == Some("directory")
+        })
+        .collect();
+    dir_paths.sort_by(|a, b| {
+        let ca = a.matches('/').count();
+        let cb = b.matches('/').count();
+        cb.cmp(&ca)
+    });
+    let mut raw_folders: BTreeMap<String, usize> = BTreeMap::new();
+    for dir in dir_paths {
+        let Some(rec) = records.get(dir) else {
+            continue;
+        };
+        let has_others = rec.get("x").and_then(Value::as_bool).unwrap_or(false);
+        let children: Vec<&str> = rec
+            .get("c")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !has_others
+            && !children.is_empty()
+            && children.iter().all(|c| projects_map.contains_key(*c))
+        {
+            let count: usize = children.iter().map(|c| projects_map[*c]).sum();
+            projects_map.insert(dir.clone(), count);
+            raw_folders.insert(dir.clone(), count);
+        }
+    }
+    let folder_set: HashSet<String> = raw_folders.keys().cloned().collect();
+    let mut project_folders = Map::new();
+    for (p, c) in &raw_folders {
+        if disc_ancestors_in(p, &folder_set).is_empty() {
+            project_folders.insert(p.clone(), json!(c));
+        }
+    }
+    json!({
+        "declared": declared,
+        "units": units,
+        "projects": projects,
+        "project_folders": project_folders,
+    })
+}
+
+pub fn disc_project_shares(
+    project_folders: &[(String, usize)],
+    projects: &[String],
+) -> Map<String, Value> {
+    let mut shares = Map::new();
+    let mut share_set = HashSet::new();
+    for (path, count) in project_folders {
+        shares.insert(
+            path.clone(),
+            Value::String(format!("{} nested projects", format_commas_usize(*count))),
+        );
+        share_set.insert(path.clone());
+    }
+    for path in projects {
+        if disc_ancestors_in(path, &share_set).is_empty() {
+            shares.insert(path.clone(), Value::String("nested project".into()));
+        }
+    }
+    shares
+}
+
+// ═══════════════════════════════════════════════════════
+//  Verification Index (`verification_index.py`)
+// ═══════════════════════════════════════════════════════
+
+const TEST_DIRECTORY: &str = "tests";
+
+pub fn vi_is_test_root_path(path: &str) -> bool {
+    let norm = shlex_compat::posix_normpath(path);
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 {
+        return false;
+    }
+    parts[..parts.len() - 1].contains(&TEST_DIRECTORY)
+}
+
+pub fn vi_select_paths(inventory: &[String], paths: &[String]) -> ProjectResult<Vec<String>> {
+    let mut wanted: Vec<String> = Vec::with_capacity(paths.len());
+    for value in paths {
+        let norm = shlex_compat::posix_normpath(value);
+        if norm.starts_with('/') || norm.split('/').any(|p| p == "..") || norm.contains("::") {
+            return Err(ProjectError::Value(format!("invalid test path: {value}")));
+        }
+        wanted.push(norm);
+    }
+    let matches_wanted = |test: &str, w: &str| -> bool {
+        w == "." || test == w || test.starts_with(&format!("{w}/"))
+    };
+    let mut selected: Vec<String> = inventory
+        .iter()
+        .filter(|test| wanted.is_empty() || wanted.iter().any(|w| matches_wanted(test, w)))
+        .cloned()
+        .collect();
+    selected.sort();
+    let missing: Vec<String> = wanted
+        .iter()
+        .filter(|w| !selected.iter().any(|test| matches_wanted(test, w)))
+        .cloned()
+        .collect();
+    if !missing.is_empty() || selected.is_empty() {
+        let named = if !missing.is_empty() { missing } else { wanted };
+        return Err(ProjectError::Value(format!(
+            "no test files matched requested paths: {}",
+            named.join(", ")
+        )));
+    }
+    Ok(selected)
+}
+
+pub fn vi_parse_ls_tree_inventory(stdout_b64: &str) -> ProjectResult<Map<String, Value>> {
+    let raw = BASE64
+        .decode(stdout_b64.as_bytes())
+        .map_err(|e| ProjectError::Value(format!("invalid base64: {e}")))?;
+    let mut entries = Map::new();
+    for record in raw.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = &record[..tab];
+        let raw_path = &record[tab + 1..];
+        let path = String::from_utf8_lossy(raw_path).into_owned();
+        let name = shlex_compat::posix_basename(&path);
+        if !(vi_is_test_root_path(&path) && name.starts_with("test_") && path.ends_with(".py")) {
+            continue;
+        }
+        let meta_str = String::from_utf8_lossy(meta);
+        let parts: Vec<&str> = meta_str.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let (mode, kind, blob) = (parts[0], parts[1], parts[2]);
+        if kind != "blob" || (mode != "100644" && mode != "100755") {
+            return Err(ProjectError::Value(format!(
+                "UNSUPPORTED_INDEX:test path requires ordinary discovery: {path}"
+            )));
+        }
+        entries.insert(path, Value::String(blob.to_owned()));
+    }
+    if entries.is_empty() {
+        return Err(ProjectError::Value(
+            "test census is empty; check the revision and tests directory".into(),
+        ));
+    }
+    Ok(entries)
+}
+
+pub fn vi_parse_cat_file_batch(
+    blobs: &[String],
+    output_b64: &str,
+) -> ProjectResult<Map<String, Value>> {
+    let output = BASE64
+        .decode(output_b64.as_bytes())
+        .map_err(|e| ProjectError::Value(format!("invalid base64: {e}")))?;
+    let mut sources = Map::new();
+    let mut offset = 0usize;
+    for blob in blobs {
+        let Some(rel_nl) = output[offset..].iter().position(|&b| b == b'\n') else {
+            return Err(ProjectError::Value(format!(
+                "incomplete Git blob response: {blob}"
+            )));
+        };
+        let end = offset + rel_nl;
+        let header = std::str::from_utf8(&output[offset..end])
+            .map_err(|_| ProjectError::Value(format!("incomplete Git blob response: {blob}")))?;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() != 3 {
+            return Err(ProjectError::Value(format!(
+                "incomplete Git blob response: {blob}"
+            )));
+        }
+        let size: usize = parts[2]
+            .parse()
+            .map_err(|_| ProjectError::Value(format!("incomplete Git blob response: {blob}")))?;
+        let start = end + 1;
+        let stop = start + size;
+        if parts[0] != blob.as_str()
+            || parts[1] != "blob"
+            || stop >= output.len()
+            || output[stop] != b'\n'
+        {
+            return Err(ProjectError::Value(format!(
+                "incomplete Git blob response: {blob}"
+            )));
+        }
+        let text = std::str::from_utf8(&output[start..stop])
+            .map_err(|e| ProjectError::Value(format!("invalid UTF-8 in blob {blob}: {e}")))?;
+        sources.insert(blob.clone(), Value::String(text.to_owned()));
+        offset = stop + 1;
+    }
+    if offset != output.len() {
+        return Err(ProjectError::Value(
+            "unexpected trailing Git blob response".into(),
+        ));
+    }
+    Ok(sources)
+}
+
+fn canonical_sorted_json(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for k in keys {
+                out.insert(k.clone(), canonical_sorted_json(&map[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonical_sorted_json).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn vi_checksum(entries: &Value) -> String {
+    let sorted = canonical_sorted_json(entries);
+    let s = serde_json::to_string(&sorted).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub fn vi_read_cache(path: &str, extractor: &str) -> Map<String, Value> {
+    let Ok(txt) = fs::read_to_string(path) else {
+        return Map::new();
+    };
+    let Ok(saved) = serde_json::from_str::<Value>(&txt) else {
+        return Map::new();
+    };
+    let Some(obj) = saved.as_object() else {
+        return Map::new();
+    };
+    if obj
+        .get("version")
+        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+        != Some(1)
+        || obj.get("extractor").and_then(Value::as_str) != Some(extractor)
+    {
+        return Map::new();
+    }
+    let Some(entries_val) = obj.get("entries") else {
+        return Map::new();
+    };
+    let Some(entries_obj) = entries_val.as_object() else {
+        return Map::new();
+    };
+    if obj.get("checksum").and_then(Value::as_str) != Some(vi_checksum(entries_val).as_str()) {
+        return Map::new();
+    }
+    let mut out = Map::new();
+    for (name, entry) in entries_obj {
+        let Some(eo) = entry.as_object() else {
+            continue;
+        };
+        let blob_ok = eo.get("blob").and_then(Value::as_str).is_some();
+        let refs_ok = eo
+            .get("refs")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().all(|r| r.is_string()));
+        if blob_ok && refs_ok {
+            out.insert(name.clone(), entry.clone());
+        }
+    }
+    out
+}
+
+pub fn vi_publish_cache(path: &str, payload: &Value) -> String {
+    let target = Path::new(path);
+    if let Some(parent) = target.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return e.to_string();
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(".vi-tmp-{}-{nanos}", std::process::id()));
+        let s = match serde_json::to_string(payload) {
+            Ok(s) => s,
+            Err(e) => return e.to_string(),
+        };
+        let res = (|| -> std::io::Result<()> {
+            fs::write(&tmp, s.as_bytes())?;
+            fs::rename(&tmp, target)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return e.to_string();
+        }
+    }
+    String::new()
+}
+
+// ═══════════════════════════════════════════════════════
+//  File Receipts (`receipts.py`)
+// ═══════════════════════════════════════════════════════
+
+fn drive_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^[a-z]:").expect("drive regex"))
+}
+
+fn hex32_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{32}$").expect("hex32"))
+}
+
+fn hex64_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").expect("hex64"))
+}
+
+fn hex40_or_64_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").expect("hex40_64"))
+}
+
+pub fn receipt_relative_path(value: &Value) -> ProjectResult<String> {
+    let Some(s) = value.as_str() else {
+        return Err(ProjectError::FileReceipt(
+            "Invalid project file receipt path".into(),
+        ));
+    };
+    if s.is_empty() || s.len() > 1024 {
+        return Err(ProjectError::FileReceipt(
+            "Invalid project file receipt path".into(),
+        ));
+    }
+    let replaced = s.replace('\\', "/");
+    // PurePosixPath normalization: strip trailing '/', collapse '//', strip leading './'
+    let norm = shlex_compat::posix_normpath(&replaced);
+    if replaced.starts_with('/')
+        || norm.starts_with('/')
+        || replaced.split('/').any(|p| p == "..")
+        || drive_re().is_match(&norm)
+        || norm == "."
+    {
+        return Err(ProjectError::FileReceipt(
+            "Project file receipt must be root-relative".into(),
+        ));
+    }
+    Ok(norm)
+}
+
+fn valid_file_commit(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "changeId" | "path" | "action" | "sourceHash") {
+            return false;
+        }
+    }
+    let Some(cid) = obj.get("changeId").and_then(Value::as_str) else {
+        return false;
+    };
+    if !hex32_re().is_match(cid) {
+        return false;
+    }
+    let Some(p) = obj.get("path").and_then(Value::as_str) else {
+        return false;
+    };
+    if p.is_empty() || p.len() > 1024 {
+        return false;
+    }
+    let Some(action) = obj.get("action").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(
+        action,
+        "created" | "written" | "patched" | "inserted" | "modified" | "deleted"
+    ) {
+        return false;
+    }
+    if let Some(sh) = obj.get("sourceHash") {
+        let Some(shs) = sh.as_str() else {
+            return false;
+        };
+        if !hex64_re().is_match(shs) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn receipt_decode_write(
+    result: &Value,
+    requested_paths: &[Value],
+    max_files_per_command: usize,
+) -> ProjectResult<Vec<Value>> {
+    let Some(obj) = result.as_object() else {
+        return Ok(Vec::new());
+    };
+    if !obj.contains_key("file_receipts_version") {
+        return Ok(Vec::new());
+    }
+    let ver_ok =
+        obj.get("file_receipts_version")
+            .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+            == Some(1);
+    let keys_ok = obj.len() == 3
+        && obj.contains_key("file_receipts_version")
+        && obj.contains_key("output")
+        && obj.contains_key("file_changes");
+    let changes_opt = obj.get("file_changes").and_then(Value::as_array);
+    if !ver_ok
+        || !keys_ok
+        || changes_opt.is_none()
+        || changes_opt.unwrap().len() > max_files_per_command
+        || !changes_opt.unwrap().iter().all(valid_file_commit)
+    {
+        return Err(ProjectError::FileReceipt(
+            "Invalid project write receipt envelope".into(),
+        ));
+    }
+    let mut requested: HashSet<String> = HashSet::new();
+    for rp in requested_paths {
+        requested.insert(receipt_relative_path(rp)?);
+    }
+    let mut files = Vec::new();
+    for entry in changes_opt.unwrap() {
+        let path = receipt_relative_path(&entry["path"])?;
+        if !requested.contains(&path) {
+            return Err(ProjectError::FileReceipt(
+                "Project write receipt is outside the requested write set".into(),
+            ));
+        }
+        let mut obj = entry.as_object().unwrap().clone();
+        obj.insert("path".into(), Value::String(path));
+        files.push(Value::Object(obj));
+    }
+    Ok(files)
+}
+
+pub fn receipt_file_change_identity(entry: &Value) -> Vec<Value> {
+    let Some(obj) = entry.as_object() else {
+        let s = match entry {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        return vec![Value::String("legacy".into()), Value::String(s)];
+    };
+    if obj.get("source").and_then(Value::as_str) == Some("overleaf") {
+        return vec![
+            Value::String("overleaf".into()),
+            obj.get("mcpServer").cloned().unwrap_or(Value::Null),
+            obj.get("projectId").cloned().unwrap_or(Value::Null),
+            obj.get("path").cloned().unwrap_or(Value::Null),
+        ];
+    }
+    let root = obj
+        .get("rootPath")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .or_else(|| {
+            obj.get("root")
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        })
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let path = obj
+        .get("path")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    vec![Value::String("local".into()), root, path]
+}
+
+pub fn receipt_is_host_file_change(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    let src_ok = match obj.get("source") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s == "local",
+        _ => false,
+    };
+    let root_path = obj.get("rootPath").and_then(Value::as_str).unwrap_or("");
+    src_ok && !root_path.starts_with("remote:")
+}
+
+pub fn receipt_merge_file_changes(groups: &[Vec<Value>]) -> Vec<Value> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut map: HashMap<String, Value> = HashMap::new();
+    for group in groups {
+        for entry in group {
+            let ident =
+                serde_json::to_string(&receipt_file_change_identity(entry)).unwrap_or_default();
+            if !map.contains_key(&ident) {
+                keys.push(ident.clone());
+            }
+            map.insert(ident, entry.clone());
+        }
+    }
+    keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+}
+
+// ═══════════════════════════════════════════════════════
+//  Delivery Acceptance (`delivery_acceptance.py`)
+// ═══════════════════════════════════════════════════════
+
+pub fn da_command_digest(command: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(command.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub fn da_valid_record(record: &Value) -> bool {
+    let Some(obj) = record.as_object() else {
+        return false;
+    };
+    let expected_keys = [
+        "version",
+        "baseRevision",
+        "targetRevision",
+        "targetTree",
+        "checkpointRevision",
+        "commandDigest",
+        "observedAt",
+        "scope",
+        "outcome",
+        "checks",
+    ];
+    if obj.len() != expected_keys.len() || !expected_keys.iter().all(|k| obj.contains_key(*k)) {
+        return false;
+    }
+    if obj
+        .get("version")
+        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+        != Some(1)
+    {
+        return false;
+    }
+    for f in [
+        "baseRevision",
+        "targetRevision",
+        "targetTree",
+        "checkpointRevision",
+    ] {
+        let Some(s) = obj.get(f).and_then(Value::as_str) else {
+            return false;
+        };
+        if !hex40_or_64_re().is_match(s) {
+            return false;
+        }
+    }
+    if !obj
+        .get("commandDigest")
+        .and_then(Value::as_str)
+        .is_some_and(|s| hex64_re().is_match(s))
+    {
+        return false;
+    }
+    let obs_ok = obj
+        .get("observedAt")
+        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+        .is_some_and(|n| n >= 0);
+    if !obs_ok {
+        return false;
+    }
+    if !matches!(
+        obj.get("scope").and_then(Value::as_str),
+        Some("configured_checks" | "builtin_checks")
+    ) {
+        return false;
+    }
+    if !matches!(
+        obj.get("outcome").and_then(Value::as_str),
+        Some("passed" | "failed")
+    ) {
+        return false;
+    }
+    let Some(checks) = obj.get("checks").and_then(Value::as_array) else {
+        return false;
+    };
+    if checks.len() != 2 {
+        return false;
+    }
+    let check_ok = |val: &Value, expected_id: &str| -> bool {
+        let Some(co) = val.as_object() else {
+            return false;
+        };
+        co.len() == 2
+            && co.get("id").and_then(Value::as_str) == Some(expected_id)
+            && matches!(
+                co.get("outcome").and_then(Value::as_str),
+                Some("passed" | "failed" | "unknown" | "not_run")
+            )
+    };
+    check_ok(&checks[0], "builtin") && check_ok(&checks[1], "project_command")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn da_gate_record(
+    base: &str,
+    target: &str,
+    tree: &str,
+    command: &str,
+    passed: bool,
+    observed_at: &Value,
+    builtin_outcome: &str,
+    project_command_outcome: &str,
+) -> ProjectResult<Value> {
+    let record = json!({
+        "version": 1,
+        "baseRevision": base,
+        "targetRevision": target,
+        "targetTree": tree,
+        "checkpointRevision": target,
+        "commandDigest": da_command_digest(command),
+        "observedAt": observed_at,
+        "scope": if command.is_empty() { "builtin_checks" } else { "configured_checks" },
+        "outcome": if passed { "passed" } else { "failed" },
+        "checks": [
+            {"id": "builtin", "outcome": builtin_outcome},
+            {"id": "project_command", "outcome": project_command_outcome},
+        ],
+    });
+    if !da_valid_record(&record) {
+        return Err(ProjectError::Value(
+            "Invalid workspace acceptance gate record".into(),
+        ));
+    }
+    Ok(record)
+}
+
+pub fn da_project_acceptance(row: &Value, current_command: Option<&str>) -> Value {
+    let record = row
+        .get("origin")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("acceptanceRecord"));
+    let Some(rec) = record.filter(|r| da_valid_record(r)) else {
+        return json!({
+            "status": "unverified",
+            "reason": "no_versioned_evidence",
+            "record": null,
+        });
+    };
+    let checkpoint_sha = row
+        .get("checkpoint_sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (status, reason) = if rec["checkpointRevision"].as_str() != Some(checkpoint_sha) {
+        ("stale", "checkpoint_changed")
+    } else if current_command.is_none() {
+        ("unverified", "current_policy_unavailable")
+    } else if rec["commandDigest"].as_str()
+        != Some(da_command_digest(current_command.unwrap()).as_str())
+    {
+        ("stale", "criteria_changed")
+    } else if rec["outcome"].as_str() != Some("passed") {
+        ("failed", "checks_failed")
+    } else if rec["scope"].as_str() != Some("configured_checks")
+        || rec["checks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c["outcome"].as_str() != Some("passed")))
+    {
+        ("unverified", "project_checks_missing")
+    } else {
+        ("verified", "exact_candidate_checked")
+    };
+    json!({
+        "status": status,
+        "reason": reason,
+        "record": rec,
+    })
+}
+
+// ═══════════════════════════════════════════════════════
+//  Stale Residue Parsers (`stale_residue.py`)
+// ═══════════════════════════════════════════════════════
+
+pub fn sr_parse_head_entry(stdout: &str, path: &str) -> Option<Value> {
+    for record in stdout.split('\0') {
+        let Some((meta, listed)) = record.split_once('\t') else {
+            continue;
+        };
+        if listed != path {
+            continue;
+        }
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+        if parts.len() >= 3 && parts[1] == "blob" && (parts[0] == "100644" || parts[0] == "100755")
+        {
+            return Some(json!({"mode": parts[0], "oid": parts[2]}));
+        }
+        return None;
+    }
+    None
+}
+
+pub fn sr_is_staged(ls_files_stdout: &str, path: &str, head_entry: Option<&Value>) -> bool {
+    for record in ls_files_stdout.split('\0') {
+        let Some((meta, listed_path)) = record.split_once('\t') else {
+            continue;
+        };
+        if listed_path != path {
+            continue;
+        }
+        let parts: Vec<&str> = meta.split(' ').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let (mode, oid, stage) = (parts[0], parts[1], parts[2]);
+        if stage != "0" {
+            return true;
+        }
+        let Some(entry) = head_entry else {
+            return true;
+        };
+        return entry["mode"].as_str() != Some(mode) || entry["oid"].as_str() != Some(oid);
+    }
+    false
+}
+
+pub fn sr_match_superseded(
+    revisions: &[String],
+    cat_file_stdout: &str,
+    oid: &str,
+) -> Option<Value> {
+    for (rev, line) in revisions.iter().zip(cat_file_stdout.lines()) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 2 && fields[1] == "blob" && fields[0] == oid {
+            let oid_short: String = oid.chars().take(12).collect();
+            let rev_short: String = rev.chars().take(12).collect();
+            return Some(json!({
+                "kind": "superseded",
+                "evidence": format!("blob {oid_short} is committed at {rev_short}"),
+            }));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipts_and_acceptance_validation() {
+        assert_eq!(receipt_relative_path(&json!("a/b.py")).unwrap(), "a/b.py");
+        assert!(receipt_relative_path(&json!("../x")).is_err());
+        assert!(receipt_relative_path(&json!("/etc/passwd")).is_err());
+
+        let rec = da_gate_record(
+            &"a".repeat(40),
+            &"b".repeat(40),
+            &"c".repeat(40),
+            "pytest",
+            true,
+            &json!(1700000000),
+            "passed",
+            "passed",
+        )
+        .unwrap();
+        let proj = da_project_acceptance(
+            &json!({"checkpoint_sha": "b".repeat(40), "origin": {"acceptanceRecord": rec}}),
+            Some("pytest"),
+        );
+        assert_eq!(proj["status"], "verified");
+    }
+}

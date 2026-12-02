@@ -320,6 +320,9 @@ registerAction('aiCompressLog', () => {
 registerAction('previewLogClean', () => {
   if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.previewLogClean());
 });
+/* Artifacts panel lazy runtime: loaded on demand when a conversation has
+ * artifacts or the user opens an artifact/library view. */
+setRuntimeService('_loadArtifactsRuntime', () => import('./runtime/artifacts-runtime.generated.js'));
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 

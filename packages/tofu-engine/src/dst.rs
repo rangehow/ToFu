@@ -154,6 +154,7 @@ pub fn run_dst_simulation(config: DstConfig) -> Result<DstReport> {
         durability: Durability::Strict,
         encryption_key: key.clone(),
         block_cache_bytes: 512 * 1024, // Keep small in DST to exercise cache eviction too!
+        auto_maintenance: false,
     };
 
     let mut engine = TofuEngine::open_with_vfs(data_dir, vfs.clone(), make_cfg())?;
@@ -817,6 +818,7 @@ mod tests {
                 durability: Durability::Strict,
                 encryption_key: Some(key.clone()),
                 block_cache_bytes: 256 * 1024,
+                auto_maintenance: false,
             },
         )
         .unwrap();
@@ -857,6 +859,7 @@ mod tests {
                 durability: Durability::Strict,
                 encryption_key: Some(key),
                 block_cache_bytes: 256 * 1024,
+                auto_maintenance: false,
             },
         )
         .unwrap();

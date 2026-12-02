@@ -127,6 +127,14 @@ pub struct TreeVerifyStats {
     pub height: u8,
 }
 
+/// Extracts child `BlockId`s from a decoded B+Tree page (`Vec::new()` for leaf pages).
+pub(crate) fn extract_child_block_ids(raw: &[u8]) -> Result<Vec<BlockId>> {
+    match BTreeNode::decode(raw)? {
+        BTreeNode::Leaf(_) => Ok(Vec::new()),
+        BTreeNode::Internal(internal) => Ok(internal.children),
+    }
+}
+
 // ============================================================================
 // Internal Page Representation & Front-Coded Binary Codec
 // ============================================================================

@@ -910,6 +910,7 @@ pub struct PayloadSegmentStore {
     open_cache: RwLock<OpenSegmentCache>,
     read_handles: RwLock<ReadHandleCache>,
     deferred_retirement: Mutex<DeferredRetirement>,
+    store_format: Arc<crate::store_format::StoreFormatTracker>,
 }
 
 impl PayloadSegmentStore {
@@ -918,6 +919,16 @@ impl PayloadSegmentStore {
     }
 
     pub fn initialize_with_vfs(data_dir: &Path, vfs: Arc<dyn Vfs>) -> io::Result<Self> {
+        let store_format =
+            crate::store_format::StoreFormatTracker::initialize(data_dir, Arc::clone(&vfs))?;
+        Self::initialize_with_vfs_and_format(data_dir, vfs, store_format)
+    }
+
+    pub(crate) fn initialize_with_vfs_and_format(
+        data_dir: &Path,
+        vfs: Arc<dyn Vfs>,
+        store_format: Arc<crate::store_format::StoreFormatTracker>,
+    ) -> io::Result<Self> {
         let root = data_dir.join("payload-segments");
         vfs.create_dir(&root)?;
         sync_directory_barrier(vfs.as_ref(), data_dir)?;
@@ -927,6 +938,7 @@ impl PayloadSegmentStore {
             open_cache: RwLock::new(OpenSegmentCache::new()),
             read_handles: RwLock::new(ReadHandleCache::new(open_segment_read_handle_capacity())),
             deferred_retirement: Mutex::new(DeferredRetirement::default()),
+            store_format,
         })
     }
 
@@ -935,21 +947,45 @@ impl PayloadSegmentStore {
     }
 
     pub fn open_with_vfs(data_dir: &Path, vfs: Arc<dyn Vfs>) -> io::Result<Self> {
+        let loaded_format =
+            crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
+        let store_format = crate::store_format::StoreFormatTracker::from_loaded(
+            data_dir,
+            Arc::clone(&vfs),
+            loaded_format.clone(),
+        );
+        Self::open_with_vfs_and_format(data_dir, vfs, loaded_format.as_ref(), store_format)
+    }
+
+    pub(crate) fn open_with_vfs_and_format(
+        data_dir: &Path,
+        vfs: Arc<dyn Vfs>,
+        loaded_format: Option<&crate::store_format::StoreFormatManifest>,
+        store_format: Arc<crate::store_format::StoreFormatTracker>,
+    ) -> io::Result<Self> {
         let root = data_dir.join("payload-segments");
         if vfs.metadata(&root)? != FileKind::Directory {
             return Err(invalid_data("payload segment root is not a real directory"));
         }
-        // Declarative format refusal before the store value exists: a segment
-        // written by a newer engine fails the open as one typed error instead
-        // of a mid-read integrity failure. The scan reads only fixed-size
-        // headers; no payload, index or catalog is touched.
-        scan_segment_headers(data_dir, vfs.as_ref(), supported_segment_version())?;
+        // Declarative format refusal before the store value exists: use the O(1)
+        // `store-format.v1` watermark when present (zero segment opens on cold
+        // catalogs), falling back to header scanning only for legacy unmarked
+        // stores created before `store-format.v1`.
+        match loaded_format {
+            Some(manifest) => {
+                manifest.validate_segment_version(data_dir, supported_segment_version())?;
+            }
+            None => {
+                scan_segment_headers(data_dir, vfs.as_ref(), supported_segment_version())?;
+            }
+        }
         Ok(Self {
             root,
             vfs,
             open_cache: RwLock::new(OpenSegmentCache::new()),
             read_handles: RwLock::new(ReadHandleCache::new(open_segment_read_handle_capacity())),
             deferred_retirement: Mutex::new(DeferredRetirement::default()),
+            store_format,
         })
     }
 
@@ -1164,6 +1200,8 @@ impl PayloadSegmentStore {
             let trailer = encode_trailer(&header, &index, index_offset);
             file.write_all_at(index_offset + index.len() as u64, &trailer)?;
             sync_all_barrier(file.as_mut())?;
+            self.store_format
+                .record_segment_version(version, &destination)?;
             self.vfs.rename(&temporary, &destination)?;
             sync_directory_barrier(self.vfs.as_ref(), &self.root)
         })();
@@ -1218,8 +1256,9 @@ impl PayloadSegmentStore {
             Some(handle) => handle,
             None => Arc::new(SharedReadFile::open(self.vfs.as_ref(), &path)?),
         };
+        let authority = self.root.parent().unwrap_or(&self.root);
         let (metadata, entries) = self.read_through(segment_id, &handle, |file| {
-            verify_segment_framing(segment_id, file)
+            verify_segment_framing(authority, &path, segment_id, file)
         })?;
         #[cfg(test)]
         read_path_counters::note_index_read(entries.len() * INDEX_ENTRY_BYTES);
@@ -1243,6 +1282,8 @@ enum SegmentHandleUse {
 }
 
 fn verify_segment_framing(
+    authority: &Path,
+    path: &Path,
     segment_id: Uuid,
     file: &SharedReadFile,
 ) -> io::Result<(PayloadSegmentMetadata, Vec<IndexEntry>)> {
@@ -1256,6 +1297,21 @@ fn verify_segment_framing(
     }
     let mut header = [0_u8; HEADER_BYTES];
     file.read_exact_at(0, &mut header)?;
+    if &header[..8] == HEADER_MAGIC {
+        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let supported = supported_segment_version();
+        if version > supported {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                UnsupportedBlockFormat::payload_segment(
+                    authority.to_path_buf(),
+                    path.to_path_buf(),
+                    version,
+                    supported,
+                ),
+            ));
+        }
+    }
     let (version, stored_id, block_count, payload_bytes) = decode_header(&header)?;
     if stored_id != segment_id || block_count == 0 || block_count as usize > MAX_SEGMENT_BLOCKS {
         return Err(invalid_data(
@@ -2789,6 +2845,53 @@ mod tests {
                 .any(|path| path == Path::new("/data")),
             "the open guard scanned the data root"
         );
+    }
+
+    /// With `store-format.v1` present, opening a store with 64 cold v2
+    /// segments costs O(1) — one open and one read of the format watermark,
+    /// zero segment opens, and zero directory listings — while still refusing
+    /// an older engine with `UnsupportedBlockFormat` before touching payloads.
+    #[test]
+    fn store_format_watermark_keeps_cold_segment_open_o1_and_fail_closed() {
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let store = BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        let segments = store.payload_segment_store().unwrap();
+        for index in 0..64_u8 {
+            let payload = vec![b'a' + (index % 26); 4096];
+            let id = BlockId::for_payload(&payload);
+            segments
+                .create(Uuid::from_u128(index as u128 + 100), vec![id], |_| {
+                    Ok(payload.clone())
+                })
+                .unwrap();
+        }
+        drop(store);
+
+        vfs.arm_fault(None).unwrap();
+        let (reopened, (opens, reads)) = count_read_io_for_test(&vfs, || {
+            PayloadSegmentStore::open_with_vfs(Path::new("/data"), vfs.clone())
+        });
+        assert!(reopened.is_ok());
+        assert_eq!((opens, reads), (1, 1), "cold open must be O(1)");
+        assert!(
+            vfs.directory_reads().unwrap().is_empty(),
+            "O(1) watermark open must not list any directory"
+        );
+
+        vfs.arm_fault(None).unwrap();
+        let (refused, (opens, reads)) = count_read_io_for_test(&vfs, || {
+            with_supported_segment_version_for_test(1, || {
+                PayloadSegmentStore::open_with_vfs(Path::new("/data"), vfs.clone())
+            })
+        });
+        let error = refused.err().expect("v1 engine must refuse v2 segments");
+        let refusal = unsupported_block_format(&error).expect("typed open refusal");
+        assert_eq!(refusal.found_version(), COMPRESSED_SEGMENT_VERSION);
+        assert_eq!(refusal.supported_version(), 1);
+        assert_eq!((opens, reads), (1, 1));
+        assert!(vfs.directory_reads().unwrap().is_empty());
     }
 
     #[test]

@@ -1026,6 +1026,9 @@ pub struct BlockStore {
     /// Per hash shard, the overflow leaves holding renames or unlinks that no
     /// directory barrier covers yet (`sync_block_shard`, `sync_copy_shard`).
     unbarriered_overflow_leaves: [Mutex<UnbarrieredLeaves>; 256],
+    /// Monotonic O(1) store-format watermark (`<data_dir>/store-format.v1`)
+    /// shared with `PayloadSegmentStore`.
+    store_format: Arc<crate::store_format::StoreFormatTracker>,
 }
 
 /// Overflow leaves of one hash shard awaiting a directory barrier. Each note
@@ -1294,7 +1297,7 @@ impl UnsupportedBlockFormat {
         Self::CODE
     }
 
-    fn loose_block(
+    pub(crate) fn loose_block(
         authority: PathBuf,
         block: PathBuf,
         found_version: u32,
@@ -1881,8 +1884,13 @@ impl BlockStore {
         let root = data_dir.join("blocks");
         vfs.create_dir(&root)?;
         sync_directory_barrier(vfs.as_ref(), data_dir)?;
-        let payload_segments =
-            PayloadSegmentStore::initialize_with_vfs(data_dir, Arc::clone(&vfs))?;
+        let store_format =
+            crate::store_format::StoreFormatTracker::initialize(data_dir, Arc::clone(&vfs))?;
+        let payload_segments = PayloadSegmentStore::initialize_with_vfs_and_format(
+            data_dir,
+            Arc::clone(&vfs),
+            Arc::clone(&store_format),
+        )?;
         let read_hints =
             crate::payload_hints::PayloadHints::new(payload_segments.routing_budget_bytes());
         let overflowed_shards = [const { AtomicBool::new(false) }; 256];
@@ -1924,6 +1932,7 @@ impl BlockStore {
             overflowed_shards,
             published_overflow_leaves: Mutex::new(HashSet::new()),
             unbarriered_overflow_leaves: [const { Mutex::new(UnbarrieredLeaves::new()) }; 256],
+            store_format,
         })
     }
 
@@ -1937,15 +1946,31 @@ impl BlockStore {
             return Err(invalid_data("blocks root is not a real directory"));
         }
         // Declarative format refusal before any catalog, segment or payload
-        // read: an engine that predates a block format must answer one typed
-        // open error, never half-read the store and fail as corruption. The
-        // scan reads only 16-byte loose-block headers; no store exists yet, so
-        // the refused open leaves no partially initialized reader behind.
-        scan_loose_block_headers(data_dir, vfs.as_ref(), supported_block_version())?;
+        // read: check the O(1) `store-format.v1` watermark when present (one
+        // open + one 1024-byte read, never walking cold shards or segments),
+        // and fall back to scanning loose block headers only for legacy
+        // unmarked stores created before `store-format.v1`.
+        let loaded_format =
+            crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
+        match &loaded_format {
+            Some(manifest) => {
+                manifest.validate_loose_block_version(data_dir, supported_block_version())?;
+            }
+            None => {
+                scan_loose_block_headers(data_dir, vfs.as_ref(), supported_block_version())?;
+            }
+        }
+        let store_format = crate::store_format::StoreFormatTracker::from_loaded(
+            data_dir,
+            Arc::clone(&vfs),
+            loaded_format.clone(),
+        );
         let payload_segments = match vfs.metadata(&data_dir.join("payload-segments")) {
-            Ok(FileKind::Directory) => Some(PayloadSegmentStore::open_with_vfs(
+            Ok(FileKind::Directory) => Some(PayloadSegmentStore::open_with_vfs_and_format(
                 data_dir,
                 Arc::clone(&vfs),
+                loaded_format.as_ref(),
+                Arc::clone(&store_format),
             )?),
             Ok(FileKind::File) => return Err(invalid_data("payload segment root is a file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -1998,6 +2023,7 @@ impl BlockStore {
             overflowed_shards,
             published_overflow_leaves: Mutex::new(HashSet::new()),
             unbarriered_overflow_leaves: [const { Mutex::new(UnbarrieredLeaves::new()) }; 256],
+            store_format,
         })
     }
 
@@ -3795,6 +3821,7 @@ impl BlockStore {
     ) -> Result<u64, LooseWriteFailure> {
         let temporary = new_temporary_block_path(directory);
         let encoded = encoded_block(id, payload).map_err(LooseWriteFailure::Failed)?;
+        let block_version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
         let write_result = (|| {
             let mut file = self
                 .vfs
@@ -3810,6 +3837,9 @@ impl BlockStore {
             file.write_all_at(0, &encoded)
                 .map_err(LooseWriteFailure::Failed)?;
             sync_all_barrier(file.as_mut()).map_err(LooseWriteFailure::Failed)?;
+            self.store_format
+                .record_loose_block_version(block_version, destination)
+                .map_err(LooseWriteFailure::Failed)?;
             self.vfs
                 .rename(&temporary, destination)
                 .map_err(LooseWriteFailure::naming)
@@ -4198,14 +4228,19 @@ impl BlockStore {
         }
         // Opening and framing I/O never hold the cache mutex. Racing opens may
         // share the winner's verified handle; unused descriptors drop here.
-        let file = match crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &self.path(source)) {
+        let primary_path = self.path(source);
+        let (file, source_path) = match crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &primary_path) {
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
                     && self.shard_overflowed(source.0[0]) =>
             {
-                crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &self.overflow_path(source))?
+                let overflow_path = self.overflow_path(source);
+                (
+                    crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &overflow_path)?,
+                    overflow_path,
+                )
             }
-            opened => opened?,
+            opened => (opened?, primary_path),
         };
         let file_len = file.len()?;
         if file_len < MIN_BLOCK_FILE_BYTES || file_len > MAX_BLOCK_FILE_BYTES {
@@ -4217,6 +4252,14 @@ impl BlockStore {
             return Err(invalid_data("history payload source witness mismatch"));
         }
         let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let supported = supported_block_version();
+        if version > supported {
+            let authority = self.root.parent().unwrap_or(&self.root).to_path_buf();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                UnsupportedBlockFormat::loose_block(authority, source_path, version, supported),
+            ));
+        }
         if u32::from_le_bytes(header[12..16].try_into().unwrap()) != source_bytes {
             return Err(invalid_data("history payload source witness mismatch"));
         }
@@ -5145,6 +5188,19 @@ impl BlockStore {
             return Err(invalid_data("block magic mismatch"));
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let supported = supported_block_version();
+        if version > supported {
+            let authority = self.root.parent().unwrap_or(&self.root).to_path_buf();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                UnsupportedBlockFormat::loose_block(
+                    authority,
+                    path.to_path_buf(),
+                    version,
+                    supported,
+                ),
+            ));
+        }
         let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         match version {
             FORMAT_VERSION => {
@@ -6999,7 +7055,12 @@ mod tests {
         assert_eq!(reopened.read_block_for_test(id).unwrap(), payload);
     }
 
-    /// The current engine still refuses a format newer than the one it reads.
+    /// The current engine still refuses a format newer than the one it reads:
+    /// 1. At open in O(1) when `store-format.v1` records the newer version;
+    /// 2. At open via header-scan fallback for legacy unmarked stores without
+    ///    `store-format.v1`;
+    /// 3. At read time with the same typed `UnsupportedBlockFormat` error if a
+    ///    synthetic future `.blk` file bypasses `store-format.v1`.
     #[test]
     fn the_open_guard_refuses_a_block_format_newer_than_this_engine() {
         let directory = tempfile::tempdir().unwrap();
@@ -7012,9 +7073,50 @@ mod tests {
         encoded[8..12].copy_from_slice(&future.to_le_bytes());
         std::fs::write(&path, &encoded).unwrap();
 
+        // Synthetic future block injected behind an older store-format.v1 is
+        // still refused with typed UnsupportedBlockFormat on read.
+        let reopened = BlockStore::open(directory.path()).unwrap();
+        reopened.set_cache_capacity_bytes(0).unwrap();
+        let read_error = reopened.get(id).unwrap_err();
+        let read_refusal = unsupported_block_format(&read_error).expect("typed read refusal");
+        assert_eq!(read_refusal.found_version(), future);
+        assert_eq!(read_refusal.supported_version(), MAX_SUPPORTED_BLOCK_VERSION);
+        drop(reopened);
+
+        // When a future engine writes `store-format.v1`, open refuses in O(1).
+        let witness = path
+            .strip_prefix(directory.path())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        crate::store_format::write_manifest_for_test(
+            directory.path(),
+            &RealVfs,
+            &crate::store_format::StoreFormatManifest {
+                generation: 2,
+                max_loose_block_version: future,
+                max_segment_version: FORMAT_VERSION,
+                witness_block_path: witness,
+                witness_segment_path: String::new(),
+            },
+        )
+        .unwrap();
         let error = BlockStore::open(directory.path())
             .err()
-            .expect("the current engine refuses a newer format");
+            .expect("the current engine refuses a newer format via store-format.v1");
+        let refusal = unsupported_block_format(&error).expect("typed open refusal");
+        assert_eq!(refusal.found_version(), future);
+        assert_eq!(refusal.supported_version(), MAX_SUPPORTED_BLOCK_VERSION);
+        assert_eq!(refusal.block_path(), path.as_path());
+
+        // Legacy unmarked store (without store-format.v1) falls back to header
+        // scan and refuses at open too.
+        std::fs::remove_file(directory.path().join(crate::store_format::STORE_FORMAT_FILE))
+            .unwrap();
+        let error = BlockStore::open(directory.path())
+            .err()
+            .expect("the current engine refuses an unmarked newer format");
         let refusal = unsupported_block_format(&error).expect("typed open refusal");
         assert_eq!(refusal.found_version(), future);
         assert_eq!(refusal.supported_version(), MAX_SUPPORTED_BLOCK_VERSION);
@@ -11199,8 +11301,10 @@ mod tests {
         assert_staging_file_is_collected(&store, &payload, ".new-");
     }
 
-    /// At-rest encryption re-encrypts every loose publication through its own
-    /// staging file beside the destination; an interrupted one is collected.
+    /// With v2 at-rest encryption, renaming `.new-<uuid>` -> `<id>.blk` does
+    /// zero re-encryption so an interrupted encrypted write leaves only the
+    /// loose writer's `.new-<uuid>` staging file; any legacy v1 `.new-ren-<uuid>`
+    /// staging file left beside a shard is also still collected.
     #[test]
     fn staging_files_left_by_the_at_rest_rename_are_collected() {
         let encrypted_store = |vfs: &DeterministicVfs| {
@@ -11214,8 +11318,30 @@ mod tests {
             BlockStore::initialize_with_vfs(Path::new("/data"), Arc::new(encrypting)).unwrap()
         };
         let payload = b"interrupted inside the at-rest rename".to_vec();
-        let (_vfs, store) =
+        let (vfs, store) =
             leave_writer_staging_file(encrypted_store, |store| store.put_loose(&payload).map(drop));
+        assert_staging_file_is_collected(&store, &payload, ".new-");
+
+        // Legacy v1 `.new-ren-<hyphenated uuid>` staging files remain collectible.
+        let shard = store
+            .root
+            .join(&BlockId::for_payload(&payload).to_hex()[..2]);
+        let legacy_staging = shard.join(crate::vfs::hyphenated_temporary_name(
+            ".new-ren-",
+            Uuid::new_v4(),
+        ));
+        let mut legacy = vfs
+            .open(
+                &legacy_staging,
+                OpenRequest {
+                    write: true,
+                    create_new: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        legacy.write_all_at(0, b"legacy-reencrypt-temp").unwrap();
+        drop(legacy);
         assert_staging_file_is_collected(&store, &payload, ".new-ren-");
     }
 

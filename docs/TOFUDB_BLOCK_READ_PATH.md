@@ -71,37 +71,32 @@ while keeping exact BLAKE3/CRC32C verification and full backward compatibility
 with v1 loose blocks and v1 payload segments.
 
 An authority's block store opens through `BlockStore::open_with_vfs`, which
-first scans every loose block header (`blocks/` and
-`blocks-overflow/`, one 16-byte magic/version/length read per file, never a
-payload byte). A block version above `MAX_SUPPORTED_BLOCK_VERSION`
-(`COMPRESSED_BLOCK_VERSION`) fails the open with the typed
-`UnsupportedBlockFormat` refusal (`code() == "unsupported_block_format"`),
-naming the authority path, block path, found version and supported version,
-before any catalog or payload read. The refusal is an `InvalidData` error, so
-the storage.v2 daemon keeps its shared non-retryable `database_integrity`
-startup verdict, while the diagnostic tells the operator to upgrade the engine
-or restore the authority from a backup written by this engine version. This
-guard exists for engines that predate a format: `FORMAT_VERSION` stays 1 and
-v2 writes and reads are unchanged. The scan runs before the store value is
-constructed, so a refused open leaves no partially initialized reader, cache
-or payload result.
+reads the O(1) durable two-slot format watermark `<data_dir>/store-format.v1`
+(one `Open` + one 1024-byte `Read`, never walking `blocks/`,
+`blocks-overflow/`, or `payload-segments/`). Before publishing the first loose
+block or payload segment whose format version exceeds the recorded watermark,
+the writer atomically updates the alternating inactive slot of
+`store-format.v1` and syncs it so a newer-format file is never visible without
+the watermark recording it. A recorded block or segment version above
+`MAX_SUPPORTED_BLOCK_VERSION` / `MAX_SUPPORTED_SEGMENT_VERSION` fails the open
+immediately with the typed `UnsupportedBlockFormat` refusal
+(`code() == "unsupported_block_format"`), naming the authority path, witness
+file path, found version and supported version, before any catalog or payload
+read. The refusal is an `InvalidData` error, so the storage.v2 daemon keeps its
+shared non-retryable `database_integrity` startup verdict, while the diagnostic
+tells the operator to upgrade the engine or restore the authority from a backup
+written by this engine version.
 
-A payload-segment store opens through `PayloadSegmentStore::open_with_vfs`,
-which likewise reads one 48-byte `TDBSEG01` header per `<uuid>.pseg` under
-`payload-segments/` (magic, version, segment identity, block count, index
-stride and payload bytes) and never a payload or index byte. A segment version
-above `MAX_SUPPORTED_SEGMENT_VERSION` (`COMPRESSED_SEGMENT_VERSION`) fails the
-open with the same typed `UnsupportedBlockFormat` refusal, naming the authority
-path, the segment path, the found and supported versions and the
-upgrade-or-restore remedy. The scan runs before the segment store value is
-constructed, lists only `payload-segments/` (never the data root) and skips
-`.new-*` staging files that are not segments yet. It is paid on every open in
-addition to the loose-block scan: one open plus one fixed-size header read per
-segment file. Measured on 2026-12-01 in a local ext4 temp directory with
-header-only segment files and a warm page cache (unoptimized test build): 2,000
-files 68 ms, 10,000 files 183 ms, 50,000 files 624 ms. The cost is the directory
-listing plus one open and one 48-byte read per file; a newer segment stops the
-scan at that file.
+For legacy unmarked authorities created before `store-format.v1` existed,
+`BlockStore::open_with_vfs` and `PayloadSegmentStore::open_with_vfs` fall back
+to scanning loose block headers (`blocks/` and `blocks-overflow/`, 16-byte
+header per `.blk`) and segment headers (`payload-segments/`, 48-byte header per
+`.pseg`). Individual loose-block, history-source, and payload-segment read paths
+also return the same typed `UnsupportedBlockFormat` refusal if an unsupported
+file header is ever encountered directly. `FORMAT_VERSION` stays 1, v2 writes
+and reads are unchanged, and a refused open runs before any store value is
+constructed so it leaves no partially initialized reader, cache or payload
+result.
 
 Positioned source-read timers also include the small framing reads at open;
 source-file wait timers belong only to the cursor fallback. Other VFS and

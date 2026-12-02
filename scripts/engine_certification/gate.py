@@ -105,7 +105,7 @@ def snapshot_authority(source: Path, target: Path) -> None:
     for name in ('payload-segments', 'blocks'):
         if (source / name).is_dir():
             shutil.copytree(source / name, target / name, copy_function=os.link)
-    for name in ('CONTROL', 'LOCK', 'payload-read-hints.cache'):
+    for name in ('CONTROL', 'LOCK', 'payload-read-hints.cache', 'store-format.v1'):
         if (source / name).exists():
             shutil.copy2(source / name, target / name)
     for wal in source.glob('*.wal'):
@@ -355,7 +355,8 @@ class Certification:
         result = json.loads(out.read_text()) if rc == 0 and out.exists() else {}
         ok = rc == 0 and result.get('build_info', {}).get('source_sha256') == result.get('source_sha256')
         self._record('build', started, at, ok, argv=argv, rc=rc, log=log,
-                     compile_seconds=result.get('compile_seconds'), source_sha256=result.get('source_sha256'))
+                     compile_seconds=result.get('compile_seconds'), source_sha256=result.get('source_sha256'),
+                     companions=result.get('companions'))
         return Path(result['binary']) if ok else None
 
     def certify(self, check_id: str, candidate: Path, output: Path, extra: dict) -> bool:

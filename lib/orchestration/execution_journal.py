@@ -10,10 +10,9 @@ from __future__ import annotations
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-import hashlib
-import json
 import threading
 
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.graph import FlowEventDeliveryError
 from lib.orchestration.events import EXECUTION_JOURNAL_EVENT_TYPES
 from lib.orchestration.runner_result import (
@@ -65,8 +64,7 @@ class JournalRecovery:
 
 
 def fingerprint(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
-                                    allow_nan=False, separators=(',', ':')).encode()).hexdigest()
+    return _rust_call('journal.fingerprint', {'value': value}, strict_json=True)
 
 
 def encode_agent_result(value) -> dict:
@@ -132,14 +130,11 @@ class ExecutionJournal:
                 raise RecoveryRefused('Prepared agent correlation requires an exact map')
             copied = deepcopy(preparations or {})
             for key, event in copied.items():
-                if (not isinstance(event, dict) or set(event) != {'type', 'key', 'kind',
-                        'input_hash', 'invocation_id', 'invocation_completion'}
-                        or not isinstance(key, str) or not key or event.get('key') != key
-                        or event.get('type') != 'execution_effect_prepared' or event.get('kind') != 'agent'
-                        or not isinstance(event.get('input_hash'), str) or len(event['input_hash']) != 64
-                        or any(c not in '0123456789abcdef' for c in event['input_hash'])
-                        or _invocation_locator(event) is None or completion_binding(event) is None):
+                if not isinstance(key, str) or completion_binding(event) is None:
                     raise RecoveryRefused('Prepared agent correlation is incomplete')
+                _rust_call('journal.validate_prepared_agent_entry', {
+                    'key': key, 'event': event,
+                })
             root._agent_preparations = copied
             root._agent_dispatch = dispatch
 
@@ -225,9 +220,11 @@ class ExecutionJournal:
         with self._root._lock:
             slot = (kind, str(node_id), iteration)
             self._counts[slot] += 1
-            # JSON tuple framing avoids collisions from IDs containing ':' or '/'.
-            return json.dumps([self._scope, *slot, self._counts[slot]],
-                              ensure_ascii=False, separators=(',', ':'))
+            return _rust_call('journal.format_identity', {
+                'scope': self._scope, 'kind': kind,
+                'node_id': str(node_id), 'iteration': int(iteration),
+                'count': self._counts[slot],
+            })
 
     def child(self, node_id: str):
         return ExecutionJournal(None, scope=self.identity('subflow', node_id),
@@ -418,132 +415,43 @@ class ExecutionJournal:
 
 def _invocation_locator(event):
     """A stored locator is evidence to query, never authorization to rerun a child."""
-    if 'invocation_id' not in event:
+    if not isinstance(event, dict) or 'invocation_id' not in event:
         return None
-    value = event['invocation_id']
-    if event.get('kind') != 'agent' or not isinstance(value, str) or not value or len(value) > 512:
-        raise RecoveryRefused('Execution invocation locator is invalid')
-    return value
+    return _rust_call('journal.validate_invocation_locator', {
+        'event': {'kind': event.get('kind'), 'invocation_id': event['invocation_id']},
+    })
 
 
 def _read_segment(events: list[dict], *, definition: dict, initial_context: str,
                   prior_records=None, reconcile_agent=None):
-    """Validate a complete journal, returning receipts and an incomplete seed's parent.
-
-    Event sequences belong to the store. Receipt identities belong here; never
-    infer completion from UI step previews or successful tool admission.
-    """
-    starts = [event for event in events if event.get('type') == 'execution_journal_start']
-    if len(starts) != 1:
-        raise RecoveryRefused('Run has no unambiguous execution journal')
-    header = starts[0]
-    if ('launch_metadata' in header or 'launch_metadata_hash' in header) and (
-            not isinstance(header.get('launch_metadata'), dict)
-            or header.get('launch_metadata_hash') != fingerprint(header['launch_metadata'])):
-        raise RecoveryRefused('Execution launch metadata does not match its witness')
-    if (header.get('version') != JOURNAL_VERSION
-            or header.get('definition_hash') != fingerprint(definition)
-            or header.get('input_hash') != fingerprint(initial_context)):
-        raise RecoveryRefused('Execution journal version or definition/input does not match')
-    records, pending, prepared = deepcopy(prior_records or {}), {}, {}
-    ready = False
-    seen_header = False
-    for event in events:
-        kind = event.get('type')
-        if kind not in JOURNAL_EVENTS:
-            continue
-        if kind == 'execution_journal_start':
-            seen_header = True
-            continue
-        if not seen_header:
-            raise RecoveryRefused('Execution journal precedes its header')
-        if kind == 'execution_journal_ready':
-            if ready or event.get('seed_count') != len(records) or event.get('seed_hash') != fingerprint(records):
-                raise RecoveryRefused('Incomplete or conflicting recovery seed')
-            ready = True
-            continue
-        if kind == 'execution_account_frontier':
-            if not ready:
-                raise RecoveryRefused('Execution account precedes ready admission')
-            # The domain launch owner validates its binding and complete stream.
-            from lib.agent_core.account_frontier import validate_frontier
-            try: validate_frontier(event.get('frontier'))
+    """Validate a complete journal segment via Rust, then verify boundary schemas."""
+    parsed = _rust_call('journal.read_segment', {
+        'events': events,
+        'definition': definition,
+        'initial_context': initial_context,
+        'prior_records': prior_records,
+    })
+    account_frontiers = parsed.get('account_frontiers') or ()
+    if account_frontiers:
+        from lib.agent_core.account_frontier import validate_frontier
+        for frontier in account_frontiers:
+            try:
+                validate_frontier(frontier)
             except ValueError as exc:
                 raise RecoveryRefused('Execution account frontier is invalid') from exc
-            continue
-        key = event.get('key')
-        if not isinstance(key, str) or not key:
-            raise RecoveryRefused('Execution receipt is missing its identity')
-        receipt_kind = event.get('kind')
-        if receipt_kind not in ('agent', 'human', 'definition'):
-            raise RecoveryRefused('Unknown execution receipt kind')
-        if kind == 'execution_effect_prepared':
-            if (not ready or receipt_kind != 'agent' or key in prepared
-                    or key in pending or key in records):
-                raise RecoveryRefused('Conflicting execution preparation')
-            from lib.orchestration.invocation_recovery import completion_binding
-            locator, binding = _invocation_locator(event), completion_binding(event)
-            if (locator is None) != (binding is None):
-                raise RecoveryRefused('Execution preparation has incomplete invocation identity')
-            prepared[key] = {field: deepcopy(event[field]) for field in (
-                'type', 'key', 'kind', 'input_hash', 'invocation_id', 'invocation_completion')
-                if field in event}
-            continue
-        if kind == 'execution_effect_started':
-            preparation = prepared.pop(key, None)
-            if preparation is not None and any(event.get(field) != value for field, value in preparation.items()
-                                               if field != 'type'):
-                raise RecoveryRefused('Execution admission changed its preparation')
-            if not ready or key in pending or key in records:
-                raise RecoveryRefused('Conflicting execution admission')
-            from lib.orchestration.invocation_recovery import completion_binding
-            _invocation_locator(event)
-            completion_binding(event)
-            pending[key] = {field: deepcopy(event[field]) for field in (
-                'type', 'key', 'kind', 'input_hash', 'invocation_id', 'invocation_completion')
-                if field in event}
-        else:
-            if not ready and prior_records is not None:
-                raise RecoveryRefused('Same-log continuation cannot replace its seed')
-            record = {field: event.get(field) for field in ('kind', 'input_hash', 'result')}
-            invocation_id = _invocation_locator(event)
-            if invocation_id is not None:
-                record['invocation_id'] = invocation_id
-            from lib.orchestration.invocation_recovery import completion_binding
-            binding = completion_binding(event)
-            if binding is not None:
-                record['invocation_completion'] = binding
-            from lib.orchestration.recovery_account import receipt_account
-            account = receipt_account(event)
+    records = parsed['records']
+    if records:
+        from lib.orchestration.recovery_account import receipt_account
+        for record in records.values():
+            account = receipt_account(record)
             if account is not None:
                 record['execution_account'] = account
-            if key in records:
-                raise RecoveryRefused('Duplicate execution result')
-            if ready:
-                admission = pending.pop(key, None)
-                expected = {field: value for field, value in record.items()
-                            if field not in ('result', 'execution_account')}
-                if admission is None or {
-                        field: value for field, value in admission.items() if field not in ('type', 'key')
-                        } != expected:
-                    raise RecoveryRefused('Execution result has no matching admission')
-            if not ready and event.get('inherited') is not True:
-                raise RecoveryRefused('Uncommitted recovery seed')
             if record['kind'] == 'agent':
                 decode_agent_result(record['result'])
-            records[key] = record
-    if not ready:
-        if prior_records is not None:
-            return JournalRecovery(records, {})
-        parent = header.get('parent_run_id')
-        if parent == '' and not records and not pending:
-            # Versioned admission protocol proves no effect can precede ready.
-            return JournalRecovery({}, {})
-        if not isinstance(parent, str) or not parent:
-            raise RecoveryRefused('Execution journal initialization did not commit')
-        return JournalRecovery({}, {}, parent)
+    if not parsed['ready']:
+        return JournalRecovery(records, {}, parsed.get('parent_run_id') or '')
     unresolved = {}
-    for key, admission in pending.items():
+    for key, admission in parsed['pending'].items():
         if admission['kind'] != 'agent':
             continue
         record = (reconcile_agent(deepcopy(admission))
@@ -560,36 +468,20 @@ def _read_segment(events: list[dict], *, definition: dict, initial_context: str,
         receipt_account(record)
         decode_agent_result(record['result'])
         records[key] = deepcopy(record)
-    return JournalRecovery(records, unresolved, prepared_agents={key: value for key, value in prepared.items()
-        if 'invocation_completion' in value})
+    return JournalRecovery(records, unresolved, prepared_agents=parsed['prepared'])
 
 
 def inspect_journal(events: list[dict], *, definition: dict, initial_context: str,
                  reconcile_agent=None):
-    """Validate history without turning an absent completion into replay authority.
-
-    An optional resolver returns None only for an absent completion. Invalid or
-    inaccessible evidence raises; inspection must not convert failures to pending.
-    """
-    starts = [i for i, e in enumerate(events) if e.get('type') == 'execution_journal_start']
-    if starts and events[starts[0]].get('continuation') is True:
-        raise RecoveryRefused('Continuation has no preceding journal authority')
-    if len(starts) <= 1:
-        return _read_segment(events, definition=definition, initial_context=initial_context,
-                             reconcile_agent=reconcile_agent)
-    if any(e.get('type') in JOURNAL_EVENTS for e in events[:starts[0]]):
-        raise RecoveryRefused('Execution journal precedes its header')
+    """Validate history without turning an absent completion into replay authority."""
+    segments = _rust_call('journal.split_segments', {'events': events})
     records = None
-    for index, start in enumerate(starts):
-        end = starts[index + 1] if index + 1 < len(starts) else len(events)
-        segment = events[start:end]
-        if index and segment[0].get('continuation') is not True:
-            raise RecoveryRefused('Conflicting continuation header')
-        evidence = _read_segment(segment, definition=definition,
-            initial_context=initial_context, prior_records=records, reconcile_agent=reconcile_agent)
-        if evidence.parent_run_id or index == len(starts) - 1:
+    for index, segment in enumerate(segments):
+        evidence = _read_segment(
+            segment, definition=definition, initial_context=initial_context,
+            prior_records=records, reconcile_agent=reconcile_agent)
+        if evidence.parent_run_id or index == len(segments) - 1:
             return evidence
-        # An unresolved previous generation cannot be hidden by a later header.
         records, _ = evidence.settled()
     raise RecoveryRefused('Run has no execution journal')
 

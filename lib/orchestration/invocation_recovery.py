@@ -8,6 +8,7 @@ from copy import deepcopy
 import json
 import uuid
 
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.execution_journal import RecoveryRefused, decode_agent_result
 from lib.tasks_pkg.invocation_registration import INVOCATION_COMPLETION_FIELD
 
@@ -18,28 +19,9 @@ FIELD = INVOCATION_COMPLETION_FIELD
 
 def completion_binding(event):
     """Validate a closed witness without interpreting a locator as authority."""
-    if 'invocation_completion' not in event:
+    if not isinstance(event, dict) or 'invocation_completion' not in event:
         return None
-    binding = event['invocation_completion']
-    identity = binding.get('identity') if isinstance(binding, dict) else None
-    if (not isinstance(binding, dict) or set(binding) not in (
-            {'format', 'nonce', 'identity'}, {'format', 'nonce', 'identity', 'account_root_task_id'})
-            or binding['format'] != FORMAT or not isinstance(binding['nonce'], str)
-            or len(binding['nonce']) != 32 or any(c not in '0123456789abcdef' for c in binding['nonce'])
-            or not isinstance(identity, dict) or set(identity) != {
-                'user_id', 'conversation_id', 'parent_task_id', 'child_task_id', 'archive_scope'}
-            or type(identity['user_id']) is not int or identity['user_id'] < 1
-            or any(not isinstance(identity[key], str) or not identity[key] or len(identity[key]) > 512
-                   for key in ('conversation_id', 'parent_task_id', 'child_task_id'))
-            or event.get('kind') != 'agent'
-            or identity['child_task_id'] != event.get('invocation_id')
-            or identity['archive_scope'] != f"invocation:{identity['user_id']}:{identity['child_task_id']}"):
-        raise RecoveryRefused('Invalid registered invocation completion binding')
-    if 'account_root_task_id' in binding and (
-            not isinstance(binding['account_root_task_id'], str)
-            or not 0 < len(binding['account_root_task_id']) <= 512):
-        raise RecoveryRefused('Invalid invocation account root binding')
-    return deepcopy(binding)
+    return _rust_call('journal.completion_binding', {'event': event})
 
 
 def _record(client, identity):

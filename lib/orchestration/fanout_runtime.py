@@ -7,67 +7,32 @@ their independent invocation lifetime; this control explicitly joins its DAG.
 """
 from __future__ import annotations
 
-import json
 import threading
 import uuid
 
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.graph import FlowExecutionError, FlowEventDeliveryError
 from lib.orchestration.events import event_preview
-from lib.orchestration._role_specs import _validate_role_params
-from lib.swarm.planner import resolve_execution_order
 from lib.swarm.registry import resolve_spawnable_role
 from lib.swarm.types import SubTaskSpec, SubAgentResult
 
 
 def expansion_specs(text: str, *, maximum: int | None = None) -> list[SubTaskSpec]:
-    if len(text.encode('utf-8')) > 64 * 1024:
-        raise FlowExecutionError('fanout expansion exceeds 64 KiB')
-    try:
-        rows = json.loads(text)
-    except (ValueError, TypeError) as exc:
-        raise FlowExecutionError('fanout requires a JSON task array') from exc
-    if not isinstance(rows, list) or not rows:
-        raise FlowExecutionError('fanout requires a nonempty task array')
+    del maximum
+    if not isinstance(text, str):
+        raise FlowExecutionError('fanout requires a JSON task array')
+    rows = _rust_call('graph.validate_fanout_expansion_specs', {'text': text})
     specs = []
     for row in rows:
-        if not isinstance(row, dict) or set(row) - {
-                'id', 'role', 'objective', 'context', 'depends_on', 'model_override', 'tools'}:
-            raise FlowExecutionError('invalid fanout task fields')
-        identity = row.get('id')
-        if not isinstance(identity, str) or not identity.strip() or len(identity) > 128:
-            raise FlowExecutionError('fanout task requires a bounded id')
-        role = row.get('role', 'general')
-        objective = row.get('objective')
-        context = row.get('context', '')
-        deps = row.get('depends_on', [])
-        if (not isinstance(role, str) or not role or len(role) > 128
-                or not isinstance(objective, str) or not objective.strip()
-                or not isinstance(context, str) or len(context) > 4000
-                or not isinstance(deps, list)
-                or any(not isinstance(dep, str) for dep in deps)):
-            raise FlowExecutionError('invalid fanout task identity, context or dependencies')
+        role = row['role']
         if resolve_spawnable_role(role) != role:
             raise FlowExecutionError('fanout requires a registered delegatable role')
-        params = {key: row[key] for key in ('objective', 'model_override', 'tools') if key in row}
-        errors = []
-        _validate_role_params(role, identity, params, errors, [])
-        if errors:
-            raise FlowExecutionError('; '.join(map(str, errors)))
-        specs.append(SubTaskSpec(id=identity, role=role, objective=objective,
-                                context=context, depends_on=deps,
-                                model_override=row.get('model_override') or '',
-                                tools=row.get('tools'), max_retries=0))
-    identities = {spec.id for spec in specs}
-    objectives = {spec.objective.strip().lower() for spec in specs}
-    if len(objectives) != len(specs):
-        raise FlowExecutionError('fanout tasks must have distinct objectives')
-    if len(identities) != len(specs) or any(
-            dep not in identities for spec in specs for dep in spec.depends_on):
-        raise FlowExecutionError('fanout contains duplicate ids or unknown dependencies')
-    try:
-        resolve_execution_order(specs)
-    except ValueError as exc:
-        raise FlowExecutionError(str(exc)) from exc
+        specs.append(SubTaskSpec(
+            id=row['id'], role=role, objective=row['objective'],
+            context=row['context'], depends_on=row['depends_on'],
+            model_override=row['model_override'],
+            tools=row['tools'], max_retries=0,
+        ))
     return specs
 
 

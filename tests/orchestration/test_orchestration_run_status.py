@@ -120,8 +120,13 @@ def test_persistence_and_http_replay_use_canonical_terminal_predicate():
     assert 'runtime_mutation_service(owner_user_id).abort(task_id)' in \
         mutation_routes
     assert 'self._runtime, task_id, self.owner_user_id' in mutation_service
+    rust_lifecycle = open(os.path.join(
+        ROOT, 'packages/tofu-orchestration/src/lifecycle.rs'),
+        encoding='utf-8').read()
     assert 'is_terminal_run_status(status)' in mutation
-    assert 'is_terminal_run_status(status)' in outcome
+    assert 'is_terminal_run_status(' in outcome
+    assert 'is_terminal_run_status(&status)' in rust_lifecycle
     assert "status in {'done', 'error', 'aborted'}" not in outcome
-    assert "run_status_contract()['terminal']" in outcome_contract
+    assert "'lifecycle.outcome_contract'" in outcome_contract
+    assert 'TERMINAL_RUN_STATUSES' in rust_lifecycle
     assert 'register_orchestration_task_routes(' in route

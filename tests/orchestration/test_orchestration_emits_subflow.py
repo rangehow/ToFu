@@ -517,13 +517,16 @@ class ParallelVerdictChannelWarningTest(unittest.TestCase):
             ROOT / 'lib/orchestration/chat_flow_projection.py'
         ).read_text()
 
+        rust_specs = (
+            ROOT / 'packages/tofu-orchestration/src/specs.rs').read_text()
         self.assertIn('def parallel_verdict_channel_warnings(', topology)
         self.assertNotIn('def _parallel_verdict_channel_warnings(', validator)
         self.assertIn('VERIFIER_ROLES = frozenset(', roles)
-        self.assertIn('from lib.orchestration._role_axes import VERIFIER_ROLES', topology)
+        self.assertIn('_rust_bridge', topology)
+        self.assertIn('_rust_bridge', flow_projection)
         self.assertIn(
-            'from lib.orchestration._role_axes import VERIFIER_ROLES',
-            flow_projection,
+            'pub const VERIFIER_ROLES: &[&str] = &["critic", "reviewer", "virtual_user"];',
+            rust_specs,
         )
         self.assertIn('flow_emits_for_role,', adapter)
         self.assertIn('from lib.orchestration._role_axes import VERIFIER_ROLES', engine)
@@ -542,7 +545,7 @@ class ParallelVerdictChannelWarningTest(unittest.TestCase):
         ))
         self.assertEqual(
             sources.count("frozenset({'critic', 'reviewer', 'virtual_user'})"),
-            1,
+            0,
         )
         self.assertLess(topology.count('\n'), 110)
         self.assertLess(validator.count('\n'), 300)

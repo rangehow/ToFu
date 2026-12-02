@@ -83,8 +83,11 @@ def test_http_endpoint_interface_has_focused_physical_owners():
 
     assert 'class OrchestrationHttpEndpoint' in model
     assert 'class OrchestrationHttpEndpoint' not in facade
+    rust_contracts = (
+        ROOT / 'packages/tofu-orchestration/src/contracts.rs').read_text()
     assert 'ORCHESTRATION_HTTP_ENDPOINTS:' in registry
-    assert "'run-start': _endpoint(" in registry
+    assert "'contracts.http_endpoint_registry'" in registry
+    assert '"run-start".into()' in rust_contracts
     assert "'run-start': _endpoint(" not in facade
     assert 'def validate_orchestration_http_endpoints(' in validation
     assert 're.fullmatch(' not in facade
@@ -110,7 +113,10 @@ def test_http_endpoint_interface_has_focused_physical_owners():
     assert 'coverage mismatch' not in browser_contract
     assert 'ORCHESTRATION_CLIENT_METHODS' not in registry
     assert 'ORCHESTRATION_RESPONSE_OPTIONS' not in registry
-    assert 'definition_list_response_schema' in response_fields
+    rust_contracts = (
+        ROOT / 'packages/tofu-orchestration/src/contracts.rs').read_text()
+    assert "'contracts.response_required_fields'" in response_fields
+    assert 'definition_list_response_schema()' in rust_contracts
     assert 'definition_list_response_schema' not in browser_policy
     assert len(browser_contract.splitlines()) < 80
     assert len(browser_validation.splitlines()) < 55

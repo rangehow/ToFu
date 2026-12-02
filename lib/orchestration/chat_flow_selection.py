@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Final
 
 from lib.log import get_logger
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.errors import DefinitionServiceError
 
 
@@ -25,22 +26,14 @@ CHAT_FLOW_ENTRY_NONE: Final = ''
 CHAT_FLOW_BUILTINS: Final = frozenset({'autopilot'})
 
 
-def select_chat_flow_entry(
-    config: dict | None,
-) -> str:
-    """Project chat configuration into one engine entry kind.
-
-    Explicit selections always win. Goal Mode has one execution owner:
-    FlowExecutor. There is no rollout branch back into the retired standalone
-    virtual-user state machine.
-    """
-    config = config or {}
-    if (config.get('flowDefinition') or config.get('flowBuiltin')
-            or config.get('flowId')):
-        return CHAT_FLOW_ENTRY_SELECTED
-    if config.get('autopilot'):
-        return CHAT_FLOW_ENTRY_AUTOPILOT
-    return CHAT_FLOW_ENTRY_NONE
+def select_chat_flow_entry(config: dict | None) -> str:
+    """Project chat configuration into one engine entry kind."""
+    slim = {
+        k: config[k]
+        for k in ('flowDefinition', 'flowBuiltin', 'flowId', 'autopilot')
+        if isinstance(config, dict) and k in config
+    }
+    return _rust_call('chat.select_entry', {'config': slim})
 
 
 def resolve_chat_flow_definition(

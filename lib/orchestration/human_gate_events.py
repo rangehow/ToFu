@@ -1,40 +1,30 @@
-"""Canonical event constructors for orchestration human-gate lifecycle."""
+"""Canonical event constructors for orchestration human-gate lifecycle (Rust-backed)."""
 
 from __future__ import annotations
 
 from typing import Literal
 
-from lib.orchestration.events import event_preview
+from lib.orchestration._rust_bridge import call as _rust_call
 
-
-HumanGateResolution = Literal[
-    'approved', 'rejected', 'answered', 'cancelled',
-]
+HumanGateResolution = Literal['approved', 'rejected', 'answered', 'cancelled']
 
 
 def human_gate_notify_event(
     *, node_id: object, name: object, prompt: object,
 ) -> dict:
-    return {
-        'type': 'human_notify',
-        'node_id': node_id,
-        'name': str(name or 'Human'),
-        'prompt': str(prompt or ''),
-    }
+    return _rust_call('events.human_gate_notify', {
+        'node_id': node_id, 'name': name, 'prompt': prompt,
+    })
 
 
 def human_gate_request_event(
     *, node_id: object, name: object, mode: object,
     prompt: object, request_id: object,
 ) -> dict:
-    return {
-        'type': 'human_request',
-        'node_id': node_id,
-        'name': str(name or 'Human'),
-        'mode': str(mode or ''),
-        'prompt': str(prompt or ''),
-        'request_id': str(request_id or ''),
-    }
+    return _rust_call('events.human_gate_request', {
+        'node_id': node_id, 'name': name, 'mode': mode,
+        'prompt': prompt, 'request_id': request_id,
+    })
 
 
 def human_gate_resolved_event(
@@ -42,23 +32,13 @@ def human_gate_resolved_event(
     resolution: HumanGateResolution, approved: bool | None = None,
     answer: object | None = None,
 ) -> dict:
-    event = {
-        'type': 'human_resolved',
-        'node_id': node_id,
-        'mode': str(mode or ''),
-        'request_id': str(request_id or ''),
-        'resolution': resolution,
-    }
-    if approved is not None:
-        event['approved'] = bool(approved)
-    if answer is not None:
-        event['preview'] = event_preview(answer)
-    return event
+    return _rust_call('events.human_gate_resolved', {
+        'node_id': node_id, 'mode': mode, 'request_id': request_id,
+        'resolution': resolution, 'approved': approved, 'answer': answer,
+    })
 
 
 __all__ = [
-    'HumanGateResolution',
-    'human_gate_notify_event',
-    'human_gate_request_event',
-    'human_gate_resolved_event',
+    'HumanGateResolution', 'human_gate_notify_event',
+    'human_gate_request_event', 'human_gate_resolved_event',
 ]

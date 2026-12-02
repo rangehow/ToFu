@@ -64,10 +64,14 @@ def test_plan_compiler_is_not_implemented_by_executor_or_inspection_boundary():
     assert 'def compile_plan(' not in definition_inspection
     assert 'from lib.orchestration.plan import compile_plan' \
         in definition_inspection
-    assert 'GraphNavigator.from_edges(' in plan
-    assert "resolve_node_runtime_param(node, 'scope')" in plan
+    rust_graph = (
+        root / 'packages' / 'tofu-orchestration' / 'src' / 'graph.rs'
+    ).read_text()
+    assert "'graph.compile_plan'" in plan
+    assert 'GraphNavigator::from_edges(' in rust_graph
+    assert 'resolve_node_runtime_param(node, "scope")' in rust_graph
     assert "'scope': 'isolated'" not in plan
-    assert "resolve_node_runtime_param(node, 'mode')" in plan
+    assert 'resolve_node_runtime_param(node, "mode")' in rust_graph
     assert "mode') or 'approve'" not in plan
     assert 'FlowExecutor' not in plan
     assert engine.count('\n') < 1600

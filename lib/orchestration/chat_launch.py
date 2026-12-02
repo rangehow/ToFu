@@ -10,6 +10,7 @@ from lib.log import get_logger
 from lib.goal_runs.contract import GOAL_WORKER_CONTEXT_POLICY
 from lib.orchestration._chat_projection import chat_projection_for_flow
 from lib.orchestration._execution_projection import initial_phase_for_flow
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.loop_policy import (
     BUDGET_POLICY_BOUNDED,
     BUDGET_POLICY_CHECKPOINT_EXTEND,
@@ -56,40 +57,16 @@ class OrchestrationChatToolAssemblyPorts:
 
 def extract_user_request(task: dict) -> str:
     """Return the latest user text, including multimodal text blocks."""
-    for message in reversed(task.get('messages') or []):
-        if not isinstance(message, dict) or message.get('role') != 'user':
-            continue
-        content = message.get('content')
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts = [
-                block.get('text', '')
-                for block in content
-                if isinstance(block, dict) and block.get('type') == 'text'
-            ]
-            return '\n'.join(part for part in parts if part)
-    return ''
+    return _rust_call('chat.extract_user_request', {
+        'messages': task.get('messages') or [],
+    })
 
 
 def extract_system_prompt(task: dict) -> str:
     """Return resolved system text on its dedicated Runner policy channel."""
-    blocks: list[str] = []
-    for message in task.get('messages') or []:
-        if not isinstance(message, dict) or message.get('role') != 'system':
-            continue
-        content = message.get('content')
-        if isinstance(content, str) and content.strip():
-            blocks.append(content)
-        elif isinstance(content, list):
-            joined = '\n'.join(
-                part.get('text', '')
-                for part in content
-                if isinstance(part, dict) and part.get('type') == 'text'
-            ).strip()
-            if joined:
-                blocks.append(joined)
-    return '\n\n'.join(blocks)
+    return _rust_call('chat.extract_system_prompt', {
+        'messages': task.get('messages') or [],
+    })
 
 
 def build_flow_initial_context(

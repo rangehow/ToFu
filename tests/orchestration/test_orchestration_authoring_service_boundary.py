@@ -122,8 +122,15 @@ def test_authoring_contract_value_sections_have_one_focused_owner():
     assert 'def authoring_contract_response_schema()' not in facade
     assert 'def build_builtin_definition(' in builtins
     assert 'def build_builtin_definition(' not in facade
-    assert "'eventContract': runtime_event_contract()" in sections
-    assert "'requestLimits': request_limits_contract()" in sections
+    rust_contracts = open(
+        'packages/tofu-orchestration/src/contracts.rs',
+        encoding='utf-8',
+    ).read()
+    assert 'contracts.authoring_object_sections' in sections
+    assert 'sections.insert("eventContract".into(), runtime_event_contract());' \
+        in rust_contracts
+    assert 'sections.insert("requestLimits".into(), request_limits_contract());' \
+        in rust_contracts
     assert len(facade.splitlines()) < 100
     assert len(sections.splitlines()) < 170
     assert len(schemas.splitlines()) < 230

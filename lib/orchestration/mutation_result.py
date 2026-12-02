@@ -1,15 +1,12 @@
-"""Framework-neutral result model for orchestration mutations."""
+"""Framework-neutral result model for orchestration mutations (Rust-backed)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from typing import Final
 
-from lib.orchestration.mutation_payload_fields import (
-    mutation_payload_field_names,
-)
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.wire_formats import MUTATION_FORMAT
-
 
 MUTATION_ACCEPTED: Final = 'accepted'
 MUTATION_NOT_FOUND: Final = 'not_found'
@@ -25,9 +22,7 @@ MUTATION_ACTION_APPROVE_GATE: Final = 'approve_gate'
 MUTATION_ACTION_INPUT_GATE: Final = 'input_gate'
 MUTATION_ACTION_TRANSITION_RUN: Final = 'transition_run'
 
-MUTATION_RETRYABLE_REASONS: Final = frozenset({
-    MUTATION_PERSISTENCE_FAILED,
-})
+MUTATION_RETRYABLE_REASONS: Final = frozenset({MUTATION_PERSISTENCE_FAILED})
 
 
 @dataclass(frozen=True)
@@ -40,56 +35,34 @@ class OrchestrationMutationResult:
     action: str = ''
     target_id: str = ''
 
+    def _wire(self) -> dict:
+        return {
+            'ok': bool(self.ok),
+            'reason': str(self.reason or ''),
+            'run_status': str(self.run_status or ''),
+            'action': str(self.action or ''),
+            'target_id': str(self.target_id or ''),
+        }
+
     @property
     def canonical_reason(self) -> str:
-        return MUTATION_ACCEPTED if self.ok else (
-            self.reason or MUTATION_CONFLICT)
+        return self.payload()['reason']
 
     @property
     def retryable(self) -> bool:
-        return (
-            not self.ok
-            and self.canonical_reason in MUTATION_RETRYABLE_REASONS
-        )
+        return bool(self.payload()['retryable'])
 
     @property
     def reconcile_required(self) -> bool:
-        return not self.ok
+        return bool(self.payload()['reconcile_required'])
 
     @property
     def target_exists(self) -> bool | None:
-        reason = self.canonical_reason
-        if self.action in {
-            MUTATION_ACTION_APPROVE_GATE,
-            MUTATION_ACTION_INPUT_GATE,
-        }:
-            if self.ok or reason == MUTATION_NOT_FOUND:
-                return False
-            return None
-        if self.action == MUTATION_ACTION_DELETE_RUN:
-            if self.ok or reason == MUTATION_NOT_FOUND:
-                return False
-            if reason == MUTATION_ACTIVE:
-                return True
-            return None
-        if self.action in {
-            MUTATION_ACTION_ABORT_RUN,
-            MUTATION_ACTION_TRANSITION_RUN,
-        }:
-            return False if reason == MUTATION_NOT_FOUND else True
-        return None
+        return self.payload()['target_exists']
 
     @property
     def resource_terminal(self) -> bool | None:
-        if not self.run_status:
-            return None
-        from lib.orchestration.run_status import (
-            is_run_status,
-            is_terminal_run_status,
-        )
-        if not is_run_status(self.run_status):
-            return None
-        return is_terminal_run_status(self.run_status)
+        return self.payload()['resource_terminal']
 
     def scoped(
         self,
@@ -103,39 +76,18 @@ class OrchestrationMutationResult:
         )
 
     def payload(self) -> dict:
-        fields = mutation_payload_field_names()
-        return {
-            fields['format']: MUTATION_FORMAT,
-            fields['ok']: bool(self.ok),
-            fields['action']: str(self.action or ''),
-            fields['reason']: self.canonical_reason,
-            fields['targetId']: str(self.target_id or ''),
-            fields['resourceStatus']: str(self.run_status or ''),
-            fields['resourceTerminal']: self.resource_terminal,
-            fields['targetExists']: self.target_exists,
-            fields['retryable']: self.retryable,
-            fields['reconcileRequired']: self.reconcile_required,
-        }
+        return _rust_call('lifecycle.mutation_payload', {'mutation': self._wire()})
 
 
 RunMutationResult = OrchestrationMutationResult
 
-
 __all__ = [
-    'MUTATION_ACCEPTED',
-    'MUTATION_ACTION_ABORT_RUN',
-    'MUTATION_ACTION_APPROVE_GATE',
-    'MUTATION_ACTION_DELETE_RUN',
-    'MUTATION_ACTION_INPUT_GATE',
-    'MUTATION_ACTION_TRANSITION_RUN',
-    'MUTATION_ACTIVE',
-    'MUTATION_CONFLICT',
-    'MUTATION_FORMAT',
-    'MUTATION_NOT_FOUND',
-    'MUTATION_PERSISTENCE_FAILED',
-    'MUTATION_RETRYABLE_REASONS',
-    'MUTATION_TERMINAL',
-    'MUTATION_TRANSPORT_FAILED',
-    'OrchestrationMutationResult',
+    'MUTATION_ACCEPTED', 'MUTATION_ACTION_ABORT_RUN',
+    'MUTATION_ACTION_APPROVE_GATE', 'MUTATION_ACTION_DELETE_RUN',
+    'MUTATION_ACTION_INPUT_GATE', 'MUTATION_ACTION_TRANSITION_RUN',
+    'MUTATION_ACTIVE', 'MUTATION_CONFLICT', 'MUTATION_FORMAT',
+    'MUTATION_NOT_FOUND', 'MUTATION_PERSISTENCE_FAILED',
+    'MUTATION_RETRYABLE_REASONS', 'MUTATION_TERMINAL',
+    'MUTATION_TRANSPORT_FAILED', 'OrchestrationMutationResult',
     'RunMutationResult',
 ]

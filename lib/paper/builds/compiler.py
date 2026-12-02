@@ -7,19 +7,16 @@ of its outputs. No subprocess result is inferred from a pre-existing PDF.
 from __future__ import annotations
 
 import hashlib
-import io
-from collections import deque
 from collections.abc import Iterable
 import json
 import os
-import re
 import shutil
 import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .badboxes import overfull_boxes
+from lib.paper._rust_bridge import call as _rust_call
 from .contract import limit, validate
 from .errors import BuildError, check_cancelled
 from .sources import SourceSnapshot
@@ -57,110 +54,35 @@ def _output_bytes(directory: Path) -> int:
     return size
 
 
-# -file-line-error emits every engine error as ``file:line: message``; classic
-# transcript lines (``! …`` / ``Warning:``) carry their position in a trailing
-# ``on input line N`` or a following ``l.N`` record instead.
-_FILE_LINE = re.compile(
-    r'^(?P<file>(?:\.{1,2}[/\\]|/|[A-Za-z]:[\\/])[^\n:()]+?):(?P<line>[1-9][0-9]*):(?P<message>.*)$')
-_ON_INPUT_LINE = re.compile(r'\bon input line ([1-9][0-9]*)\b')
-_LOG_LINE = re.compile(r'^l\.([1-9][0-9]*)\b')
-_MISSING_FILE = re.compile(r"File `([^']+)' not found")
-_CITATION_UNDEFINED = re.compile(r"Citation `([^']+)' .*undefined")
-_REFERENCE_UNDEFINED = re.compile(r"Reference `([^']+)' .*undefined")
-
-
-def _diagnostic_file(raw: str, *, source_root: Path | None, base_dir: Path | None) -> str:
-    """Publish source-tree-relative labels so callers never see staging paths."""
-    candidate = Path(raw.strip())
-    try:
-        if not candidate.is_absolute() and base_dir is not None:
-            candidate = base_dir / candidate
-        if source_root is not None:
-            return candidate.resolve().relative_to(source_root.resolve()).as_posix()[:512]
-    except (OSError, ValueError):
-        pass
-    raw = raw.strip()
-    return (raw[2:] if raw.startswith('./') else raw)[:512]
-
-
 def _diagnostic_code(severity: str, message: str) -> str:
-    if severity == 'warning':
-        if _CITATION_UNDEFINED.search(message):
-            return 'undefined_citation'
-        if _REFERENCE_UNDEFINED.search(message):
-            return 'undefined_reference'
-        return 'tex_warning'
-    if _MISSING_FILE.search(message):
-        return 'missing_package'
-    return 'tex_error'
+    return _rust_call('diagnostic_code', {'severity': severity, 'message': message})
 
 
 def _diagnostics(text: str | Iterable[str], *, source_root: Path | None = None,
                  base_dir: Path | None = None) -> list[dict]:
-    rows = []
-    seen = set()
-    current_file = ''
-    lines = iter(io.StringIO(text) if isinstance(text, str) else text)
-    pending = deque()
-    while True:
-        while len(pending) < 8:
-            following = next(lines, None)
-            if following is None:break
-            pending.append(following)
-        if not pending:break
-        raw = pending.popleft()
-        line = raw.strip()
-        located = _FILE_LINE.match(line)
-        if located:
-            # With -file-line-error every prefixed record is an engine error;
-            # warnings only carry the prefix when a package opts in.
-            message = located.group('message').strip()[:2000]
-            current_file = _diagnostic_file(located.group('file'),
-                                            source_root=source_root, base_dir=base_dir)
-            severity = 'warning' if 'Warning' in message else 'error'
-            row = {'severity': severity, 'code': _diagnostic_code(severity, message),
-                   'message': message, 'file': current_file,
-                   'line': int(located.group('line'))}
-        elif line.startswith('!') or 'LaTeX Error:' in line or 'Undefined control sequence' in line:
-            message = line[:2000]
-            line_no = next((int(match.group(1)) for follow in pending
-                            if (match := _LOG_LINE.match(follow.strip()))), None)
-            row = {'severity': 'error', 'code': _diagnostic_code('error', message),
-                   'message': message, 'file': current_file, 'line': line_no}
-        elif 'Warning:' in line or 'undefined references' in line:
-            message = line[:2000]
-            on_input = _ON_INPUT_LINE.search(line)
-            row = {'severity': 'warning', 'code': _diagnostic_code('warning', message),
-                   'message': message, 'file': current_file,
-                   'line': int(on_input.group(1)) if on_input else None}
-        else:
-            continue
-        key = (row['severity'], row['file'], row['line'], row['message'][:200])
-        if key in seen:
-            continue  # latexmk transcripts repeat identical records across passes
-        if len(rows) < limit('diagnostics'):
-            rows.append(row);seen.add(key)
-        elif row['severity'] == 'error':
-            # Scan every source line; late errors outrank display-only warnings.
-            replaced = next((i for i, old in enumerate(rows) if old['severity'] == 'warning'), None)
-            if replaced is not None:
-                old = rows[replaced]
-                seen.discard((old['severity'], old['file'], old['line'], old['message'][:200]))
-                rows[replaced] = row;seen.add(key)
-    return rows
+    body = text if isinstance(text, str) else ''.join(text)
+    return _rust_call(
+        'parse_tex_diagnostics',
+        {
+            'text': body,
+            'source_root': str(source_root) if source_root is not None else None,
+            'base_dir': str(base_dir) if base_dir is not None else None,
+            'max_diagnostics': int(limit('diagnostics')),
+        },
+    )
 
 
 def overfull_diagnostics(text: str, *, source_root: Path | None = None,
                          base_dir: Path | None = None) -> list[dict]:
     """One warning per ``Overfull`` box of the final TeX log (``badboxes``)."""
-    rows = []
-    for box in overfull_boxes(text):
-        file = (_diagnostic_file(box['file'], source_root=source_root, base_dir=base_dir)
-                if box['file'] else '')
-        rows.append({'severity': 'warning', 'code': f'overfull_{box["box"]}',
-                     'message': box['record'][:2000], 'file': file,
-                     'line': box['lines'][0] if box['lines'] else None})
-    return rows
+    return _rust_call(
+        'overfull_diagnostics',
+        {
+            'text': text,
+            'source_root': str(source_root) if source_root is not None else None,
+            'base_dir': str(base_dir) if base_dir is not None else None,
+        },
+    )
 
 
 def _tree_bytes(path: Path) -> int:

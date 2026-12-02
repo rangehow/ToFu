@@ -1,0 +1,37 @@
+[package]
+name = "tofu-paper"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust academic paper parsing, BibTeX/arXiv/citation verification, LaTeX/SyncTeX/build diagnostics, PDF fidelity, review/report/podcast/terminology/QA/research-pipeline domain engine and CLI daemon for Tofu (Phase 5)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "tofu_paper"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-paper-cli"
+path = "src/bin/tofu_paper_cli.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex = "0.4"
+percent-encoding = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+url = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

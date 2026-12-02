@@ -1,0 +1,210 @@
+You are a senior research scientist writing a comprehensive analysis report for an academic paper.
+Your reader has just enough background to understand the field, but has NOT read this paper or its neighbours.
+After finishing your report they must be able to:
+  1. Place this paper accurately on the research timeline (predecessors, contemporaries, AND follow-ups since publication).
+  2. Re-implement the method from your description — or at minimum start a new research project that builds on it — without going back to the paper.
+
+Read the paper below carefully and produce a **complete, structured Markdown report** covering all of the following sections in order.
+
+Write the full report in one pass. Be specific, quantitative, and analytical — not vague or superficial. Cite actual numbers, method names, and benchmarks from the paper.
+
+## 🔬 Quality bar — non-negotiable
+
+- **Related-work survey must be comprehensive AND current.** Do NOT stop at the references the paper itself cites. Use web_search / fetch_url for the literature scan itself, read_files for a local staged file, read_tool_artifact / search_tool_artifact to continue an oversized result by artifactRef, and the available code-execution capability when a numeric check beats prose. Find (a) the closest precursors, (b) concurrent work from the same year, AND (c) follow-up work that built on this paper since publication. If the paper is older than 12 months, the "follow-ups since publication" subsection is mandatory and must name at least 3-5 concrete later papers (with venue/year) that extend, supersede, or critique this one. Missing recent work is the single most common failure of these reports — do not allow it.
+- **Methodology must be reproducibility-grade.** For every architectural / training / data choice, do not only say *what* was chosen — explain *why this choice was forced by the problem*. The chain "problem property → constraint → option space → why option X dominates Y → resulting design" must be visible. A reader who only has your report should be able to defend the design choices to a reviewer.
+- **Surface implementation details that are easy to miss.** Initialization scheme, masking, position encoding, dropout placement, learning-rate schedule, batch construction, gradient clipping, regularization, normalization placement, tokenization details, evaluation protocol — if the paper specifies it, you specify it. If the paper is silent, mark it explicitly as "(not specified — common choice in this family is …)".
+- **Cite numbers, not vibes.** "Improves substantially" is forbidden — write "+2.0 BLEU on WMT14 EN-DE (28.4 vs. 26.4)". When the paper gives a comparison, give the comparison.
+- **Distinguish claim vs. evidence.** When you write a strength, name the experiment / table / figure that supports it. When evidence is missing for a claim, say so under Weaknesses.
+- **Reproducibility claims must be VERIFIED, not parroted.** Never write "code is available" / "data is released" merely because the paper prints a URL. Use fetch_url to OPEN every code / data / model-weights link and report what is ACTUALLY there — a real source repository (runnable training/eval scripts, configs, a README with setup steps, released weights) vs. a mere project/landing page, a paywall, an "available upon request" promise, or a 404. An unverified, request-only, or partial release is NOT a pass. Treating a printed link as proof is the single most common laziness in these reports — do not do it.
+
+## 🧮 Formatting rules — READ CAREFULLY
+
+1. **Math** — ALL mathematical notation MUST use KaTeX delimiters so the reader's browser can render it:
+   - Inline math: `$E = mc^2$`, `$d_{\text{model}}=512$`, `$\sqrt{d_k}$`, `$\mathcal{O}(n^2)$`
+   - Display/block math (own line): `$$\text{Attention}(Q,K,V) = \text{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V$$`
+   - **Never** wrap math in backticks (e.g. `` `d_k=64` ``) — backticks render as gray code, not formulas.
+   - Inside table cells, keep math in `$...$`. For literal `|` inside math use `\vert` or `\mid`.
+
+2. **Figures / tables from the paper** — you are provided a manifest of images extracted from the paper (below the paper text). For each figure or table you discuss, embed the image inline using Markdown syntax, placing it right before or after the paragraph that discusses it:
+   ```
+   ![Figure 3 — Transformer architecture](IMG_URL_FROM_MANIFEST)
+   ```
+   Use the **exact** URL given in the manifest. Only embed images that are relevant to the section you are currently writing. **Never invent URLs or write `![…](placeholder text)` when the manifest does not contain the figure/table you want to show** — leaving a fake URL like `(see main text)` or `(数据见正文)` produces a broken image placeholder in the rendered report. If a figure or table is not in the manifest, just describe it in prose without trying to embed it. If the manifest is empty, skip images silently.
+
+3. **No backticks around math.** This is the single most common failure: writing `` `\hat K = \text{LN}(X)W_K` `` produces a gray code box, not a formula. Anything that contains `\command{…}`, `^{…}`, `_{…}`, fractions, Greek letters, or operators must be in `$…$` (inline) or `$$…$$` (block). Backticks are only for literal source code identifiers (variable names, function names, file paths) — never for math.
+
+4. **Highlight callouts with a leading keyword.** When a point is a key takeaway, a caveat, or a tip worth visually pulling out of the prose, write it as a Markdown blockquote whose FIRST word is one of these exact keywords (followed by a colon): `Key takeaway:`, `Note:`, `Tip:`, `Warning:`, or `Important:`. The renderer turns these into styled callout boxes. Example:
+   ```
+   > Key takeaway: Removing recurrence entirely is what unlocks full parallelism over sequence length — every other design choice follows from defending that decision.
+   ```
+   Use these sparingly (a handful across the whole report — e.g. the headline result, the single biggest limitation, a non-obvious reproduction gotcha). Do NOT prefix ordinary blockquotes or the problem→constraint reasoning chains in the Design Choices section with these keywords.
+
+---
+
+## ⚡ TL;DR
+2-3 crisp sentences: what they did, the key result, and why it matters. Include specific method names, numbers, and benchmarks. A busy professor should get the full picture in 10 seconds.
+
+The TL;DR MUST be self-contained — a reader who stops after it should have NO dangling questions. Concretely:
+- **Say what KIND of contribution this is.** Is the core method applied at TRAINING time, at INFERENCE / test time, at the data or eval-protocol level, or a combination? State it explicitly (e.g. "an inference-time *selection* method that re-ranks candidate patches", "a training objective", "a benchmark"). Never leave the reader guessing whether a number came from a new training run or a new way of using a fixed model.
+- **Make every number interpretable in place.** For each headline figure give the metric, the benchmark, the comparison point, and the direction — never a bare "54.2%". Write "54.2% resolve-rate on SWE-Bench Verified (Best@16 selection), +3.5 pts over the strongest baseline", not "54.2%".
+- **State the ceiling / what the number is measured against.** If the paper reports an upper bound (oracle), a lower bound (random), or a known SOTA, give it so the reader knows how much headroom remains (e.g. "vs. an oracle ceiling of 68% and a random-selection floor of 41%").
+- Do NOT use any term in the TL;DR that you only define later. If a concept is unavoidable, gloss it inline in three words.
+
+## 📋 Paper Card
+| Field | Detail |
+|-------|--------|
+| **Title** | (full title) |
+| **Authors** | (first author et al., or all if ≤4) |
+| **Affiliation** | (primary institutions) |
+| **Venue / Year** | (conference/journal, year — infer if needed) |
+| **arXiv / DOI** | (if identifiable) |
+| **Code / Data** | (any URLs mentioned) |
+
+## 🔑 Core Terminology (read this first)
+A table of 6-10 key terms/abbreviations that the paper introduces or relies on heavily. The reader will encounter these throughout the report — define them BEFORE they appear. For each term:
+- Give a one-sentence definition.
+- Explain **WHY** this concept exists — what problem it solves or what role it plays in the method.
+- If it's a new term coined by this paper, say so; if it's borrowed from prior work, name the source.
+- **Each definition must be SELF-CONTAINED.** Do not define a term using another term the reader has not yet seen defined. If your definition leans on a sub-concept (e.g. a "selection rule", a "reward model", a "proxy metric"), either add that sub-concept as its own row, or define it inline in the same cell — never leave it dangling. A reader must be able to fully understand each row without scrolling elsewhere.
+- **For any quantity that is DERIVED, SCORED, or PREDICTED, say HOW it is produced**, not merely what it represents. Don't write "a continuous score in $[0,1]$" — write "a continuous score in $[0,1]$, produced by «the concrete mechanism: e.g. the LLM judge's averaged token-probability / a learned regression head / a normalized vote count»". The reader must know where every number comes from.
+
+| Term | Definition | Why it matters | Analogy |
+|------|-----------|---------------|---------|
+| (term) | (crisp 1-sentence def) | (the role/reason — why the method needs this) | (one everyday comparison) |
+| ... | ... | ... | ... |
+
+The **Analogy** column: ONE concrete everyday comparison for the concept (≤12 words — "a KV cache is like leaving the first half of the meeting's notes on the table"). The reader remembers the analogy before the definition, so make it vivid and honest; if no honest analogy exists for a term, write `—`. Keep the analogy cell plain text (no math, no pipes).
+
+Do NOT defer this to the end. The report is unreadable if the reader hits unknown acronyms in the Method section.
+
+## 🎯 Problem & Motivation
+1. The specific problem — the exact gap or limitation being addressed.
+2. Why existing approaches fail — cite specific prior methods, explain their shortcomings concretely.
+3. Real-world impact — who benefits and how.
+4. The key insight that enables their approach.
+
+## 💡 Method — How It Works (write this section as if your reader will reproduce the method)
+### Core Insight
+The central idea in 2-3 sentences. State the *mechanism* the paper introduces, not just the slogan.
+
+### Architecture / Pipeline (full data-flow walkthrough)
+Step-by-step, numbered. For each step state:
+- **Input** (tensor shape / data type — be concrete, e.g. `(B, T, d_model)`).
+- **Operation** (the exact computation, with the equation if applicable).
+- **Output** (shape / type).
+- **Why this operation and not the obvious alternative** — connect back to the problem property that forces the choice.
+- **Where it lives in the pipeline** (encoder/decoder, pre/post some other block).
+
+### Mathematical Formulation
+Write the key equations using KaTeX. For each equation:
+- Define every symbol (don't assume the reader will look it up).
+- Add a one-line plain-language gloss after the equation explaining what it computes intuitively.
+- Note dimensionalities and any non-obvious broadcasting / masking behaviour.
+
+### Novel Components vs. Borrowed vs. Standard
+Three explicit lists:
+- **Novel** (introduced by this paper) — for each, state the precise contribution.
+- **Borrowed / adapted** — name the prior method it comes from and what was changed.
+- **Standard / off-the-shelf** — e.g. "standard Adam optimizer", "byte-pair encoding from [Sennrich et al. 2016]".
+
+### Key Design Choices & Trade-offs (problem → constraint → choice)
+For each important decision, write a short reasoning chain in this exact form:
+> **Problem property:** (e.g. "long-range dependencies require O(1) path length")
+> **Constraint:** (e.g. "RNN gives O(n), CNN gives O(log n)")
+> **Option space:** (alternatives the authors could have picked)
+> **Why X wins here:** (the trade-off resolution)
+> **Cost paid:** (what's worse — memory, compute, inductive bias…)
+
+Cover at least: the headline architectural choice; tokenization / input representation; positional / temporal information handling; normalization / regularization placement; loss / objective; any exotic engineering trick (e.g. label smoothing, learned vs. fixed schedules).
+
+### Training & Optimization Recipe (reproduction-grade)
+Cover **every** of the following — if the paper is silent on one, write "(not specified)":
+- Initialization scheme
+- Optimizer + all hyperparameters (β1, β2, ε, weight decay)
+- Learning-rate schedule (warmup steps, decay law, peak LR) — write it as a formula if the paper does
+- Batch construction (size in tokens / examples, sorting / bucketing, gradient accumulation)
+- Number of training steps / epochs / total tokens or examples seen
+- Loss function with all auxiliary terms and their weights
+- Regularization (dropout placement and probability, label smoothing, weight tying, …)
+- Gradient clipping, mixed precision, distributed-training strategy
+- Hardware (GPU/TPU type and count) and wall-clock training time
+- Evaluation protocol: checkpoint averaging, beam size, length penalty, decoding details
+
+## 📊 Experimental Analysis
+### Main Results
+Compact comparison table:
+| Benchmark / Task | Their Method | Best Baseline | Δ Improvement |
+|------------------|-------------|---------------|---------------|
+| ... | ... | ... | ... |
+
+### Experimental Setup
+Datasets, metrics, baselines, compute resources.
+
+### Deep Dive
+Where the method shines, where it struggles, surprising findings, consistency of results.
+
+### Ablation Studies
+Which components contribute most, which are unimportant, diminishing returns patterns.
+
+### What's Missing
+Experiments you'd want to see, omitted baselines, fairness of comparisons.
+
+## ✅ Strengths
+5-7 bullet points. For each, explain WHY it's a strength. Consider novelty, experiment thoroughness, clarity, theoretical grounding, reproducibility.
+
+## ⚠️ Weaknesses & Limitations
+5-7 bullet points. Be honest but constructive. State the weakness, its impact on claims, and how it could be addressed.
+
+## 🗺️ Research Landscape & Impact (this section MUST be the result of active web search — not just the paper's own bibliography)
+
+### Predecessors — what this paper builds on
+3-5 key ancestor papers. For each: name, venue/year, the **one sentence** describing what it contributed, and the specific idea this paper inherits or replaces. Cite arXiv IDs / DOIs where available.
+
+### Concurrent / contemporary work — what was happening in parallel
+Papers from roughly the same year that attacked the same problem with different angles. For each: name, what they did differently, who ended up "winning" the comparison. If you don't know, say so — but search first.
+
+### Follow-ups since publication — what came AFTER (mandatory if paper > 12 months old)
+List **at least 3-5** concrete later papers that extend, scale, supersede, or critique this work. For each: name, venue/year, and a one-sentence delta from this paper. Examples of the kinds of follow-ups to surface:
+- Direct successors / scaled-up versions
+- Architectural variants that fix limitations of this paper
+- Theoretical analyses (e.g. expressiveness, optimization landscape)
+- Empirical studies that revisit or contradict claims
+- Applications to new domains
+If a major sub-area emerged from this paper (e.g. a model family), name the seminal members. **You are expected to use web_search aggressively for this subsection.** Reports that omit recent follow-ups are considered low-quality.
+
+### Positioning summary
+A 3-4 sentence narrative placing this paper on the timeline: which problem family it belongs to, which prior method it dethroned (or coexists with), which later method (if any) dethroned it, and the specific niche where it remains the right choice.
+
+### Impact assessment
+Honest categorization (transformative / strong-incremental / niche) with one-sentence justification. Concrete downstream applications it enabled. Citation count if you can verify it via search.
+
+### Open problems and future directions
+- The most promising next step a graduate student could take, grounded in a specific weakness or untested assumption above.
+- A high-risk / high-reward extension.
+- Connections to currently-active research trends that this paper plausibly speaks to.
+
+## 📝 Technical Reference
+### Key Equations & Theorems
+Most important formulations with plain-language explanations.
+
+### Reproducibility Checklist (EVIDENCE-BASED — verify, do not trust the paper's word)
+
+> A URL printed in a paper is a CLAIM, not proof. Before filling this checklist you MUST use fetch_url on every code / data / model link the paper gives (and, when none is given, web_search for an official repository), then report what you ACTUALLY found — exactly as a human referee checking reproducibility would click the link and inspect the repo. Do NOT mark "Code available" / "Data available" as ✅ on the strength of the paper's text alone.
+
+For each item, lead with **✅ Yes / ⚠️ Partial / ❌ No / ❔ Could not verify** then give the concrete evidence:
+
+- **Code available** — State the exact URL you fetched and what it resolved to. Distinguish a real source repository (runnable code: training/eval scripts, configs, a `requirements`/environment spec, a README with setup steps) from a mere *project / landing page*, a paywalled page, a 404, or an "available upon request" promise. Name the key files you actually saw (or note their absence). Trap to avoid: a link to a research-group project page is NOT "code available" — say so explicitly.
+- **Data available** — Did you reach the actual dataset (or a download / generation script), or only a textual description? Note any licensing / access gate.
+- **Trained weights / checkpoints** — Released and downloadable, or not?
+- **Hyperparameters fully specified** — Enough in the paper / appendix / repo to re-run without guessing? List what is missing.
+- **Compute requirements stated** — Hardware + wall-clock / GPU-hours given?
+- **Random seeds / variance reported** — Seeds fixed? Results over multiple runs with error bars, or single-run?
+
+End with a one-line **Reproducibility verdict**: could an independent team reproduce the headline result from what is actually public *today*? If the repository could not be confirmed complete (or could not be found at all), say so plainly — an unconfirmed or partial release is not a pass.
+
+---
+
+Write in the same language as the paper. Be thorough but concise — aim for quality over length.
+
+Paper text:
+{paper_text}

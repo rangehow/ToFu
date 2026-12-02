@@ -94,8 +94,32 @@
     .btn-sm { padding: 7px 14px; font-size: 13px; }
 
     /* Hero */
-    .hero { padding: 64px 0 56px; }
-    .hero-grid { display: grid; grid-template-columns: 1.08fr 0.92fr; gap: 40px; align-items: center; }
+    .hero {
+      padding: 68px 0 60px;
+      background-image: radial-gradient(rgba(143, 81, 38, 0.11) 1px, transparent 1px);
+      background-size: 22px 22px;
+    }
+    .hero-grid { display: grid; grid-template-columns: 1.06fr 0.94fr; gap: 40px; align-items: center; }
+    .preview-tabs {
+      display: flex; gap: 6px; padding: 10px 14px 0;
+      background: #1a1612; border-bottom: 1px solid #352d25; overflow-x: auto;
+    }
+    .preview-tab {
+      border: 0; border-bottom: 2px solid transparent; background: transparent;
+      color: #a99b87; font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+      padding: 6px 10px 9px; cursor: pointer; white-space: nowrap; transition: color 0.15s, border-color 0.15s;
+    }
+    .preview-tab:hover { color: #f6eedf; }
+    .preview-tab.active { color: var(--brass); border-bottom-color: var(--brass); }
+    .preview-pane { display: none; gap: 14px; }
+    .preview-pane.active { display: grid; }
+    .route-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: 10px; background: #2c261f; border: 1px solid #41382e;
+      font-size: 12px;
+    }
+    .route-tier { font-family: var(--font-mono); font-size: 10.5px; color: var(--brass); font-weight: 700; }
+    .route-badge { padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; background: #214030; color: #9be5bc; }
     .eyebrow {
       display: inline-flex; align-items: center; gap: 8px;
       padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700;
@@ -289,37 +313,94 @@
           </div>
         </div>
 
-        <div class="preview-shell" aria-label="ToFu Studio Live Preview">
+        <div class="preview-shell" aria-label="ToFu Studio Interactive Showcase">
           <div class="preview-hud">
-            <span class="hud-brand"><span class="hud-dot"></span> ToFu Office · Live</span>
+            <span class="hud-brand"><span class="hud-dot"></span> ToFu Studio · Live</span>
             <div class="hud-chips">
-              <span class="hud-chip gold"><span class="en">3 At Work</span><span class="zh">3 人在岗</span></span>
-              <span class="hud-chip ok"><span class="en">2 Verified Exports</span><span class="zh">2 份已验交付</span></span>
+              <span class="hud-chip gold"><span class="en">Rust Authority</span><span class="zh">Rust 原生内核</span></span>
+              <span class="hud-chip ok"><span class="en">Ed25519 Offline</span><span class="zh">离线授权</span></span>
             </div>
           </div>
+          <div class="preview-tabs" role="tablist">
+            <button type="button" class="preview-tab active" data-pane="office">01 · <span class="en">2D Office</span><span class="zh">虚拟办公室</span></button>
+            <button type="button" class="preview-tab" data-pane="paper">02 · <span class="en">Paper Gates</span><span class="zh">论文硬门禁</span></button>
+            <button type="button" class="preview-tab" data-pane="overflow">03 · <span class="en">Sub Overflow</span><span class="zh">订阅溢出</span></button>
+            <button type="button" class="preview-tab" data-pane="fabric">04 · <span class="en">Lab Cluster</span><span class="zh">多机织网</span></button>
+          </div>
           <div class="preview-body">
-            <div class="office-floor">
-              <div class="desk">
-                <span class="desk-role"><span class="en">Chief of Staff</span><span class="zh">总负责人</span></span>
-                <span class="desk-task"><span class="en">Dispatched ACL paper audit from WeChat</span><span class="zh">已接收微信指令并拆解任务</span></span>
-                <span class="desk-meta"><span class="en">Global Router · Always On</span><span class="zh">Global Router · 在线</span></span>
+            <div class="preview-pane active" data-pane="office">
+              <div class="office-floor">
+                <div class="desk">
+                  <span class="desk-role"><span class="en">Chief of Staff</span><span class="zh">总负责人</span></span>
+                  <span class="desk-task"><span class="en">Dispatched ACL paper audit from WeChat</span><span class="zh">已接收微信指令并拆解任务</span></span>
+                  <span class="desk-meta"><span class="en">Global Router · Always On</span><span class="zh">Global Router · 在线</span></span>
+                </div>
+                <div class="desk">
+                  <span class="desk-role"><span class="en">Research Lead</span><span class="zh">科研工坊</span></span>
+                  <span class="desk-task"><span class="en">Stage 11: OpenAlex citation &amp; provenance check</span><span class="zh">第 11 阶段：真引文与数字溯源</span></span>
+                  <span class="desk-meta"><span class="en">Blind A/B Winner · 0 Errors</span><span class="zh">盲审胜出 · 0 编造</span></span>
+                </div>
+                <div class="desk">
+                  <span class="desk-role"><span class="en">Media Worker</span><span class="zh">演示工坊</span></span>
+                  <span class="desk-task"><span class="en">Exporting Morph PPTX + 3-min talk video</span><span class="zh">生成答辩 Morph PPT 与 3 分钟视频</span></span>
+                  <span class="desk-meta"><span class="en">Worktree Isolated · GPU Node</span><span class="zh">隔离工位 · 多机算力</span></span>
+                </div>
               </div>
-              <div class="desk">
-                <span class="desk-role"><span class="en">Research Lead</span><span class="zh">科研工坊</span></span>
-                <span class="desk-task"><span class="en">Stage 11: OpenAlex citation &amp; provenance check</span><span class="zh">第 11 阶段：真引文与数字溯源</span></span>
-                <span class="desk-meta"><span class="en">Blind A/B Winner · 0 Errors</span><span class="zh">盲审胜出 · 0 编造</span></span>
-              </div>
-              <div class="desk">
-                <span class="desk-role"><span class="en">Media Worker</span><span class="zh">演示工坊</span></span>
-                <span class="desk-task"><span class="en">Exporting Morph PPTX + 3-min talk video</span><span class="zh">生成答辩 Morph PPT 与 3 分钟视频</span></span>
-                <span class="desk-meta"><span class="en">Worktree Isolated · GPU Node</span><span class="zh">隔离工位 · 多机算力</span></span>
+              <div class="gate-strip">
+                <div class="gate-item">✓ deliver.provenance: 0 unsourced numbers</div>
+                <div class="gate-item">✓ deliver.references: 48/48 verified PIDs</div>
+                <div class="gate-item">✓ paper.compile-clean: 0 overfull boxes</div>
+                <div class="gate-item">✓ paper.blind-ab: 2/2 order win</div>
               </div>
             </div>
-            <div class="gate-strip">
-              <div class="gate-item">✓ deliver.provenance: 0 unsourced numbers</div>
-              <div class="gate-item">✓ deliver.references: 48/48 verified PIDs</div>
-              <div class="gate-item">✓ paper.compile-clean: 0 overfull boxes</div>
-              <div class="gate-item">✓ paper.blind-ab: 2/2 order win</div>
+
+            <div class="preview-pane" data-pane="paper">
+              <div class="route-row">
+                <div><div class="route-tier">STAGE 02 · DOSSIER</div><strong><span class="en">Every metric traced to raw JSON/CSV spans</span><span class="zh">正文每个百分比与 p 值强绑定实验文件行号</span></strong></div>
+                <span class="route-badge">PASS</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">STAGE 09 · LATEX CONFORMANCE</div><strong><span class="en">Pinned ACL 2026 kit · 0 overfull · 8/8 pages</span><span class="zh">官方年度模板字节级校验 · 0 溢框 · 页数合规</span></strong></div>
+                <span class="route-badge">PASS</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">STAGE 10 · BLIND A/B JUDGE</div><strong><span class="en">Revision beats baseline in both presentation orders</span><span class="zh">双盲正反序评审均胜出才允许采纳</span></strong></div>
+                <span class="route-badge">2/2 WIN</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">STAGE 11 · OPENALEX / CROSSREF</div><strong><span class="en">48 citations verified · 0 retracted · 0 fabricated</span><span class="zh">48 篇引文真伪与作者顺序全量核验</span></strong></div>
+                <span class="route-badge">VERIFIED</span>
+              </div>
+            </div>
+
+            <div class="preview-pane" data-pane="overflow">
+              <div class="route-row">
+                <div><div class="route-tier">TIER 0 · PRIMARY SUBSCRIPTION</div><strong>ChatGPT Codex / Claude Max / Gemini / Kimi</strong></div>
+                <span class="route-badge">PRIMARY</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">TIER 1 · COMPANION API CREDITS</div><strong><span class="en">Automatic overflow to linked API bonus credits</span><span class="zh">主额度触顶自动无缝溢出至附赠 API 增金</span></strong></div>
+                <span class="route-badge">AUTO</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">TIER 2 · STANDALONE BYO</div><strong><span class="en">Zero token markup · keep 100% of API economics</span><span class="zh">自备 Key 兜底 · 零算力差价加价</span></strong></div>
+                <span class="route-badge">0% MARKUP</span>
+              </div>
+            </div>
+
+            <div class="preview-pane" data-pane="fabric">
+              <div class="route-row">
+                <div><div class="route-tier">HOME NODE · MACBOOK PRO</div><strong><span class="en">UI + Browser Extension + Local SQLite/TofuDB</span><span class="zh">桌面交互 + 真实登录态浏览器扩展 + 本地库</span></strong></div>
+                <span class="route-badge">ONLINE</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">LAB NODE · 8×GPU CLUSTER (SSH)</div><strong><span class="en">tofu://lab-gpu-01 · Air-gapped Ed25519 Lab License</span><span class="zh">tofu://lab-gpu-01 · 实验室离线授权内网运行</span></strong></div>
+                <span class="route-badge">VERIFIED</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">BIDIRECTIONAL POLICY</div><strong>P_effective = P_home ∩ P_node ∩ P_resource ∩ P_task</strong></div>
+                <span class="route-badge">ZERO-TRUST</span>
+              </div>
             </div>
           </div>
         </div>
@@ -623,6 +704,14 @@
       langZh.addEventListener('click', () => { setLang('zh'); setCurrency('cny'); });
       curUsd.addEventListener('click', () => setCurrency('usd'));
       curCny.addEventListener('click', () => setCurrency('cny'));
+
+      document.querySelectorAll('.preview-tab').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.pane;
+          document.querySelectorAll('.preview-tab').forEach(b => b.classList.toggle('active', b === btn));
+          document.querySelectorAll('.preview-pane').forEach(p => p.classList.toggle('active', p.dataset.pane === target));
+        });
+      });
 
       if ((navigator.language || '').toLowerCase().startsWith('zh')) {
         setLang('zh');

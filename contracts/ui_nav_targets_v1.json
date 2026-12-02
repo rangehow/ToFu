@@ -17,6 +17,16 @@
       }
     },
     {
+      "key": "edition",
+      "scheme": "setting",
+      "tab": "edition",
+      "tabLevel": true,
+      "name": {
+        "zh": "版本与授权",
+        "en": "Edition & License"
+      }
+    },
+    {
       "key": "preset",
       "scheme": "setting",
       "tab": "preset",

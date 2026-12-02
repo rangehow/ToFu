@@ -43,6 +43,7 @@ export interface SettingJumpTarget {
 export const SETTING_JUMP_TARGETS: Readonly<Record<string, SettingJumpTarget>> = Object.freeze({
   /* ── Tab-level targets ── */
   'general': { tab: 'general' },
+  'edition': { tab: 'edition' },
   'preset': { tab: 'preset' },
   'api': { tab: 'api' },
   'models': { tab: 'models' },

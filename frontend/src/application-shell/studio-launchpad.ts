@@ -20,24 +20,28 @@ export type StudioCardId = 'office' | 'paper' | 'deliverables' | 'subscriptions'
 export const STUDIO_LAUNCHPAD_CARDS = Object.freeze([
   {
     id: 'office' as const,
+    code: '01 · OFFICE',
     icon: 'users' as const,
     titleKey: 'welcome.studio.officeTitle' as const,
     descKey: 'welcome.studio.officeDesc' as const,
   },
   {
     id: 'paper' as const,
+    code: '02 · RESEARCH',
     icon: 'file' as const,
     titleKey: 'welcome.studio.paperTitle' as const,
     descKey: 'welcome.studio.paperDesc' as const,
   },
   {
     id: 'deliverables' as const,
+    code: '03 · DELIVER',
     icon: 'slides' as const,
     titleKey: 'welcome.studio.deliverableTitle' as const,
     descKey: 'welcome.studio.deliverableDesc' as const,
   },
   {
     id: 'subscriptions' as const,
+    code: '04 · FABRIC',
     icon: 'layers' as const,
     titleKey: 'welcome.studio.subsTitle' as const,
     descKey: 'welcome.studio.subsDesc' as const,
@@ -62,13 +66,25 @@ export function renderStudioLaunchpadHtml(translate: Translator = t): string {
       'data-tofu-action="launchStudioCard(\'' + card.id + '\')">' +
         '<span class="welcome-studio-card__icon" aria-hidden="true">' + iconHtml(card.icon, 16) + '</span>' +
         '<span class="welcome-studio-card__body">' +
+          '<span class="welcome-studio-card__eyebrow">' + card.code + '</span>' +
           '<strong class="welcome-studio-card__title" data-i18n="' + card.titleKey + '">' + title + '</strong>' +
           '<span class="welcome-studio-card__desc" data-i18n="' + card.descKey + '">' + desc + '</span>' +
         '</span>' +
+        '<span class="welcome-studio-card__arrow" aria-hidden="true">' + iconHtml('arrowRight', 14) + '</span>' +
       '</button>'
     );
   }).join('');
-  return `<div class="welcome-studio-grid" id="welcomeStudioLaunchpad" role="group">${cards}</div>`;
+  const barNote = escapeHtml(translate('welcome.studio.editionBarNote'));
+  const barAction = escapeHtml(translate('welcome.studio.editionBarAction'));
+  return (
+    '<div class="welcome-studio-wrap">' +
+      '<div class="welcome-studio-grid" id="welcomeStudioLaunchpad" role="group">' + cards + '</div>' +
+      '<div class="welcome-studio-edition-bar">' +
+        '<span data-i18n="welcome.studio.editionBarNote">' + barNote + '</span>' +
+        '<button type="button" class="welcome-studio-edition-link" data-i18n="welcome.studio.editionBarAction" data-tofu-action="jumpToSetting(\'edition\')">' + barAction + '</button>' +
+      '</div>' +
+    '</div>'
+  );
 }
 
 export function launchStudioCard(cardId: unknown, deps: StudioLaunchpadDeps = {}): boolean {

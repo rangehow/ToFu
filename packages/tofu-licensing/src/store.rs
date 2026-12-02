@@ -1,0 +1,635 @@
+//! Owner-scoped atomic license store with exact-invalidation O(1) caching.
+//!
+//! Performance design (AGENTS.md principle 5 — zero tuning knobs):
+//! - Trusted Ed25519 public keys and revocations are parsed once per file
+//!   `(mtime, len)` stamp, never re-decoded on hot reads.
+//! - Each owner's verified [`EntitlementReport`] is cached by exact
+//!   `(owner_file_stamp, config_stamp)` plus the license's exact
+//!   `next_transition_unix` boundary (`expires_at` while active, `grace_until`
+//!   during grace, or `u64::MAX` when perpetual/community). Hot reads hit
+//!   memory in O(1) without disk reads or Ed25519 re-verification, while any
+//!   mutation, key rotation, revocation update, or expiry boundary invalidates
+//!   immediately and deterministically.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::crypto::verify_and_evaluate;
+use crate::model::{
+    AccessDecision, CommercialFeature, EntitlementReport, LicenseStatus, LicenseSubject,
+};
+use crate::policy::community_report;
+
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("invalid owner identity")]
+    InvalidOwner,
+    #[error("no trusted signing keys are configured on this server")]
+    NoTrustedKeys,
+    #[error("license rejected ({status:?}): {detail}")]
+    Rejected {
+        status: LicenseStatus,
+        detail: String,
+    },
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    modified_nanos: u128,
+    len: u64,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                let modified_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                Self {
+                    exists: true,
+                    modified_nanos,
+                    len: meta.len(),
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                modified_nanos: 0,
+                len: 0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredOwnerLicense {
+    schema: String,
+    owner_user_id: String,
+    token: String,
+    activated_at: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ConfigSnapshot {
+    keys_stamp: FileStamp,
+    revoked_stamp: FileStamp,
+    public_keys: Vec<String>,
+    revoked: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedOwnerReport {
+    owner_stamp: FileStamp,
+    keys_stamp: FileStamp,
+    revoked_stamp: FileStamp,
+    has_stored_license: bool,
+    valid_through_unix: u64,
+    report: EntitlementReport,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwnerLicenseSnapshot {
+    pub report: EntitlementReport,
+    pub has_stored_license: bool,
+    pub trusted_keys_configured: usize,
+    pub cache_hit: bool,
+}
+
+/// Thread-safe, owner-scoped offline license store and O(1) entitlement cache.
+pub struct LicenseStore {
+    root_dir: PathBuf,
+    static_public_keys: Vec<String>,
+    config_cache: RwLock<Option<ConfigSnapshot>>,
+    owner_cache: RwLock<HashMap<String, CachedOwnerReport>>,
+}
+
+impl LicenseStore {
+    /// Create a store rooted at `<data_dir>/licensing`.
+    pub fn new(data_dir: impl AsRef<Path>, static_public_keys: Vec<String>) -> Self {
+        let cleaned = static_public_keys
+            .into_iter()
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .collect();
+        Self {
+            root_dir: data_dir.as_ref().join("licensing"),
+            static_public_keys: cleaned,
+            config_cache: RwLock::new(None),
+            owner_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Create a store seeded with `TOFU_LICENSE_PUBLIC_KEYS` (comma-separated base64url Ed25519 keys).
+    pub fn from_env(data_dir: impl AsRef<Path>) -> Self {
+        let env_keys = std::env::var("TOFU_LICENSE_PUBLIC_KEYS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self::new(data_dir, env_keys)
+    }
+
+    fn owners_dir(&self) -> PathBuf {
+        self.root_dir.join("owners")
+    }
+
+    fn public_keys_file(&self) -> PathBuf {
+        self.root_dir.join("public_keys.json")
+    }
+
+    fn revoked_file(&self) -> PathBuf {
+        self.root_dir.join("revoked.json")
+    }
+
+    fn owner_file(&self, owner_user_id: &str) -> Result<PathBuf, StoreError> {
+        let trimmed = owner_user_id.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(StoreError::InvalidOwner);
+        }
+        Ok(self.owners_dir().join(format!("{trimmed}.json")))
+    }
+
+    fn load_config(&self) -> ConfigSnapshot {
+        let keys_path = self.public_keys_file();
+        let revoked_path = self.revoked_file();
+        let keys_stamp = FileStamp::read(&keys_path);
+        let revoked_stamp = FileStamp::read(&revoked_path);
+
+        if let Ok(guard) = self.config_cache.read() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.keys_stamp == keys_stamp && cached.revoked_stamp == revoked_stamp {
+                    return cached.clone();
+                }
+            }
+        }
+
+        let mut public_keys = self.static_public_keys.clone();
+        if keys_stamp.exists {
+            if let Ok(raw) = fs::read_to_string(&keys_path) {
+                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
+                    for key in parsed {
+                        let k = key.trim();
+                        if !k.is_empty() && !public_keys.iter().any(|existing| existing == k) {
+                            public_keys.push(k.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut revoked = HashSet::new();
+        if revoked_stamp.exists {
+            if let Ok(raw) = fs::read_to_string(&revoked_path) {
+                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
+                    for id in parsed {
+                        let trimmed = id.trim();
+                        if !trimmed.is_empty() {
+                            revoked.insert(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let snapshot = ConfigSnapshot {
+            keys_stamp,
+            revoked_stamp,
+            public_keys,
+            revoked,
+        };
+        if let Ok(mut guard) = self.config_cache.write() {
+            *guard = Some(snapshot.clone());
+        }
+        snapshot
+    }
+
+    fn valid_through(report: &EntitlementReport) -> u64 {
+        match report.status {
+            LicenseStatus::Active => report.expires_at.unwrap_or(u64::MAX),
+            LicenseStatus::GracePeriod => report.grace_until.or(report.expires_at).unwrap_or(0),
+            _ => u64::MAX,
+        }
+    }
+
+    /// Evaluate the owner's current license and feature entitlements.
+    ///
+    /// Hot path: O(1) in-memory cache hit while file stamps and expiry boundaries
+    /// remain unchanged.
+    pub fn status(
+        &self,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+        now_unix: u64,
+    ) -> Result<OwnerLicenseSnapshot, StoreError> {
+        let owner_path = self.owner_file(owner_user_id)?;
+        let owner_stamp = FileStamp::read(&owner_path);
+        let cfg = self.load_config();
+        let cache_key = format!("{}::{}", owner_user_id.trim(), tenant_id.unwrap_or(""));
+
+        if let Ok(guard) = self.owner_cache.read() {
+            if let Some(entry) = guard.get(&cache_key) {
+                if entry.owner_stamp == owner_stamp
+                    && entry.keys_stamp == cfg.keys_stamp
+                    && entry.revoked_stamp == cfg.revoked_stamp
+                    && now_unix <= entry.valid_through_unix
+                {
+                    return Ok(OwnerLicenseSnapshot {
+                        report: entry.report.clone(),
+                        has_stored_license: entry.has_stored_license,
+                        trusted_keys_configured: cfg.public_keys.len(),
+                        cache_hit: true,
+                    });
+                }
+            }
+        }
+
+        let fallback_subject = LicenseSubject {
+            owner_user_id: owner_user_id.trim().to_owned(),
+            tenant_id: tenant_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            display_name: None,
+            billing_email: None,
+        };
+
+        let (stored_token, has_stored_license) = if owner_stamp.exists {
+            match fs::read_to_string(&owner_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<StoredOwnerLicense>(&raw).ok())
+            {
+                Some(stored) if !stored.token.trim().is_empty() => (Some(stored.token), true),
+                _ => (None, true),
+            }
+        } else {
+            (None, false)
+        };
+
+        let key_refs: Vec<&str> = cfg.public_keys.iter().map(String::as_str).collect();
+        let report = match stored_token.as_deref() {
+            Some(token) => verify_and_evaluate(
+                Some(token),
+                &key_refs,
+                &cfg.revoked,
+                now_unix,
+                fallback_subject,
+            ),
+            None if has_stored_license => {
+                community_report(LicenseStatus::Malformed, fallback_subject)
+            }
+            None => community_report(LicenseStatus::CommunityDefault, fallback_subject),
+        };
+
+        let valid_through_unix = Self::valid_through(&report);
+        if let Ok(mut guard) = self.owner_cache.write() {
+            guard.insert(
+                cache_key,
+                CachedOwnerReport {
+                    owner_stamp,
+                    keys_stamp: cfg.keys_stamp,
+                    revoked_stamp: cfg.revoked_stamp,
+                    has_stored_license,
+                    valid_through_unix,
+                    report: report.clone(),
+                },
+            );
+        }
+
+        Ok(OwnerLicenseSnapshot {
+            report,
+            has_stored_license,
+            trusted_keys_configured: cfg.public_keys.len(),
+            cache_hit: false,
+        })
+    }
+
+    /// O(1) cached check for a single commercial feature.
+    pub fn check_feature(
+        &self,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+        feature: CommercialFeature,
+        now_unix: u64,
+    ) -> Result<(OwnerLicenseSnapshot, AccessDecision), StoreError> {
+        let snap = self.status(owner_user_id, tenant_id, now_unix)?;
+        let decision = snap.report.features.get(&feature).cloned().unwrap_or(
+            AccessDecision::RequiresUpgrade {
+                required_tier: crate::model::CommercialTier::Pro,
+                reason: "Feature not granted by active license".to_owned(),
+            },
+        );
+        Ok((snap, decision))
+    }
+
+    /// Verify and atomically persist a signed offline license token for `owner_user_id`.
+    ///
+    /// Fails closed before touching disk on malformed, forged, revoked, or expired tokens.
+    pub fn activate(
+        &self,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+        raw_token: &str,
+        now_unix: u64,
+    ) -> Result<OwnerLicenseSnapshot, StoreError> {
+        let owner_path = self.owner_file(owner_user_id)?;
+        let cfg = self.load_config();
+        if cfg.public_keys.is_empty() {
+            return Err(StoreError::NoTrustedKeys);
+        }
+
+        let trimmed = raw_token.trim();
+        let fallback_subject = LicenseSubject {
+            owner_user_id: owner_user_id.trim().to_owned(),
+            tenant_id: tenant_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            display_name: None,
+            billing_email: None,
+        };
+        let key_refs: Vec<&str> = cfg.public_keys.iter().map(String::as_str).collect();
+        let report = verify_and_evaluate(
+            Some(trimmed),
+            &key_refs,
+            &cfg.revoked,
+            now_unix,
+            fallback_subject,
+        );
+
+        match report.status {
+            LicenseStatus::Active | LicenseStatus::GracePeriod => {}
+            LicenseStatus::InvalidSignature => {
+                return Err(StoreError::Rejected {
+                    status: report.status,
+                    detail: "License signature could not be verified against trusted signing keys"
+                        .to_owned(),
+                });
+            }
+            LicenseStatus::Expired => {
+                return Err(StoreError::Rejected {
+                    status: report.status,
+                    detail: "License has expired past its grace window".to_owned(),
+                });
+            }
+            LicenseStatus::Revoked => {
+                return Err(StoreError::Rejected {
+                    status: report.status,
+                    detail: "License has been revoked".to_owned(),
+                });
+            }
+            status => {
+                return Err(StoreError::Rejected {
+                    status,
+                    detail: "License token format or payload is invalid".to_owned(),
+                });
+            }
+        }
+
+        let record = StoredOwnerLicense {
+            schema: "tofu.stored-license/v1".to_owned(),
+            owner_user_id: owner_user_id.trim().to_owned(),
+            token: trimmed.to_owned(),
+            activated_at: now_unix,
+        };
+        write_json_atomic(&owner_path, &record)?;
+
+        let owner_stamp = FileStamp::read(&owner_path);
+        let cache_key = format!("{}::{}", owner_user_id.trim(), tenant_id.unwrap_or(""));
+        let valid_through_unix = Self::valid_through(&report);
+        if let Ok(mut guard) = self.owner_cache.write() {
+            guard.insert(
+                cache_key,
+                CachedOwnerReport {
+                    owner_stamp,
+                    keys_stamp: cfg.keys_stamp,
+                    revoked_stamp: cfg.revoked_stamp,
+                    has_stored_license: true,
+                    valid_through_unix,
+                    report: report.clone(),
+                },
+            );
+        }
+
+        Ok(OwnerLicenseSnapshot {
+            report,
+            has_stored_license: true,
+            trusted_keys_configured: cfg.public_keys.len(),
+            cache_hit: false,
+        })
+    }
+
+    /// Remove any stored license for `owner_user_id` and return the Community default snapshot.
+    pub fn deactivate(
+        &self,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<OwnerLicenseSnapshot, StoreError> {
+        let owner_path = self.owner_file(owner_user_id)?;
+        match fs::remove_file(&owner_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+        let cache_prefix = format!("{}::", owner_user_id.trim());
+        if let Ok(mut guard) = self.owner_cache.write() {
+            guard.retain(|k, _| !k.starts_with(&cache_prefix));
+        }
+        self.status(owner_user_id, tenant_id, 0)
+    }
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(value)?;
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::SigningKeypair;
+    use crate::model::{CommercialTier, LicensePayload, LICENSE_PAYLOAD_SCHEMA};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-licensing-store-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn make_token(
+        kp: &SigningKeypair,
+        tier: CommercialTier,
+        owner: &str,
+        issued: u64,
+        expires: Option<u64>,
+        grace: Option<u64>,
+    ) -> String {
+        kp.sign_license(&LicensePayload {
+            schema: LICENSE_PAYLOAD_SCHEMA.to_owned(),
+            license_id: format!("lic_{owner}_{issued}"),
+            issuer: "tofu.studio".to_owned(),
+            subject: LicenseSubject::personal(owner),
+            tier,
+            seats: if tier == CommercialTier::Lab { 20 } else { 1 },
+            max_devices: None,
+            issued_at: issued,
+            expires_at: expires,
+            grace_until: grace,
+            extra_features: vec![],
+            denied_features: vec![],
+            order_ref: Some("ord_1".to_owned()),
+        })
+        .expect("sign")
+    }
+
+    #[test]
+    fn activate_cache_hit_owner_isolation_and_deactivate() {
+        let dir = temp_dir("lifecycle");
+        let kp = SigningKeypair::generate().expect("keygen");
+        let store = LicenseStore::new(&dir, vec![kp.public_key_b64()]);
+
+        // Default community
+        let s0 = store.status("1", None, 1_700_000_000).expect("status");
+        assert_eq!(s0.report.tier, CommercialTier::Community);
+        assert!(!s0.has_stored_license);
+        assert!(!s0.cache_hit);
+
+        // Second read is O(1) cache hit
+        let s1 = store.status("1", None, 1_700_000_010).expect("cached");
+        assert!(s1.cache_hit);
+
+        // Activate Pro for owner 1
+        let tok = make_token(
+            &kp,
+            CommercialTier::Pro,
+            "1",
+            1_700_000_000,
+            Some(1_700_086_400),
+            Some(1_700_172_800),
+        );
+        let act = store
+            .activate("1", None, &tok, 1_700_000_100)
+            .expect("activate");
+        assert_eq!(act.report.tier, CommercialTier::Pro);
+        assert!(act.has_stored_license);
+
+        // Hot check for owner 1 hits cache and allows clean export
+        let (snap, dec) = store
+            .check_feature(
+                "1",
+                None,
+                CommercialFeature::PaperStudioCleanExport,
+                1_700_000_200,
+            )
+            .expect("check");
+        assert!(snap.cache_hit);
+        assert!(dec.is_allowed());
+
+        // Owner 2 stays isolated on Community
+        let other = store.status("2", None, 1_700_000_200).expect("owner 2");
+        assert_eq!(other.report.tier, CommercialTier::Community);
+        assert!(!other.has_stored_license);
+
+        // Crossing expires_at invalidates cache and enters GracePeriod cleanly
+        let grace = store.status("1", None, 1_700_090_000).expect("grace");
+        assert!(!grace.cache_hit);
+        assert_eq!(grace.report.status, LicenseStatus::GracePeriod);
+        assert_eq!(grace.report.tier, CommercialTier::Pro);
+
+        // Crossing grace_until fails closed to Community
+        let expired = store.status("1", None, 1_700_200_000).expect("expired");
+        assert!(!expired.cache_hit);
+        assert_eq!(expired.report.status, LicenseStatus::Expired);
+        assert_eq!(expired.report.tier, CommercialTier::Community);
+
+        // Deactivate clears stored license
+        let reset = store.deactivate("1", None).expect("deactivate");
+        assert_eq!(reset.report.tier, CommercialTier::Community);
+        assert_eq!(reset.report.status, LicenseStatus::CommunityDefault);
+        assert!(!reset.has_stored_license);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activate_rejects_forged_token_without_mutating_disk() {
+        let dir = temp_dir("reject");
+        let kp = SigningKeypair::generate().expect("keygen");
+        let attacker = SigningKeypair::generate().expect("attacker");
+        let store = LicenseStore::new(&dir, vec![kp.public_key_b64()]);
+
+        let forged = make_token(
+            &attacker,
+            CommercialTier::Enterprise,
+            "1",
+            1_700_000_000,
+            None,
+            None,
+        );
+        let err = store
+            .activate("1", None, &forged, 1_700_000_100)
+            .expect_err("forged token must fail");
+        assert!(matches!(
+            err,
+            StoreError::Rejected {
+                status: LicenseStatus::InvalidSignature,
+                ..
+            }
+        ));
+        let after = store.status("1", None, 1_700_000_200).expect("status");
+        assert!(!after.has_stored_license);
+        assert_eq!(after.report.tier, CommercialTier::Community);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

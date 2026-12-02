@@ -64,11 +64,12 @@ Deliverable Studio**:
 | **Research Lab / Team** | Annual license (`$2,900–$5,900/yr` · `¥19,800–¥49,800/yr`) | Air-gapped / intranet multi-user deployment (`AuthContext` + PostgreSQL), unlimited GPU/SSH Resource Fabric nodes, shared lab templates & citation corpora, 10–50 seats, priority support |
 | **Enterprise Overlay** | Annual contract (`¥50k–¥300k/yr` or custom USD) | Private IM/SSO/gateway overlay bundle (`tofu.bundles`), custom compliance & SLA |
 
-### 3. Rust-first offline licensing authority (`packages/tofu-licensing/`)
+### 3. Rust-first offline licensing authority (`packages/tofu-licensing/` & `tofu-front-host`)
 
-Per the 2026-11-30 Rust-first backend decision, commercial tier evaluation and
-cryptographic license verification live in `packages/tofu-licensing/` with schema
-authority at `contracts/commercial_entitlements_v1.schema.json`:
+Per the 2026-11-30 Rust-first backend decision, commercial tier evaluation,
+cryptographic license verification, owner-scoped persistence, and HTTP routes
+live exclusively in Rust with schema authority at
+`contracts/commercial_entitlements_v1.schema.json`:
 
 - **Cryptographic format:** `tofu.license.v1.<base64url_payload>.<base64url_ed25519_sig>`
   verified offline with `ring::signature::ED25519` over a domain-separated signing
@@ -78,16 +79,39 @@ authority at `contracts/commercial_entitlements_v1.schema.json`:
   Expired tokens remain active inside `[expires_at, grace_until]` with status
   `grace_period` so work in progress is never interrupted mid-deadline; past
   `grace_until`, evaluation fails closed to `community` preview entitlements.
-- **Multi-user safe:** every payload binds an explicit `subject.owner_user_id` and
-  optional `subject.tenant_id`, plus `seats` and `max_devices` (preserving
-  [`ENTERPRISE_EVOLUTION.md`](ENTERPRISE_EVOLUTION.md)).
+- **Owner-scoped atomic persistence & O(1) exact-invalidation cache**
+  (`packages/tofu-licensing/src/store.rs`, `LicenseStore`): stores each owner's
+  signed token at `<data_dir>/licensing/owners/<owner_id>.json` (`0o600` on Unix,
+  atomic temp-file + `sync_all` + `rename`) and loads trusted Ed25519 public keys
+  from `TOFU_LICENSE_PUBLIC_KEYS` and `<data_dir>/licensing/public_keys.json`
+  (plus `<data_dir>/licensing/revoked.json`). Evaluated `EntitlementReport`
+  values are cached per `(owner_user_id, tenant_id)` keyed by exact file stamps
+  `(owner_stamp, keys_stamp, revoked_stamp)` and `valid_through_unix`
+  (`expires_at` / `grace_until` / `u64::MAX`), eliminating disk reads and
+  Ed25519 re-verification on hot reads while invalidating immediately on any file
+  change or grace/expiry boundary without tuning knobs.
+- **Native Rust HTTP API** (`packages/tofu-front-rs/host/src/routes/licensing.rs`):
+  lazily initialized via `OnceLock<Arc<LicenseStore>>` on `NativeRoutes` (zero
+  startup tax) and mounted at:
+  - `GET/HEAD /api/v4/licensing/status` — owner-scoped full entitlement report +
+    canonical USD/CNY plan catalog with deterministic `ETag` and `304 Not Modified`.
+  - `GET/HEAD /api/v4/licensing/check?feature=<name>` — single-feature entitlement
+    verdict with `ETag` / `304 Not Modified`.
+  - `POST /api/v4/licensing/activate` — strict JSON `{ "token": "..." }`, rejects
+    invalid/forged/mismatched/expired tokens fail-closed with RFC 7807 `422`
+    problem codes before persisting.
+  - `DELETE /api/v4/licensing/activate` — removes the owner's stored token and
+    returns cleanly to `community`.
+- **Multi-user safe:** every payload and store lookup binds an explicit
+  `subject.owner_user_id` and optional `subject.tenant_id`, plus `seats` and
+  `max_devices` (preserving [`ENTERPRISE_EVOLUTION.md`](ENTERPRISE_EVOLUTION.md)).
 - **No hardware-based limits:** commercial entitlements are explicit license policy,
   never CPU/RAM/RSS probes (preserving [`RESOURCE_CONTROL.md`](RESOURCE_CONTROL.md)).
 - **Immediate fulfillment CLI:** `tofu-license` (`keygen`, `mint`, `verify`,
   `entitlements`) lets the owner mint signed licenses immediately for Paddle,
   Stripe, Creem, institutional invoices, or domestic redeem-code orders.
 
-### 4. First-minute conversion architecture
+### 4. First-minute conversion & Studio Edition architecture
 
 - **Office World (`#/world`) empty state** (`frontend/src/features/world/app.ts`,
   `world.ts`): instead of a dead text notice, clean empty state offers direct
@@ -98,11 +122,27 @@ authority at `contracts/commercial_entitlements_v1.schema.json`:
   `frontend/src/application-shell/studio-launchpad.ts`,
   `frontend/src/styles/application/40-welcome-studio-launchpad.css`): surfaces the
   four flagship commercial entry points (AI Virtual Office, Paper & Research Studio,
-  Deliverable Starter, Multi-Subscription & Devices) using shared design-system
-  tokens across all themes and locales.
+  Deliverable Starter, Multi-Subscription & Devices) with numbered editorial tags,
+  glide affordances, and a direct Edition & License jump strip (`jumpToSetting('edition')`),
+  lazy-loaded so it adds zero eager startup weight.
+- **Settings → Edition & License (`edition`) panel**
+  (`frontend/src/features/settings/edition.ts`,
+  `frontend/src/settings-panels/edition.html`,
+  `frontend/src/styles/settings/17-edition-license.css`,
+  `frontend/src/api/endpoint-registry/licensing.ts`): displays an editorial
+  membership certificate hero, offline Ed25519 license activation vault, live
+  USD/CNY 3-tier pricing gallery, and a 10-feature entitlement matrix backed by
+  `/api/v4/licensing/*`. Lives strictly inside the lazy `settings` Vite chunk
+  (zero bytes added to first-paint `main.ts`).
+- **Startup first-paint optimization:** moving the `highlight.js` `sql` grammar
+  from eager `frontend/src/vendor-runtime.ts` to the shared lazy chunk
+  `frontend/src/hljs-lazy-langs.ts` reduced `frontend/src/main.ts` from
+  `628.3 KiB` to `626.1 KiB` gzip (keeping strict `enforce` mode under the
+  `628 KiB` ceiling while preserving on-demand SQL highlighting).
 - **Public web conversion funnel:** standalone deployable bilingual landing page at
-  `site/index.html` (EN/ZH + USD/CNY toggle, pricing ladder, verification proof)
-  paired with Studio-first `README.md` and `README_CN.md`.
+  `site/index.html` (EN/ZH + USD/CNY toggle, interactive 4-tab Studio Showcase,
+  pricing ladder, verification proof) paired with Studio-first `README.md` and
+  `README_CN.md`.
 
 ## Alternatives considered
 
@@ -120,9 +160,13 @@ authority at `contracts/commercial_entitlements_v1.schema.json`:
 
 ## Verification
 
-- Rust authority & Ed25519 signing/verification/grace/tamper/entitlement tests:
+- Rust authority, `LicenseStore` O(1) cache & Ed25519 signing/verification/grace/tamper tests:
   `cargo test --offline -p tofu-licensing`
-- Office World launchpad & failure-path tests:
-  `npx vitest run frontend/src/features/world/app.test.ts`
-- Studio Launchpad unit tests + full frontend/i18n/token/action gates:
-  `npm run check:frontend`
+- Pure-Rust `tofu-front-host` `/api/v4/licensing/*` route tests (401 fail-closed, ETag/304, activate/deactivate, cross-owner isolation):
+  `cargo test --manifest-path packages/tofu-front-rs/host/Cargo.toml --offline routes::licensing`
+- Settings Edition & License panel, Setting-Jump, Studio Launchpad, Vendor lazy grammar, and Office World unit tests:
+  `npx vitest run frontend/src/features/settings/edition.test.ts frontend/src/features/settings/setting-jump.test.ts frontend/src/application-shell/studio-launchpad.test.ts frontend/src/vendor-runtime.test.ts frontend/src/features/world/app.test.ts`
+- Settings panels parity & hardware-policy meta gates:
+  `PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q tests/frontend/test_settings_panels_parity.py tests/meta/test_hardware_never_limits_work.py`
+- Strict production bundle budget (`<= 628 KiB` gzip) + Playwright Chromium boot canary:
+  `npm run build:frontend`

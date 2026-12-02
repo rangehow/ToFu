@@ -50,6 +50,9 @@
     },
     {
       "path": "16-subscription-usage.css"
+    },
+    {
+      "path": "17-edition-license.css"
     }
   ],
   "sourceEntry": "settings.generated.css",

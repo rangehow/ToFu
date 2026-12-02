@@ -43,7 +43,7 @@ use tofu_harness_index::HybridQuery;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::db::HarnessDb;
+use crate::db::{open_object_store_from_spec, CloudStoreTargetSpec, HarnessDb};
 use crate::error::{HarnessError, Result};
 use crate::model::{
     CheckpointInput, ContextCursor, CreateSessionRequest, ExecutionFrame, MemoryUpsert,
@@ -548,6 +548,38 @@ async fn dispatch_request(
             "SQL analytics feature is disabled in this build".into(),
         )),
 
+        // ---- Cloud Object-Storage Sync & Maintenance Telemetry ----
+        (Method::POST, ["v1", "cloud", "push"]) => {
+            let target: CloudStoreTargetSpec = read_json_body(req).await?;
+            let db = Arc::clone(&state.db);
+            let report = run_blocking_isolated(move || {
+                let store = open_object_store_from_spec(target)?;
+                db.push_cloud(store.as_ref())
+            })
+            .await?;
+            json_response(StatusCode::OK, &report)
+        }
+        (Method::POST, ["v1", "cloud", "pull-branch"]) => {
+            let pull_req: CloudPullBranchHttpReq = read_json_body(req).await?;
+            let db = Arc::clone(&state.db);
+            let report = run_blocking_isolated(move || {
+                let store = open_object_store_from_spec(pull_req.store)?;
+                db.pull_branch_from_cloud(
+                    store.as_ref(),
+                    scope,
+                    &pull_req.session_id,
+                    &pull_req.remote_branch,
+                    &pull_req.local_branch,
+                )
+            })
+            .await?;
+            json_response(StatusCode::OK, &report)
+        }
+        (Method::GET, ["v1", "stats", "maintenance"]) => {
+            let stats = state.db.maintenance_stats();
+            json_response(StatusCode::OK, &stats)
+        }
+
         // ---- Content-Addressed Artifacts ----
         (Method::POST, ["v1", "artifacts"]) => {
             let body = read_body_bytes(req).await?;
@@ -744,6 +776,15 @@ struct PutArtifactJsonReq {
     metadata: Value,
 }
 
+#[derive(Deserialize)]
+struct CloudPullBranchHttpReq {
+    session_id: String,
+    remote_branch: String,
+    local_branch: String,
+    #[serde(flatten)]
+    store: CloudStoreTargetSpec,
+}
+
 #[cfg(feature = "sql")]
 #[derive(Deserialize)]
 struct SqlQueryHttpReq {
@@ -842,6 +883,25 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| HarnessError::Io(std::io::Error::other(format!("blocking task join: {e}"))))?
+}
+
+/// Runs a blocking closure on a dedicated OS thread outside the Tokio runtime context
+/// so nested runtimes (such as `S3ObjectStore`'s internal HTTP/TLS I/O runtime) can
+/// construct, execute, and drop cleanly without triggering Tokio's nested-drop guard.
+async fn run_blocking_isolated<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("tofu-cloud-sync".to_string())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(HarnessError::Io)?;
+    rx.await
+        .map_err(|e| HarnessError::Io(std::io::Error::other(format!("cloud sync thread: {e}"))))?
 }
 
 fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Result<Response<ServerBody>> {

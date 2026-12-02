@@ -22,8 +22,9 @@ name = "tofu-harness-db"
 path = "src/main.rs"
 
 [features]
-default = ["sql"]
+default = ["sql", "s3"]
 sql = ["dep:rusqlite"]
+s3 = ["tofu-engine/s3"]
 
 [dependencies]
 base64 = "0.22.1"
@@ -42,7 +43,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"
 thiserror = "2.0.21"
-tofu-engine = { path = "../tofu-engine" }
+tofu-engine = { path = "../tofu-engine", default-features = false }
 tofu-harness-index = { path = "../tofu-harness-index" }
 tokio = { version = "1.51.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
 uuid = { version = "1.26.0", features = ["v4", "serde"] }

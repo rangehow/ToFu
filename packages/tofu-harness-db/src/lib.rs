@@ -46,7 +46,10 @@ pub mod server;
 pub mod sql;
 
 // Core re-exports for ergonomic single-crate embedding.
-pub use db::{HarnessConfig, HarnessDb, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_SESSION_BRANCH};
+pub use db::{
+    session_branch_key, HarnessConfig, HarnessDb, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    DEFAULT_SESSION_BRANCH,
+};
 pub use error::{HarnessError, Result};
 pub use kv_adapter::{ReadSnapshotKv, WriteTxKv};
 pub use model::{
@@ -67,9 +70,14 @@ pub use sql::{SqlQueryResult, SqlScanStats};
 
 // Re-export key storage & hybrid-index primitives so callers only need `tofu-harness-db`.
 pub use tofu_engine::{
-    BackupReport, CheckpointReport, ConflictPolicy, Durability, EncryptionKey, GcReport,
-    PackReport, RestoreReport, SalvageReport, Scope, VerifyReport,
+    BackupReport, CheckpointReport, CloudPullReport, CloudPushReport, ConflictPolicy, Durability,
+    EncryptionKey, GcReport, HydrationFilter, LocalObjectStore, MaintenanceStats,
+    MemoryObjectStore, ObjectStore, PackReport, RestoreReport, SalvageReport, Scope, VerifyReport,
+    WAL_ROTATION_BYTES,
 };
+#[cfg(feature = "s3")]
+pub use tofu_engine::{S3Config, S3ObjectStore};
 pub use tofu_harness_index::{
-    DistanceMetric, HybridHit, HybridQuery, TemporalBoost, DEFAULT_RRF_K,
+    DistanceMetric, HybridHit, HybridQuery, HybridReadCache, TemporalBoost, VectorQuantization,
+    DEFAULT_RRF_K,
 };

@@ -21,6 +21,7 @@ from .exceptions import (
     HarnessDbError,
     IdempotencyConflictError,
     NotFoundError,
+    SqlAuthorizerDeniedError,
 )
 from .types import (
     DEFAULT_BRANCH,
@@ -44,6 +45,7 @@ __all__ = [
     "NativeHarnessDb",
     "NotFoundError",
     "Scope",
+    "SqlAuthorizerDeniedError",
     "TofuAgentSession",
     "TofuHarnessSaver",
     "__version__",

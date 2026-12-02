@@ -147,6 +147,9 @@ impl HarnessError {
                 EngineError::OccConflict { .. } => "occ_conflict",
                 EngineError::GenerationMismatch { .. } => "generation_mismatch",
                 EngineError::StoreLocked(_) => "store_locked",
+                EngineError::Conflict(_) => "cloud_sync_conflict",
+                EngineError::ObjectStore(_) => "object_store_error",
+                EngineError::BackupError(_) => "backup_error",
                 EngineError::EncryptionKeyRequired
                 | EngineError::EncryptionKeyMismatch
                 | EngineError::StoreNotEncrypted => "encryption_error",
@@ -208,7 +211,9 @@ impl HarnessError {
             | HarnessError::IdempotencyConflict { .. }
             | HarnessError::GenerationMismatch { .. } => 409,
             HarnessError::Engine(e) => match e {
-                EngineError::InvalidArgument(_) | EngineError::CannotDeleteMainBranch => 400,
+                EngineError::InvalidArgument(_)
+                | EngineError::CannotDeleteMainBranch
+                | EngineError::BackupError(_) => 400,
                 EngineError::BranchNotFound { .. }
                 | EngineError::SnapshotPinNotFound { .. }
                 | EngineError::BlobNotFound { .. } => 404,
@@ -216,7 +221,9 @@ impl HarnessError {
                 | EngineError::SnapshotPinAlreadyExists { .. }
                 | EngineError::OccConflict { .. }
                 | EngineError::GenerationMismatch { .. }
-                | EngineError::StoreLocked(_) => 409,
+                | EngineError::StoreLocked(_)
+                | EngineError::Conflict(_) => 409,
+                EngineError::ObjectStore(_) => 502,
                 _ => 500,
             },
             HarnessError::ChainIntegrityViolation(_)

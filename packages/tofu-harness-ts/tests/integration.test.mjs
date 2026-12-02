@@ -830,4 +830,141 @@ describe("@tofu/harness-db live Rust server integration tests", () => {
       }
     });
   });
+
+  it("7. verifies analytical SQL (GROUP BY, JOIN, 403 authorizer), cloud push/pull-branch, and maintenanceStats()", async () => {
+    await withTempDir("tofu-ts-wave5-", async (rootDir) => {
+      const dataDirA = join(rootDir, "pod-a");
+      const dataDirB = join(rootDir, "pod-b");
+      const cloudStoreDir = join(rootDir, "cloud-local");
+      const scopeA = { tenantId: "tenant-ts-sql", ownerId: "analyst" };
+      const scopeB = { tenantId: "tenant-ts-other", ownerId: "stranger" };
+
+      await withServer(
+        {
+          dataDir: dataDirA,
+          scope: scopeA,
+          autoMaintenance: true,
+          quantization: "sq8",
+        },
+        async (serverA) => {
+          const clientA = serverA.client;
+          const clientOther = clientA.withScope(scopeB);
+
+          // 1. Seed session, branches, and token-tracked steps
+          await clientA.createSession({
+            session_id: "sess-sql-1",
+            title: "Wave 5 Analytical Session",
+          });
+          await clientA.commitFrame("sess-sql-1", "main", {
+            steps: [
+              {
+                role: "user",
+                content: "Analyze latency",
+                token_usage: { input_tokens: 100, output_tokens: 0, cached_tokens: 20, cost_micro_usd: 150 },
+              },
+              {
+                role: "assistant",
+                content: "SQ8 cache latency is 0.12ms",
+                token_usage: { input_tokens: 80, output_tokens: 160, cached_tokens: 40, cost_micro_usd: 600 },
+              },
+            ],
+            memory_upserts: [
+              {
+                id: "m-ts-sq8",
+                namespace: "bench",
+                text: "SQ8 quantization with COW-root hybrid read cache",
+                embedding: [0.95, 0.05, 0.0, 0.0],
+              },
+            ],
+          });
+          await clientA.forkBranch("sess-sql-1", "main", "exp-sql");
+          await clientA.commitFrame("sess-sql-1", "exp-sql", {
+            steps: [
+              {
+                role: "assistant",
+                content: "Experimental optimization pass",
+                token_usage: { input_tokens: 40, output_tokens: 90, cached_tokens: 10, cost_micro_usd: 250 },
+              },
+            ],
+          });
+
+          // 2. Analytical SQL: JOIN + GROUP BY + positional ? binding
+          const sqlRes = await clientA.querySql(
+            `SELECT s.title, st.branch, COUNT(*) AS step_cnt, SUM(st.cost_micro_usd) AS cost
+             FROM sessions s
+             JOIN steps st ON st.session_id = s.session_id
+             WHERE st.session_id = ?
+             GROUP BY s.title, st.branch
+             ORDER BY st.branch ASC`,
+            ["sess-sql-1"],
+          );
+          assert.deepEqual(sqlRes.columns, ["title", "branch", "step_cnt", "cost"]);
+          assert.equal(sqlRes.row_count, 2);
+          assert.equal(typeof sqlRes.elapsed_us, "number");
+          assert.deepEqual(sqlRes.rows, [
+            ["Wave 5 Analytical Session", "exp-sql", 3, 1000],
+            ["Wave 5 Analytical Session", "main", 2, 750],
+          ]);
+
+          // Tenant isolation in SQL
+          const otherRes = await clientOther.querySql("SELECT COUNT(*) FROM steps");
+          assert.deepEqual(otherRes.rows, [[0]]);
+
+          // 403 sql_authorizer_denied on mutating DDL!
+          await assert.rejects(
+            () => clientA.querySql("DROP TABLE sessions"),
+            (err) =>
+              err instanceof HarnessDbError &&
+              err.status === 403 &&
+              err.code === "sql_authorizer_denied",
+          );
+
+          // 3. maintenanceStats() telemetry
+          const mstats = await clientA.maintenanceStats();
+          assert.equal(typeof mstats.auto_checkpoints, "number");
+          assert.equal(typeof mstats.auto_packs, "number");
+          assert.equal(typeof mstats.auto_gcs, "number");
+          assert.equal(typeof mstats.last_wal_bytes_reclaimed, "number");
+
+          // 4. pushCloud (local object store) + incremental dedup on 2nd push
+          const push1 = await clientA.pushCloud({ local_store: cloudStoreDir });
+          assert.equal(push1.manifest_generation, 1);
+          assert.ok(push1.blocks_uploaded > 0);
+          assert.equal(push1.blocks_skipped_dedup, 0);
+
+          const push2 = await clientA.pushCloud({ local_store: cloudStoreDir });
+          assert.equal(push2.manifest_generation, 2);
+          assert.ok(push2.blocks_skipped_dedup >= push1.blocks_uploaded - 2);
+
+          // 5. pullBranchFromCloud into a second independent Rust server!
+          await withServer(
+            {
+              dataDir: dataDirB,
+              scope: scopeA,
+            },
+            async (serverB) => {
+              const pullRep = await serverB.client.pullBranchFromCloud({
+                session_id: "sess-sql-1",
+                remote_branch: "exp-sql",
+                local_branch: "pulled-exp",
+                local_store: cloudStoreDir,
+              });
+              assert.equal(pullRep.branches_hydrated, 1);
+              assert.ok(pullRep.blocks_downloaded > 0);
+
+              const pulledSteps = await serverB.client.listSteps("sess-sql-1", "pulled-exp");
+              assert.equal(pulledSteps.length, 3);
+              assert.equal(pulledSteps[2]?.content, "Experimental optimization pass");
+
+              const pulledHits = await serverB.client.searchMemory("sess-sql-1", "pulled-exp", {
+                text: "SQ8 quantization",
+                embedding: [1.0, 0.0, 0.0, 0.0],
+              });
+              assert.equal(pulledHits[0]?.doc_id, "m-ts-sq8");
+            },
+          );
+        },
+      );
+    });
+  });
 });

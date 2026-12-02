@@ -556,6 +556,68 @@ export interface CommitEvent {
 }
 
 // ============================================================================
+// Declarative Analytical SQL, Cloud Object-Storage Sync & Maintenance Stats
+// ============================================================================
+
+/** Tabular JSON result returned by `POST /v1/sql` (`HarnessDbClient.querySql`). */
+export interface SqlQueryResult {
+  columns: string[];
+  rows: JsonValue[][];
+  row_count: number;
+  elapsed_us: number;
+}
+
+/** S3-compatible object store target (AWS S3, Cloudflare R2, MinIO, Aliyun OSS). */
+export interface S3StoreConfig {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix?: string;
+  access_key_id: string;
+  secret_access_key: string;
+  session_token?: string | null;
+  force_path_style?: boolean;
+}
+
+/** Target object store accepted by `POST /v1/cloud/push` and `POST /v1/cloud/pull-branch`. */
+export type CloudStoreTarget =
+  | { local_store: string }
+  | { s3: S3StoreConfig };
+
+/** Request payload for `POST /v1/cloud/pull-branch`. */
+export type PullBranchFromCloudRequest = CloudStoreTarget & {
+  session_id: SessionId;
+  remote_branch: BranchName;
+  local_branch: BranchName;
+};
+
+/** Telemetry report returned by `POST /v1/cloud/push`. */
+export interface CloudPushReport {
+  manifest_generation: number;
+  blocks_uploaded: number;
+  blocks_skipped_dedup: number;
+  bytes_uploaded: number;
+  total_reachable_blocks: number;
+}
+
+/** Telemetry report returned by `POST /v1/cloud/pull-branch`. */
+export interface CloudPullReport {
+  manifest_generation: number;
+  blocks_downloaded: number;
+  blocks_skipped_local: number;
+  bytes_downloaded: number;
+  branches_hydrated: number;
+}
+
+/** Cumulative telemetry counters returned by `GET /v1/stats/maintenance`. */
+export interface MaintenanceStats {
+  auto_checkpoints: number;
+  auto_packs: number;
+  auto_gcs: number;
+  last_wal_bytes_reclaimed: number;
+}
+
+// ============================================================================
 // Client & Method Options
 // ============================================================================
 
@@ -619,7 +681,13 @@ export type HarnessErrorCode =
   | "generation_mismatch"
   | "occ_conflict"
   | "store_locked"
+  | "cloud_sync_conflict"
+  | "object_store_error"
+  | "backup_error"
   | "encryption_error"
+  | "sql_authorizer_denied"
+  | "sql_error"
+  | "sql_timeout"
   | "chain_integrity_violation"
   | "corrupt_data"
   | "corrupt_index"

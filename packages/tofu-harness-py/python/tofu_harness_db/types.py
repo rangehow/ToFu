@@ -21,6 +21,7 @@ from typing import Any, Literal, TypedDict
 DEFAULT_BRANCH = "main"
 
 Durability = Literal["strict", "normal"]
+VectorQuantization = Literal["sq8", "fp32"]
 ConflictPolicy = Literal["abort", "source_wins", "destination_wins"]
 StepRole = Literal["system", "user", "assistant", "tool", "checkpoint", "compaction"]
 StepStatus = Literal["pending", "running", "completed", "failed", "interrupted"]
@@ -373,6 +374,36 @@ class SalvageReportDict(TypedDict):
     keys_salvaged: int
 
 
+class SqlQueryResultDict(TypedDict):
+    columns: list[str]
+    rows: list[list[Any]]
+    row_count: int
+    elapsed_us: int
+
+
+class CloudPushReportDict(TypedDict):
+    manifest_generation: int
+    blocks_uploaded: int
+    blocks_skipped_dedup: int
+    bytes_uploaded: int
+    total_reachable_blocks: int
+
+
+class CloudPullReportDict(TypedDict):
+    manifest_generation: int
+    blocks_downloaded: int
+    blocks_skipped_local: int
+    bytes_downloaded: int
+    branches_hydrated: int
+
+
+class MaintenanceStatsDict(TypedDict):
+    auto_checkpoints: int
+    auto_packs: int
+    auto_gcs: int
+    last_wal_bytes_reclaimed: int
+
+
 @dataclass
 class FrontierRecoveryReport:
     """Structured crash frontier recovery report returned by `TofuAgentSession.recover()`."""
@@ -438,6 +469,8 @@ __all__ = [
     "CertifiedContextDeltaDict",
     "CheckpointRecordDict",
     "CheckpointReportDict",
+    "CloudPullReportDict",
+    "CloudPushReportDict",
     "CompletedToolReuseDict",
     "ConflictPolicy",
     "ContextCursorDict",
@@ -449,6 +482,7 @@ __all__ = [
     "GcReportDict",
     "HybridHitDict",
     "KvModificationDict",
+    "MaintenanceStatsDict",
     "MemoryRecordDict",
     "OutboxEventDict",
     "PackReportDict",
@@ -456,6 +490,7 @@ __all__ = [
     "SalvageReportDict",
     "Scope",
     "SessionDict",
+    "SqlQueryResultDict",
     "StepNodeDict",
     "StepRole",
     "StepStatus",
@@ -463,5 +498,6 @@ __all__ = [
     "ToolCallDict",
     "ToolEffectRecordDict",
     "UnresolvedToolCallDict",
+    "VectorQuantization",
     "VerifyReportDict",
 ]

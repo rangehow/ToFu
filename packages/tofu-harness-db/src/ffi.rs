@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use tofu_engine::{ConflictPolicy, Durability, Scope};
 use tofu_harness_index::HybridQuery;
 
-use crate::db::{HarnessConfig, HarnessDb};
+use crate::db::{open_object_store_from_spec, CloudStoreTargetSpec, HarnessConfig, HarnessDb};
 use crate::error::{HarnessError, Result};
 use crate::model::{
     CheckpointInput, ContextCursor, CreateSessionRequest, ExecutionFrame, MemoryUpsert,
@@ -445,6 +445,16 @@ struct BackupFfiReq {
     backup_dir: String,
 }
 
+#[derive(Deserialize)]
+struct CloudPullBranchFfiReq {
+    scope: Scope,
+    session_id: String,
+    remote_branch: String,
+    local_branch: String,
+    #[serde(flatten)]
+    store: CloudStoreTargetSpec,
+}
+
 #[cfg(feature = "sql")]
 #[derive(Deserialize)]
 struct SqlQueryFfiReq {
@@ -645,6 +655,23 @@ fn dispatch_ffi_op(db: &HarnessDb, op: &str, req_json: &str) -> Result<Value> {
         "backup_incremental" => {
             let r: BackupFfiReq = serde_json::from_str(req_json)?;
             Ok(serde_json::to_value(db.backup_incremental(&r.backup_dir)?)?)
+        }
+        "maintenance.stats" => Ok(serde_json::to_value(db.maintenance_stats())?),
+        "cloud.push" => {
+            let target: CloudStoreTargetSpec = serde_json::from_str(req_json)?;
+            let store = open_object_store_from_spec(target)?;
+            Ok(serde_json::to_value(db.push_cloud(store.as_ref())?)?)
+        }
+        "cloud.pull_branch" => {
+            let r: CloudPullBranchFfiReq = serde_json::from_str(req_json)?;
+            let store = open_object_store_from_spec(r.store)?;
+            Ok(serde_json::to_value(db.pull_branch_from_cloud(
+                store.as_ref(),
+                r.scope,
+                &r.session_id,
+                &r.remote_branch,
+                &r.local_branch,
+            )?)?)
         }
         #[cfg(feature = "sql")]
         "sql.query" => {

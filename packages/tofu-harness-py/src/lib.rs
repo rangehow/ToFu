@@ -37,7 +37,8 @@ use tofu_engine::EngineError;
 use tofu_harness_db::{
     hash_json_value, CheckpointInput, ConflictPolicy, ContextCursor, CreateSessionRequest,
     Durability, EncryptionKey, ExecutionFrame, HarnessConfig, HarnessDb, HarnessError,
-    HybridQuery, MemoryUpsert, Scope, TemporalBoost, DEFAULT_RRF_K,
+    HybridQuery, HydrationFilter, LocalObjectStore, MemoryUpsert, Scope, TemporalBoost,
+    VectorQuantization, DEFAULT_RRF_K, DEFAULT_SESSION_BRANCH,
 };
 
 // ============================================================================
@@ -68,11 +69,18 @@ create_exception!(
     HarnessDbError,
     "Raised when a command_id is replayed with a mismatched request digest."
 );
+create_exception!(
+    _native,
+    SqlAuthorizerDeniedError,
+    HarnessDbError,
+    "Raised when a read-only SQL query attempts a disallowed DDL/DML/PRAGMA/ATTACH action."
+);
 
 fn harness_err_to_py(err: HarnessError) -> PyErr {
     let msg = format!("[{}] {err}", err.error_code());
     match err {
         HarnessError::IdempotencyConflict { .. } => IdempotencyConflictError::new_err(msg),
+        HarnessError::SqlAuthorizerDenied(_) => SqlAuthorizerDeniedError::new_err(msg),
         HarnessError::SessionNotFound { .. }
         | HarnessError::BranchNotFound { .. }
         | HarnessError::StepNotFound { .. }
@@ -89,7 +97,8 @@ fn harness_err_to_py(err: HarnessError) -> PyErr {
             | EngineError::SnapshotPinAlreadyExists { .. }
             | EngineError::OccConflict { .. }
             | EngineError::GenerationMismatch { .. }
-            | EngineError::StoreLocked(_) => BranchConflictError::new_err(msg),
+            | EngineError::StoreLocked(_)
+            | EngineError::Conflict(_) => BranchConflictError::new_err(msg),
             _ => HarnessDbError::new_err(msg),
         },
         _ => HarnessDbError::new_err(msg),
@@ -112,6 +121,16 @@ fn parse_durability(raw: &str) -> PyResult<Durability> {
         "normal" => Ok(Durability::Normal),
         other => Err(HarnessDbError::new_err(format!(
             "[invalid_argument] unsupported durability '{other}' (expected 'strict' or 'normal')"
+        ))),
+    }
+}
+
+fn parse_quantization(raw: &str) -> PyResult<VectorQuantization> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sq8" => Ok(VectorQuantization::Sq8),
+        "fp32" => Ok(VectorQuantization::Fp32),
+        other => Err(HarnessDbError::new_err(format!(
+            "[invalid_argument] unsupported quantization '{other}' (expected 'sq8' or 'fp32')"
         ))),
     }
 }
@@ -222,18 +241,23 @@ impl NativeHarnessDb {
 impl NativeHarnessDb {
     /// Opens or initializes a `HarnessDb` store at `path`.
     #[staticmethod]
-    #[pyo3(signature = (path, durability="strict", encryption_key_hex=None))]
+    #[pyo3(signature = (path, durability="strict", encryption_key_hex=None, auto_maintenance=false, quantization="sq8"))]
     fn open(
         py: Python<'_>,
         path: String,
         durability: &str,
         encryption_key_hex: Option<String>,
+        auto_maintenance: bool,
+        quantization: &str,
     ) -> PyResult<Self> {
         let dur = parse_durability(durability)?;
         let key = parse_optional_key(encryption_key_hex.as_deref())?;
+        let vector_quantization = parse_quantization(quantization)?;
         let cfg = HarnessConfig {
             durability: dur,
             encryption_key: key,
+            auto_maintenance,
+            vector_quantization,
             ..HarnessConfig::default()
         };
         let db = py
@@ -804,6 +828,143 @@ impl NativeHarnessDb {
     }
 
     // ------------------------------------------------------------------------
+    // Declarative Read-Only Analytical SQL
+    // ------------------------------------------------------------------------
+
+    #[pyo3(signature = (tenant_id, owner_id, sql, params_json="[]"))]
+    fn query_sql(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        owner_id: &str,
+        sql: String,
+        params_json: &str,
+    ) -> PyResult<String> {
+        let db = self.db_handle()?;
+        let scope = parse_scope(tenant_id, owner_id)?;
+        let params: Vec<Value> = serde_json::from_str(params_json)
+            .map_err(|e| json_err_to_py("query_sql params", e))?;
+        let result = py
+            .detach(move || db.query_sql(scope, &sql, &params))
+            .map_err(harness_err_to_py)?;
+        encode_json(&result)
+    }
+
+    // ------------------------------------------------------------------------
+    // Cloud Object-Storage Synchronization & Auto-Maintenance Telemetry
+    // ------------------------------------------------------------------------
+
+    fn maintenance_stats(&self) -> PyResult<String> {
+        let db = self.db_handle()?;
+        encode_json(&db.maintenance_stats())
+    }
+
+    fn push_cloud_local(&self, py: Python<'_>, store_dir: String) -> PyResult<String> {
+        let db = self.db_handle()?;
+        let report = py
+            .detach(move || -> tofu_harness_db::Result<_> {
+                let store = LocalObjectStore::open(&store_dir)?;
+                db.push_cloud(&store)
+            })
+            .map_err(harness_err_to_py)?;
+        encode_json(&report)
+    }
+
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (local_dir, store_dir, durability="strict", encryption_key_hex=None, auto_maintenance=false, quantization="sq8", tenant_id=None, owner_id=None, session_id=None, branch=None))]
+    fn hydrate_from_cloud_local(
+        py: Python<'_>,
+        local_dir: String,
+        store_dir: String,
+        durability: &str,
+        encryption_key_hex: Option<String>,
+        auto_maintenance: bool,
+        quantization: &str,
+        tenant_id: Option<String>,
+        owner_id: Option<String>,
+        session_id: Option<String>,
+        branch: Option<String>,
+    ) -> PyResult<(Self, String)> {
+        let dur = parse_durability(durability)?;
+        let key = parse_optional_key(encryption_key_hex.as_deref())?;
+        let vector_quantization = parse_quantization(quantization)?;
+        let cfg = HarnessConfig {
+            durability: dur,
+            encryption_key: key,
+            auto_maintenance,
+            vector_quantization,
+            ..HarnessConfig::default()
+        };
+
+        let (db, report) = if let Some(sid) = session_id {
+            let tenant = tenant_id.as_deref().unwrap_or("default");
+            let owner = owner_id.as_deref().unwrap_or("local");
+            let scope = parse_scope(tenant, owner)?;
+            let target_branch = branch.unwrap_or_else(|| DEFAULT_SESSION_BRANCH.to_string());
+            py.detach(move || -> tofu_harness_db::Result<_> {
+                let store = LocalObjectStore::open(&store_dir)?;
+                HarnessDb::hydrate_session_branch(
+                    &local_dir,
+                    &store,
+                    cfg,
+                    scope,
+                    &sid,
+                    &target_branch,
+                )
+            })
+            .map_err(harness_err_to_py)?
+        } else {
+            if branch.is_some() {
+                return Err(HarnessDbError::new_err(
+                    "[invalid_argument] branch requires session_id for single-branch hydration",
+                ));
+            }
+            py.detach(move || -> tofu_harness_db::Result<_> {
+                let store = LocalObjectStore::open(&store_dir)?;
+                HarnessDb::hydrate_from_cloud(&local_dir, &store, cfg, HydrationFilter::FullStore)
+            })
+            .map_err(harness_err_to_py)?
+        };
+
+        let report_json = encode_json(&report)?;
+        Ok((
+            Self {
+                inner: RwLock::new(Some(Arc::new(db))),
+            },
+            report_json,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pull_branch_from_cloud_local(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        owner_id: &str,
+        store_dir: String,
+        session_id: String,
+        remote_branch: String,
+        local_branch: String,
+    ) -> PyResult<String> {
+        let db = self.db_handle()?;
+        let scope = parse_scope(tenant_id, owner_id)?;
+        let report = py
+            .detach(move || -> tofu_harness_db::Result<_> {
+                let store = LocalObjectStore::open(&store_dir)?;
+                db.pull_branch_from_cloud(
+                    &store,
+                    scope,
+                    &session_id,
+                    &remote_branch,
+                    &local_branch,
+                )
+            })
+            .map_err(harness_err_to_py)?;
+        encode_json(&report)
+    }
+
+    // ------------------------------------------------------------------------
     // Operational Excellence (Sync, Checkpoint, Pack, GC, Backup/Restore, Verify)
     // ------------------------------------------------------------------------
 
@@ -908,6 +1069,10 @@ fn tofu_harness_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "IdempotencyConflictError",
         py.get_type::<IdempotencyConflictError>(),
+    )?;
+    m.add(
+        "SqlAuthorizerDeniedError",
+        py.get_type::<SqlAuthorizerDeniedError>(),
     )?;
     Ok(())
 }

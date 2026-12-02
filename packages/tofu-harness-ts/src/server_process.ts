@@ -28,6 +28,8 @@ import type { ClientScope } from "./types.js";
 
 /** Durability level supported by `tofu-harness-db serve --durability`. */
 export type DurabilityMode = "strict" | "normal";
+/** Vector quantization mode supported by `tofu-harness-db serve --quantization`. */
+export type VectorQuantizationMode = "sq8" | "fp32";
 
 /** Configuration options for `ManagedHarnessServer.start`. */
 export interface ManagedHarnessServerOptions {
@@ -41,6 +43,10 @@ export interface ManagedHarnessServerOptions {
   port?: number;
   /** Optional `--durability` flag (`"strict"` or `"normal"`). */
   durability?: DurabilityMode;
+  /** Optional `--auto-maintenance` flag enabling background WAL rotation, packing, and GC. */
+  autoMaintenance?: boolean;
+  /** Optional `--quantization` flag (`"sq8"` or `"fp32"`). */
+  quantization?: VectorQuantizationMode;
   /** Optional `--bearer-token` flag enabling constant-time bearer auth & strict explicit scope headers. */
   bearerToken?: string;
   /** Default multi-tenant scope attached to `server.client`. */
@@ -189,6 +195,12 @@ export class ManagedHarnessServer implements AsyncDisposable {
     ];
     if (options.durability !== undefined) {
       args.push("--durability", options.durability);
+    }
+    if (options.autoMaintenance === true) {
+      args.push("--auto-maintenance");
+    }
+    if (options.quantization !== undefined) {
+      args.push("--quantization", options.quantization);
     }
     if (options.bearerToken !== undefined) {
       args.push("--bearer-token", options.bearerToken);

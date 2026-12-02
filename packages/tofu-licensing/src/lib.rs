@@ -7,11 +7,18 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod devices;
+pub mod ledger;
 pub mod model;
 pub mod policy;
 pub mod store;
 
 pub use crypto::{key_id_for_public_bytes, verify_and_evaluate, SigningKeypair};
+pub use devices::{DeviceError, DeviceSeat, DeviceSeatSummary};
+pub use ledger::{
+    DeliverableKind, DeliverableLedgerSummary, DeliverableReceipt, ExportGateEvaluation,
+    ExportMode, StudioCertificate, STUDIO_CERTIFICATE_SCHEMA,
+};
 pub use model::{
     AccessDecision, CommercialFeature, CommercialTier, EntitlementReport, LicenseError,
     LicensePayload, LicenseStatus, LicenseSubject, ENTITLEMENTS_SCHEMA, LICENSE_PAYLOAD_SCHEMA,

@@ -23,7 +23,9 @@ use std::path::Path;
 enum OptimizerRoute {
     ListProposals,
     GetProposal(String),
+    ApproveProposal(String),
     RejectProposal(String),
+    RevertProposal(String),
 }
 
 fn match_route(path: &str) -> Option<OptimizerRoute> {
@@ -34,9 +36,25 @@ fn match_route(path: &str) -> Option<OptimizerRoute> {
     if rest.is_empty() {
         return None;
     }
+    if let Some(raw_id) = rest.strip_suffix("/approve") {
+        if !raw_id.is_empty() && !raw_id.contains('/') {
+            return Some(OptimizerRoute::ApproveProposal(percent_decode_segment(
+                raw_id,
+            )?));
+        }
+        return None;
+    }
     if let Some(raw_id) = rest.strip_suffix("/reject") {
         if !raw_id.is_empty() && !raw_id.contains('/') {
             return Some(OptimizerRoute::RejectProposal(percent_decode_segment(
+                raw_id,
+            )?));
+        }
+        return None;
+    }
+    if let Some(raw_id) = rest.strip_suffix("/revert") {
+        if !raw_id.is_empty() && !raw_id.contains('/') {
+            return Some(OptimizerRoute::RevertProposal(percent_decode_segment(
                 raw_id,
             )?));
         }
@@ -49,7 +67,15 @@ fn match_route(path: &str) -> Option<OptimizerRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::POST && matches!(match_route(path), Some(OptimizerRoute::RejectProposal(_)))
+    *method == Method::POST
+        && matches!(
+            match_route(path),
+            Some(
+                OptimizerRoute::ApproveProposal(_)
+                    | OptimizerRoute::RejectProposal(_)
+                    | OptimizerRoute::RevertProposal(_)
+            )
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,6 +116,12 @@ pub(crate) async fn handle(
                 .await,
             )
         }
+        OptimizerRoute::ApproveProposal(proposal_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_approve_proposal(routes, &proposal_id, method, path, principal, request_id).await
+        }
         OptimizerRoute::RejectProposal(proposal_id) => {
             if *method != Method::POST {
                 return None;
@@ -107,6 +139,12 @@ pub(crate) async fn handle(
                 )
                 .await,
             )
+        }
+        OptimizerRoute::RevertProposal(proposal_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_revert_proposal(routes, &proposal_id, method, path, principal, request_id).await
         }
     }
 }
@@ -302,4 +340,150 @@ async fn handle_reject_proposal(
         &json!({"status": "rejected"}),
         request_id,
     )
+}
+
+async fn handle_approve_proposal(
+    routes: &NativeRoutes,
+    proposal_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
+        return Some(v4_forbidden(
+            method,
+            "admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    if !optimizer_enabled(&routes.data_dir()) {
+        return Some(v4_forbidden(
+            method,
+            "Daily Optimizer is disabled. Enable it in Settings → 功能模块 → 每日优化器.",
+            path,
+            request_id,
+        ));
+    }
+    let mut get_payload = Map::new();
+    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    get_payload.insert(
+        "proposal_id".to_owned(),
+        Value::String(proposal_id.to_owned()),
+    );
+    let prop = match routes.query("optimizer.proposal.get", get_payload).await {
+        Ok(Value::Object(obj)) if !obj.is_empty() => obj,
+        Ok(_) => return Some(v4_not_found(method, "Proposal not found", path, request_id)),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    if prop.get("status").and_then(Value::as_str) == Some("applied") {
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"status": "applied", "detail": "already applied"}),
+            request_id,
+        ));
+    }
+    let action_type = prop
+        .get("action_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    // Only `block_search_domain` is in the auto-apply whitelist with an `apply` handler
+    // (`lib/optimizer/actions/__init__.py:ACTION_REGISTRY`); fall through to Python for
+    // live execution & `lib.reload_config()`. Every other action_type is auto-rejected.
+    if action_type == "block_search_domain" {
+        return None;
+    }
+    let mut update_payload = Map::new();
+    update_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    update_payload.insert(
+        "proposal_id".to_owned(),
+        Value::String(proposal_id.to_owned()),
+    );
+    update_payload.insert("status".to_owned(), Value::String("rejected".to_owned()));
+    update_payload.insert(
+        "reason".to_owned(),
+        Value::String("manual approve blocked: action_type not in auto-apply whitelist".to_owned()),
+    );
+    let cmd_id = random_hex(12)
+        .ok()
+        .map(|s| format!("optimizer.proposal.update:{s}"));
+    if let Err(err) = routes
+        .command("optimizer.proposal.update", update_payload, cmd_id)
+        .await
+    {
+        return Some(v4_storage_problem(method, &err, path, request_id, false));
+    }
+    Some(v4_bad_request(
+        method,
+        &format!("action_type {action_type} is not in the auto-apply whitelist"),
+        path,
+        request_id,
+    ))
+}
+
+async fn handle_revert_proposal(
+    routes: &NativeRoutes,
+    proposal_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
+        return Some(v4_forbidden(
+            method,
+            "admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    if !optimizer_enabled(&routes.data_dir()) {
+        return Some(v4_forbidden(
+            method,
+            "Daily Optimizer is disabled. Enable it in Settings → 功能模块 → 每日优化器.",
+            path,
+            request_id,
+        ));
+    }
+    let mut get_payload = Map::new();
+    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    get_payload.insert(
+        "proposal_id".to_owned(),
+        Value::String(proposal_id.to_owned()),
+    );
+    let prop = match routes.query("optimizer.proposal.get", get_payload).await {
+        Ok(Value::Object(obj)) if !obj.is_empty() => obj,
+        Ok(_) => return Some(v4_not_found(method, "Proposal not found", path, request_id)),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let status = prop.get("status").and_then(Value::as_str).unwrap_or("");
+    if status != "applied" {
+        return Some(v4_bad_request(
+            method,
+            &format!("can only revert applied proposals (current status={status})"),
+            path,
+            request_id,
+        ));
+    }
+    let action_type = prop
+        .get("action_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if action_type == "block_search_domain" {
+        return None;
+    }
+    Some(v4_bad_request(
+        method,
+        &format!("no revert handler for {action_type}"),
+        path,
+        request_id,
+    ))
 }

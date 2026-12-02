@@ -21,6 +21,17 @@
 //! - `POST` `/api/v4/paper/translate/cache`
 //! - `POST` `/api/v4/paper/report/cache` (fast-path cache miss; falls through on hit for image/sibling projection)
 //! - `POST` `/api/v4/paper/library/prune-broken` (fast-path when no `< 2048` B stub exists on disk)
+//! - `POST` `/api/v4/paper/documents/overleaf/remove`
+//! - `POST` `/api/v4/paper/documents/research/open`
+//! - `POST` `/api/v4/paper/documents/{document_id}/reading`
+//! - `POST` `/api/v4/paper/documents/source`
+//! - `POST` `/api/v4/paper/documents/select` (local; Overleaf falls through)
+//! - `POST` `/api/v4/paper/documents/open` (local non-remote; Overleaf/remote falls through)
+//! - `POST` `/api/v4/paper/documents/discover` (`mcpEnabled == false` native; otherwise falls through)
+//! - `POST` `/api/v4/paper/builds/{document_id}/{build_id}/viewers`
+//! - `GET` / `HEAD` `/api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}` (RAW conditional/Range)
+//! - `GET` / `HEAD` `/api/v4/paper/podcast/status` (no-TTS fast-path)
+//! - `GET` / `HEAD` `/api/v4/paper/report/export` (`format=md` native; `html`/`pdf`/illustrated fall through)
 //!
 //! Dynamic fallthrough to Python:
 //! - Any library row whose PDF exists on disk with size `< 2048` bytes falls
@@ -28,24 +39,65 @@
 //!   PDFs from truncated upload stubs.
 
 use crate::auth::AuthContext;
+use crate::routes::conversations::decode_standard_base64;
+use crate::routes::research::direction_read_candidates;
 use crate::routes::{
-    now_millis, now_seconds, optional_list_str, optional_str, parse_json_body,
-    percent_decode_segment, percent_encode_component, query_param, random_hex, require_owner_id,
-    serve_conditional_file, sha256_hex, update_json_file_atomic, v4_bad_request,
-    v4_conditional_read_response, v4_internal_error, v4_json_response, v4_not_found,
-    v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    if_none_match_matches, is_strict_int, now_millis, now_seconds, optional_list_str, optional_str,
+    parse_json_body, percent_decode_segment, percent_encode_component, query_param, random_hex,
+    require_owner_id, serve_conditional_file, sha256_hex, sort_json_value, update_json_file_atomic,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    JsonFileError, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response, StatusCode};
+use bytes::Bytes;
+use http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    ETAG,
+};
+use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 const LIB_TITLE_CAP: usize = 500;
 const LIB_PARSED_TEXT_CAP: usize = 200_000;
 const LIB_QA_HISTORY_CAP: usize = 50;
 const LIB_IMAGES_CAP: usize = 60;
 const GHOST_PDF_MAX_STUB_BYTES: u64 = 2048;
+
+const PAPER_SOURCE_VIEW_BYTES: usize = 262_144;
+const PAPER_RETAINED_CHUNK_BYTES: usize = 262_144;
+const PAPER_VIEWER_LEASE_SECONDS: i64 = 240;
+const PAPER_OVERLEAF_SOURCES_LIMIT: usize = 16;
+const MAX_SAFE_JS_INT: i64 = 9_007_199_254_740_991;
+
+const PAPER_DISCOVERY_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "__pycache__",
+    "venv",
+    "vendor",
+    "vendors",
+    "build",
+    "dist",
+    "out",
+    "output",
+    "outputs",
+    "target",
+    "texmf",
+];
+
+const PAPER_SOURCE_SUFFIXES: &[&str] = &[
+    ".afm", ".bib", ".bst", ".cfg", ".clo", ".cls", ".csv", ".dat", ".def", ".enc", ".eps", ".fd",
+    ".jpeg", ".jpg", ".ltx", ".map", ".otf", ".pdf", ".pfb", ".pgf", ".png", ".ps", ".sty", ".tex",
+    ".tfm", ".tikz", ".tsv", ".ttf", ".txt", ".vf",
+];
+
+const PAPER_TEXT_SUFFIXES: &[&str] = &[
+    ".tex", ".ltx", ".bib", ".bst", ".sty", ".cls", ".clo", ".cfg", ".def", ".fd", ".pgf", ".tikz",
+    ".csv", ".tsv", ".dat", ".txt", ".enc", ".map", ".afm",
+];
 
 enum PaperRoute {
     FoldersListOrCreate,
@@ -58,6 +110,7 @@ enum PaperRoute {
     NotesListOrCreate,
     NoteById(String),
     ReviewVenues,
+    PodcastStatus,
     PodcastScript,
     PodcastAudio {
         paper_hash: String,
@@ -67,6 +120,23 @@ enum PaperRoute {
     },
     TranslateCache,
     ReportCache,
+    ReportExport,
+    DocumentOverleafRemove,
+    DocumentResearchOpen,
+    DocumentReading(String),
+    DocumentSource,
+    DocumentSelect,
+    DocumentOpen,
+    DocumentDiscover,
+    BuildViewers {
+        document_id: String,
+        build_id: String,
+    },
+    BuildArtifact {
+        document_id: String,
+        build_id: String,
+        name: String,
+    },
 }
 
 fn match_route(path: &str) -> Option<PaperRoute> {
@@ -109,6 +179,9 @@ fn match_route(path: &str) -> Option<PaperRoute> {
     if path == "/api/v4/paper/review/venues" {
         return Some(PaperRoute::ReviewVenues);
     }
+    if path == "/api/v4/paper/podcast/status" {
+        return Some(PaperRoute::PodcastStatus);
+    }
     if path == "/api/v4/paper/podcast/script" {
         return Some(PaperRoute::PodcastScript);
     }
@@ -130,6 +203,58 @@ fn match_route(path: &str) -> Option<PaperRoute> {
     if path == "/api/v4/paper/report/cache" {
         return Some(PaperRoute::ReportCache);
     }
+    if path == "/api/v4/paper/report/export" {
+        return Some(PaperRoute::ReportExport);
+    }
+    if path == "/api/v4/paper/documents/overleaf/remove" {
+        return Some(PaperRoute::DocumentOverleafRemove);
+    }
+    if path == "/api/v4/paper/documents/research/open" {
+        return Some(PaperRoute::DocumentResearchOpen);
+    }
+    if path == "/api/v4/paper/documents/source" {
+        return Some(PaperRoute::DocumentSource);
+    }
+    if path == "/api/v4/paper/documents/select" {
+        return Some(PaperRoute::DocumentSelect);
+    }
+    if path == "/api/v4/paper/documents/open" {
+        return Some(PaperRoute::DocumentOpen);
+    }
+    if path == "/api/v4/paper/documents/discover" {
+        return Some(PaperRoute::DocumentDiscover);
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/paper/documents/") {
+        if let Some(raw_doc) = rest.strip_suffix("/reading") {
+            if !raw_doc.is_empty() && !raw_doc.contains('/') {
+                return Some(PaperRoute::DocumentReading(percent_decode_segment(
+                    raw_doc,
+                )?));
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/paper/builds/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if let [raw_doc, raw_build, "viewers"] = parts.as_slice() {
+            if !raw_doc.is_empty() && !raw_build.is_empty() {
+                return Some(PaperRoute::BuildViewers {
+                    document_id: percent_decode_segment(raw_doc)?,
+                    build_id: percent_decode_segment(raw_build)?,
+                });
+            }
+        }
+        if let [raw_doc, raw_build, "artifacts", raw_name] = parts.as_slice() {
+            if !raw_doc.is_empty() && !raw_build.is_empty() && !raw_name.is_empty() {
+                return Some(PaperRoute::BuildArtifact {
+                    document_id: percent_decode_segment(raw_doc)?,
+                    build_id: percent_decode_segment(raw_build)?,
+                    name: percent_decode_segment(raw_name)?,
+                });
+            }
+        }
+        return None;
+    }
     None
 }
 
@@ -140,7 +265,15 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | PaperRoute::FoldersReorder
             | PaperRoute::LibraryPruneBroken
             | PaperRoute::TranslateCache
-            | PaperRoute::ReportCache,
+            | PaperRoute::ReportCache
+            | PaperRoute::DocumentOverleafRemove
+            | PaperRoute::DocumentResearchOpen
+            | PaperRoute::DocumentReading(_)
+            | PaperRoute::DocumentSource
+            | PaperRoute::DocumentSelect
+            | PaperRoute::DocumentOpen
+            | PaperRoute::DocumentDiscover
+            | PaperRoute::BuildViewers { .. },
         ) => method == Method::POST,
         Some(PaperRoute::FolderById(_)) => matches!(method, &Method::PUT | &Method::DELETE),
         Some(PaperRoute::LibraryEntry(_)) => matches!(method, &Method::PUT | &Method::DELETE),
@@ -255,6 +388,12 @@ pub(crate) async fn handle(
                 method, path, headers, principal, request_id,
             ))
         }
+        PaperRoute::PodcastStatus => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_podcast_status(routes, method, path, headers, principal, request_id).await
+        }
         PaperRoute::PodcastScript => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -300,6 +439,119 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_report_cache(routes, method, path, headers, body, principal, request_id).await
+        }
+        PaperRoute::ReportExport => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_report_export(routes, method, path, query, principal, request_id).await
+        }
+        PaperRoute::DocumentOverleafRemove => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_document_overleaf_remove(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await
+        }
+        PaperRoute::DocumentResearchOpen => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_document_research_open(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::DocumentReading(document_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_document_reading(
+                    routes,
+                    &document_id,
+                    method,
+                    path,
+                    headers,
+                    body,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::DocumentSource => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_document_source(routes, method, path, headers, body, principal, request_id)
+                    .await,
+            )
+        }
+        PaperRoute::DocumentSelect => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_document_select(routes, method, path, headers, body, principal, request_id).await
+        }
+        PaperRoute::DocumentOpen => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_document_open(routes, method, path, headers, body, principal, request_id).await
+        }
+        PaperRoute::DocumentDiscover => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_document_discover(routes, method, path, headers, body, principal, request_id)
+                .await
+        }
+        PaperRoute::BuildViewers {
+            document_id,
+            build_id,
+        } => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_build_viewers(
+                routes,
+                &document_id,
+                &build_id,
+                method,
+                path,
+                headers,
+                body,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        PaperRoute::BuildArtifact {
+            document_id,
+            build_id,
+            name,
+        } => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_build_artifact(
+                routes,
+                &document_id,
+                &build_id,
+                &name,
+                method,
+                path,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
         }
     }
 }
@@ -1773,4 +2025,3229 @@ async fn handle_library_prune_broken(
         &json!({"pruned": 0, "ids": []}),
         request_id,
     ))
+}
+
+// ── Wave 5 Podcast Status, Report Export & Paper Builds / Documents ──
+
+fn is_lower_hex_len(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[allow(clippy::result_large_err)]
+fn require_tasks_scope(
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Result<i64, Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Err(v4_unauthorized(method, path, request_id));
+    };
+    let Some(owner_id) = require_owner_id(Some(ctx)) else {
+        return Err(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("tasks") {
+        return Err(v4_forbidden(
+            method,
+            "Missing required scope: tasks",
+            path,
+            request_id,
+        ));
+    }
+    Ok(owner_id)
+}
+
+#[derive(Debug, Clone)]
+struct PaperBuildErr {
+    code: &'static str,
+    message: String,
+}
+
+impl PaperBuildErr {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+fn build_failure_response(
+    method: &Method,
+    err: &PaperBuildErr,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let status = match err.code {
+        "document_not_found" | "build_not_found" | "proposal_not_found" => StatusCode::NOT_FOUND,
+        "build_busy"
+        | "cache_busy"
+        | "cache_limit"
+        | "build_stopped"
+        | "desktop_unavailable"
+        | "overleaf_timeout"
+        | "overleaf_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        "desktop_capability" | "overleaf_capability" | "source_conflict" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    v4_problem_with_code(method, status, err.code, &err.message, path, request_id)
+}
+
+fn storage_build_failure_response(
+    method: &Method,
+    err: &RouteStorageError,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let status = match err.code.as_str() {
+        "database_not_found" => StatusCode::NOT_FOUND,
+        "database_forbidden" => StatusCode::FORBIDDEN,
+        "database_conflict" => StatusCode::CONFLICT,
+        "database_validation" => StatusCode::BAD_REQUEST,
+        "database_busy"
+        | "database_timeout"
+        | "database_unavailable"
+        | "database_closed"
+        | "database_overloaded" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        return v4_storage_problem(method, err, path, request_id, false);
+    }
+    v4_problem_with_code(method, status, &err.code, &err.message, path, request_id)
+}
+
+async fn handle_podcast_status(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(String::new()));
+    let row = match routes.query("model_routing.get", payload).await {
+        Ok(val) => val,
+        Err(_) => return None,
+    };
+    let has_providers = match row.as_object() {
+        None => false,
+        Some(obj) => match obj.get("document").and_then(|d| d.get("providers")) {
+            Some(Value::Array(arr)) => !arr.is_empty(),
+            Some(Value::Object(map)) => !map.is_empty(),
+            Some(Value::Null) | None => false,
+            _ => true,
+        },
+    };
+    if has_providers {
+        // Providers are configured: fall through to Python's full TTS RouteCandidateCompiler.
+        return None;
+    }
+    let data = json!({
+        "tts_available": false,
+        "models": [],
+        "default_voice": "",
+        "modes": {
+            "short": {"target": 300, "min": 240, "max": 360},
+            "full": {"target": 900, "min": 720, "max": 1080},
+        },
+    });
+    Some(v4_conditional_read_response(
+        method, headers, &data, request_id,
+    ))
+}
+
+fn is_review_family(lang_key: &str) -> bool {
+    let low = lang_key.trim().to_ascii_lowercase();
+    low.starts_with("review:") || low.starts_with("rebuttal:")
+}
+
+fn percent_unquote_once(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_valid_image_manifest(uploads_dir: &Path, phash: &str) -> bool {
+    let manifest_path = uploads_dir
+        .join("papers")
+        .join("images")
+        .join(phash)
+        .join("manifest.json");
+    let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    if data.get("version").and_then(Value::as_i64) != Some(8)
+        || data.get("complete") != Some(&Value::Bool(true))
+    {
+        return false;
+    }
+    let max_images_is_none = data
+        .get("selection")
+        .and_then(Value::as_object)
+        .map(|sel| matches!(sel.get("max_images"), Some(Value::Null)))
+        .unwrap_or(false);
+    if !max_images_is_none {
+        return false;
+    }
+    data.get("images")
+        .and_then(Value::as_array)
+        .is_some_and(|imgs| {
+            imgs.iter().any(|im| {
+                im.as_object()
+                    .and_then(|o| o.get("url"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.is_empty())
+            })
+        })
+}
+
+fn is_placeholder_paper_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("arxiv") {
+        if rest.starts_with(':') || rest.starts_with(|c: char| c.is_whitespace()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let close_br_idx = i + 1 + close_br;
+                if close_br_idx + 1 < chars.len() && chars[close_br_idx + 1] == '(' {
+                    if let Some(close_par) =
+                        chars[close_br_idx + 2..].iter().position(|&c| c == ')')
+                    {
+                        for &ch in &chars[i + 1..close_br_idx] {
+                            out.push(ch);
+                        }
+                        i = close_br_idx + 2 + close_par + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn extract_title_from_report_md(report_md: &str) -> String {
+    for line in report_md.lines() {
+        let Some(after_bar) = line.strip_prefix('|') else {
+            continue;
+        };
+        let mut parts = after_bar.splitn(3, '|');
+        let Some(col1) = parts.next() else {
+            continue;
+        };
+        let Some(col2) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_none() {
+            continue;
+        }
+        let label = col1.trim().trim_matches('*').trim();
+        if !label.eq_ignore_ascii_case("title") && label != "标题" {
+            continue;
+        }
+        let cleaned = strip_markdown_links(col2.trim())
+            .chars()
+            .filter(|c| !matches!(c, '*' | '`' | '_'))
+            .collect::<String>();
+        let trimmed = cleaned.trim();
+        let low = trimmed.to_lowercase();
+        let is_ph = trimmed.is_empty()
+            || matches!(
+                low.as_str(),
+                "(full title)"
+                    | "（完整标题）"
+                    | "(完整标题)"
+                    | "full title"
+                    | "完整标题"
+                    | "n/a"
+                    | "na"
+                    | "-"
+                    | "—"
+                    | "title"
+            )
+            || is_placeholder_paper_title(trimmed);
+        if is_ph {
+            return String::new();
+        }
+        let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        return collapsed.chars().take(500).collect();
+    }
+    String::new()
+}
+
+fn ensure_title_heading_md(report_md: &str, fallback_title: &str) -> String {
+    if report_md.is_empty() {
+        return String::new();
+    }
+    let card_title = extract_title_from_report_md(report_md);
+    let title = if !card_title.is_empty() {
+        card_title
+    } else {
+        fallback_title.to_owned()
+    };
+
+    // Match `re.match(r'^\s*#\s+(.+?)\s*$', report_md, re.MULTILINE)` on start of string.
+    let trimmed_start = report_md.trim_start();
+    if let Some(after_hash) = trimmed_start.strip_prefix('#') {
+        let has_space_then_nonspace = after_hash
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() && c != '\n' && c != '\r');
+        if has_space_then_nonspace {
+            let first_line_end = report_md.find('\n').unwrap_or(report_md.len());
+            let first_line = &report_md[..first_line_end];
+            let first_h1 = first_line
+                .trim_start()
+                .strip_prefix('#')
+                .unwrap_or("")
+                .trim();
+            if !first_h1.is_empty() {
+                if is_placeholder_paper_title(first_h1)
+                    && !title.is_empty()
+                    && !is_placeholder_paper_title(&title)
+                {
+                    let rest = &report_md[first_line_end..];
+                    return format!("# {title}{rest}");
+                }
+                return report_md.to_owned();
+            }
+        }
+    }
+
+    if title.is_empty() {
+        return report_md.to_owned();
+    }
+    format!("# {title}\n\n{}", report_md.trim_start())
+}
+
+fn safe_report_export_slug(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    let truncated: String = out.chars().take(80).collect();
+    if truncated.is_empty() {
+        "paper".to_owned()
+    } else {
+        truncated
+    }
+}
+
+async fn handle_report_export(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let phash = query_param(query, "paper_hash")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let mut lang = query_param(query, "lang")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "en".to_owned());
+    if lang.contains('%') {
+        let decoded = percent_unquote_once(&lang);
+        if decoded != lang {
+            lang = decoded;
+        }
+    }
+    let fmt = query_param(query, "format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "md".to_owned());
+    if !matches!(fmt.as_str(), "md" | "html" | "pdf") {
+        return Some(v4_bad_request(
+            method,
+            "format must be md, html, or pdf",
+            path,
+            request_id,
+        ));
+    }
+    if !is_safe_hash_dir(&phash) {
+        return Some(v4_bad_request(
+            method,
+            "invalid paper_hash",
+            path,
+            request_id,
+        ));
+    }
+    if fmt != "md" {
+        // HTML and printable-PDF variants render KaTeX + inline images in Python.
+        return None;
+    }
+
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
+    payload.insert("lang".to_owned(), Value::String(lang.clone()));
+    let row = match routes.query("paper.report.get", payload).await {
+        Ok(val) => val,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let report = row
+        .as_object()
+        .and_then(|o| o.get("report"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if report.is_empty() {
+        return Some(v4_not_found(method, "report not found", path, request_id));
+    }
+
+    if !is_review_family(&lang) && has_valid_image_manifest(&routes.uploads_dir(), &phash) {
+        // Delegate illustrated non-review markdown export to Python for figure injection.
+        return None;
+    }
+
+    let mut id_payload = Map::new();
+    id_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    id_payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
+    id_payload.insert("max_text_chars".to_owned(), Value::from(0));
+    let mut lookup_title = String::new();
+    let mut export_title = "Paper Report".to_owned();
+    if let Ok(Value::Object(trow)) = routes.query("paper.library.identity", id_payload).await {
+        let t = trow
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let arxiv = trow
+            .get("arxiv_id")
+            .or_else(|| trow.get("arxivId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !t.is_empty() {
+            lookup_title = t.to_owned();
+            export_title = t.to_owned();
+        } else if !arxiv.is_empty() {
+            lookup_title = format!("arXiv:{arxiv}");
+            export_title = format!("arXiv:{arxiv}");
+        }
+    }
+
+    let body_md = ensure_title_heading_md(report, &lookup_title);
+    let safe_slug = safe_report_export_slug(&export_title);
+    let content_bytes = body_md.into_bytes();
+    let content_len = content_bytes.len();
+    let body_stream = if *method == Method::HEAD {
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed()
+    } else {
+        Full::new(Bytes::from(content_bytes))
+            .map_err(|never| match never {})
+            .boxed()
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(CONTENT_LENGTH, content_len.to_string())
+        .header("X-Request-Id", request_id);
+    if let Ok(disp) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"paper_report_{safe_slug}.md\""
+    )) {
+        builder = builder.header(CONTENT_DISPOSITION, disp);
+    }
+    Some(
+        builder
+            .body(body_stream)
+            .unwrap_or_else(|_| v4_internal_error(method, "response error", path, request_id)),
+    )
+}
+
+// ── Paper Documents & Retained Builds Helpers ─────────────────────────
+
+fn validate_overleaf_source_entry(val: &Value) -> Result<(String, String), PaperBuildErr> {
+    let Some(obj) = val.as_object() else {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: PaperOverleafSourceV1",
+        ));
+    };
+    if obj.len() != 4 {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: PaperOverleafSourceV1",
+        ));
+    }
+    let project_id = obj
+        .get("project_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_lower_hex_len(s, 24))
+        .ok_or_else(|| {
+            PaperBuildErr::new("build_contract", "Invalid paper build field: project_id")
+        })?;
+    let mcp_server = obj
+        .get("mcp_server")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+        .ok_or_else(|| {
+            PaperBuildErr::new("build_contract", "Invalid paper build field: mcp_server")
+        })?;
+    match obj.get("main_file") {
+        Some(Value::Null) => {}
+        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 512 => {
+            if validate_overleaf_main_file(s).is_err() {
+                return Err(PaperBuildErr::new(
+                    "overleaf_binding",
+                    "Invalid Overleaf main document selection",
+                ));
+            }
+        }
+        _ => {
+            return Err(PaperBuildErr::new(
+                "build_contract",
+                "Invalid paper build field: main_file",
+            ));
+        }
+    }
+    let caps = obj
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .filter(|c| c.len() == 3)
+        .ok_or_else(|| {
+            PaperBuildErr::new("build_contract", "Invalid paper build field: capabilities")
+        })?;
+    for role in ["build", "read", "release"] {
+        let cap = caps
+            .get(role)
+            .and_then(Value::as_object)
+            .filter(|c| c.len() == 2)
+            .ok_or_else(|| {
+                PaperBuildErr::new(
+                    "build_contract",
+                    format!("Invalid paper build field: capabilities.{role}"),
+                )
+            })?;
+        let name_ok = cap
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 512);
+        let hash_ok = cap
+            .get("contract_hash")
+            .and_then(Value::as_str)
+            .is_some_and(|s| is_lower_hex_len(s, 64));
+        if !name_ok || !hash_ok {
+            return Err(PaperBuildErr::new(
+                "build_contract",
+                format!("Invalid paper build field: capabilities.{role}"),
+            ));
+        }
+    }
+    Ok((mcp_server.to_owned(), project_id.to_owned()))
+}
+
+fn validate_overleaf_main_file(raw: &str) -> Result<String, PaperBuildErr> {
+    if raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.chars().any(|c| (c as u32) < 32)
+    {
+        return Err(PaperBuildErr::new(
+            "overleaf_main_file",
+            "Choose a relative Overleaf main document",
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(PaperBuildErr::new(
+                "overleaf_main_file",
+                "Choose a relative Overleaf main document",
+            ));
+        }
+        parts.push(seg);
+    }
+    let norm = parts.join("/");
+    let low = norm.to_ascii_lowercase();
+    if !low.ends_with(".tex") && !low.ends_with(".ltx") {
+        return Err(PaperBuildErr::new(
+            "overleaf_main_file",
+            "Choose a relative Overleaf main document",
+        ));
+    }
+    Ok(norm)
+}
+
+fn validate_overleaf_sources_list(
+    settings: &Map<String, Value>,
+) -> Result<Vec<Value>, PaperBuildErr> {
+    let values = match settings.get("paperOverleafSources") {
+        None => return Ok(Vec::new()),
+        Some(Value::Array(arr)) if arr.len() <= PAPER_OVERLEAF_SOURCES_LIMIT => arr,
+        _ => {
+            return Err(PaperBuildErr::new(
+                "overleaf_binding",
+                "Invalid Overleaf project selections",
+            ));
+        }
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(values.len());
+    for entry in values {
+        let key = validate_overleaf_source_entry(entry)?;
+        if !seen.insert(key) {
+            return Err(PaperBuildErr::new(
+                "overleaf_binding",
+                "Duplicate Overleaf project selection",
+            ));
+        }
+        out.push(entry.clone());
+    }
+    Ok(out)
+}
+
+async fn get_owned_conversation_settings(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    owner_id: i64,
+) -> Result<(Map<String, Value>, i64), Result<PaperBuildErr, RouteStorageError>> {
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("derive_messages".to_owned(), Value::Bool(false));
+    let raw = routes
+        .query("conversation.get", payload)
+        .await
+        .map_err(Err)?;
+    let Some(conv) = raw.as_object() else {
+        return Err(Ok(PaperBuildErr::new(
+            "document_not_found",
+            "Paper conversation is unavailable",
+        )));
+    };
+    let meta = conv
+        .get("metadata")
+        .and_then(Value::as_object)
+        .unwrap_or(conv);
+    let settings = meta
+        .get("settings")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let settings_version = meta
+        .get("settingsVersion")
+        .or_else(|| meta.get("settings_version"))
+        .or_else(|| meta.get("rev"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Ok((settings, settings_version))
+}
+
+async fn cas_update_conv_settings<F>(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    owner_id: i64,
+    mut mutate: F,
+) -> Result<Option<Map<String, Value>>, Result<PaperBuildErr, RouteStorageError>>
+where
+    F: FnMut(&mut Map<String, Value>) -> Result<(), PaperBuildErr>,
+{
+    for _ in 0..4 {
+        let mut get_payload = Map::new();
+        get_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+        get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        get_payload.insert("derive_messages".to_owned(), Value::Bool(false));
+        let raw = routes
+            .query("conversation.get", get_payload)
+            .await
+            .map_err(Err)?;
+        let Some(conv) = raw.as_object() else {
+            return Ok(None);
+        };
+        let meta = conv
+            .get("metadata")
+            .and_then(Value::as_object)
+            .unwrap_or(conv);
+        let original_settings = meta
+            .get("settings")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut settings = original_settings.clone();
+        mutate(&mut settings).map_err(Ok)?;
+        let cmd_id = format!(
+            "conversation.settings.update:{}",
+            random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+        );
+        let mut upd = Map::new();
+        upd.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+        upd.insert("user_id".to_owned(), Value::from(owner_id));
+        upd.insert("updates".to_owned(), Value::Object(settings.clone()));
+        upd.insert("replace".to_owned(), Value::Bool(true));
+        upd.insert(
+            "expected_settings".to_owned(),
+            Value::Object(original_settings),
+        );
+        match routes
+            .command("conversation.settings.update", upd, Some(cmd_id))
+            .await
+        {
+            Ok(Value::Object(res)) => {
+                if res.get("missing").and_then(Value::as_bool) == Some(true) {
+                    return Ok(None);
+                }
+                if res.get("applied").and_then(Value::as_bool) == Some(false)
+                    || res.get("updated").and_then(Value::as_bool) == Some(false)
+                {
+                    continue;
+                }
+                let final_settings = res
+                    .get("settings")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or(settings);
+                return Ok(Some(final_settings));
+            }
+            Ok(Value::Null) => return Ok(None),
+            Ok(_) => return Ok(Some(settings)),
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(err) if err.code == "database_not_found" => return Ok(None),
+            Err(err) => return Err(Err(err)),
+        }
+    }
+    Ok(None)
+}
+
+fn paper_references(settings: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(p) = settings.get("projectPath").and_then(Value::as_str) {
+        if !p.trim().is_empty() && seen.insert(p.to_owned()) {
+            out.push(p.to_owned());
+        }
+    }
+    if let Some(arr) = settings.get("projectPaths").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(p) = v.as_str() {
+                if !p.trim().is_empty() && seen.insert(p.to_owned()) {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn paper_root_dir(reference: &str) -> Result<PathBuf, PaperBuildErr> {
+    if reference.starts_with("remote:") {
+        return Err(PaperBuildErr::new(
+            "desktop_unavailable",
+            "Remote document discovery is unavailable; no host fallback",
+        ));
+    }
+    let expanded = expand_user_path(reference);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(expanded)
+    };
+    // Lexical normalization without resolving symlinks so ancestor symlink check works.
+    let mut norm = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    let mut probe = norm.as_path();
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(probe) {
+            if meta.file_type().is_symlink() {
+                return Err(PaperBuildErr::new(
+                    "source_path",
+                    "Paper discovery requires a regular project root",
+                ));
+            }
+        }
+        match probe.parent() {
+            Some(p) if p != probe => probe = p,
+            _ => break,
+        }
+    }
+    let resolved = std::fs::canonicalize(&norm).map_err(|_| {
+        PaperBuildErr::new("project_root", "Paper project directory is unavailable")
+    })?;
+    if !resolved.is_dir() {
+        return Err(PaperBuildErr::new(
+            "project_root",
+            "Paper project directory is unavailable",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn paper_safe_path(root: &Path, raw: &str) -> Result<PathBuf, PaperBuildErr> {
+    let rel = Path::new(raw);
+    if rel.is_absolute() {
+        return Err(PaperBuildErr::new(
+            "source_path",
+            "Choose a relative path inside the owned root",
+        ));
+    }
+    let mut candidate = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PaperBuildErr::new(
+                    "source_path",
+                    "Choose a relative path inside the owned root",
+                ));
+            }
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                candidate.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                    if meta.file_type().is_symlink() {
+                        return Err(PaperBuildErr::new(
+                            "source_path",
+                            "Paper discovery does not follow symlinks",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let resolved = std::fs::canonicalize(&candidate)
+        .map_err(|_| PaperBuildErr::new("source_path", "Paper source is unavailable"))?;
+    if !resolved.starts_with(root) {
+        return Err(PaperBuildErr::new(
+            "source_path",
+            "Paper source is outside the owned root",
+        ));
+    }
+    Ok(candidate)
+}
+
+fn path_to_posix_rel(root: &Path, target: &Path) -> Result<String, PaperBuildErr> {
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| PaperBuildErr::new("source_path", "Paper source is outside the owned root"))?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        if let Component::Normal(s) = comp {
+            parts.push(s.to_string_lossy().into_owned());
+        }
+    }
+    Ok(if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    })
+}
+
+fn read_paper_source_bytes(
+    root: &Path,
+    target: &Path,
+    byte_limit: Option<usize>,
+) -> Result<Vec<u8>, PaperBuildErr> {
+    let canon_root = std::fs::canonicalize(root).map_err(|_| {
+        PaperBuildErr::new("source_path", "Source must exist inside the project root")
+    })?;
+    let canon_target = std::fs::canonicalize(target).map_err(|_| {
+        PaperBuildErr::new("source_path", "Source must exist inside the project root")
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(PaperBuildErr::new(
+            "source_path",
+            "Source must exist inside the project root",
+        ));
+    }
+    let rel = canon_target.strip_prefix(&canon_root).map_err(|_| {
+        PaperBuildErr::new("source_path", "Source must exist inside the project root")
+    })?;
+    let mut cur = canon_root.clone();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            let meta = std::fs::symlink_metadata(&cur).map_err(|_| {
+                PaperBuildErr::new("source_path", "Cannot read paper source safely")
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(PaperBuildErr::new(
+                    "source_path",
+                    "Cannot read paper source safely",
+                ));
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(&canon_target)
+        .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
+    if !meta.file_type().is_file() {
+        return Err(PaperBuildErr::new(
+            "source_path",
+            "Paper inputs must be regular files",
+        ));
+    }
+    if let Some(lim) = byte_limit {
+        if meta.len() > lim as u64 {
+            return Err(PaperBuildErr::new(
+                "source_limit",
+                "Paper input exceeds the file byte limit",
+            ));
+        }
+    }
+    let data = std::fs::read(&canon_target)
+        .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
+    if let Some(lim) = byte_limit {
+        if data.len() > lim {
+            return Err(PaperBuildErr::new(
+                "source_limit",
+                "Paper input exceeds the file byte limit",
+            ));
+        }
+    }
+    Ok(data)
+}
+
+fn tex_contains_documentclass(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let mut stripped = String::with_capacity(text.len());
+    for line in text.lines() {
+        let bytes = line.as_bytes();
+        let mut cut = bytes.len();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'%' && (i == 0 || bytes[i - 1] != b'\\') {
+                cut = i;
+                break;
+            }
+        }
+        stripped.push_str(&line[..cut]);
+        stripped.push('\n');
+    }
+    let bytes = stripped.as_bytes();
+    let needle = b"\\documentclass";
+    let mut pos = 0;
+    while let Some(idx) = stripped[pos..].find("\\documentclass") {
+        let mut cursor = pos + idx + needle.len();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'[' {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor] != b']' {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() {
+                break;
+            }
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'{' {
+            return true;
+        }
+        pos = pos + idx + needle.len();
+    }
+    false
+}
+
+fn is_tex_file_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tex") || ext.eq_ignore_ascii_case("ltx"))
+}
+
+fn scan_local_paper_documents(
+    settings: &Map<String, Value>,
+    requested_root: Option<&str>,
+    requested_path: &str,
+) -> Result<(Vec<Value>, Vec<Value>), PaperBuildErr> {
+    let references = paper_references(settings);
+    if let Some(req) = requested_root {
+        if !references.iter().any(|r| r == req) {
+            return Err(PaperBuildErr::new(
+                "project_root",
+                "Paper project is outside this conversation",
+            ));
+        }
+    }
+    let active_refs: Vec<String> = match requested_root {
+        Some(req) => vec![req.to_owned()],
+        None => references,
+    };
+    let mut documents = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    for reference in &active_refs {
+        let scan_res = (|| -> Result<(), PaperBuildErr> {
+            let root = paper_root_dir(reference)?;
+            let start = paper_safe_path(&root, requested_path)?;
+            let mut pending = vec![start];
+            while let Some(item) = pending.pop() {
+                let rel_str = path_to_posix_rel(&root, &item)?;
+                let current = paper_safe_path(&root, &rel_str)?;
+                if current.is_dir() {
+                    let entries = std::fs::read_dir(&current).map_err(|_| {
+                        PaperBuildErr::new(
+                            "discovery_scan",
+                            "Paper source scan failed; results are incomplete",
+                        )
+                    })?;
+                    for entry_res in entries {
+                        let entry = entry_res.map_err(|_| {
+                            PaperBuildErr::new(
+                                "discovery_scan",
+                                "Paper source scan failed; results are incomplete",
+                            )
+                        })?;
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.')
+                            || PAPER_DISCOVERY_SKIP_DIRS.contains(&name.as_str())
+                        {
+                            continue;
+                        }
+                        let ft = entry.file_type().map_err(|_| {
+                            PaperBuildErr::new(
+                                "discovery_scan",
+                                "Paper source scan failed; results are incomplete",
+                            )
+                        })?;
+                        if ft.is_symlink() {
+                            return Err(PaperBuildErr::new(
+                                "source_path",
+                                "Document scan encountered a symlink; scan is incomplete",
+                            ));
+                        }
+                        let child_path = entry.path();
+                        if ft.is_dir() {
+                            pending.push(child_path);
+                        } else if is_tex_file_path(&child_path) {
+                            let bytes = read_paper_source_bytes(&root, &child_path, None)?;
+                            if tex_contains_documentclass(&bytes) {
+                                let rel = path_to_posix_rel(&root, &child_path)?;
+                                documents.push(json!({
+                                    "source": "local",
+                                    "path": rel,
+                                    "project_root": reference,
+                                    "main_file": rel,
+                                    "label": rel,
+                                }));
+                            }
+                        }
+                    }
+                } else if is_tex_file_path(&current) {
+                    let bytes = read_paper_source_bytes(&root, &current, None)?;
+                    if tex_contains_documentclass(&bytes) {
+                        let rel = path_to_posix_rel(&root, &current)?;
+                        documents.push(json!({
+                            "source": "local",
+                            "path": rel,
+                            "project_root": reference,
+                            "main_file": rel,
+                            "label": rel,
+                        }));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = scan_res {
+            diagnostics.push(json!({
+                "severity": "warning",
+                "code": err.code,
+                "message": err.message,
+                "file": "",
+                "line": Value::Null,
+            }));
+        }
+    }
+    if active_refs.is_empty() {
+        diagnostics.push(json!({
+            "severity": "warning",
+            "code": "project_root",
+            "message": "Choose a project directory for this conversation",
+            "file": "",
+            "line": Value::Null,
+        }));
+    }
+    documents.sort_by(|a, b| {
+        let ka = (
+            a.get("project_root").and_then(Value::as_str).unwrap_or(""),
+            a.get("path").and_then(Value::as_str).unwrap_or(""),
+        );
+        let kb = (
+            b.get("project_root").and_then(Value::as_str).unwrap_or(""),
+            b.get("path").and_then(Value::as_str).unwrap_or(""),
+        );
+        ka.cmp(&kb)
+    });
+    Ok((documents, diagnostics))
+}
+
+fn validated_local_selection(
+    settings: &Map<String, Value>,
+    project_root: &str,
+    rel_path: &str,
+    main_file: Option<&str>,
+) -> Result<Value, PaperBuildErr> {
+    if !paper_references(settings).iter().any(|r| r == project_root) {
+        return Err(PaperBuildErr::new(
+            "project_root",
+            "Paper project is outside this conversation",
+        ));
+    }
+    let root = paper_root_dir(project_root)?;
+    let mut target = paper_safe_path(&root, rel_path)?;
+    if let Some(main) = main_file {
+        let candidate = paper_safe_path(&root, main)?;
+        if candidate != target && (!target.is_dir() || !candidate.starts_with(&target)) {
+            return Err(PaperBuildErr::new(
+                "main_file",
+                "Main file must belong to the selected path",
+            ));
+        }
+        target = candidate;
+    }
+    let rel = path_to_posix_rel(&root, &target)?;
+    let (documents, diagnostics) = scan_local_paper_documents(settings, Some(project_root), &rel)?;
+    if let Some(first_diag) = diagnostics.first() {
+        let code_str = first_diag
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("source_path");
+        let code: &'static str = match code_str {
+            "desktop_unavailable" => "desktop_unavailable",
+            "project_root" => "project_root",
+            "discovery_scan" => "discovery_scan",
+            "source_limit" => "source_limit",
+            _ => "source_path",
+        };
+        let msg = first_diag
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Selected paper source is unavailable");
+        return Err(PaperBuildErr::new(code, msg));
+    }
+    if documents.len() != 1 {
+        let code = if documents.is_empty() {
+            "main_file"
+        } else {
+            "main_ambiguous"
+        };
+        return Err(PaperBuildErr::new(
+            code,
+            "Choose one verified main document",
+        ));
+    }
+    Ok(documents.into_iter().next().unwrap_or(Value::Null))
+}
+
+fn validate_paper_document_v1(val: &Value) -> Result<(), PaperBuildErr> {
+    let Some(obj) = val.as_object() else {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: PaperDocumentV1",
+        ));
+    };
+    match obj.get("source").and_then(Value::as_str) {
+        Some("local") => {
+            for k in obj.keys() {
+                if !matches!(
+                    k.as_str(),
+                    "source" | "path" | "project_root" | "main_file" | "label" | "document_id"
+                ) {
+                    return Err(PaperBuildErr::new(
+                        "build_contract",
+                        "Invalid paper build field: PaperLocalDocumentV1",
+                    ));
+                }
+            }
+            for (field, max_len) in [
+                ("path", 1024usize),
+                ("project_root", 4096),
+                ("main_file", 1024),
+                ("label", 1024),
+            ] {
+                let ok = obj
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty() && s.chars().count() <= max_len);
+                if !ok {
+                    return Err(PaperBuildErr::new(
+                        "build_contract",
+                        format!("Invalid paper build field: {field}"),
+                    ));
+                }
+            }
+            if let Some(doc_id) = obj.get("document_id") {
+                if !doc_id.as_str().is_some_and(|s| is_lower_hex_len(s, 64)) {
+                    return Err(PaperBuildErr::new(
+                        "build_contract",
+                        "Invalid paper build field: document_id",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Some("overleaf") => {
+            for k in obj.keys() {
+                if !matches!(
+                    k.as_str(),
+                    "source" | "project_id" | "mcp_server" | "main_file" | "label" | "document_id"
+                ) {
+                    return Err(PaperBuildErr::new(
+                        "build_contract",
+                        "Invalid paper build field: PaperOverleafDocumentV1",
+                    ));
+                }
+            }
+            if !obj
+                .get("project_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| is_lower_hex_len(s, 24))
+            {
+                return Err(PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: project_id",
+                ));
+            }
+            if !obj
+                .get("mcp_server")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 160)
+            {
+                return Err(PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: mcp_server",
+                ));
+            }
+            match obj.get("main_file") {
+                Some(Value::Null) => {}
+                Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 512 => {}
+                _ => {
+                    return Err(PaperBuildErr::new(
+                        "build_contract",
+                        "Invalid paper build field: main_file",
+                    ));
+                }
+            }
+            if !obj
+                .get("label")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 1024)
+            {
+                return Err(PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: label",
+                ));
+            }
+            if let Some(doc_id) = obj.get("document_id") {
+                if !doc_id.as_str().is_some_and(|s| is_lower_hex_len(s, 64)) {
+                    return Err(PaperBuildErr::new(
+                        "build_contract",
+                        "Invalid paper build field: document_id",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: PaperDocumentV1",
+        )),
+    }
+}
+
+fn paper_source_binding_key(source: &Value) -> Option<String> {
+    let obj = source.as_object()?;
+    let kind = obj.get("source")?.as_str()?;
+    let mut binding = Map::new();
+    match kind {
+        "local" => {
+            binding.insert("source".to_owned(), Value::String("local".to_owned()));
+            binding.insert("project_root".to_owned(), obj.get("project_root")?.clone());
+            binding.insert("main_file".to_owned(), obj.get("main_file")?.clone());
+        }
+        "overleaf" => {
+            binding.insert("source".to_owned(), Value::String("overleaf".to_owned()));
+            binding.insert("mcp_server".to_owned(), obj.get("mcp_server")?.clone());
+            binding.insert("project_id".to_owned(), obj.get("project_id")?.clone());
+            binding.insert("main_file".to_owned(), obj.get("main_file")?.clone());
+        }
+        "research" => {
+            binding.insert("source".to_owned(), Value::String("research".to_owned()));
+            binding.insert("paper_hash".to_owned(), obj.get("paper_hash")?.clone());
+            binding.insert("lang".to_owned(), obj.get("lang")?.clone());
+        }
+        _ => return None,
+    }
+    let sorted = sort_json_value(&Value::Object(binding));
+    let compact = serde_json::to_string(&sorted).ok()?;
+    Some(sha256_hex(compact.as_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_document_overleaf_remove(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(resp),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["conv_id", "mcp_server", "project_id"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let conv_id = match parsed
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: conv_id"),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let project_id = match parsed
+        .get("project_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_lower_hex_len(s, 24))
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: project_id"),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let mcp_server = match parsed
+        .get("mcp_server")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: mcp_server"),
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let res = cas_update_conv_settings(routes, &conv_id, owner_id, |current| {
+        let existing = validate_overleaf_sources_list(current)?;
+        let kept: Vec<Value> = existing
+            .into_iter()
+            .filter(|src| {
+                let s_srv = src.get("mcp_server").and_then(Value::as_str).unwrap_or("");
+                let s_pid = src.get("project_id").and_then(Value::as_str).unwrap_or("");
+                !(s_srv == mcp_server && s_pid == project_id)
+            })
+            .collect();
+        current.insert("paperOverleafSources".to_owned(), Value::Array(kept));
+        let remove_selected = current
+            .get("paperDocument")
+            .and_then(Value::as_object)
+            .is_some_and(|sel| {
+                sel.get("source").and_then(Value::as_str) == Some("overleaf")
+                    && sel.get("mcp_server").and_then(Value::as_str) == Some(mcp_server.as_str())
+                    && sel.get("project_id").and_then(Value::as_str) == Some(project_id.as_str())
+            });
+        if remove_selected {
+            current.remove("paperDocument");
+        }
+        Ok(())
+    })
+    .await;
+
+    match res {
+        Ok(Some(_)) => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"removed": true}),
+            request_id,
+        )),
+        Ok(None) => Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("document_not_found", "Paper conversation is unavailable"),
+            path,
+            request_id,
+        )),
+        Err(Ok(berr)) => Some(build_failure_response(method, &berr, path, request_id)),
+        Err(Err(serr)) => Some(storage_build_failure_response(
+            method, &serr, path, request_id,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_document_research_open(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["direction", "document_id", "lang"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let direction = match parsed
+        .get("direction")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 2000)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: direction"),
+                path,
+                request_id,
+            );
+        }
+    };
+    let lang = match parsed
+        .get("lang")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "en" | "zh"))
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: lang"),
+                path,
+                request_id,
+            );
+        }
+    };
+    let document_id = match parsed
+        .get("document_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_lower_hex_len(s, 64))
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: document_id"),
+                path,
+                request_id,
+            );
+        }
+    };
+
+    let candidates = direction_read_candidates(&direction);
+    for (paper_hash, _) in candidates {
+        let cmd_id = format!(
+            "paper.document.register:{}",
+            random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+        );
+        let mut payload = Map::new();
+        payload.insert("user_id".to_owned(), Value::from(owner_id));
+        payload.insert(
+            "source".to_owned(),
+            json!({
+                "source": "research",
+                "paper_hash": paper_hash,
+                "lang": lang,
+                "document_id": document_id,
+            }),
+        );
+        match routes
+            .command("paper.document.register", payload, Some(cmd_id))
+            .await
+        {
+            Ok(Value::Object(record)) => {
+                let doc = json!({
+                    "document_id": record.get("document_id").cloned().unwrap_or(Value::Null),
+                    "reading": record.get("reading").cloned().unwrap_or(Value::Null),
+                    "reading_revision": record.get("reading_revision").cloned().unwrap_or(json!(0)),
+                });
+                return v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"document": doc}),
+                    request_id,
+                );
+            }
+            Ok(_) => continue,
+            Err(err) if err.code == "database_not_found" => continue,
+            Err(err) => return storage_build_failure_response(method, &err, path, request_id),
+        }
+    }
+
+    build_failure_response(
+        method,
+        &PaperBuildErr::new("document_not_found", "Research manuscript is unavailable"),
+        path,
+        request_id,
+    )
+}
+
+fn validate_reading_state_v1(val: &Value) -> Result<(), PaperBuildErr> {
+    let Some(obj) = val.as_object() else {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: state",
+        ));
+    };
+    if obj.len() != 7 {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: state",
+        ));
+    }
+    if !obj
+        .get("build_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| is_lower_hex_len(s, 32))
+    {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: state.build_id",
+        ));
+    }
+    if !obj
+        .get("page")
+        .and_then(is_strict_int)
+        .is_some_and(|p| (1..=1000).contains(&p))
+    {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: state.page",
+        ));
+    }
+    for (field, lo, hi) in [
+        ("fraction", 0.0_f64, 1.0_f64),
+        ("horizontal", 0.0_f64, 1.0_f64),
+        ("scale", 0.25_f64, 4.0_f64),
+    ] {
+        let ok = obj
+            .get(field)
+            .and_then(|v| match v {
+                Value::Number(n) => n.as_f64(),
+                _ => None,
+            })
+            .is_some_and(|f| f.is_finite() && (lo..=hi).contains(&f));
+        if !ok {
+            return Err(PaperBuildErr::new(
+                "build_contract",
+                format!("Invalid paper build field: state.{field}"),
+            ));
+        }
+    }
+    if !matches!(obj.get("fit"), Some(Value::Bool(_))) {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: state.fit",
+        ));
+    }
+    if !matches!(obj.get("reading_mode"), Some(Value::Bool(_))) {
+        return Err(PaperBuildErr::new(
+            "build_contract",
+            "Invalid paper build field: state.reading_mode",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_document_reading(
+    routes: &NativeRoutes,
+    document_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["expected_revision", "sequence", "state", "writer_id"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let expected_revision = match parsed
+        .get("expected_revision")
+        .and_then(is_strict_int)
+        .filter(|v| (0..=MAX_SAFE_JS_INT).contains(v))
+    {
+        Some(v) => v,
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: expected_revision",
+                ),
+                path,
+                request_id,
+            );
+        }
+    };
+    let sequence = match parsed
+        .get("sequence")
+        .and_then(is_strict_int)
+        .filter(|v| (1..=MAX_SAFE_JS_INT).contains(v))
+    {
+        Some(v) => v,
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: sequence"),
+                path,
+                request_id,
+            );
+        }
+    };
+    let writer_id = match parsed
+        .get("writer_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_lower_hex_len(s, 32))
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: writer_id"),
+                path,
+                request_id,
+            );
+        }
+    };
+    let state = match parsed.get("state") {
+        Some(s) => {
+            if let Err(err) = validate_reading_state_v1(s) {
+                return build_failure_response(method, &err, path, request_id);
+            }
+            s.clone()
+        }
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: state"),
+                path,
+                request_id,
+            );
+        }
+    };
+
+    let cmd_id = format!(
+        "paper.document.reading:{}",
+        random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+    );
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert(
+        "document_id".to_owned(),
+        Value::String(document_id.to_owned()),
+    );
+    payload.insert("state".to_owned(), state);
+    payload.insert(
+        "expected_revision".to_owned(),
+        Value::from(expected_revision),
+    );
+    payload.insert("writer_id".to_owned(), Value::String(writer_id));
+    payload.insert("sequence".to_owned(), Value::from(sequence));
+
+    match routes
+        .command("paper.document.reading", payload, Some(cmd_id))
+        .await
+    {
+        Ok(res) => v4_json_response(method, StatusCode::OK, &res, request_id),
+        Err(err) => storage_build_failure_response(method, &err, path, request_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_document_source(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["document_id", "path"]))
+    {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let document_id = match parsed
+        .get("document_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_lower_hex_len(s, 64))
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: document_id"),
+                path,
+                request_id,
+            );
+        }
+    };
+    let req_path = match parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 1024)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: path"),
+                path,
+                request_id,
+            );
+        }
+    };
+
+    let mut q = Map::new();
+    q.insert("user_id".to_owned(), Value::from(owner_id));
+    q.insert("document_id".to_owned(), Value::String(document_id));
+    let doc = match routes.query("paper.document.get", q).await {
+        Ok(Value::Object(obj)) => obj,
+        _ => {
+            return build_failure_response(
+                method,
+                &PaperBuildErr::new("document_not_found", "Paper document is unavailable"),
+                path,
+                request_id,
+            );
+        }
+    };
+    let source = doc
+        .get("source")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if source.get("source").and_then(Value::as_str) != Some("local") {
+        return build_failure_response(
+            method,
+            &PaperBuildErr::new("source_path", "Only local paper sources can be read here"),
+            path,
+            request_id,
+        );
+    }
+    let project_root = source
+        .get("project_root")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let main_file = source
+        .get("main_file")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| source.get("path").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+
+    let read_res = tokio::task::spawn_blocking(move || -> Result<Value, PaperBuildErr> {
+        let root = paper_root_dir(&project_root)?;
+        let main = paper_safe_path(&root, &main_file)?;
+        let base = main
+            .parent()
+            .ok_or_else(|| PaperBuildErr::new("source_path", "Paper source is unavailable"))?;
+        let target = paper_safe_path(base, &req_path)?;
+        let suffix = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if !PAPER_SOURCE_SUFFIXES.contains(&suffix.as_str()) {
+            return Err(PaperBuildErr::new(
+                "source_path",
+                "File is not part of a paper source tree",
+            ));
+        }
+        if !PAPER_TEXT_SUFFIXES.contains(&suffix.as_str()) {
+            return Err(PaperBuildErr::new(
+                "source_binary",
+                "Binary paper source; download it from the project tree instead",
+            ));
+        }
+        let data = read_paper_source_bytes(base, &target, Some(PAPER_SOURCE_VIEW_BYTES))?;
+        let relative = path_to_posix_rel(base, &target)?;
+        let main_rel = path_to_posix_rel(&root, &main)?;
+        let content = String::from_utf8_lossy(&data).into_owned();
+        Ok(json!({
+            "path": relative,
+            "content": content,
+            "truncated": false,
+            "size_bytes": data.len(),
+            "main_file": main_rel,
+        }))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(PaperBuildErr::new(
+            "source_path",
+            "Paper source is unavailable",
+        ))
+    });
+
+    match read_res {
+        Ok(val) => v4_json_response(method, StatusCode::OK, &val, request_id),
+        Err(err) => build_failure_response(method, &err, path, request_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_document_select(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(resp),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&[
+            "conv_id",
+            "main_file",
+            "mcp_server",
+            "path",
+            "project_id",
+            "project_root",
+            "source",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if parsed.contains_key("project_id")
+        || parsed.contains_key("mcp_server")
+        || parsed.get("source").and_then(Value::as_str) == Some("overleaf")
+    {
+        // Overleaf selection verifies live MCP bridge tool schemas in Python.
+        return None;
+    }
+    let conv_id = match parsed
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: PaperDocumentSelectionRequestV1",
+                ),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let rel_path = match parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 1024)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: PaperDocumentSelectionRequestV1",
+                ),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let project_root = match parsed
+        .get("project_root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4096)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: PaperDocumentSelectionRequestV1",
+                ),
+                path,
+                request_id,
+            ));
+        }
+    };
+    if let Some(src) = parsed.get("source") {
+        if src.as_str() != Some("local") {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: PaperDocumentSelectionRequestV1",
+                ),
+                path,
+                request_id,
+            ));
+        }
+    }
+    let main_file = match parsed.get("main_file") {
+        None => None,
+        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 1024 => Some(s.clone()),
+        _ => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new(
+                    "build_contract",
+                    "Invalid paper build field: PaperDocumentSelectionRequestV1",
+                ),
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let (settings, _) = match get_owned_conversation_settings(routes, &conv_id, owner_id).await {
+        Ok(pair) => pair,
+        Err(Ok(berr)) => return Some(build_failure_response(method, &berr, path, request_id)),
+        Err(Err(serr)) => {
+            return Some(storage_build_failure_response(
+                method, &serr, path, request_id,
+            ));
+        }
+    };
+    let selected_doc = match validated_local_selection(
+        &settings,
+        &project_root,
+        &rel_path,
+        main_file.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(berr) => return Some(build_failure_response(method, &berr, path, request_id)),
+    };
+
+    let cmd_id = format!(
+        "paper.document.register:{}",
+        random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+    );
+    let mut reg_payload = Map::new();
+    reg_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    reg_payload.insert("source".to_owned(), selected_doc);
+    let registered = match routes
+        .command("paper.document.register", reg_payload, Some(cmd_id))
+        .await
+    {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => {
+            return Some(v4_internal_error(
+                method,
+                "invalid register response",
+                path,
+                request_id,
+            ));
+        }
+        Err(err) => {
+            return Some(storage_build_failure_response(
+                method, &err, path, request_id,
+            ));
+        }
+    };
+    let registered_doc_id = registered
+        .get("source")
+        .and_then(|s| s.get("document_id"))
+        .or_else(|| registered.get("document_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let updated = cas_update_conv_settings(routes, &conv_id, owner_id, |current| {
+        let mut fresh =
+            validated_local_selection(current, &project_root, &rel_path, main_file.as_deref())?;
+        if let Some(obj) = fresh.as_object_mut() {
+            obj.insert(
+                "document_id".to_owned(),
+                Value::String(registered_doc_id.clone()),
+            );
+        }
+        current.insert("paperDocument".to_owned(), fresh);
+        Ok(())
+    })
+    .await;
+
+    match updated {
+        Ok(Some(final_settings)) => {
+            let sel = final_settings
+                .get("paperDocument")
+                .cloned()
+                .unwrap_or(Value::Null);
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"selected": sel}),
+                request_id,
+            ))
+        }
+        Ok(None) => Some(build_failure_response(
+            method,
+            &PaperBuildErr::new(
+                "document_not_found",
+                "Paper conversation is unavailable or settings changed; retry",
+            ),
+            path,
+            request_id,
+        )),
+        Err(Ok(berr)) => Some(build_failure_response(method, &berr, path, request_id)),
+        Err(Err(serr)) => Some(storage_build_failure_response(
+            method, &serr, path, request_id,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_document_open(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(resp),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["conv_id", "document_id", "source"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let conv_id = match parsed
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: conv_id"),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let req_doc_id = match parsed.get("document_id") {
+        None => None,
+        Some(Value::String(s)) if is_lower_hex_len(s, 64) => Some(s.clone()),
+        _ => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: document_id"),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let req_source = match parsed.get("source") {
+        None => None,
+        Some(v) => {
+            if let Err(err) = validate_paper_document_v1(v) {
+                return Some(build_failure_response(method, &err, path, request_id));
+            }
+            Some(v.clone())
+        }
+    };
+
+    let (settings, _) = match get_owned_conversation_settings(routes, &conv_id, owner_id).await {
+        Ok(pair) => pair,
+        Err(Ok(berr)) => return Some(build_failure_response(method, &berr, path, request_id)),
+        Err(Err(serr)) => {
+            return Some(storage_build_failure_response(
+                method, &serr, path, request_id,
+            ));
+        }
+    };
+
+    let effective_source = req_source
+        .clone()
+        .or_else(|| settings.get("paperDocument").cloned());
+
+    let record_opt: Option<Map<String, Value>> = if let Some(ref doc_id) = req_doc_id {
+        let mut q = Map::new();
+        q.insert("user_id".to_owned(), Value::from(owner_id));
+        q.insert("document_id".to_owned(), Value::String(doc_id.clone()));
+        let rec = match routes.query("paper.document.get", q).await {
+            Ok(Value::Object(obj)) => obj,
+            Ok(_) => {
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new("document_not_found", "Paper document is unavailable"),
+                    path,
+                    request_id,
+                ));
+            }
+            Err(err) => {
+                return Some(storage_build_failure_response(
+                    method, &err, path, request_id,
+                ));
+            }
+        };
+        if let Some(ref src) = req_source {
+            let k1 = paper_source_binding_key(src);
+            let k2 = rec.get("source").and_then(paper_source_binding_key);
+            if k1.is_none() || k1 != k2 {
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new(
+                        "document_not_found",
+                        "Paper document does not match the requested source",
+                    ),
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        Some(rec)
+    } else if let Some(ref src) = effective_source {
+        if let Err(err) = validate_paper_document_v1(src) {
+            return Some(build_failure_response(method, &err, path, request_id));
+        }
+        let mut q = Map::new();
+        q.insert("user_id".to_owned(), Value::from(owner_id));
+        q.insert("sources".to_owned(), Value::Array(vec![src.clone()]));
+        let identity = match routes.query("paper.document.resolve", q).await {
+            Ok(Value::Array(arr)) => arr.first().and_then(Value::as_str).map(str::to_owned),
+            Ok(_) => None,
+            Err(err) => {
+                return Some(storage_build_failure_response(
+                    method, &err, path, request_id,
+                ));
+            }
+        };
+        let Some(identity) = identity else {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"document": Value::Null}),
+                request_id,
+            ));
+        };
+        if let Some(src_doc_id) = src.get("document_id").and_then(Value::as_str) {
+            if src_doc_id != identity {
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new(
+                        "document_not_found",
+                        "Paper document does not match the saved source",
+                    ),
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        let mut gq = Map::new();
+        gq.insert("user_id".to_owned(), Value::from(owner_id));
+        gq.insert("document_id".to_owned(), Value::String(identity));
+        match routes.query("paper.document.get", gq).await {
+            Ok(Value::Object(obj)) => Some(obj),
+            Ok(_) => None,
+            Err(err) => {
+                return Some(storage_build_failure_response(
+                    method, &err, path, request_id,
+                ));
+            }
+        }
+    } else {
+        let mut cq = Map::new();
+        cq.insert("user_id".to_owned(), Value::from(owner_id));
+        cq.insert("conversation_id".to_owned(), Value::String(conv_id));
+        match routes.query("paper.document.current", cq).await {
+            Ok(Value::Object(obj)) => Some(obj),
+            Ok(_) => None,
+            Err(err) => {
+                return Some(storage_build_failure_response(
+                    method, &err, path, request_id,
+                ));
+            }
+        }
+    };
+
+    let Some(mut record) = record_opt else {
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"document": Value::Null}),
+            request_id,
+        ));
+    };
+    let rec_source = record
+        .get("source")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let src_kind = rec_source
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if src_kind == "research" {
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new(
+                "document_not_found",
+                "Open this manuscript from its Research workspace",
+            ),
+            path,
+            request_id,
+        ));
+    }
+    if src_kind == "overleaf" {
+        // Overleaf `can_compile` checks live MCP bridge capabilities in Python.
+        return None;
+    }
+    let proj_root = rec_source
+        .get("project_root")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if proj_root.starts_with("remote:") {
+        // Remote desktop `can_compile` checks live online desktop agents in Python.
+        return None;
+    }
+
+    let can_compile = if !paper_references(&settings).iter().any(|r| r == proj_root) {
+        false
+    } else {
+        let main_file = rec_source
+            .get("main_file")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match paper_root_dir(proj_root).and_then(|root| paper_safe_path(&root, main_file)) {
+            Ok(p) => p.is_file(),
+            Err(_) => false,
+        }
+    };
+
+    let receipt = record.remove("receipt").unwrap_or(Value::Null);
+    let build = if let Some(rcpt_obj) = receipt.as_object() {
+        let r_doc = rcpt_obj
+            .get("document_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let r_bid = rcpt_obj
+            .get("build_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        json!({
+            "receipt": receipt,
+            "superseded": false,
+            "retained": true,
+            "pdf_url": format!("/api/v1/paper/builds/{r_doc}/{r_bid}/artifacts/document.pdf"),
+        })
+    } else {
+        Value::Null
+    };
+    record.insert("build".to_owned(), build);
+    record.insert("can_compile".to_owned(), Value::Bool(can_compile));
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"document": Value::Object(record)}),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_document_discover(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(resp),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["conv_id", "path", "project_root"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let conv_id = match parsed
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: conv_id"),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let req_path = match parsed.get("path") {
+        None => ".".to_owned(),
+        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 1024 => s.clone(),
+        _ => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: path"),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let req_root = match parsed.get("project_root") {
+        None => None,
+        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 4096 => Some(s.clone()),
+        _ => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: project_root"),
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let (settings, _) = match get_owned_conversation_settings(routes, &conv_id, owner_id).await {
+        Ok(pair) => pair,
+        Err(Ok(berr)) => return Some(build_failure_response(method, &berr, path, request_id)),
+        Err(Err(serr)) => {
+            return Some(storage_build_failure_response(
+                method, &serr, path, request_id,
+            ));
+        }
+    };
+
+    // Only serve natively when MCP is explicitly disabled for this conversation,
+    // guaranteeing zero discrepancy with live MCP bridge Overleaf discovery.
+    if settings.get("mcpEnabled") != Some(&Value::Bool(false)) {
+        return None;
+    }
+
+    let settings_for_scan = settings.clone();
+    let req_root_clone = req_root.clone();
+    let req_path_clone = req_path.clone();
+    let scan_result = tokio::task::spawn_blocking(move || {
+        scan_local_paper_documents(
+            &settings_for_scan,
+            req_root_clone.as_deref(),
+            &req_path_clone,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(PaperBuildErr::new(
+            "discovery_scan",
+            "Paper source scan failed; results are incomplete",
+        ))
+    });
+
+    let (mut documents, mut diagnostics) = match scan_result {
+        Ok(pair) => pair,
+        Err(berr) => return Some(build_failure_response(method, &berr, path, request_id)),
+    };
+
+    let mut selected: Option<Value> = None;
+    if let Some(saved) = settings.get("paperDocument") {
+        let sel_res: Result<Value, PaperBuildErr> = (|| {
+            validate_paper_document_v1(saved)?;
+            let saved_obj = saved.as_object().ok_or_else(|| {
+                PaperBuildErr::new("selection_stale", "Saved paper selection is unavailable")
+            })?;
+            if saved_obj.get("source").and_then(Value::as_str) == Some("overleaf") {
+                return Err(PaperBuildErr::new(
+                    "selection_stale",
+                    "Saved Overleaf project is unavailable",
+                ));
+            }
+            let pr = saved_obj
+                .get("project_root")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let p = saved_obj.get("path").and_then(Value::as_str).unwrap_or("");
+            let mf = saved_obj.get("main_file").and_then(Value::as_str);
+            validated_local_selection(&settings, pr, p, mf)
+        })();
+        match sel_res {
+            Ok(doc) => selected = Some(doc),
+            Err(_) => {
+                diagnostics.push(json!({
+                    "severity": "warning",
+                    "code": "selection_stale",
+                    "message": "Saved paper selection is unavailable; explicitly select a document",
+                    "file": "",
+                    "line": Value::Null,
+                }));
+            }
+        }
+    } else if documents.len() == 1 && diagnostics.is_empty() {
+        selected = Some(documents[0].clone());
+    }
+
+    if !documents.is_empty() {
+        let mut rq = Map::new();
+        rq.insert("user_id".to_owned(), Value::from(owner_id));
+        rq.insert("sources".to_owned(), Value::Array(documents.clone()));
+        match routes.query("paper.document.resolve", rq).await {
+            Ok(Value::Array(identities)) if identities.len() == documents.len() => {
+                for (doc, id_val) in documents.iter_mut().zip(identities) {
+                    if let (Some(obj), Some(id_str)) = (doc.as_object_mut(), id_val.as_str()) {
+                        if !id_str.is_empty() {
+                            obj.insert("document_id".to_owned(), Value::String(id_str.to_owned()));
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Some(storage_build_failure_response(
+                    method, &err, path, request_id,
+                ));
+            }
+        }
+    }
+
+    if let Some(ref sel) = selected {
+        if let Some(sel_key) = paper_source_binding_key(sel) {
+            if let Some(matched) = documents
+                .iter()
+                .find(|d| paper_source_binding_key(d).as_deref() == Some(sel_key.as_str()))
+            {
+                selected = Some(matched.clone());
+            }
+        }
+    }
+
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "documents": documents,
+            "selected": selected.unwrap_or(Value::Null),
+            "diagnostics": diagnostics,
+            "overleaf_servers": [],
+        }),
+        request_id,
+    ))
+}
+
+fn paper_build_cache_entry_exists(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    document_id: &str,
+    build_id: &str,
+) -> bool {
+    let cache_root = routes.data_dir().join("cache").join("paper-builds");
+    if !cache_root.exists() {
+        return false;
+    }
+    cache_root
+        .join("builds")
+        .join(owner_id.to_string())
+        .join(document_id)
+        .join(build_id)
+        .exists()
+        || cache_root
+            .join(owner_id.to_string())
+            .join(document_id)
+            .join(build_id)
+            .exists()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_build_viewers(
+    routes: &NativeRoutes,
+    document_id: &str,
+    build_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(resp),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["operation", "viewer_id"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let viewer_id = match parsed
+        .get("viewer_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_lower_hex_len(s, 32))
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: viewer_id"),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let operation = match parsed
+        .get("operation")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "retain" | "renew" | "release"))
+    {
+        Some(s) => s.to_owned(),
+        None => {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_contract", "Invalid paper build field: operation"),
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let cmd_id = format!(
+        "paper.artifact.lease:{}",
+        random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+    );
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert(
+        "document_id".to_owned(),
+        Value::String(document_id.to_owned()),
+    );
+    payload.insert("build_id".to_owned(), Value::String(build_id.to_owned()));
+    payload.insert("lease_id".to_owned(), Value::String(viewer_id));
+    payload.insert("operation".to_owned(), Value::String(operation.clone()));
+
+    match routes
+        .command("paper.artifact.lease", payload, Some(cmd_id))
+        .await
+    {
+        Ok(Value::Object(obj)) if obj.contains_key("receipt") => {
+            let retained = obj
+                .get("retained")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let expires = if retained {
+                PAPER_VIEWER_LEASE_SECONDS
+            } else {
+                0
+            };
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"retained": retained, "expires_in_seconds": expires}),
+                request_id,
+            ))
+        }
+        Ok(_) => {
+            if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
+                return None;
+            }
+            if operation == "retain" {
+                Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new("build_not_found", "Paper build is unavailable"),
+                    path,
+                    request_id,
+                ))
+            } else {
+                Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"retained": false, "expires_in_seconds": 0}),
+                    request_id,
+                ))
+            }
+        }
+        Err(err) if err.code == "database_not_found" => {
+            if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
+                return None;
+            }
+            if operation == "retain" {
+                Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new("build_not_found", "Paper build is unavailable"),
+                    path,
+                    request_id,
+                ))
+            } else {
+                Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"retained": false, "expires_in_seconds": 0}),
+                    request_id,
+                ))
+            }
+        }
+        Err(err) => Some(storage_build_failure_response(
+            method, &err, path, request_id,
+        )),
+    }
+}
+
+enum ParsedByteRange {
+    None,
+    Satisfiable(usize, usize), // inclusive [start, end_exclusive)
+    Unsatisfiable,
+}
+
+fn parse_single_byte_range(header_val: &str, total_size: usize) -> ParsedByteRange {
+    let trimmed = header_val.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return ParsedByteRange::None;
+    };
+    let spec = rest.trim();
+    if spec.is_empty() || spec.contains(',') {
+        // Multi-range requests fall back to full 200 (RFC 9110 §14.1.2).
+        return ParsedByteRange::None;
+    }
+    let Some((raw_start, raw_end)) = spec.split_once('-') else {
+        return ParsedByteRange::None;
+    };
+    let raw_start = raw_start.trim();
+    let raw_end = raw_end.trim();
+    if total_size == 0 {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    if raw_start.is_empty() {
+        let Ok(suffix) = raw_end.parse::<usize>() else {
+            return ParsedByteRange::None;
+        };
+        if suffix == 0 {
+            return ParsedByteRange::Unsatisfiable;
+        }
+        let start = total_size.saturating_sub(suffix);
+        return ParsedByteRange::Satisfiable(start, total_size);
+    }
+    let Ok(start) = raw_start.parse::<usize>() else {
+        return ParsedByteRange::None;
+    };
+    if start >= total_size {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    if raw_end.is_empty() {
+        return ParsedByteRange::Satisfiable(start, total_size);
+    }
+    let Ok(end_inclusive) = raw_end.parse::<usize>() else {
+        return ParsedByteRange::None;
+    };
+    if end_inclusive < start {
+        return ParsedByteRange::None;
+    }
+    let end_exclusive = (end_inclusive.saturating_add(1)).min(total_size);
+    ParsedByteRange::Satisfiable(start, end_exclusive)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_build_artifact(
+    routes: &NativeRoutes,
+    document_id: &str,
+    build_id: &str,
+    name: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner_id = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(resp),
+    };
+    let content_type = match name {
+        "document.pdf" => "application/pdf",
+        "document.synctex.gz" => "application/gzip",
+        "build.log" => "text/plain; charset=utf-8",
+        "sources.json" => "application/json",
+        _ => {
+            return Some(v4_not_found(
+                method,
+                "paper_build_unavailable",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let lease_id = random_hex(16).unwrap_or_else(|_| format!("{:032x}", now_millis()));
+    let retain_cmd_id = format!(
+        "paper.artifact.lease:{}",
+        random_hex(16).unwrap_or_else(|_| lease_id.clone())
+    );
+    let mut lease_payload = Map::new();
+    lease_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    lease_payload.insert(
+        "document_id".to_owned(),
+        Value::String(document_id.to_owned()),
+    );
+    lease_payload.insert("build_id".to_owned(), Value::String(build_id.to_owned()));
+    lease_payload.insert("lease_id".to_owned(), Value::String(lease_id.clone()));
+    lease_payload.insert("operation".to_owned(), Value::String("retain".to_owned()));
+
+    let held = match routes
+        .command("paper.artifact.lease", lease_payload, Some(retain_cmd_id))
+        .await
+    {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => {
+            if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
+                return None;
+            }
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_not_found", "Paper build is unavailable"),
+                path,
+                request_id,
+            ));
+        }
+        Err(err) if err.code == "database_not_found" => {
+            if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
+                return None;
+            }
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new("build_not_found", "Paper build is unavailable"),
+                path,
+                request_id,
+            ));
+        }
+        Err(err) => {
+            return Some(storage_build_failure_response(
+                method, &err, path, request_id,
+            ));
+        }
+    };
+
+    async fn release_lease(
+        routes: &NativeRoutes,
+        owner_id: i64,
+        doc: String,
+        bid: String,
+        lid: String,
+    ) {
+        let mut rel = Map::new();
+        rel.insert("user_id".to_owned(), Value::from(owner_id));
+        rel.insert("document_id".to_owned(), Value::String(doc));
+        rel.insert("build_id".to_owned(), Value::String(bid));
+        rel.insert("lease_id".to_owned(), Value::String(lid));
+        rel.insert("operation".to_owned(), Value::String("release".to_owned()));
+        let cid = format!(
+            "paper.artifact.lease:{}",
+            random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+        );
+        let _ = routes.command("paper.artifact.lease", rel, Some(cid)).await;
+    }
+
+    let Some(receipt) = held.get("receipt").and_then(Value::as_object) else {
+        release_lease(
+            routes,
+            owner_id,
+            document_id.to_owned(),
+            build_id.to_owned(),
+            lease_id,
+        )
+        .await;
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("build_contract", "Invalid paper build field: receipt"),
+            path,
+            request_id,
+        ));
+    };
+    let receipt_owner = receipt.get("owner_user_id").and_then(Value::as_i64);
+    let receipt_doc = receipt.get("document_id").and_then(Value::as_str);
+    let receipt_bid = receipt.get("build_id").and_then(Value::as_str);
+    if receipt_owner != Some(owner_id)
+        || receipt_doc != Some(document_id)
+        || receipt_bid != Some(build_id)
+    {
+        release_lease(
+            routes,
+            owner_id,
+            document_id.to_owned(),
+            build_id.to_owned(),
+            lease_id,
+        )
+        .await;
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new(
+                "build_identity",
+                "Retained receipt belongs to a different build",
+            ),
+            path,
+            request_id,
+        ));
+    }
+
+    let artifacts = receipt
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut first_seq: usize = 0;
+    let mut found_meta: Option<(String, usize)> = None;
+    for art in &artifacts {
+        let Some(aobj) = art.as_object() else {
+            continue;
+        };
+        let aname = aobj.get("name").and_then(Value::as_str).unwrap_or("");
+        let asize = aobj.get("size_bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if aname == name {
+            let asha = aobj
+                .get("sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            found_meta = Some((asha, asize));
+            break;
+        }
+        first_seq += asize.div_ceil(PAPER_RETAINED_CHUNK_BYTES);
+    }
+
+    let Some((sha256, total_size)) = found_meta else {
+        release_lease(
+            routes,
+            owner_id,
+            document_id.to_owned(),
+            build_id.to_owned(),
+            lease_id,
+        )
+        .await;
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("build_not_found", "Paper artifact is unavailable"),
+            path,
+            request_id,
+        ));
+    };
+
+    let etag_header = format!("\"{sha256}\"");
+    if if_none_match_matches(headers, &sha256, false) {
+        release_lease(
+            routes,
+            owner_id,
+            document_id.to_owned(),
+            build_id.to_owned(),
+            lease_id,
+        )
+        .await;
+        let resp = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(ETAG, etag_header)
+            .header(CACHE_CONTROL, "private, max-age=0, must-revalidate")
+            .header(ACCEPT_RANGES, "bytes")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("X-Artifact-SHA256", &sha256)
+            .header("X-Request-Id", request_id)
+            .body(
+                Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap_or_else(|_| v4_internal_error(method, "response error", path, request_id));
+        return Some(resp);
+    }
+
+    // Honor If-Range (exact strong ETag match only; mismatch ignores Range).
+    let range_allowed = match headers.get("if-range").and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(ir) => ir.trim() == etag_header,
+    };
+    let (status, begin, end) = if range_allowed {
+        match headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .map(|r| parse_single_byte_range(r, total_size))
+        {
+            None | Some(ParsedByteRange::None) => (StatusCode::OK, 0usize, total_size),
+            Some(ParsedByteRange::Satisfiable(b, e)) => (StatusCode::PARTIAL_CONTENT, b, e),
+            Some(ParsedByteRange::Unsatisfiable) => {
+                release_lease(
+                    routes,
+                    owner_id,
+                    document_id.to_owned(),
+                    build_id.to_owned(),
+                    lease_id,
+                )
+                .await;
+                let mut resp = crate::routes::v4_problem(
+                    method,
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "http_error",
+                    "Requested Range Not Satisfiable",
+                    "The server cannot provide the requested range.",
+                    path,
+                    request_id,
+                );
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                    resp.headers_mut().insert(CONTENT_RANGE, cr);
+                }
+                if let Ok(et) = HeaderValue::from_str(&etag_header) {
+                    resp.headers_mut().insert(ETAG, et);
+                }
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                if let Ok(sh) = HeaderValue::from_str(&sha256) {
+                    resp.headers_mut().insert(
+                        http::header::HeaderName::from_static("x-artifact-sha256"),
+                        sh,
+                    );
+                }
+                return Some(resp);
+            }
+        }
+    } else {
+        (StatusCode::OK, 0usize, total_size)
+    };
+
+    let want_len = end.saturating_sub(begin);
+    let mut out_bytes = Vec::new();
+    if *method != Method::HEAD && want_len > 0 {
+        out_bytes.reserve(want_len);
+        let first_chunk = begin / PAPER_RETAINED_CHUNK_BYTES;
+        let last_chunk = (end - 1) / PAPER_RETAINED_CHUNK_BYTES;
+        for chunk_idx in first_chunk..=last_chunk {
+            let mut rq = Map::new();
+            rq.insert("user_id".to_owned(), Value::from(owner_id));
+            rq.insert(
+                "document_id".to_owned(),
+                Value::String(document_id.to_owned()),
+            );
+            rq.insert("build_id".to_owned(), Value::String(build_id.to_owned()));
+            rq.insert("lease_id".to_owned(), Value::String(lease_id.clone()));
+            rq.insert(
+                "sequence".to_owned(),
+                Value::from((first_seq + chunk_idx) as i64),
+            );
+            let chunk_val = match routes.query("paper.artifact.read", rq).await {
+                Ok(v) => v,
+                Err(err) => {
+                    release_lease(
+                        routes,
+                        owner_id,
+                        document_id.to_owned(),
+                        build_id.to_owned(),
+                        lease_id,
+                    )
+                    .await;
+                    return Some(storage_build_failure_response(
+                        method, &err, path, request_id,
+                    ));
+                }
+            };
+            let Some(b64) = chunk_val.get("data").and_then(Value::as_str) else {
+                release_lease(
+                    routes,
+                    owner_id,
+                    document_id.to_owned(),
+                    build_id.to_owned(),
+                    lease_id,
+                )
+                .await;
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new("artifact_changed", "Retained paper chunk is invalid"),
+                    path,
+                    request_id,
+                ));
+            };
+            let Some(decoded) = decode_standard_base64(b64) else {
+                release_lease(
+                    routes,
+                    owner_id,
+                    document_id.to_owned(),
+                    build_id.to_owned(),
+                    lease_id,
+                )
+                .await;
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new("artifact_changed", "Retained paper chunk is invalid"),
+                    path,
+                    request_id,
+                ));
+            };
+            let expected_chunk_len =
+                PAPER_RETAINED_CHUNK_BYTES.min(total_size - chunk_idx * PAPER_RETAINED_CHUNK_BYTES);
+            if decoded.len() != expected_chunk_len {
+                release_lease(
+                    routes,
+                    owner_id,
+                    document_id.to_owned(),
+                    build_id.to_owned(),
+                    lease_id,
+                )
+                .await;
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new(
+                        "artifact_changed",
+                        "Retained paper chunk has an invalid length",
+                    ),
+                    path,
+                    request_id,
+                ));
+            }
+            let chunk_start = chunk_idx * PAPER_RETAINED_CHUNK_BYTES;
+            let slice_lo = begin.saturating_sub(chunk_start);
+            let slice_hi = (end - chunk_start).min(decoded.len());
+            out_bytes.extend_from_slice(&decoded[slice_lo..slice_hi]);
+        }
+    }
+
+    release_lease(
+        routes,
+        owner_id,
+        document_id.to_owned(),
+        build_id.to_owned(),
+        lease_id,
+    )
+    .await;
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, want_len.to_string())
+        .header(ETAG, etag_header)
+        .header(CACHE_CONTROL, "private, max-age=0, must-revalidate")
+        .header(ACCEPT_RANGES, "bytes")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("X-Artifact-SHA256", &sha256)
+        .header("X-Request-Id", request_id);
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(
+            CONTENT_RANGE,
+            format!("bytes {begin}-{}/{total_size}", end - 1),
+        );
+    }
+    let body_stream = if *method == Method::HEAD {
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed()
+    } else {
+        Full::new(Bytes::from(out_bytes))
+            .map_err(|never| match never {})
+            .boxed()
+    };
+    Some(
+        builder
+            .body(body_stream)
+            .unwrap_or_else(|_| v4_internal_error(method, "response error", path, request_id)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tex_documentclass_ignores_comments_and_handles_options() {
+        assert!(tex_contains_documentclass(
+            b"% \\documentclass{fake}\n\\documentclass[11pt,twocolumn]{article}\n"
+        ));
+        assert!(!tex_contains_documentclass(
+            b"% \\documentclass{commented}\n\\section{Intro}\n"
+        ));
+        assert!(tex_contains_documentclass(
+            b"\\% not a comment \\documentclass{ieeetran}"
+        ));
+    }
+
+    #[test]
+    fn byte_range_parsing_covers_standard_single_suffix_and_invalid() {
+        assert!(matches!(
+            parse_single_byte_range("bytes=0-0", 10),
+            ParsedByteRange::Satisfiable(0, 1)
+        ));
+        assert!(matches!(
+            parse_single_byte_range("bytes=-4", 10),
+            ParsedByteRange::Satisfiable(6, 10)
+        ));
+        assert!(matches!(
+            parse_single_byte_range("bytes=-0", 10),
+            ParsedByteRange::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_single_byte_range("bytes=10-", 10),
+            ParsedByteRange::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_single_byte_range("bytes=5-99", 10),
+            ParsedByteRange::Satisfiable(5, 10)
+        ));
+    }
+
+    #[test]
+    fn report_heading_and_slug_match_python_rules() {
+        let md = "| **Title** | Attention Is All You Need |\n\nBody text.";
+        assert_eq!(
+            ensure_title_heading_md(md, ""),
+            "# Attention Is All You Need\n\n| **Title** | Attention Is All You Need |\n\nBody text."
+        );
+        let placeholder = "# arXiv:1706.03762\n\n| **Title** | Attention Is All You Need |\n";
+        assert!(
+            ensure_title_heading_md(placeholder, "").starts_with("# Attention Is All You Need\n")
+        );
+        assert_eq!(
+            safe_report_export_slug("Attention Is All You Need: (2017)!"),
+            "Attention_Is_All_You_Need_2017_"
+        );
+    }
 }

@@ -103,6 +103,20 @@ export function openWorld(): void {
         if (typeof jump === 'function') jump('oauth');
       });
     },
+    openEdition: () => {
+      leaveFor(() => {
+        const jump = window.TofuModules?.resolveAction?.('jumpToSetting');
+        if (typeof jump === 'function') jump('edition');
+      });
+    },
+    async readEditionTier() {
+      const { createLicensingEndpoints } = await import('../api/endpoint-registry/licensing');
+      const endpoints = createLicensingEndpoints(
+        createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'),
+      );
+      const status = await endpoints.status();
+      return status?.tier ?? null;
+    },
     push: pushPort(),
   };
   const page = mountWorld(root, shell);

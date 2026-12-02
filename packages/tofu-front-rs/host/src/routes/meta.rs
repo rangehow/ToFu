@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 const API_V4_CONTRACT_YAML: &str = include_str!("../../../../../contracts/api_v4.yaml");
+const API_V4_OPENAPI_JSON: &str = include_str!("api_v4_openapi.json");
 
 const DESC_OPEN: &str =
     "No credential required. Best for local personal installs and frontend-only deployments.";
@@ -88,9 +89,22 @@ pub(crate) async fn handle(
     }
     match path {
         "/api/v4/meta" => Some(handle_meta(routes, method, request_id)),
+        "/api/v4/openapi.json" => Some(handle_openapi(method)),
         "/api/v4/auth/mode" => Some(handle_auth_mode(routes, method, headers, request_id).await),
         _ => None,
     }
+}
+
+fn handle_openapi(method: &Method) -> Response<BoxBody> {
+    // OpenAPI tooling requires the raw document without the v4 {data, meta} wrapper
+    // (mirrors `routes/api_v4/bootstrap.py:api_v4_openapi`).
+    json_bytes_response(
+        method,
+        StatusCode::OK,
+        API_V4_OPENAPI_JSON.as_bytes().to_vec(),
+        Some("no-cache"),
+        &[],
+    )
 }
 
 fn handle_meta(routes: &NativeRoutes, method: &Method, request_id: &str) -> Response<BoxBody> {

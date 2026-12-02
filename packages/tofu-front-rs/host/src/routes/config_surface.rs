@@ -16,7 +16,7 @@ use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
     tenant_id_str, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
     v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -32,6 +32,7 @@ enum ConfigSurfaceRoute {
     DatabasePreferencesPost,
     LifecycleApprovalsList,
     LifecycleApprovalGet(String),
+    LifecycleApprovalDecide(String),
     AudioCapabilities,
 }
 
@@ -50,12 +51,20 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
             Some(ConfigSurfaceRoute::AudioCapabilities)
         }
         _ => {
-            if matches!(method, &Method::GET | &Method::HEAD) {
-                if let Some(raw_id) = path.strip_prefix("/api/v4/update/lifecycle-approvals/") {
-                    if !raw_id.is_empty() && !raw_id.contains('/') {
-                        let id = percent_decode_segment(raw_id)?;
-                        return Some(ConfigSurfaceRoute::LifecycleApprovalGet(id));
+            if let Some(rest) = path.strip_prefix("/api/v4/update/lifecycle-approvals/") {
+                if *method == Method::POST {
+                    if let Some(raw_id) = rest.strip_suffix("/decide") {
+                        if !raw_id.is_empty() && !raw_id.contains('/') {
+                            let id = percent_decode_segment(raw_id)?;
+                            return Some(ConfigSurfaceRoute::LifecycleApprovalDecide(id));
+                        }
                     }
+                } else if matches!(method, &Method::GET | &Method::HEAD)
+                    && !rest.is_empty()
+                    && !rest.contains('/')
+                {
+                    let id = percent_decode_segment(rest)?;
+                    return Some(ConfigSurfaceRoute::LifecycleApprovalGet(id));
                 }
             }
             None
@@ -64,7 +73,12 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path == "/api/v4/database/preferences"
+    *method == Method::POST
+        && (path == "/api/v4/database/preferences"
+            || matches!(
+                match_route(method, path),
+                Some(ConfigSurfaceRoute::LifecycleApprovalDecide(_))
+            ))
 }
 
 /// Mirror `lib/private_hosts.py:normalize_host` (returns `None` on unusable entry).
@@ -254,6 +268,118 @@ fn max_audio_duration_s() -> f64 {
         .unwrap_or(DEFAULT_AUDIO_MAX_DURATION_S)
 }
 
+fn approved_ttl_sec() -> f64 {
+    std::env::var("TOFU_LIFECYCLE_APPROVED_TTL")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(600) as f64
+}
+
+fn json_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::Number(n)) => n.as_i64() != Some(0) && n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+pub(crate) fn is_human_ui_request(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    ctx: &AuthContext,
+    owner_id: i64,
+) -> bool {
+    build_human_ui_provenance(headers, query, peer_ip, ctx, owner_id).is_ok()
+}
+
+fn build_human_ui_provenance(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    ctx: &AuthContext,
+    owner_id: i64,
+) -> Result<Value, &'static str> {
+    let selected = crate::credential::select_credential(headers, query);
+    let credential = if ctx.via_open_mode {
+        "open-mode"
+    } else if selected.source == crate::credential::Source::Cookie {
+        "session"
+    } else {
+        ""
+    };
+    let site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let origin = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let browser = if !site.is_empty() {
+        if site == "same-origin" {
+            "fetch-metadata"
+        } else {
+            ""
+        }
+    } else if !origin.is_empty() {
+        let origin_netloc = url::Url::parse(&origin)
+            .ok()
+            .and_then(|u| {
+                u.host_str().map(|h| match u.port() {
+                    Some(p) => format!("{h}:{p}").to_ascii_lowercase(),
+                    None => h.to_ascii_lowercase(),
+                })
+            })
+            .unwrap_or_default();
+        if !origin_netloc.is_empty() && origin_netloc == host {
+            "origin"
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    if credential.is_empty() || browser.is_empty() {
+        return Err(
+            "human_approval_required: open the Tofu UI in your browser and decide there; API keys, scripts and agents cannot make this decision",
+        );
+    }
+    let subject = if !ctx.key_id.is_empty() {
+        ctx.key_id.clone()
+    } else {
+        format!("user:{owner_id}")
+    };
+    let ua: String = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect();
+    let remote_addr = peer_ip.map(|ip| ip.to_string()).unwrap_or_default();
+    Ok(json!({
+        "kind": "human-ui",
+        "ownerUserId": owner_id,
+        "subject": subject,
+        "credential": credential,
+        "browser": browser,
+        "userAgent": ua,
+        "remoteAddr": remote_addr,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -262,6 +388,7 @@ pub(crate) async fn handle(
     query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
+    peer_ip: Option<IpAddr>,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -523,6 +650,151 @@ pub(crate) async fn handle(
                 None => Some(v4_not_found(
                     method,
                     "Unknown approval id",
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        ConfigSurfaceRoute::LifecycleApprovalDecide(approval_id) => {
+            let Some(ctx) = principal else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            if !ctx.has_scope("admin") {
+                return Some(v4_forbidden(
+                    method,
+                    "Admin scope required",
+                    path,
+                    request_id,
+                ));
+            }
+            let parsed = match parse_json_body(body, headers, false, false, Some(&["approved"])) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let approved = json_truthy(parsed.get("approved"));
+            let provenance = match build_human_ui_provenance(headers, query, peer_ip, ctx, owner_id)
+            {
+                Ok(p) => p,
+                Err(detail) => {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::FORBIDDEN,
+                        "permission",
+                        detail,
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            let decide_ua = provenance
+                .get("userAgent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let assurance =
+                if provenance.get("credential").and_then(Value::as_str) == Some("session") {
+                    "authenticated"
+                } else {
+                    "advisory"
+                };
+            let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
+            let now = now_seconds();
+            let ttl = approved_ttl_sec();
+            let result = tokio::task::spawn_blocking(move || {
+                update_json_file_atomic(
+                    &approvals_path,
+                    json!({"records": []}),
+                    true,
+                    move |current| -> Result<(Option<Value>, Option<Value>), String> {
+                        let mut doc = match current {
+                            Value::Null => {
+                                let mut m = Map::new();
+                                m.insert("records".to_owned(), Value::Array(Vec::new()));
+                                m
+                            }
+                            Value::Object(m) => m,
+                            _ => {
+                                return Err("lifecycle approval store has invalid shape".to_owned())
+                            }
+                        };
+                        let Some(records) = doc.get_mut("records").and_then(Value::as_array_mut)
+                        else {
+                            return Err("lifecycle approval store has invalid shape".to_owned());
+                        };
+                        if records.iter().any(|r| !r.is_object()) {
+                            return Err(
+                                "lifecycle approval store contains an invalid record".to_owned()
+                            );
+                        }
+                        sweep_expired_records(records, now);
+                        let mut updated_rec: Option<Value> = None;
+                        for rec in records.iter_mut() {
+                            let Some(obj) = rec.as_object_mut() else {
+                                continue;
+                            };
+                            if obj.get("id").and_then(Value::as_str) != Some(approval_id.as_str()) {
+                                continue;
+                            }
+                            let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+                            let revoking = !approved && status == "approved";
+                            if status != "pending" && !revoking {
+                                break;
+                            }
+                            if revoking {
+                                obj.insert("revoked_at".to_owned(), Value::from(now));
+                                obj.remove("expires_at");
+                            }
+                            obj.insert(
+                                "status".to_owned(),
+                                Value::String(
+                                    if approved { "approved" } else { "denied" }.to_owned(),
+                                ),
+                            );
+                            obj.insert("decided_at".to_owned(), Value::from(now));
+                            obj.insert("decided_by".to_owned(), Value::String("ui".to_owned()));
+                            obj.insert("decide_ua".to_owned(), Value::String(decide_ua.clone()));
+                            obj.insert("decided_via".to_owned(), provenance.clone());
+                            obj.insert(
+                                "decided_assurance".to_owned(),
+                                Value::String(assurance.to_owned()),
+                            );
+                            if approved {
+                                obj.insert("expires_at".to_owned(), Value::from(now + ttl));
+                            }
+                            updated_rec = Some(Value::Object(obj.clone()));
+                            break;
+                        }
+                        Ok((Some(Value::Object(doc)), updated_rec))
+                    },
+                )
+            })
+            .await;
+
+            match result {
+                Ok(Ok(Some(rec))) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"record": rec}),
+                    request_id,
+                )),
+                Ok(Ok(None)) => Some(v4_not_found(
+                    method,
+                    "Unknown, expired or already-decided approval id",
+                    path,
+                    request_id,
+                )),
+                Ok(Err(JsonFileError::Mutator(msg))) => {
+                    Some(v4_internal_error(method, &msg, path, request_id))
+                }
+                Ok(Err(err)) => Some(v4_internal_error(
+                    method,
+                    &format!("{err:?}"),
+                    path,
+                    request_id,
+                )),
+                Err(err) => Some(v4_internal_error(
+                    method,
+                    &err.to_string(),
                     path,
                     request_id,
                 )),

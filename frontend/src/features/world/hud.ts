@@ -22,7 +22,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, pa
 /** The clock speaks the interface language, not the browser's. */
 const clock = (ms: number) => new Date(ms).toLocaleTimeString(document.documentElement.lang || [], { hour: '2-digit', minute: '2-digit' });
 
-export function createHud(ports: { classic(): void }) {
+export function createHud(ports: { classic(): void; openEdition?(): void }) {
   const bar = el('header', 'w-hud');
   const brand = el('div', 'w-brand', bar);
   const dot = el('i', 'w-live', brand);
@@ -40,6 +40,19 @@ export function createHud(ports: { classic(): void }) {
   chips.exceptions.dataset.tone = 'exception';
   chips.deliverables.dataset.tone = 'deliverable';
   const time = el('time', 'w-clock', bar);
+  let editionBtn: HTMLButtonElement | null = null;
+  if (ports.openEdition) {
+    const openEdition = ports.openEdition;
+    editionBtn = createButton({
+      label: t('world.hud.edition'),
+      size: 'sm',
+      onClick: () => openEdition(),
+    });
+    editionBtn.classList.add('w-edition');
+    editionBtn.dataset.worldEdition = '';
+    editionBtn.title = t('world.hud.editionTitle');
+    bar.append(editionBtn);
+  }
   const classic = createButton({ label: t('world.hud.classic'), size: 'sm', onClick: () => ports.classic() });
   classic.classList.add('w-classic');
   classic.dataset.worldClassic = '';
@@ -48,6 +61,17 @@ export function createHud(ports: { classic(): void }) {
 
   return {
     element: bar,
+    setEditionBadge(tier: 'community' | 'pro' | 'lab' | 'enterprise') {
+      if (!editionBtn) return;
+      editionBtn.dataset.tier = tier;
+      editionBtn.textContent = tier === 'pro'
+        ? 'Studio · PRO'
+        : tier === 'lab'
+          ? 'Studio · LAB'
+          : tier === 'enterprise'
+            ? 'Studio · ENT'
+            : t('world.hud.edition');
+    },
     update(view: HudView) {
       dot.dataset.state = view.push;
       dot.title = t(view.push === 'live' ? 'world.sync.live' : view.push === 'connecting' ? 'world.sync.connecting' : 'world.sync.offline');

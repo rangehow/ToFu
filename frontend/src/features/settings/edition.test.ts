@@ -75,4 +75,123 @@ describe('settings/edition controller', () => {
 
     ctrl.destroy();
   });
+
+  it('renders deliverable ledger, enrolls/revokes workstation seats, and updates Lab quote', async () => {
+    const status = vi.fn(async () => sampleStatus('pro', true));
+    const activate = vi.fn(async () => sampleStatus('pro', true));
+    const deactivate = vi.fn(async () => sampleStatus('community', false));
+    const devices = vi.fn(async () => ({
+      owner_user_id: '1',
+      tier: 'pro' as const,
+      max_devices: 5,
+      used_devices: 1,
+      remaining_devices: 4,
+      devices: [
+        {
+          device_id: 'ws_mac_01',
+          label: 'Mac Studio',
+          platform: 'macOS',
+          first_seen_at: 1_700_000_000,
+          last_seen_at: 1_700_000_100,
+        },
+      ],
+    }));
+    const registerDevice = vi.fn(async () => ({
+      owner_user_id: '1',
+      tier: 'pro' as const,
+      max_devices: 5,
+      used_devices: 2,
+      remaining_devices: 3,
+      devices: [
+        {
+          device_id: 'ws_mac_01',
+          label: 'Mac Studio',
+          platform: 'macOS',
+          first_seen_at: 1_700_000_000,
+          last_seen_at: 1_700_000_100,
+        },
+        {
+          device_id: 'ws_local',
+          label: 'Linux · Studio',
+          platform: 'Linux',
+          first_seen_at: 1_700_000_200,
+          last_seen_at: 1_700_000_200,
+        },
+      ],
+    }));
+    const revokeDevice = vi.fn(async () => ({
+      owner_user_id: '1',
+      tier: 'pro' as const,
+      max_devices: 5,
+      used_devices: 1,
+      remaining_devices: 4,
+      devices: [],
+    }));
+    const ledger = vi.fn(async () => ({
+      owner_user_id: '1',
+      total_exports: 4,
+      clean_exports: 3,
+      preview_exports: 1,
+      upgrade_prompts: 0,
+      by_kind: { pdf_translation: 4 },
+      recent: [
+        {
+          receipt_id: 'rcpt_1',
+          owner_user_id: '1',
+          feature: 'pdf_relayout_full_export' as const,
+          kind: 'pdf_translation' as const,
+          title: 'Attention Paper (ZH)',
+          mode: 'clean_export' as const,
+          tier: 'pro' as const,
+          pages: 15,
+          created_at: 1_700_000_000,
+          receipt_sha256: 'b'.repeat(64),
+        },
+      ],
+    }));
+    const certificate = vi.fn(async () => ({
+      schema: 'tofu.studio-certificate/v1',
+      issued_at: 1_700_000_000,
+      owner_user_id: '1',
+      tier: 'pro' as const,
+      status: 'active' as const,
+      seats: 1,
+      max_devices: 5,
+      used_devices: 1,
+      total_verified_deliverables: 4,
+      clean_exports: 3,
+      preview_exports: 1,
+      certificate_sha256: 'c'.repeat(64),
+    }));
+
+    const ctrl = createEditionPanelController(
+      { status, activate, deactivate, devices, registerDevice, revokeDevice, ledger, certificate },
+      document,
+    );
+    await ctrl.refresh();
+
+    expect(document.querySelectorAll('.ed-receipt-row').length).toBe(1);
+    expect(document.querySelectorAll('.ed-device-row').length).toBe(1);
+
+    // Enroll current workstation
+    document.querySelector<HTMLButtonElement>('[data-edition-enroll-device]')?.click();
+    await vi.waitFor(() => expect(registerDevice).toHaveBeenCalledTimes(1));
+    expect(document.querySelectorAll('.ed-device-row').length).toBe(2);
+
+    // Revoke device
+    document.querySelector<HTMLButtonElement>('[data-edition-revoke-device="ws_mac_01"]')?.click();
+    await vi.waitFor(() => expect(revokeDevice).toHaveBeenCalledWith('ws_mac_01'));
+
+    // Lab quote updates dynamically when selecting 50 seats + 3 years (-15%)
+    document.querySelector<HTMLButtonElement>('[data-currency="usd"]')?.click();
+    document.querySelector<HTMLButtonElement>('[data-quote-seats="50"]')?.click();
+    document.querySelector<HTMLButtonElement>('[data-quote-years="3"]')?.click();
+    expect(document.querySelector('.ed-quote-total')?.textContent).toContain('$');
+
+    // Copy certificate calls Rust endpoint
+    document.querySelector<HTMLButtonElement>('[data-edition-copy-cert]')?.click();
+    await vi.waitFor(() => expect(certificate).toHaveBeenCalledTimes(1));
+
+    ctrl.destroy();
+  });
 });

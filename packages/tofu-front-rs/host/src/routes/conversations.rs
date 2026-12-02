@@ -1,17 +1,31 @@
 //! Native Rust handlers for API v4 conversation, compaction, queue & turn routes:
 //! - `GET` / `HEAD` `/api/v4/conversations` (mirrors `routes/conversations.py:list_convs`)
+//! - `GET` / `HEAD` `/api/v4/conversations/search` (mirrors `routes/conversations_search.py`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}` (mirrors `routes/conversations.py:get_conv`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/preview`
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/export` (`format=markdown` native; `format=text` falls through)
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/sync` (settled/idle snapshot native; active/refs/autoTranslate falls through)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/messages/by-id/{msgId}/activity`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/compactions`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/compactions/{archiveId}`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/rounds`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/history`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/{turnId}`
+//! - `PATCH` `/api/v4/conversations/{conversationId}/turns/{turnId}`
+//! - `POST` `/api/v4/conversations/{conversationId}/turns/settled`
+//! - `POST` `/api/v4/conversations/{conversationId}/turns/{turnId}/perception`
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/{turnId}/tool-results/{roundIndex}`
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/{turnId}/images/{imageIndex}`
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/turns/{turnId}/tool-effects/{operationId}`
 //! - `GET` / `HEAD` `/api/v4/chat/queue/{conversationId}`
 //! - `GET` / `HEAD` `/api/v4/chat/autopilot/report`
+//! - `POST` `/api/v4/chat/autopilot/arm` & `POST` `/api/v4/chat/autopilot/disarm` (idle fast-path native; active falls through)
+//! - `GET` / `HEAD` `/api/v4/chat/flow-trace/{taskId}` (persisted/idle native; active falls through)
 //! - `PATCH` `/api/v4/chat/tool-state/{conversationId}`
 //! - `POST` `/api/v4/conversations/branches/classify`
+//! - `POST` `/api/v4/conversations/config/resolve`
+//! - `POST` `/api/v4/conversations/settings/resolve`
+//! - `PATCH` `/api/v4/conversations/{conversationId}/settings/resolve`
 //! - `PATCH` `/api/v4/conversations/{conversationId}/title`
 //! - `PATCH` `/api/v4/conversations/{conversationId}/settings`
 //! - `DELETE` `/api/v4/conversations/{conversationId}` (falls through to Python
@@ -223,6 +237,14 @@ const QUEUE_PREVIEW_KEYS: &[&str] = &[
 ];
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    if method == Method::POST
+        && matches!(
+            path,
+            "/api/v4/chat/autopilot/arm" | "/api/v4/chat/autopilot/disarm"
+        )
+    {
+        return true;
+    }
     if let Some(rest) = path.strip_prefix("/api/v4/conversations/") {
         if rest.is_empty() {
             return false;
@@ -237,14 +259,24 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             [raw_id, "title"] | [raw_id, "settings"] => {
                 method == Method::PATCH && percent_decode_segment(raw_id).is_some()
             }
+            [raw_id, "settings", "resolve"] => {
+                method == Method::PATCH && percent_decode_segment(raw_id).is_some()
+            }
             [raw_id, "restore"] | [raw_id, "clone"] => {
                 method == Method::POST && percent_decode_segment(raw_id).is_some()
             }
-            ["branches", "classify"] => method == Method::POST,
-            [raw_id, "turns", "delete"] => {
+            ["branches", "classify"] | ["config", "resolve"] | ["settings", "resolve"] => {
+                method == Method::POST
+            }
+            [raw_id, "turns", "delete"] | [raw_id, "turns", "settled"] => {
                 method == Method::POST && percent_decode_segment(raw_id).is_some()
             }
-            [raw_id, "turns", raw_turn, "lanes"] => {
+            [raw_id, "turns", raw_turn] => {
+                method == Method::PATCH
+                    && percent_decode_segment(raw_id).is_some()
+                    && percent_decode_segment(raw_turn).is_some()
+            }
+            [raw_id, "turns", raw_turn, "perception"] | [raw_id, "turns", raw_turn, "lanes"] => {
                 method == Method::POST
                     && percent_decode_segment(raw_id).is_some()
                     && percent_decode_segment(raw_turn).is_some()
@@ -310,6 +342,31 @@ pub(crate) async fn handle(
             handle_autopilot_report(routes, method, path, query, headers, principal, request_id)
                 .await,
         );
+    }
+    if path == "/api/v4/chat/autopilot/arm" {
+        if method != Method::POST {
+            return None;
+        }
+        return handle_autopilot_arm(routes, method, path, headers, body, principal, request_id)
+            .await;
+    }
+    if path == "/api/v4/chat/autopilot/disarm" {
+        if method != Method::POST {
+            return None;
+        }
+        return handle_autopilot_disarm(routes, method, path, headers, body, principal, request_id)
+            .await;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/chat/flow-trace/") {
+        if !rest.is_empty() && !rest.contains('/') && matches!(method, &Method::GET | &Method::HEAD)
+        {
+            let task_id = percent_decode_segment(rest)?;
+            return handle_chat_flow_trace(
+                routes, &task_id, method, path, headers, principal, request_id,
+            )
+            .await;
+        }
+        return None;
     }
     if let Some(rest) = path.strip_prefix("/api/v4/chat/tool-state/") {
         if !rest.is_empty() && !rest.contains('/') && method == Method::PATCH {
@@ -377,6 +434,17 @@ pub(crate) async fn handle(
     }
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
+        ["search"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                handle_search_conversations(
+                    routes, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
         [raw_conv_id] => {
             if RESERVED_CONVERSATION_SINGLE_SEGMENTS.contains(raw_conv_id) {
                 return None;
@@ -409,6 +477,21 @@ pub(crate) async fn handle(
                 )
                 .await,
             )
+        }
+        [raw_conv_id, "export"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            handle_export_conversation(routes, &conv_id, method, path, query, principal, request_id)
+                .await
+        }
+        [raw_conv_id, "sync"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            handle_sync_snapshot(routes, &conv_id, method, query, principal, request_id).await
         }
         [raw_conv_id, "messages", "by-id", raw_msg_id, "activity"] => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -502,6 +585,34 @@ pub(crate) async fn handle(
                 .await,
             )
         }
+        ["config", "resolve"] => {
+            if method != Method::POST {
+                return None;
+            }
+            Some(handle_resolve_config(
+                method, path, headers, body, principal, request_id,
+            ))
+        }
+        ["settings", "resolve"] => {
+            if method != Method::POST {
+                return None;
+            }
+            Some(handle_resolve_settings(
+                method, path, headers, body, principal, request_id,
+            ))
+        }
+        [raw_conv_id, "settings", "resolve"] => {
+            if method != Method::PATCH {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            Some(
+                handle_patch_resolved_settings(
+                    routes, &conv_id, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
         ["branches", "classify"] => {
             if method != Method::POST {
                 return None;
@@ -509,6 +620,16 @@ pub(crate) async fn handle(
             Some(handle_classify_branch(
                 method, path, headers, body, principal, request_id,
             ))
+        }
+        [raw_conv_id, "turns", "settled"] => {
+            if method != Method::POST {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            handle_append_settled_turn_v3(
+                routes, &conv_id, method, headers, body, principal, request_id,
+            )
+            .await
         }
         [raw_conv_id, "turns", "delete"] => {
             if method != Method::POST {
@@ -586,12 +707,79 @@ pub(crate) async fn handle(
             handle_turn_history_page(routes, &conv_id, method, query, principal, request_id).await
         }
         [raw_conv_id, "turns", raw_turn_id] => {
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            let turn_id = percent_decode_segment(raw_turn_id)?;
+            match *method {
+                Method::GET | Method::HEAD => {
+                    handle_turn_read(routes, &conv_id, &turn_id, method, principal, request_id)
+                        .await
+                }
+                Method::PATCH => {
+                    handle_update_turn_v3(
+                        routes, &conv_id, &turn_id, method, headers, body, principal, request_id,
+                    )
+                    .await
+                }
+                _ => None,
+            }
+        }
+        [raw_conv_id, "turns", raw_turn_id, "perception"] => {
+            if method != Method::POST {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            let turn_id = percent_decode_segment(raw_turn_id)?;
+            Some(
+                handle_record_perception_v3(
+                    routes, &conv_id, &turn_id, method, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "turns", raw_turn_id, "tool-results", raw_round] => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
             let conv_id = percent_decode_segment(raw_conv_id)?;
             let turn_id = percent_decode_segment(raw_turn_id)?;
-            handle_turn_read(routes, &conv_id, &turn_id, method, principal, request_id).await
+            let Ok(round_idx) = raw_round.parse::<i64>() else {
+                return None;
+            };
+            Some(
+                handle_turn_tool_result(
+                    routes, &conv_id, &turn_id, round_idx, method, query, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "turns", raw_turn_id, "images", raw_img_idx] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            let turn_id = percent_decode_segment(raw_turn_id)?;
+            let Ok(img_idx) = raw_img_idx.parse::<i64>() else {
+                return None;
+            };
+            Some(
+                handle_turn_image(
+                    routes, &conv_id, &turn_id, img_idx, method, query, headers, principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "turns", raw_turn_id, "tool-effects", raw_op_id] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            let turn_id = percent_decode_segment(raw_turn_id)?;
+            let op_id = percent_decode_segment(raw_op_id)?;
+            handle_turn_tool_effect(
+                routes, &conv_id, &turn_id, &op_id, method, query, principal, request_id,
+            )
+            .await
         }
         _ => None,
     }
@@ -3085,6 +3273,7 @@ async fn conversation_has_active_worker_job(
 ) -> bool {
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
     let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
         return false;
     };
@@ -4280,6 +4469,3891 @@ async fn handle_cancel_scheduled_compaction(
     ))
 }
 
+// ── Wave 5 Batch D: Search, Config/Settings Resolve, Export, Turn Sync,
+//    Tool Results/Images/Effects, Turn Mutations, Autopilot, Flow Trace ──
+
+const SEARCH_MAX_QUERY_CHARS: usize = 512;
+const SEARCH_MAX_QUERY_TERMS: usize = 32;
+const SEARCH_PAGE_RESULTS: usize = 50;
+const MAX_TURN_IMAGES: i64 = 20;
+const MAX_TURN_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TURN_IMAGE_ENCODED_CHARS: usize = MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4;
+const SYNC_HEARTBEAT_INTERVAL_MS: i64 = 15_000;
+const CONTEXT_EXPERIMENT_BLOCKS: [&str; 6] = [
+    "cache",
+    "tools",
+    "responses",
+    "orchestration",
+    "context",
+    "compaction",
+];
+const LAZY_READ_TOOLS: [&str; 9] = [
+    "read_files",
+    "search_files",
+    "grep_search",
+    "find_files",
+    "list_dir",
+    "get_conversation",
+    "read_tool_artifact",
+    "search_tool_artifact",
+    "repo_map",
+];
+const COMMAND_TOOLS: [&str; 2] = ["run_command", "code_exec"];
+const UNSAFE_TOOL_FLAGS: [&str; 10] = [
+    "timedOut",
+    "interrupted",
+    "notRun",
+    "background",
+    "backgrounded",
+    "backgroundCompleted",
+    "rejected",
+    "_rejected",
+    "rejection",
+    "error",
+];
+const UNSAFE_TOOL_STATUSES: [&str; 5] = ["error", "failed", "rejected", "interrupted", "running"];
+const RESERVED_EXECUTION_FIELDS: [&str; 12] = [
+    "_turnOwnerUserId",
+    "_turnPrincipalKind",
+    "_turnPrincipalSubject",
+    "_turnPrincipalTenantId",
+    "_turnPrincipalScopes",
+    "_turnExecutionCaps",
+    "_manualDetectAdmission",
+    "_trustedProjectDispatch",
+    "_coordinatorDispatch",
+    "_dispatchAuthority",
+    "_workerExecutionIdentity",
+    "_workspaceTaskId",
+];
+
+fn server_boot_id() -> &'static str {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID.get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", now_millis())))
+}
+
+fn json_val_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::Number(n)) => n.as_i64() != Some(0) && n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+fn value_to_py_str(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn const_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Pure-Rust RFC 7693 BLAKE2s with personalization (`#forbid(unsafe_code)`).
+fn blake2s_personalized(input: &[u8], out_len: usize, person: &[u8]) -> Vec<u8> {
+    const IV: [u32; 8] = [
+        0x6A09_E667,
+        0xBB67_AE85,
+        0x3C6E_F372,
+        0xA54F_F53A,
+        0x510E_527F,
+        0x9B05_688C,
+        0x1F83_D9AB,
+        0x5BE0_CD19,
+    ];
+    const SIGMA: [[usize; 16]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    ];
+    let mut param = [0u8; 32];
+    param[0] = out_len as u8;
+    param[2] = 1;
+    param[3] = 1;
+    let plen = person.len().min(8);
+    param[24..24 + plen].copy_from_slice(&person[..plen]);
+
+    let mut h = IV;
+    for (i, slot) in h.iter_mut().enumerate() {
+        *slot ^= u32::from_le_bytes([
+            param[4 * i],
+            param[4 * i + 1],
+            param[4 * i + 2],
+            param[4 * i + 3],
+        ]);
+    }
+    let compress = |h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool| {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
+        }
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(h);
+        v[8..].copy_from_slice(&IV);
+        v[12] ^= t as u32;
+        v[13] ^= (t >> 32) as u32;
+        if last {
+            v[14] = !v[14];
+        }
+        #[inline]
+        fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(12);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+            v[d] = (v[d] ^ v[a]).rotate_right(8);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(7);
+        }
+        for s in &SIGMA {
+            g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+            g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+            g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+            g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+            g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+            g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+            g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+            g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        }
+        for i in 0..8 {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
+    };
+
+    if input.is_empty() {
+        compress(&mut h, &[0u8; 64], 0, true);
+    } else {
+        let mut offset = 0usize;
+        let mut t = 0u64;
+        while input.len() - offset > 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[offset..offset + 64]);
+            t += 64;
+            compress(&mut h, &block, t, false);
+            offset += 64;
+        }
+        let rem = input.len() - offset;
+        let mut block = [0u8; 64];
+        block[..rem].copy_from_slice(&input[offset..]);
+        t += rem as u64;
+        compress(&mut h, &block, t, true);
+    }
+    let mut out = Vec::with_capacity(32);
+    for word in h {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.truncate(out_len);
+    out
+}
+
+fn turn_image_owner_scope(user_id: i64, conv_id: &str) -> String {
+    let mut material = Vec::with_capacity(32 + conv_id.len());
+    material.extend_from_slice(user_id.to_string().as_bytes());
+    material.push(0);
+    material.extend_from_slice(conv_id.as_bytes());
+    let digest = blake2s_personalized(&material, 12, b"tofuimg");
+    hex::encode(digest)
+}
+
+fn is_lower_hex_of_len(s: &str, expected: usize) -> bool {
+    s.len() == expected && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+fn sniff_image_mime(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG") {
+        return Some("image/png");
+    }
+    if head.starts_with(b"\xff\xd8") {
+        return Some("image/jpeg");
+    }
+    if head.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+// ── 1. GET /api/v4/conversations/search ───────────────────────────────
+
+async fn handle_search_conversations(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(user_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let params = parse_query_multi(query);
+    let raw_q = query_first(&params, "q").unwrap_or("");
+    let raw_cursor = query_first(&params, "cursor").filter(|s| !s.is_empty());
+
+    if raw_q.chars().count() > SEARCH_MAX_QUERY_CHARS
+        || raw_q.split_whitespace().count() > SEARCH_MAX_QUERY_TERMS
+    {
+        return v4_bad_request(method, "Search query is too long", path, request_id);
+    }
+    if raw_q.contains('\0') {
+        return v4_bad_request(method, "Search query contains NUL", path, request_id);
+    }
+    let normalized = raw_q.trim().to_lowercase();
+    if normalized.chars().count() > SEARCH_MAX_QUERY_CHARS {
+        return v4_bad_request(method, "Search query is too long", path, request_id);
+    }
+    if let Some(c) = raw_cursor {
+        if c.chars().count() > 8192 {
+            return v4_bad_request(method, "Invalid search cursor", path, request_id);
+        }
+    }
+    if normalized.chars().count() < 2 {
+        return v4_conditional_read_response(
+            method,
+            headers,
+            &json!({
+                "items": [],
+                "nextCursor": Value::Null,
+                "coverage": "ready",
+                "coverageReasons": [],
+            }),
+            request_id,
+        );
+    }
+
+    let mut search_payload = Map::new();
+    search_payload.insert("user_id".to_owned(), Value::from(user_id));
+    search_payload.insert("query".to_owned(), Value::String(normalized));
+    search_payload.insert("limit".to_owned(), Value::from(SEARCH_PAGE_RESULTS as i64));
+    search_payload.insert("snippet_radius".to_owned(), Value::from(40));
+    search_payload.insert("page".to_owned(), Value::Bool(true));
+    if let Some(c) = raw_cursor {
+        search_payload.insert("cursor".to_owned(), Value::String(c.to_owned()));
+    }
+
+    let page = match routes.query("conversation.search", search_payload).await {
+        Ok(val) => val,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+    };
+    let Some(page_obj) = page.as_object() else {
+        return v4_problem(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_protocol_error",
+            "Storage protocol error",
+            "Invalid conversation search response",
+            path,
+            request_id,
+        );
+    };
+    let Some(raw_items) = page_obj.get("items").and_then(Value::as_array) else {
+        return v4_problem(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_protocol_error",
+            "Storage protocol error",
+            "Invalid conversation search response",
+            path,
+            request_id,
+        );
+    };
+    let hits: Vec<&Value> = raw_items.iter().take(SEARCH_PAGE_RESULTS).collect();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut ids: Vec<String> = Vec::new();
+    for hit in &hits {
+        if let Some(id_val) = hit.as_object().and_then(|h| h.get("id")) {
+            if json_val_truthy(Some(id_val)) {
+                let s = value_to_py_str(id_val);
+                if seen_ids.insert(s.clone()) {
+                    ids.push(s);
+                }
+            }
+        }
+    }
+
+    let documents: Vec<Value> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut list_payload = Map::new();
+        list_payload.insert("user_id".to_owned(), Value::from(user_id));
+        list_payload.insert(
+            "ids".to_owned(),
+            Value::Array(ids.iter().cloned().map(Value::String).collect()),
+        );
+        list_payload.insert("include_messages".to_owned(), Value::Bool(false));
+        list_payload.insert("settings_keys".to_owned(), Value::Array(Vec::new()));
+        list_payload.insert("limit".to_owned(), Value::from(ids.len() as i64));
+        match routes.query("conversation.list", list_payload).await {
+            Ok(Value::Array(arr)) => arr,
+            Ok(Value::Object(obj)) => obj
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Ok(_) => Vec::new(),
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+        }
+    };
+
+    let mut metadata_by_id: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
+    for doc in &documents {
+        if let Some(meta) = doc.get("metadata").and_then(Value::as_object) {
+            if let Some(id_val) = meta.get("id") {
+                metadata_by_id.insert(value_to_py_str(id_val), meta);
+            }
+        }
+    }
+
+    let mut out_items: Vec<Value> = Vec::new();
+    for hit in hits {
+        let Some(hobj) = hit.as_object() else {
+            continue;
+        };
+        let hid = hobj
+            .get("id")
+            .filter(|v| json_val_truthy(Some(v)))
+            .map(value_to_py_str)
+            .unwrap_or_default();
+        let Some(row) = metadata_by_id.get(&hid) else {
+            continue;
+        };
+        let field = hobj
+            .get("match_field")
+            .filter(|v| json_val_truthy(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| Value::String("content".to_owned()));
+        let turn_id = hobj.get("turn_id").cloned().unwrap_or(Value::Null);
+        let ordinal = hobj.get("ordinal").cloned().unwrap_or(Value::Null);
+        if !turn_id.is_null() {
+            let valid_tid = turn_id.as_str().is_some_and(|s| !s.is_empty());
+            let valid_ord = crate::routes::is_strict_int(&ordinal).is_some();
+            if !valid_tid || !valid_ord {
+                return v4_problem(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_protocol_error",
+                    "Storage protocol error",
+                    "Invalid conversation search hit turn",
+                    path,
+                    request_id,
+                );
+            }
+        }
+        let row_id = row.get("id").map(value_to_py_str).unwrap_or_default();
+        let title: String = row
+            .get("title")
+            .filter(|v| json_val_truthy(Some(v)))
+            .map(value_to_py_str)
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
+        let snippet = hobj
+            .get("snippet")
+            .filter(|v| json_val_truthy(Some(v)))
+            .map(value_to_py_str)
+            .unwrap_or_default();
+        let match_ord = if turn_id.is_null() {
+            Value::Null
+        } else {
+            ordinal
+        };
+        out_items.push(json!({
+            "id": row_id,
+            "matchField": field,
+            "matchSnippet": snippet,
+            "matchRole": hobj.get("role").cloned().unwrap_or(Value::Null),
+            "matchTurnId": turn_id,
+            "matchTurnOrdinal": match_ord,
+            "conversation": {
+                "id": row_id,
+                "title": title,
+                "createdAt": row.get("created_at").and_then(crate::routes::is_strict_int).unwrap_or(0),
+                "updatedAt": row.get("updated_at").and_then(crate::routes::is_strict_int).unwrap_or(0),
+                "msgCount": row.get("msg_count").and_then(crate::routes::is_strict_int).unwrap_or(0),
+                "rev": row.get("rev").and_then(crate::routes::is_strict_int).unwrap_or(0),
+                "settings": {},
+            },
+        }));
+    }
+    let next_cursor = page_obj.get("next_cursor").cloned().unwrap_or(Value::Null);
+    let coverage = page_obj
+        .get("coverage")
+        .filter(|v| json_val_truthy(Some(v)))
+        .cloned()
+        .unwrap_or_else(|| Value::String("indexing".to_owned()));
+    let reasons: Vec<Value> = page_obj
+        .get("coverage_reasons")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().take(8).cloned().collect())
+        .unwrap_or_default();
+
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "items": out_items,
+            "nextCursor": next_cursor,
+            "coverage": coverage,
+            "coverageReasons": reasons,
+        }),
+        request_id,
+    )
+}
+
+// ── 2-4. Config & Settings Resolution ─────────────────────────────────
+
+fn canonicalise_model_id(val: Option<&Value>) -> String {
+    let Some(s) = val.and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    match s {
+        "qwen" | "low" => "qwen3.6-plus",
+        "gemini" | "gemini_flash" => "gemini-3-flash-preview",
+        "minimax" => "MiniMax-M2.7",
+        "doubao" => "Doubao-Seed-2.0-pro",
+        "opus" | "medium" | "high" | "xhigh" | "max" => "aws.claude-opus-4.7",
+        "gpt-5.6-pro" => "gpt-5.6",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn extract_legacy_thinking_depth(val: Option<&Value>) -> Option<String> {
+    match val.and_then(Value::as_str) {
+        Some(d @ ("medium" | "high" | "xhigh" | "max")) => Some(d.to_owned()),
+        _ => None,
+    }
+}
+
+fn coerce_bool_opt(val: Option<&Value>, default: bool) -> bool {
+    match val {
+        None | Some(Value::Null) => default,
+        Some(v) => json_val_truthy(Some(v)),
+    }
+}
+
+fn normalize_external_runtime(raw: Option<&Value>) -> Option<Value> {
+    let obj = raw?.as_object()?;
+    let runtime = py_truthy_str(obj.get("runtime")).trim().to_owned();
+    let subscription = py_truthy_str(obj.get("subscription")).trim().to_owned();
+    if (runtime.as_str(), subscription.as_str()) == ("acp", "antigravity") {
+        Some(json!({"runtime": runtime, "subscription": subscription}))
+    } else {
+        None
+    }
+}
+
+fn normalize_model_ref(raw: Option<&Value>) -> Option<Map<String, Value>> {
+    let obj = raw?.as_object()?;
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys != ["creator_id", "model_id"] && keys != ["offering_id", "provider_id"] {
+        return None;
+    }
+    let mut out = Map::new();
+    for (k, v) in obj {
+        let s = value_to_py_str(v).trim().to_owned();
+        if s.is_empty() {
+            return None;
+        }
+        out.insert(k.clone(), Value::String(s));
+    }
+    Some(out)
+}
+
+fn parse_active_flow(val: Option<&Value>) -> (String, String) {
+    let Some(s) = val.and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return (String::new(), String::new());
+    };
+    if let Some(name) = s.strip_prefix("builtin:") {
+        if name == "autopilot" {
+            return ("autopilot".to_owned(), String::new());
+        }
+        return (String::new(), String::new());
+    }
+    (String::new(), s.to_owned())
+}
+
+fn remote_worktree_enabled() -> bool {
+    std::env::var("TOFU_REMOTE_WORKTREE")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn parse_remote_path(project_path: &str) -> Option<(String, String)> {
+    let rest = project_path.strip_prefix("remote:")?;
+    let (agent_id, root) = rest.split_once(':')?;
+    let a = agent_id.trim();
+    let r = root.trim();
+    if a.is_empty() || r.is_empty() {
+        None
+    } else {
+        Some((a.to_owned(), r.to_owned()))
+    }
+}
+
+fn normalize_interaction_mode_runtime(mut out: Map<String, Value>) -> Map<String, Value> {
+    out.remove("endpointMode");
+    out.remove("endpointEnabled");
+    if out.get("planMode") == Some(&Value::Bool(true)) {
+        out.insert("humanGuidanceEnabled".to_owned(), Value::Bool(true));
+        out.insert("autopilot".to_owned(), Value::Bool(false));
+        out.insert("imageGenMode".to_owned(), Value::Bool(false));
+        out.insert("activeFlow".to_owned(), Value::String(String::new()));
+        out.insert("autopilotEnabled".to_owned(), Value::Bool(false));
+        out.insert("delegateMode".to_owned(), Value::Bool(false));
+        out.remove("flowDefinition");
+        out.remove("flowBuiltin");
+        out.remove("flowId");
+        return out;
+    }
+    let flow_selected = out
+        .get("activeFlow")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || json_val_truthy(out.get("flowDefinition"))
+        || json_val_truthy(out.get("flowBuiltin"))
+        || json_val_truthy(out.get("flowId"));
+    if flow_selected {
+        out.insert("autopilot".to_owned(), Value::Bool(false));
+        out.insert("autopilotEnabled".to_owned(), Value::Bool(false));
+        out.insert("imageGenMode".to_owned(), Value::Bool(false));
+        out.insert("delegateMode".to_owned(), Value::Bool(false));
+    } else if out.get("autopilot") == Some(&Value::Bool(true))
+        || out.get("autopilotEnabled") == Some(&Value::Bool(true))
+    {
+        out.insert("imageGenMode".to_owned(), Value::Bool(false));
+        out.insert("delegateMode".to_owned(), Value::Bool(false));
+    } else if out.get("delegateMode") == Some(&Value::Bool(true)) {
+        out.insert("imageGenMode".to_owned(), Value::Bool(false));
+    }
+    out
+}
+
+fn normalize_interaction_mode_settings(mut out: Map<String, Value>) -> Map<String, Value> {
+    out.remove("endpointEnabled");
+    if out.get("planMode") == Some(&Value::Bool(true)) {
+        out.insert("humanGuidanceEnabled".to_owned(), Value::Bool(true));
+        out.insert("autopilotEnabled".to_owned(), Value::Bool(false));
+        out.insert("imageGenMode".to_owned(), Value::Bool(false));
+        out.insert("activeFlow".to_owned(), Value::String(String::new()));
+        out.insert("delegateMode".to_owned(), Value::Bool(false));
+        return out;
+    }
+    if out
+        .get("activeFlow")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        out.insert("autopilotEnabled".to_owned(), Value::Bool(false));
+        out.insert("imageGenMode".to_owned(), Value::Bool(false));
+        out.insert("delegateMode".to_owned(), Value::Bool(false));
+    } else if out.get("autopilotEnabled") == Some(&Value::Bool(true)) {
+        out.insert("imageGenMode".to_owned(), Value::Bool(false));
+        out.insert("delegateMode".to_owned(), Value::Bool(false));
+    } else if out.get("delegateMode") == Some(&Value::Bool(true)) {
+        out.insert("imageGenMode".to_owned(), Value::Bool(false));
+    }
+    out
+}
+
+fn resolve_conv_config_map(
+    conv: &Map<String, Value>,
+    ov: &Map<String, Value>,
+    defaults: &Map<String, Value>,
+    is_active: bool,
+) -> Map<String, Value> {
+    fn first_defined<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
+        match a {
+            Some(v) if !v.is_null() => Some(v),
+            _ => b,
+        }
+    }
+    fn pick_val<'a>(
+        is_active: bool,
+        a: Option<&'a Value>,
+        b: Option<&'a Value>,
+    ) -> Option<&'a Value> {
+        if is_active {
+            a
+        } else {
+            b
+        }
+    }
+    let server_model = defaults
+        .get("serverModel")
+        .filter(|v| json_val_truthy(Some(v)));
+    let model_active_raw = first_defined(ov.get("model"), server_model);
+    let model_inactive_raw = first_defined(conv.get("model"), server_model);
+    let model_raw = pick_val(is_active, model_active_raw, model_inactive_raw);
+    let model = canonicalise_model_id(model_raw);
+
+    let mut model_ref = normalize_model_ref(pick_val(
+        is_active,
+        ov.get("modelRef"),
+        conv.get("modelRef"),
+    ));
+    let mut preferred_provider_id = py_truthy_str(pick_val(
+        is_active,
+        ov.get("preferredProviderId"),
+        conv.get("preferredProviderId"),
+    ))
+    .trim()
+    .to_owned();
+    let external_runtime = normalize_external_runtime(pick_val(
+        is_active,
+        ov.get("externalRuntime"),
+        conv.get("externalRuntime"),
+    ));
+    if external_runtime.is_some() {
+        model_ref = None;
+        preferred_provider_id.clear();
+    }
+
+    let legacy_depth = extract_legacy_thinking_depth(model_raw);
+    let thinking_depth: Value = if is_active {
+        ov.get("thinkingDepth")
+            .filter(|v| json_val_truthy(Some(v)))
+            .cloned()
+            .or_else(|| legacy_depth.clone().map(Value::String))
+            .unwrap_or(Value::Null)
+    } else {
+        conv.get("thinkingDepth")
+            .filter(|v| json_val_truthy(Some(v)))
+            .cloned()
+            .or_else(|| legacy_depth.clone().map(Value::String))
+            .unwrap_or(Value::Null)
+    };
+    let thinking_enabled_default: Value = if json_val_truthy(Some(&thinking_depth)) {
+        Value::Bool(!matches!(thinking_depth.as_str(), Some("off" | "default")))
+    } else {
+        defaults
+            .get("thinkingEnabled")
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let thinking_enabled: Value = match pick_val(
+        is_active,
+        ov.get("thinkingEnabled"),
+        conv.get("thinkingEnabled"),
+    ) {
+        Some(v) if !v.is_null() => Value::Bool(json_val_truthy(Some(v))),
+        _ => thinking_enabled_default,
+    };
+
+    let max_tokens = ov
+        .get("maxTokens")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| {
+            defaults
+                .get("maxTokens")
+                .filter(|v| json_val_truthy(Some(v)))
+        })
+        .cloned()
+        .unwrap_or_else(|| json!(128_000));
+    let system_prompt = ov
+        .get("systemPrompt")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| {
+            defaults
+                .get("systemPrompt")
+                .filter(|v| json_val_truthy(Some(v)))
+        })
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let system_prompt_mode = ov
+        .get("systemPromptMode")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| {
+            defaults
+                .get("systemPromptMode")
+                .filter(|v| json_val_truthy(Some(v)))
+        })
+        .cloned()
+        .unwrap_or_else(|| Value::String("append".to_owned()));
+    let system_prompt_blocks = ov
+        .get("systemPromptBlocks")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| {
+            defaults
+                .get("systemPromptBlocks")
+                .filter(|v| json_val_truthy(Some(v)))
+        })
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let temperature = if ov.contains_key("temperature") {
+        ov.get("temperature").cloned().unwrap_or(Value::Null)
+    } else {
+        defaults.get("temperature").cloned().unwrap_or(Value::Null)
+    };
+    let search_mode = if is_active {
+        ov.get("searchMode").cloned().unwrap_or(Value::Null)
+    } else {
+        conv.get("searchMode")
+            .filter(|v| json_val_truthy(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| Value::String("multi".to_owned()))
+    };
+    let project_path_val = if is_active {
+        if let Some(v) = ov.get("projectPath") {
+            v.clone()
+        } else {
+            conv.get("projectPath")
+                .filter(|v| json_val_truthy(Some(v)))
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()))
+        }
+    } else {
+        conv.get("projectPath")
+            .filter(|v| json_val_truthy(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()))
+    };
+    let project_paths = if is_active {
+        ov.get("projectPaths")
+            .or_else(|| conv.get("projectPaths"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        conv.get("projectPaths")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let read_only_paths = if is_active {
+        ov.get("readOnlyPaths")
+            .or_else(|| conv.get("readOnlyPaths"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        conv.get("readOnlyPaths")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let auto_apply = if is_active {
+        coerce_bool_opt(
+            ov.get("autoApply"),
+            coerce_bool_opt(conv.get("autoApply"), true),
+        )
+    } else {
+        coerce_bool_opt(conv.get("autoApply"), true)
+    };
+    let browser_enabled = if is_active {
+        coerce_bool_opt(ov.get("browserEnabled"), true)
+    } else {
+        coerce_bool_opt(conv.get("browserEnabled"), false)
+    };
+    let auto_translate = if conv.get("autoTranslate").is_some_and(|v| !v.is_null()) {
+        coerce_bool_opt(
+            conv.get("autoTranslate"),
+            coerce_bool_opt(ov.get("autoTranslate"), false),
+        )
+    } else {
+        coerce_bool_opt(ov.get("autoTranslate"), false)
+    };
+    let lang_correction = coerce_bool_opt(
+        ov.get("langCorrectionEnabled"),
+        if conv
+            .get("langCorrectionEnabled")
+            .is_some_and(|v| !v.is_null())
+        {
+            coerce_bool_opt(conv.get("langCorrectionEnabled"), true)
+        } else {
+            true
+        },
+    );
+    let ui_lang = pick_val(is_active, ov.get("uiLang"), conv.get("uiLang"))
+        .filter(|v| json_val_truthy(Some(v)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let active_flow_raw = pick_val(is_active, ov.get("activeFlow"), conv.get("activeFlow"));
+    let (flow_builtin, flow_id) = parse_active_flow(active_flow_raw);
+    let active_flow = active_flow_raw
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let plan_mode = if is_active {
+        coerce_bool_opt(
+            ov.get("planMode"),
+            coerce_bool_opt(conv.get("planMode"), false),
+        )
+    } else {
+        coerce_bool_opt(conv.get("planMode"), false)
+    };
+    let delegate_mode = if is_active {
+        coerce_bool_opt(
+            ov.get("delegateMode"),
+            coerce_bool_opt(conv.get("delegateMode"), false),
+        )
+    } else {
+        coerce_bool_opt(conv.get("delegateMode"), false)
+    };
+
+    let mut out = Map::new();
+    out.insert("maxTokens".to_owned(), max_tokens);
+    out.insert("thinkingEnabled".to_owned(), thinking_enabled);
+    out.insert("model".to_owned(), Value::String(model.clone()));
+    out.insert("preset".to_owned(), Value::String(model));
+    out.insert(
+        "modelRef".to_owned(),
+        model_ref.map(Value::Object).unwrap_or(Value::Null),
+    );
+    out.insert(
+        "preferredProviderId".to_owned(),
+        Value::String(preferred_provider_id.clone()),
+    );
+    out.insert(
+        "externalRuntime".to_owned(),
+        external_runtime.unwrap_or(Value::Null),
+    );
+    out.insert(
+        "routing".to_owned(),
+        if !preferred_provider_id.is_empty() {
+            json!({"preferred_provider_id": preferred_provider_id})
+        } else {
+            json!({})
+        },
+    );
+    out.insert("systemPrompt".to_owned(), system_prompt);
+    out.insert("systemPromptMode".to_owned(), system_prompt_mode);
+    out.insert("systemPromptBlocks".to_owned(), system_prompt_blocks);
+    out.insert("thinkingDepth".to_owned(), thinking_depth);
+    out.insert("temperature".to_owned(), temperature);
+    out.insert("searchMode".to_owned(), search_mode);
+    out.insert(
+        "fetchEnabled".to_owned(),
+        Value::Bool(if is_active {
+            coerce_bool_opt(ov.get("fetchEnabled"), true)
+        } else {
+            coerce_bool_opt(conv.get("fetchEnabled"), false)
+        }),
+    );
+    out.insert(
+        "codeExecEnabled".to_owned(),
+        Value::Bool(if is_active {
+            coerce_bool_opt(ov.get("codeExecEnabled"), false)
+        } else {
+            coerce_bool_opt(conv.get("codeExecEnabled"), false)
+        }),
+    );
+    out.insert(
+        "memoryEnabled".to_owned(),
+        Value::Bool(if is_active {
+            coerce_bool_opt(ov.get("memoryEnabled"), true)
+        } else if conv.get("memoryEnabled").is_some_and(|v| !v.is_null()) {
+            coerce_bool_opt(conv.get("memoryEnabled"), true)
+        } else {
+            true
+        }),
+    );
+    out.insert(
+        "schedulerEnabled".to_owned(),
+        Value::Bool(if is_active {
+            coerce_bool_opt(ov.get("schedulerEnabled"), false)
+        } else {
+            coerce_bool_opt(conv.get("schedulerEnabled"), false)
+        }),
+    );
+    out.insert("projectPath".to_owned(), project_path_val);
+    out.insert("project_remote".to_owned(), Value::Null);
+    out.insert("projectPaths".to_owned(), Value::Array(project_paths));
+    out.insert("readOnlyPaths".to_owned(), Value::Array(read_only_paths));
+    out.insert("autoApply".to_owned(), Value::Bool(auto_apply));
+    out.insert("browserEnabled".to_owned(), Value::Bool(browser_enabled));
+    out.insert(
+        "desktopEnabled".to_owned(),
+        Value::Bool(if is_active {
+            true
+        } else {
+            coerce_bool_opt(conv.get("desktopEnabled"), false)
+        }),
+    );
+    out.insert(
+        "convDesktopEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("desktopEnabled"), false)),
+    );
+    out.insert(
+        "imageGenEnabled".to_owned(),
+        Value::Bool(if is_active {
+            coerce_bool_opt(ov.get("imageGenEnabled"), false)
+        } else {
+            coerce_bool_opt(conv.get("imageGenEnabled"), false)
+        }),
+    );
+    out.insert(
+        "humanGuidanceEnabled".to_owned(),
+        Value::Bool(if is_active {
+            coerce_bool_opt(ov.get("humanGuidanceEnabled"), false)
+        } else {
+            coerce_bool_opt(conv.get("humanGuidanceEnabled"), false)
+        }),
+    );
+    out.insert(
+        "autopilot".to_owned(),
+        Value::Bool(if is_active {
+            coerce_bool_opt(ov.get("autopilot"), false)
+        } else {
+            coerce_bool_opt(conv.get("autopilotEnabled"), false)
+        }),
+    );
+    out.insert("autoTranslate".to_owned(), Value::Bool(auto_translate));
+    out.insert(
+        "langCorrectionEnabled".to_owned(),
+        Value::Bool(lang_correction),
+    );
+    out.insert("uiLang".to_owned(), ui_lang);
+    out.insert(
+        "browserClientId".to_owned(),
+        if browser_enabled {
+            ov.get("browserClientId")
+                .filter(|v| json_val_truthy(Some(v)))
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    out.insert("planMode".to_owned(), Value::Bool(plan_mode));
+    out.insert("delegateMode".to_owned(), Value::Bool(delegate_mode));
+    if let Some(cm) = pick_val(is_active, ov.get("chatMode"), conv.get("chatMode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("chatMode".to_owned(), Value::String(cm.to_lowercase()));
+    }
+    out.insert("activeFlow".to_owned(), Value::String(active_flow));
+    out.insert("flowBuiltin".to_owned(), Value::String(flow_builtin));
+    out.insert("flowId".to_owned(), Value::String(flow_id));
+    for block in CONTEXT_EXPERIMENT_BLOCKS {
+        let val = ov
+            .get(block)
+            .filter(|v| v.is_object())
+            .or_else(|| defaults.get(block).filter(|v| v.is_object()));
+        if let Some(v) = val {
+            out.insert(block.to_owned(), v.clone());
+        }
+    }
+    if remote_worktree_enabled() {
+        let p = py_truthy_str(out.get("projectPath"));
+        if let Some((agent_id, root)) = parse_remote_path(&p) {
+            out.insert(
+                "project_remote".to_owned(),
+                json!({"agent_id": agent_id, "root": root}),
+            );
+            out.insert("projectPath".to_owned(), Value::String(String::new()));
+        }
+    }
+    normalize_interaction_mode_runtime(out)
+}
+
+fn resolve_conv_settings_map(
+    conv: &Map<String, Value>,
+    ov: &Map<String, Value>,
+) -> Map<String, Value> {
+    let server_model = ov.get("serverModel").filter(|v| json_val_truthy(Some(v)));
+    let choice = if json_val_truthy(conv.get("model"))
+        || json_val_truthy(conv.get("modelRef"))
+        || json_val_truthy(conv.get("externalRuntime"))
+    {
+        conv
+    } else {
+        ov
+    };
+    let mut raw_model_owned = choice
+        .get("model")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or(server_model)
+        .cloned();
+    let external_runtime = normalize_external_runtime(choice.get("externalRuntime"));
+    let model_ref = if external_runtime.is_none() {
+        normalize_model_ref(choice.get("modelRef"))
+    } else {
+        None
+    };
+    if let Some(ref mr) = model_ref {
+        if let Some(mid) = mr.get("model_id").filter(|v| json_val_truthy(Some(v))) {
+            raw_model_owned = Some(mid.clone());
+        }
+    }
+    let model = canonicalise_model_id(raw_model_owned.as_ref());
+    let preferred_provider_id = if external_runtime.is_some() {
+        String::new()
+    } else {
+        py_truthy_str(choice.get("preferredProviderId"))
+            .trim()
+            .to_owned()
+    };
+    let legacy_depth = extract_legacy_thinking_depth(raw_model_owned.as_ref());
+    let raw_image_count = conv
+        .get("imageGenCount")
+        .or_else(|| ov.get("imageGenCount"));
+    let image_count = match raw_image_count {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(1),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(1),
+        Some(Value::Bool(true)) => 1,
+        Some(Value::Bool(false)) => 0,
+        _ => 1,
+    }
+    .clamp(1, 16);
+    let raw_aspect = conv
+        .get("imageGenAspect")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| {
+            ov.get("imageGenAspect")
+                .filter(|v| json_val_truthy(Some(v)))
+        })
+        .map(value_to_py_str)
+        .unwrap_or_else(|| "1:1".to_owned());
+    let image_aspect = if matches!(raw_aspect.as_str(), "1:1" | "16:9" | "9:16" | "4:3" | "3:4") {
+        raw_aspect
+    } else {
+        "1:1".to_owned()
+    };
+    let raw_res = conv
+        .get("imageGenResolution")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| {
+            ov.get("imageGenResolution")
+                .filter(|v| json_val_truthy(Some(v)))
+        })
+        .map(value_to_py_str)
+        .unwrap_or_else(|| "1K".to_owned())
+        .to_uppercase();
+    let image_resolution = if matches!(raw_res.as_str(), "1K" | "2K") {
+        raw_res
+    } else {
+        "1K".to_owned()
+    };
+    let image_gen_provider_id: String = if let Some(v) = conv.get("imageGenProviderId") {
+        if v.is_null() {
+            py_truthy_str(ov.get("imageGenProviderId"))
+        } else {
+            value_to_py_str(v)
+        }
+    } else {
+        py_truthy_str(ov.get("imageGenProviderId"))
+    }
+    .trim()
+    .chars()
+    .take(256)
+    .collect();
+    let thinking_depth = conv
+        .get("thinkingDepth")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| ov.get("thinkingDepth").filter(|v| json_val_truthy(Some(v))))
+        .cloned()
+        .or_else(|| legacy_depth.map(Value::String))
+        .unwrap_or(Value::Null);
+    let search_mode = conv
+        .get("searchMode")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| ov.get("searchMode").filter(|v| json_val_truthy(Some(v))))
+        .cloned()
+        .unwrap_or_else(|| Value::String("multi".to_owned()));
+    let active_flow = conv
+        .get("activeFlow")
+        .and_then(Value::as_str)
+        .or_else(|| ov.get("activeFlow").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+    let auto_translate = if conv.get("autoTranslate").is_some_and(|v| !v.is_null()) {
+        coerce_bool_opt(
+            conv.get("autoTranslate"),
+            coerce_bool_opt(ov.get("autoTranslate"), false),
+        )
+    } else {
+        coerce_bool_opt(ov.get("autoTranslate"), false)
+    };
+    let mut out = Map::new();
+    out.insert("model".to_owned(), Value::String(model.clone()));
+    out.insert("preset".to_owned(), Value::String(model));
+    out.insert(
+        "modelRef".to_owned(),
+        model_ref.map(Value::Object).unwrap_or(Value::Null),
+    );
+    out.insert(
+        "preferredProviderId".to_owned(),
+        Value::String(preferred_provider_id),
+    );
+    out.insert(
+        "externalRuntime".to_owned(),
+        external_runtime.unwrap_or(Value::Null),
+    );
+    out.insert("thinkingDepth".to_owned(), thinking_depth);
+    out.insert("searchMode".to_owned(), search_mode);
+    out.insert(
+        "fetchEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("fetchEnabled"), false)),
+    );
+    out.insert(
+        "codeExecEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("codeExecEnabled"), false)),
+    );
+    out.insert(
+        "browserEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("browserEnabled"), false)),
+    );
+    out.insert(
+        "desktopEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("desktopEnabled"), false)),
+    );
+    out.insert(
+        "memoryEnabled".to_owned(),
+        Value::Bool(if conv.get("memoryEnabled").is_some_and(|v| !v.is_null()) {
+            coerce_bool_opt(conv.get("memoryEnabled"), true)
+        } else {
+            true
+        }),
+    );
+    out.insert(
+        "schedulerEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("schedulerEnabled"), false)),
+    );
+    out.insert(
+        "autopilotEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("autopilotEnabled"), false)),
+    );
+    out.insert(
+        "imageGenEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("imageGenEnabled"), false)),
+    );
+    out.insert(
+        "imageGenMode".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("imageGenMode"), false)),
+    );
+    out.insert(
+        "imageGenModel".to_owned(),
+        Value::String(canonicalise_model_id(
+            conv.get("imageGenModel")
+                .filter(|v| json_val_truthy(Some(v)))
+                .or_else(|| ov.get("imageGenModel").filter(|v| json_val_truthy(Some(v)))),
+        )),
+    );
+    out.insert(
+        "imageGenProviderId".to_owned(),
+        Value::String(image_gen_provider_id),
+    );
+    out.insert("imageGenCount".to_owned(), Value::from(image_count));
+    out.insert("imageGenAspect".to_owned(), Value::String(image_aspect));
+    out.insert(
+        "imageGenResolution".to_owned(),
+        Value::String(image_resolution),
+    );
+    out.insert(
+        "humanGuidanceEnabled".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("humanGuidanceEnabled"), false)),
+    );
+    out.insert("activeFlow".to_owned(), Value::String(active_flow));
+    out.insert(
+        "projectPath".to_owned(),
+        conv.get("projectPath")
+            .filter(|v| json_val_truthy(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new())),
+    );
+    out.insert(
+        "projectPaths".to_owned(),
+        Value::Array(
+            conv.get("projectPaths")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    );
+    out.insert(
+        "readOnlyPaths".to_owned(),
+        Value::Array(
+            conv.get("readOnlyPaths")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    );
+    out.insert("autoTranslate".to_owned(), Value::Bool(auto_translate));
+    out.insert(
+        "folderId".to_owned(),
+        conv.get("folderId")
+            .filter(|v| json_val_truthy(Some(v)))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "autoApply".to_owned(),
+        Value::Bool(coerce_bool_opt(
+            conv.get("autoApply"),
+            coerce_bool_opt(ov.get("autoApply"), true),
+        )),
+    );
+    out.insert(
+        "uiLang".to_owned(),
+        conv.get("uiLang")
+            .filter(|v| json_val_truthy(Some(v)))
+            .or_else(|| ov.get("uiLang").filter(|v| json_val_truthy(Some(v))))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "planMode".to_owned(),
+        Value::Bool(coerce_bool_opt(
+            conv.get("planMode"),
+            coerce_bool_opt(ov.get("planMode"), false),
+        )),
+    );
+    out.insert(
+        "delegateMode".to_owned(),
+        Value::Bool(coerce_bool_opt(
+            conv.get("delegateMode"),
+            coerce_bool_opt(ov.get("delegateMode"), false),
+        )),
+    );
+    if let Some(cm) = conv
+        .get("chatMode")
+        .filter(|v| json_val_truthy(Some(v)))
+        .or_else(|| ov.get("chatMode").filter(|v| json_val_truthy(Some(v))))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("chatMode".to_owned(), Value::String(cm.to_lowercase()));
+    }
+    normalize_interaction_mode_settings(out)
+}
+
+fn optional_object_field(
+    body: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<Map<String, Value>>, String> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(m)) => Ok(Some(m.clone())),
+        Some(_) => Err(format!("{field} must be an object")),
+    }
+}
+
+fn handle_resolve_config(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&[
+            "conv_settings",
+            "include_settings",
+            "is_active",
+            "overrides",
+            "server_defaults",
+            "settings_conv_settings",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let conv_settings = match optional_object_field(&parsed, "conv_settings") {
+        Ok(m) => m.unwrap_or_default(),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let overrides = match optional_object_field(&parsed, "overrides") {
+        Ok(m) => m.unwrap_or_default(),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let server_defaults = match optional_object_field(&parsed, "server_defaults") {
+        Ok(m) => m.unwrap_or_default(),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let is_active = match parsed.get("is_active") {
+        None => true,
+        Some(v) => json_val_truthy(Some(v)),
+    };
+    let include_settings = match parsed.get("include_settings") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return v4_bad_request(
+                method,
+                "include_settings must be a boolean",
+                path,
+                request_id,
+            );
+        }
+    };
+    let mut resolved =
+        resolve_conv_config_map(&conv_settings, &overrides, &server_defaults, is_active);
+    if include_settings {
+        let settings_conv = match optional_object_field(&parsed, "settings_conv_settings") {
+            Ok(Some(m)) => m,
+            Ok(None) => conv_settings,
+            Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+        };
+        let settings_resolved = resolve_conv_settings_map(&settings_conv, &overrides);
+        resolved.insert("settings".to_owned(), Value::Object(settings_resolved));
+    }
+    v4_json_response(method, StatusCode::OK, &Value::Object(resolved), request_id)
+}
+
+fn handle_resolve_settings(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["conv_settings", "overrides"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let conv_settings = match optional_object_field(&parsed, "conv_settings") {
+        Ok(m) => m.unwrap_or_default(),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let overrides = match optional_object_field(&parsed, "overrides") {
+        Ok(m) => m.unwrap_or_default(),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let resolved = resolve_conv_settings_map(&conv_settings, &overrides);
+    v4_json_response(method, StatusCode::OK, &Value::Object(resolved), request_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_patch_resolved_settings(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["conv_settings", "overrides"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let conv_settings = match optional_object_field(&parsed, "conv_settings") {
+        Ok(m) => m.unwrap_or_default(),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let overrides = match optional_object_field(&parsed, "overrides") {
+        Ok(m) => m.unwrap_or_default(),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let resolved = resolve_conv_settings_map(&conv_settings, &overrides);
+    let filtered = public_settings(Some(&Value::Object(resolved)), false);
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("updates".to_owned(), filtered);
+    let cmd_id = http_idempotency_command_id(
+        "conversation.settings.update",
+        owner_id,
+        conv_id,
+        headers,
+        request_id,
+    );
+    let result = match routes
+        .command("conversation.settings.update", payload, Some(cmd_id))
+        .await
+    {
+        Ok(val) => val,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let Some(obj) = result.as_object() else {
+        return v4_not_found(method, "Conversation not found", path, request_id);
+    };
+    if obj.get("missing").and_then(Value::as_bool) == Some(true) {
+        return v4_not_found(method, "Conversation not found", path, request_id);
+    }
+    if obj.get("applied").and_then(Value::as_bool) != Some(true) {
+        return v4_conflict(method, "conversation_changed", path, request_id);
+    }
+    routes.notify_conv_changed(owner_id, conv_id, None, false);
+    v4_json_response(method, StatusCode::OK, &json!({}), request_id)
+}
+
+// ── 5. GET /api/v4/conversations/{id}/export?format=markdown ──────────
+
+fn export_extract_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut texts = Vec::new();
+            for part in arr {
+                match part {
+                    Value::Object(obj) => {
+                        let ptype = obj.get("type").and_then(Value::as_str);
+                        if ptype == Some("text") {
+                            texts.push(
+                                obj.get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                            );
+                        } else if ptype == Some("image_url") {
+                            texts.push("[image]".to_owned());
+                        }
+                    }
+                    Value::String(s) => texts.push(s.clone()),
+                    _ => {}
+                }
+            }
+            texts.join("\n")
+        }
+        other if json_val_truthy(Some(other)) => value_to_py_str(other),
+        _ => String::new(),
+    }
+}
+
+fn export_truncate(text: &str, max_len: usize) -> String {
+    let cleaned = text.replace('\n', " ");
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > max_len {
+        let prefix: String = trimmed.chars().take(max_len).collect();
+        format!("{prefix}...")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn export_extract_result_text(result: &Value) -> String {
+    match result {
+        Value::String(s) => s.clone(),
+        Value::Object(obj) => {
+            if let Some(v) = obj.get("text") {
+                return value_to_py_str(v);
+            }
+            if let Some(v) = obj.get("content") {
+                return value_to_py_str(v);
+            }
+            if let (Some(t), Some(s)) = (obj.get("title"), obj.get("snippet")) {
+                return format!("{}: {}", value_to_py_str(t), value_to_py_str(s));
+            }
+            if let (Some(t), Some(u)) = (obj.get("title"), obj.get("url")) {
+                return format!("{} — {}", value_to_py_str(t), value_to_py_str(u));
+            }
+            serde_json::to_string(result)
+                .unwrap_or_default()
+                .chars()
+                .take(2000)
+                .collect()
+        }
+        other if json_val_truthy(Some(other)) => {
+            value_to_py_str(other).chars().take(2000).collect()
+        }
+        _ => String::new(),
+    }
+}
+
+fn export_format_tool_rounds(rounds: &[Value], include_details: bool) -> String {
+    if rounds.is_empty() {
+        return String::new();
+    }
+    let mut parts = vec!["\n  Tool Calls:".to_owned()];
+    for (j, rnd_val) in rounds.iter().enumerate() {
+        let Some(rnd) = rnd_val.as_object() else {
+            continue;
+        };
+        let tool_name = rnd
+            .get("toolName")
+            .or_else(|| rnd.get("tool_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let status = rnd.get("status").and_then(Value::as_str).unwrap_or("done");
+        let mut call_desc = format!("    {}. {tool_name}", j + 1);
+        if let Some(q) = rnd
+            .get("query")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            call_desc.push_str(&format!("({})", export_truncate(q, 120)));
+        }
+        call_desc.push_str(&format!("  [{status}]"));
+        parts.push(call_desc);
+
+        if include_details {
+            if let Some(args) = rnd
+                .get("args")
+                .or_else(|| rnd.get("arguments"))
+                .and_then(Value::as_object)
+            {
+                for (key, val) in args {
+                    let mut val_str = value_to_py_str(val);
+                    if val_str.chars().count() > 500 {
+                        let p: String = val_str.chars().take(500).collect();
+                        val_str = format!("{p}...");
+                    }
+                    parts.push(format!("       {key}: {val_str}"));
+                }
+            }
+            if let Some(results) = rnd.get("results").or_else(|| rnd.get("result")) {
+                match results {
+                    Value::Array(arr) => {
+                        for res in arr {
+                            let res_text = export_extract_result_text(res);
+                            if !res_text.is_empty() {
+                                let len = res_text.chars().count();
+                                let formatted = if len > 3000 {
+                                    let p: String = res_text.chars().take(3000).collect();
+                                    format!("{p}\n       ... [result truncated, {len} chars total]")
+                                } else {
+                                    res_text
+                                };
+                                parts.push(format!("       → {formatted}"));
+                            }
+                        }
+                    }
+                    Value::String(s) if !s.is_empty() => {
+                        let formatted = if s.chars().count() > 3000 {
+                            let p: String = s.chars().take(3000).collect();
+                            format!("{p}\n       ... [result truncated]")
+                        } else {
+                            s.clone()
+                        };
+                        parts.push(format!("       → {formatted}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn render_export_markdown(conv_id: &str, messages: &[Value], include_tool_details: bool) -> String {
+    let mut lines: Vec<String> = vec![
+        format!("# {conv_id}"),
+        String::new(),
+        format!(
+            "_Exported from Tofu · conversation `{conv_id}` · {} message(s)._",
+            messages.len()
+        ),
+        String::new(),
+    ];
+    for (index, msg_val) in messages.iter().enumerate() {
+        let Some(message) = msg_val.as_object() else {
+            continue;
+        };
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let content = message.get("content").unwrap_or(&Value::Null);
+        if role == "user" {
+            lines.push(format!("## User Message #{}", index + 1));
+            lines.push(String::new());
+            let text = export_extract_text(content);
+            if !text.is_empty() {
+                lines.push(text);
+                lines.push(String::new());
+            }
+            if let Some(imgs) = message
+                .get("images")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+            {
+                lines.push(format!("_[Contains {} image(s)]_", imgs.len()));
+                lines.push(String::new());
+            }
+            if let Some(atts) = message.get("attachments").and_then(Value::as_array) {
+                for att in atts {
+                    if let Some(a) = att.as_object() {
+                        lines.push(format!(
+                            "_[Attachment: {} ({}, {})]_",
+                            a.get("name").and_then(Value::as_str).unwrap_or("unknown"),
+                            a.get("kind").and_then(Value::as_str).unwrap_or("media"),
+                            a.get("status").and_then(Value::as_str).unwrap_or("unknown"),
+                        ));
+                        lines.push(String::new());
+                    }
+                }
+            }
+            if let Some(pdfs) = message.get("pdfTexts").and_then(Value::as_array) {
+                for pdf in pdfs {
+                    let Some(p) = pdf.as_object() else {
+                        continue;
+                    };
+                    if p.get("kind").and_then(Value::as_str) == Some("archive") {
+                        lines.push(format!(
+                            "_[Archive: {}]_",
+                            p.get("name").and_then(Value::as_str).unwrap_or("unknown")
+                        ));
+                        lines.push(String::new());
+                        continue;
+                    }
+                    let pages = p
+                        .get("pages")
+                        .map(value_to_py_str)
+                        .unwrap_or_else(|| "?".to_owned());
+                    lines.push(format!(
+                        "_[PDF: {} — {pages} pages]_",
+                        p.get("name").and_then(Value::as_str).unwrap_or("unknown"),
+                    ));
+                    lines.push(String::new());
+                    if include_tool_details {
+                        if let Some(pt) = p
+                            .get("text")
+                            .filter(|v| json_val_truthy(Some(v)))
+                            .map(value_to_py_str)
+                        {
+                            lines.push("```text".to_owned());
+                            lines.push(pt);
+                            lines.push("```".to_owned());
+                            lines.push(String::new());
+                        }
+                    }
+                }
+            }
+        } else if role == "assistant" {
+            lines.push(format!("## Assistant Response #{}", index + 1));
+            lines.push(String::new());
+            if json_val_truthy(Some(content)) {
+                lines.push(value_to_py_str(content));
+                lines.push(String::new());
+            }
+            if include_tool_details {
+                if let Some(th) = message
+                    .get("thinking")
+                    .filter(|v| json_val_truthy(Some(v)))
+                    .map(value_to_py_str)
+                {
+                    lines.push("<details><summary>Thinking</summary>".to_owned());
+                    lines.push(String::new());
+                    lines.push(th);
+                    lines.push(String::new());
+                    lines.push("</details>".to_owned());
+                    lines.push(String::new());
+                }
+            }
+            if let Some(rounds) = message
+                .get("toolRounds")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+            {
+                lines.push(export_format_tool_rounds(rounds, include_tool_details));
+                lines.push(String::new());
+            }
+        } else {
+            let titled = crate::routes::memory::py_title_case(role);
+            lines.push(format!("## {titled} Message #{}", index + 1));
+            lines.push(String::new());
+            let text = export_extract_text(content);
+            if !text.is_empty() {
+                lines.push(text);
+                lines.push(String::new());
+            }
+        }
+        lines.push("---".to_owned());
+        lines.push(String::new());
+    }
+    let joined = lines.join("\n");
+    format!("{}\n", joined.trim_end())
+}
+
+async fn handle_export_conversation(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(user_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let params = parse_query_multi(query);
+    let include_details = !matches!(
+        query_first(&params, "include_tool_details")
+            .unwrap_or("1")
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no"
+    );
+    let format_raw = query_first(&params, "format")
+        .unwrap_or("text")
+        .trim()
+        .to_ascii_lowercase();
+    if format_raw != "text" && format_raw != "markdown" {
+        return Some(v4_bad_request(
+            method,
+            "format must be one of text, markdown",
+            path,
+            request_id,
+        ));
+    }
+    if format_raw == "text" {
+        // Bounded prose `@`-mention format stays in Python (`lib.conv_ref.get_conversation`).
+        return None;
+    }
+    let document = match get_document(routes, conv_id, user_id, 0, None).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            return Some(v4_not_found(
+                method,
+                "Conversation not found",
+                path,
+                request_id,
+            ))
+        }
+        Err(err) if err.code == "database_conflict" => {
+            return Some(v4_conflict(
+                method,
+                "conversation_changed_during_export",
+                path,
+                request_id,
+            ));
+        }
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, true)),
+    };
+    let messages = document
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let md = render_export_markdown(conv_id, &messages, include_details);
+    let bytes = md.into_bytes();
+    let len = bytes.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{conv_id}.md\"")) {
+        resp.headers_mut()
+            .insert(http::header::CONTENT_DISPOSITION, cd);
+    }
+    if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
+        resp.headers_mut().insert(http::header::CONTENT_LENGTH, cl);
+    }
+    Some(resp)
+}
+
+// ── 6-8. Turn Tool Results, Turn Images, Turn Tool Effects ────────────
+
+fn parse_turn_projection_fence(
+    conv_id: &str,
+    turn_id: &str,
+    params: &BTreeMap<String, Vec<String>>,
+    label: &str,
+) -> Result<(i64, String), (String, Option<&'static str>)> {
+    if conv_id.is_empty()
+        || conv_id.chars().count() > 256
+        || turn_id.is_empty()
+        || turn_id.chars().count() > 128
+    {
+        return Err((format!("Invalid {label} identity"), None));
+    }
+    let rev_vals = params.get("projectionRevision");
+    let Some([rev_raw]) = rev_vals.map(Vec::as_slice) else {
+        return Err((
+            format!("A {label} projectionRevision is required"),
+            Some("projectionRevision"),
+        ));
+    };
+    let Ok(rev) = rev_raw.parse::<i64>() else {
+        return Err((
+            format!("Invalid {label} projectionRevision"),
+            Some("projectionRevision"),
+        ));
+    };
+    if rev < 1 {
+        return Err((
+            format!("Invalid {label} projectionRevision"),
+            Some("projectionRevision"),
+        ));
+    }
+    let scope_vals = params.get("ownerScope");
+    let Some([scope_raw]) = scope_vals.map(Vec::as_slice) else {
+        return Err((
+            format!("A valid {label} ownerScope is required"),
+            Some("ownerScope"),
+        ));
+    };
+    if !is_lower_hex_of_len(scope_raw, 24) {
+        return Err((
+            format!("A valid {label} ownerScope is required"),
+            Some("ownerScope"),
+        ));
+    }
+    Ok((rev, scope_raw.clone()))
+}
+
+fn zero_exit_code(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Number(n)) => n.as_i64() == Some(0) && !n.is_f64(),
+        Some(Value::String(s)) => s == "0",
+        _ => false,
+    }
+}
+
+fn is_safe_command_round(round_record: &Map<String, Value>) -> bool {
+    let Some(results) = round_record.get("results").and_then(Value::as_array) else {
+        return false;
+    };
+    if results.is_empty() {
+        return false;
+    }
+    if let Some(args) = round_record.get("toolArgs").and_then(Value::as_object) {
+        if json_val_truthy(args.get("background")) {
+            return false;
+        }
+    }
+    if let Some(content) = round_record.get("toolContent").and_then(Value::as_str) {
+        let total = content.chars().count();
+        let tail: String = if total > 2048 {
+            content.chars().skip(total - 2048).collect()
+        } else {
+            content.to_owned()
+        };
+        if tail.contains("[Command timed out]") || tail.contains("[Command interrupted by") {
+            return false;
+        }
+    }
+    let check_obj = |obj: &Map<String, Value>| -> bool {
+        if UNSAFE_TOOL_FLAGS
+            .iter()
+            .any(|k| json_val_truthy(obj.get(*k)))
+        {
+            return false;
+        }
+        if let Some(st) = obj.get("status").and_then(Value::as_str) {
+            if UNSAFE_TOOL_STATUSES.contains(&st) {
+                return false;
+            }
+        }
+        true
+    };
+    if !check_obj(round_record) {
+        return false;
+    }
+    for item in results {
+        let Some(obj) = item.as_object() else {
+            return false;
+        };
+        if let Some(output) = obj.get("output") {
+            if !output.is_string() {
+                return false;
+            }
+        }
+        if !check_obj(obj) || !zero_exit_code(obj.get("exitCode")) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_supported_lazy_tool(round_record: &Map<String, Value>) -> bool {
+    let name = round_record
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    LAZY_READ_TOOLS.contains(&name)
+        || (COMMAND_TOOLS.contains(&name) && is_safe_command_round(round_record))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_turn_tool_result(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    turn_id: &str,
+    round_index: i64,
+    method: &Method,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(user_id) = require_owner_id(principal) else {
+        return native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            None,
+            request_id,
+        );
+    };
+    if !(0..=i32::MAX as i64).contains(&round_index) {
+        return native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "Invalid tool result round index",
+            Some("roundIndex"),
+            request_id,
+        );
+    }
+    let params = parse_query_multi(query);
+    let (revision, supplied_scope) =
+        match parse_turn_projection_fence(conv_id, turn_id, &params, "tool result") {
+            Ok(v) => v,
+            Err((msg, field)) => {
+                return native_error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    &msg,
+                    field,
+                    request_id,
+                );
+            }
+        };
+    let expected_scope = turn_image_owner_scope(user_id, conv_id);
+    if !const_time_eq(supplied_scope.as_bytes(), expected_scope.as_bytes()) {
+        return native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation tool result not found",
+            None,
+            request_id,
+        );
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(user_id));
+    let stored = match routes.query("turn.get", payload).await {
+        Ok(val) => val,
+        Err(err) => {
+            return native_storage_error_response(
+                method,
+                &err,
+                "conversation.sync.tool_result",
+                request_id,
+            );
+        }
+    };
+    let Some(turn_obj) = stored.as_object() else {
+        return native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation tool result not found",
+            None,
+            request_id,
+        );
+    };
+    let current_revision = turn_obj
+        .get("projectionRevision")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if current_revision != revision {
+        let mut body = Map::new();
+        body.insert("ok".to_owned(), Value::Bool(false));
+        body.insert(
+            "error".to_owned(),
+            Value::String("tool_result_stale".to_owned()),
+        );
+        body.insert(
+            "currentProjectionRevision".to_owned(),
+            Value::from(current_revision),
+        );
+        if !request_id.is_empty() {
+            body.insert(
+                "request_id".to_owned(),
+                Value::String(request_id.to_owned()),
+            );
+        }
+        let mut bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+        bytes.push(b'\n');
+        return json_bytes_response(method, StatusCode::CONFLICT, bytes, None, &[]);
+    }
+    let rounds = turn_obj
+        .get("projection")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("toolRounds"))
+        .and_then(Value::as_array);
+    let valid_turn = turn_obj.get("conversationId").and_then(Value::as_str) == Some(conv_id)
+        && turn_obj.get("turnId").and_then(Value::as_str) == Some(turn_id)
+        && turn_obj.get("status").and_then(Value::as_str) == Some("completed");
+    let Some(round_record) = rounds
+        .filter(|_| valid_turn)
+        .and_then(|arr| arr.get(round_index as usize))
+        .and_then(Value::as_object)
+    else {
+        return native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation tool result not found",
+            None,
+            request_id,
+        );
+    };
+    let call_id = round_record
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let content = round_record.get("toolContent").and_then(Value::as_str);
+    if round_record.get("status").and_then(Value::as_str) != Some("done")
+        || !is_supported_lazy_tool(round_record)
+        || content.is_none()
+        || call_id.is_empty()
+    {
+        return native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation tool result not found",
+            None,
+            request_id,
+        );
+    }
+    let mut out = Map::new();
+    out.insert("ok".to_owned(), Value::Bool(true));
+    out.insert(
+        "contract".to_owned(),
+        Value::String("tofu.conversation-sync.tool-result/v1".to_owned()),
+    );
+    out.insert(
+        "conversationId".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    out.insert("turnId".to_owned(), Value::String(turn_id.to_owned()));
+    out.insert("toolCallId".to_owned(), Value::String(call_id.to_owned()));
+    out.insert("roundIndex".to_owned(), Value::from(round_index));
+    out.insert(
+        "projectionRevision".to_owned(),
+        Value::from(current_revision),
+    );
+    out.insert(
+        "toolContent".to_owned(),
+        Value::String(content.unwrap_or("").to_owned()),
+    );
+    let tool_name = round_record
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if COMMAND_TOOLS.contains(&tool_name) {
+        if let Some(results) = round_record.get("results") {
+            out.insert("results".to_owned(), results.clone());
+        }
+    }
+    let bytes = serde_json::to_vec(&Value::Object(out)).unwrap_or_else(|_| b"{}".to_vec());
+    json_bytes_response(
+        method,
+        StatusCode::OK,
+        bytes,
+        Some("private, no-store"),
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_turn_image(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    turn_id: &str,
+    image_index: i64,
+    method: &Method,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(user_id) = require_owner_id(principal) else {
+        return native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            None,
+            request_id,
+        );
+    };
+    if !(0..MAX_TURN_IMAGES).contains(&image_index) {
+        return native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "Invalid conversation Turn image identity",
+            Some("imageIndex"),
+            request_id,
+        );
+    }
+    let params = parse_query_multi(query);
+    let (revision, supplied_scope) =
+        match parse_turn_projection_fence(conv_id, turn_id, &params, "Turn image") {
+            Ok(v) => v,
+            Err((msg, field)) => {
+                return native_error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    &msg,
+                    field,
+                    request_id,
+                );
+            }
+        };
+    let expected_scope = turn_image_owner_scope(user_id, conv_id);
+    if !const_time_eq(supplied_scope.as_bytes(), expected_scope.as_bytes()) {
+        return native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation Turn image not found",
+            None,
+            request_id,
+        );
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(user_id));
+    payload.insert("projection_revision".to_owned(), Value::from(revision));
+    payload.insert("image_index".to_owned(), Value::from(image_index));
+
+    let stored = match routes.query("turn.image.get", payload).await {
+        Ok(val) => val,
+        Err(err) => {
+            return native_storage_error_response(
+                method,
+                &err,
+                "conversation.sync.turn_image",
+                request_id,
+            );
+        }
+    };
+    let Some(obj) = stored.as_object() else {
+        return native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation Turn image not found",
+            None,
+            request_id,
+        );
+    };
+    if obj.get("stale") == Some(&Value::Bool(true)) {
+        let cur_rev = obj
+            .get("projectionRevision")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let mut body = Map::new();
+        body.insert("ok".to_owned(), Value::Bool(false));
+        body.insert(
+            "error".to_owned(),
+            Value::String("turn_image_stale".to_owned()),
+        );
+        body.insert("currentProjectionRevision".to_owned(), Value::from(cur_rev));
+        if !request_id.is_empty() {
+            body.insert(
+                "request_id".to_owned(),
+                Value::String(request_id.to_owned()),
+            );
+        }
+        let mut bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+        bytes.push(b'\n');
+        return json_bytes_response(method, StatusCode::CONFLICT, bytes, None, &[]);
+    }
+    let Some(b64) = obj.get("base64").and_then(Value::as_str) else {
+        return native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation Turn image not found",
+            None,
+            request_id,
+        );
+    };
+    if b64.is_empty() || b64.chars().count() > MAX_TURN_IMAGE_ENCODED_CHARS {
+        return native_error_response(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Stored Turn image exceeds its byte budget",
+            None,
+            request_id,
+        );
+    }
+    let Some(raw) = decode_standard_base64(b64) else {
+        return native_error_response(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Stored Turn image base64 is corrupt",
+            None,
+            request_id,
+        );
+    };
+    if raw.is_empty() || raw.len() > MAX_TURN_IMAGE_BYTES {
+        return native_error_response(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Stored Turn image exceeds its byte budget",
+            None,
+            request_id,
+        );
+    }
+    let Some(media_type) = sniff_image_mime(&raw) else {
+        return native_error_response(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Stored Turn image has an unsupported binary format",
+            None,
+            request_id,
+        );
+    };
+    let digest = hex::encode(Sha256::digest(&raw));
+    let mut resp = if if_none_match_matches(headers, &digest, false) {
+        let mut r = Response::new(full_body(Bytes::new()));
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        r
+    } else {
+        let len = raw.len();
+        let body = if *method == Method::HEAD {
+            full_body(Bytes::new())
+        } else {
+            full_body(Bytes::from(raw))
+        };
+        let mut r = Response::new(body);
+        *r.status_mut() = StatusCode::OK;
+        r.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(media_type),
+        );
+        if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
+            r.headers_mut().insert(http::header::CONTENT_LENGTH, cl);
+        }
+        r
+    };
+    if let Ok(ev) = HeaderValue::from_str(&format!("\"{digest}\"")) {
+        resp.headers_mut().insert(ETAG, ev);
+    }
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_turn_tool_effect(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    turn_id: &str,
+    operation_id: &str,
+    method: &Method,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(user_id) = require_owner_id(principal) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            None,
+            request_id,
+        ));
+    };
+    if conv_id.is_empty()
+        || conv_id.chars().count() > 256
+        || turn_id.is_empty()
+        || turn_id.chars().count() > 128
+        || !is_lower_hex_of_len(operation_id, 32)
+    {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "Invalid tool occurrence identity",
+            None,
+            request_id,
+        ));
+    }
+    let params = parse_query_multi(query);
+    let Some([scope_raw]) = params.get("ownerScope").map(Vec::as_slice) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "A valid tool effect ownerScope is required",
+            None,
+            request_id,
+        ));
+    };
+    if !is_lower_hex_of_len(scope_raw, 24) {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "A valid tool effect ownerScope is required",
+            None,
+            request_id,
+        ));
+    }
+    let expected_scope = turn_image_owner_scope(user_id, conv_id);
+    if !const_time_eq(scope_raw.as_bytes(), expected_scope.as_bytes()) {
+        return Some(native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Tool occurrence not found",
+            None,
+            request_id,
+        ));
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(user_id));
+    let stored = match routes.query("turn.get", payload).await {
+        Ok(val) => val,
+        Err(err) => {
+            return Some(native_storage_error_response(
+                method,
+                &err,
+                "conversation.sync.tool_effect",
+                request_id,
+            ));
+        }
+    };
+    let Some(turn_obj) = stored.as_object() else {
+        return Some(native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Tool occurrence not found",
+            None,
+            request_id,
+        ));
+    };
+    let empty_vec = Vec::new();
+    let rows = turn_obj
+        .get("projection")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("toolRounds"))
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_vec);
+    let matches: Vec<&Map<String, Value>> = rows
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|row| {
+            row.get("executionEffect")
+                .and_then(Value::as_object)
+                .and_then(|e| e.get("operationId"))
+                .and_then(Value::as_str)
+                == Some(operation_id)
+        })
+        .collect();
+    if matches.is_empty() {
+        return Some(native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Tool occurrence not found",
+            None,
+            request_id,
+        ));
+    }
+    let (outcome, reason) = if matches.len() != 1 {
+        ("unknown", "evidence_conflict")
+    } else {
+        let row = matches[0];
+        let effect = row.get("executionEffect").and_then(Value::as_object)?;
+        let reference = effect.get("reconciliation").and_then(Value::as_object);
+        if effect.get("scope").and_then(Value::as_str) != Some("attempt")
+            || row.get("toolName").and_then(Value::as_str) != Some("write_file")
+            || reference.is_none()
+        {
+            ("unknown", "unsupported")
+        } else {
+            let ref_obj = reference?;
+            if row.get("taskId") != ref_obj.get("taskId") {
+                ("unknown", "evidence_conflict")
+            } else {
+                // Prepared filesystem write inspection stays in Python (`inspect_prepared_write`).
+                return None;
+            }
+        }
+    };
+    let env = json!({
+        "ok": true,
+        "contract": "tofu.conversation-sync.tool-effect-inspection/v1",
+        "conversationId": conv_id,
+        "turnId": turn_id,
+        "operationId": operation_id,
+        "outcome": outcome,
+        "reason": reason,
+    });
+    let bytes = serde_json::to_vec(&env).unwrap_or_else(|_| b"{}".to_vec());
+    Some(json_bytes_response(
+        method,
+        StatusCode::OK,
+        bytes,
+        Some("private, no-store"),
+        &[],
+    ))
+}
+
+// ── 9-11. Turn Perception, Turn Update (PATCH), Append Settled Turn ───
+
+fn is_valid_perception_observation_id(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'~' | b'-'))
+}
+
+fn validate_record_perception_request(parsed: &Map<String, Value>) -> Vec<String> {
+    const ALLOWED: &[&str] = &[
+        "attemptId",
+        "clientDroppedBefore",
+        "clientId",
+        "detailKey",
+        "durationMs",
+        "generation",
+        "healthState",
+        "kind",
+        "observationId",
+        "observedAt",
+        "paintedAt",
+        "phase",
+        "projectionRevision",
+        "reason",
+        "receivedAt",
+        "retryCount",
+        "serverEmittedAt",
+        "visibility",
+    ];
+    let mut violations: Vec<String> = Vec::new();
+    for req in ["observationId", "attemptId", "kind", "clientId"] {
+        if !parsed.contains_key(req) {
+            violations.push(format!("$.{req}: required"));
+        }
+    }
+    for key in parsed.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            violations.push(format!("$.{key}: undeclared field"));
+        }
+    }
+    let mut check_str = |field: &str, min_len: Option<usize>, max_len: usize, pattern_obs: bool| {
+        let Some(v) = parsed.get(field) else {
+            return;
+        };
+        let Some(s) = v.as_str() else {
+            violations.push(format!("$.{field}: expected string"));
+            return;
+        };
+        let len = s.chars().count();
+        if let Some(min) = min_len {
+            if len < min {
+                violations.push(format!("$.{field}: string is too short"));
+            }
+        }
+        if len > max_len {
+            violations.push(format!("$.{field}: string is too long"));
+        }
+        if pattern_obs && !s.is_empty() && !is_valid_perception_observation_id(s) {
+            violations.push(format!(
+                "$.{field}: string does not match the declared pattern"
+            ));
+        }
+    };
+    check_str("observationId", Some(1), 160, true);
+    check_str("attemptId", Some(1), 128, false);
+    check_str("clientId", Some(1), 64, false);
+    check_str("detailKey", None, 160, false);
+    check_str("phase", None, 80, false);
+    check_str("reason", None, 160, false);
+
+    let mut check_enum = |field: &str, allowed: &[&str]| {
+        let Some(v) = parsed.get(field) else {
+            return;
+        };
+        let Some(s) = v.as_str() else {
+            violations.push(format!("$.{field}: expected string"));
+            return;
+        };
+        if !allowed.contains(&s) {
+            violations.push(format!(
+                "$.{field}: value is outside the declared vocabulary"
+            ));
+        }
+    };
+    check_enum(
+        "kind",
+        &[
+            "phase_painted",
+            "terminal_painted",
+            "transport_degraded",
+            "transport_recovered",
+        ],
+    );
+    check_enum("visibility", &["visible", "hidden"]);
+    check_enum(
+        "healthState",
+        &[
+            "idle",
+            "connecting",
+            "live",
+            "recovering",
+            "degraded",
+            "offline",
+            "closed",
+        ],
+    );
+
+    let mut check_int = |field: &str, max: i64| {
+        let Some(v) = parsed.get(field) else {
+            return;
+        };
+        let Some(n) = crate::routes::is_strict_int(v) else {
+            violations.push(format!("$.{field}: expected integer"));
+            return;
+        };
+        if n < 0 {
+            violations.push(format!("$.{field}: number is below minimum"));
+        } else if n > max {
+            violations.push(format!("$.{field}: number is above maximum"));
+        }
+    };
+    for f in ["clientDroppedBefore", "generation", "retryCount"] {
+        check_int(f, 2_147_483_647);
+    }
+    for f in [
+        "durationMs",
+        "observedAt",
+        "paintedAt",
+        "projectionRevision",
+        "receivedAt",
+        "serverEmittedAt",
+    ] {
+        check_int(f, 9_007_199_254_740_991);
+    }
+    violations
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_record_perception_v3(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    turn_id: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            None,
+            request_id,
+        );
+    };
+    let parsed = match parse_json_body(body, headers, false, true, None) {
+        Ok(m) => m,
+        Err(detail) => {
+            return native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                &detail,
+                None,
+                request_id,
+            );
+        }
+    };
+    let violations = validate_record_perception_request(&parsed);
+    if !violations.is_empty() {
+        let summary = format!(
+            "RecordPerceptionRequest contract violation: {}",
+            violations
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        let mut err_body = Map::new();
+        err_body.insert("error".to_owned(), Value::String(summary));
+        err_body.insert("ok".to_owned(), Value::Bool(false));
+        if !request_id.is_empty() {
+            err_body.insert(
+                "request_id".to_owned(),
+                Value::String(request_id.to_owned()),
+            );
+        }
+        err_body.insert(
+            "violations".to_owned(),
+            Value::Array(violations.into_iter().map(Value::String).collect()),
+        );
+        let mut bytes =
+            serde_json::to_vec(&Value::Object(err_body)).unwrap_or_else(|_| b"{}".to_vec());
+        bytes.push(b'\n');
+        return json_bytes_response(method, StatusCode::BAD_REQUEST, bytes, None, &[]);
+    }
+    let observation_id = parsed
+        .get("observationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let attempt_id = parsed
+        .get("attemptId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let material = format!("{owner_id}\0{attempt_id}\0{observation_id}");
+    let receipt_id = sha256_hex_bytes(material.as_bytes());
+    let cmd_id = format!("turn-perception:{owner_id}:{receipt_id}");
+
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    payload.insert("attempt_id".to_owned(), Value::String(attempt_id));
+    payload.insert("observation".to_owned(), Value::Object(parsed));
+
+    let mut result = match routes
+        .command("turn.perception.record", payload, Some(cmd_id))
+        .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            return native_turn_command_error(method, &err, "turn.perception.record", request_id);
+        }
+    };
+    if let Some(turn) = result.get_mut("turn") {
+        adapt_turn_read(turn);
+        normalize_public_turn(turn);
+    }
+    raw_v3_ok(method, &result)
+}
+
+fn without_client_plan_authority(
+    projection: &Map<String, Value>,
+    allow_proposed_plan: bool,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in projection {
+        if RESERVED_EXECUTION_FIELDS.contains(&k.as_str()) {
+            continue;
+        }
+        if k == "planExecution" || (!allow_proposed_plan && k == "proposedPlan") {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_update_turn_v3(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    turn_id: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            None,
+            request_id,
+        ));
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["expectedProjectionRevision", "projection"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                &detail,
+                None,
+                request_id,
+            ));
+        }
+    };
+    let Some(expected) = parsed
+        .get("expectedProjectionRevision")
+        .and_then(crate::routes::is_strict_int)
+        .filter(|&v| v >= 0)
+    else {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "expectedProjectionRevision required",
+            Some("expectedProjectionRevision"),
+            request_id,
+        ));
+    };
+    let Some(raw_proj) = parsed.get("projection").and_then(Value::as_object) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "projection object required",
+            Some("projection"),
+            request_id,
+        ));
+    };
+
+    // Fetch current turn to check steer/browser/plan fields.
+    let mut get_payload = Map::new();
+    get_payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    get_payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let current = match routes.query("turn.get", get_payload).await {
+        Ok(val) => val,
+        Err(err) => {
+            return Some(native_turn_command_error(
+                method,
+                &err,
+                "turn.patch",
+                request_id,
+            ));
+        }
+    };
+    let Some(cur_obj) = current.as_object() else {
+        return Some(native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation Turn not found",
+            None,
+            request_id,
+        ));
+    };
+    let cur_proj = cur_obj.get("projection").and_then(Value::as_object);
+    if let Some(cp) = cur_proj {
+        // Fall through if current turn holds committed steers, browser evidence,
+        // or server-owned plan fields that need Python's specialized merger.
+        if cp.contains_key("_userSteerInjects")
+            || cp.contains_key("proposedPlan")
+            || cp.contains_key("planExecution")
+            || cp.contains_key("toolRounds")
+        {
+            return None;
+        }
+    }
+    let safe_proj = without_client_plan_authority(raw_proj, false);
+    if safe_proj.contains_key("toolRounds") || safe_proj.contains_key("_userSteerInjects") {
+        return None;
+    }
+
+    let actor = cur_obj
+        .get("actor")
+        .and_then(Value::as_str)
+        .unwrap_or("assistant");
+    let status = cur_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let mut probe_turn = json!({
+        "actor": actor,
+        "status": status,
+        "projection": Value::Object(safe_proj),
+    });
+    if !normalize_public_turn(&mut probe_turn) {
+        return None;
+    }
+    let normalized_proj = probe_turn
+        .get("projection")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    payload.insert("projection".to_owned(), normalized_proj);
+    payload.insert(
+        "expected_projection_revision".to_owned(),
+        Value::from(expected),
+    );
+    payload.insert("preserve_activity".to_owned(), Value::Bool(false));
+    let cmd_id = format!("turn-projection:{turn_id}:{expected}");
+
+    let mut result = match routes
+        .command("turn.projection.update", payload, Some(cmd_id))
+        .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            return Some(native_turn_command_error(
+                method,
+                &err,
+                "turn.patch",
+                request_id,
+            ));
+        }
+    };
+    if let Some(turn) = result.get_mut("turn") {
+        adapt_turn_read(turn);
+        normalize_public_turn(turn);
+    }
+    routes.notify_conv_changed(owner_id, conv_id, None, false);
+    Some(raw_v3_ok(method, &result))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_append_settled_turn_v3(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            None,
+            request_id,
+        ));
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&[
+            "commandId",
+            "actor",
+            "projection",
+            "settlement",
+            "conversation",
+            "kind",
+            "status",
+            "createdAt",
+            "laneId",
+            "runId",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                &detail,
+                None,
+                request_id,
+            ));
+        }
+    };
+    let Some(command_id) = parsed
+        .get("commandId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "commandId required",
+            Some("commandId"),
+            request_id,
+        ));
+    };
+    let Some(actor) = parsed.get("actor").and_then(Value::as_str).filter(|s| {
+        matches!(
+            *s,
+            "human" | "assistant" | "planner" | "critic" | "virtual_user"
+        )
+    }) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "actor required",
+            Some("actor"),
+            request_id,
+        ));
+    };
+    let Some(raw_proj) = parsed.get("projection").and_then(Value::as_object) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "projection object required",
+            Some("projection"),
+            request_id,
+        ));
+    };
+    let status = parsed
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("completed");
+    if !matches!(status, "completed" | "interrupted" | "truncated" | "failed") {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "Invalid turn status",
+            Some("status"),
+            request_id,
+        ));
+    }
+    let kind = parsed
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ingested");
+    let lane_id = parsed
+        .get("laneId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let run_id = parsed.get("runId").and_then(Value::as_str).unwrap_or("");
+    let settlement = match parsed.get("settlement") {
+        None | Some(Value::Null) => json!({
+            "outcome": status,
+            "cause": "ingested",
+            "resumeOptions": [],
+        }),
+        Some(Value::Object(m)) => Value::Object(m.clone()),
+        Some(_) => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                "settlement object required",
+                Some("settlement"),
+                request_id,
+            ));
+        }
+    };
+    let conv_defaults = match parsed.get("conversation") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(m)) => {
+            let mut copy = m.clone();
+            if let Some(s) = copy.get("settings") {
+                copy.insert("settings".to_owned(), public_settings(Some(s), false));
+            }
+            Value::Object(copy)
+        }
+        Some(_) => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                "conversation object required",
+                Some("conversation"),
+                request_id,
+            ));
+        }
+    };
+    let safe_proj =
+        without_client_plan_authority(raw_proj, matches!(actor, "assistant" | "planner"));
+    let mut probe_turn = json!({
+        "actor": actor,
+        "status": status,
+        "projection": Value::Object(safe_proj),
+    });
+    if !normalize_public_turn(&mut probe_turn) {
+        return None;
+    }
+    let normalized_proj = probe_turn
+        .get("projection")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert(
+        "command_id".to_owned(),
+        Value::String(command_id.to_owned()),
+    );
+    payload.insert("actor".to_owned(), Value::String(actor.to_owned()));
+    payload.insert("projection".to_owned(), normalized_proj);
+    payload.insert("kind".to_owned(), Value::String(kind.to_owned()));
+    payload.insert("status".to_owned(), Value::String(status.to_owned()));
+    payload.insert("lane_id".to_owned(), Value::String(lane_id.to_owned()));
+    payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    payload.insert("conversation_defaults".to_owned(), conv_defaults);
+    payload.insert("settlement".to_owned(), settlement);
+    if let Some(ca) = parsed
+        .get("createdAt")
+        .and_then(crate::routes::is_strict_int)
+    {
+        payload.insert("created_at".to_owned(), Value::from(ca));
+    }
+
+    let mut result = match routes
+        .command("turn.append_settled", payload, Some(command_id.to_owned()))
+        .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            return Some(native_turn_command_error(
+                method,
+                &err,
+                "turn.append_settled",
+                request_id,
+            ));
+        }
+    };
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "conversationId".to_owned(),
+            Value::String(conv_id.to_owned()),
+        );
+    }
+    if let Some(turn) = result.get_mut("turn") {
+        adapt_turn_read(turn);
+        normalize_public_turn(turn);
+    }
+    routes.notify_conv_changed(owner_id, conv_id, None, false);
+    Some(raw_v3_ok(method, &result))
+}
+
+// ── 12. GET /api/v4/conversations/{id}/sync ───────────────────────────
+
+fn parse_window_uint(
+    params: &BTreeMap<String, Vec<String>>,
+    name: &'static str,
+    min: i64,
+    max: i64,
+) -> Result<i64, (String, &'static str)> {
+    let Some(vals) = params.get(name) else {
+        return Ok(0);
+    };
+    let [single] = vals.as_slice() else {
+        return Err((format!("Invalid conversation {name}"), name));
+    };
+    if single.is_empty() || !single.bytes().all(|b| b.is_ascii_digit()) {
+        return Err((format!("Invalid conversation {name}"), name));
+    }
+    let Ok(v) = single.parse::<i64>() else {
+        return Err((format!("Invalid conversation {name}"), name));
+    };
+    if !(min..=max).contains(&v) {
+        return Err((format!("Invalid conversation {name}"), name));
+    }
+    Ok(v)
+}
+
+async fn handle_sync_snapshot(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(user_id) = require_owner_id(principal) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            None,
+            request_id,
+        ));
+    };
+    let params = parse_query_multi(query);
+    let segment_payload = match params.get("segmentPayload").map(Vec::as_slice) {
+        None | Some([]) => "full",
+        Some([s]) if s == "full" || s == "refs" => s.as_str(),
+        _ => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Invalid conversation segment payload",
+                Some("segmentPayload"),
+                request_id,
+            ));
+        }
+    };
+    let tool_payload = match params.get("toolPayload").map(Vec::as_slice) {
+        None | Some([]) => "full",
+        Some([s]) if s == "full" || (s == "lazy" && segment_payload == "refs") => s.as_str(),
+        _ => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Invalid conversation tool payload",
+                Some("toolPayload"),
+                request_id,
+            ));
+        }
+    };
+    let provider_replay = match params.get("providerReplayPayload").map(Vec::as_slice) {
+        None | Some([]) => "full",
+        Some([s]) if s == "full" || (s == "none" && segment_payload == "refs") => s.as_str(),
+        _ => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Invalid conversation provider replay payload",
+                Some("providerReplayPayload"),
+                request_id,
+            ));
+        }
+    };
+    let turn_limit: Option<i64> = match params.get("turnWindow").map(Vec::as_slice) {
+        None | Some([]) => {
+            if params.get("windowLimit").is_some_and(|v| !v.is_empty()) {
+                return Some(native_error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "windowLimit requires a bounded conversation tail",
+                    Some("windowLimit"),
+                    request_id,
+                ));
+            }
+            None
+        }
+        Some([tw]) if tw == "full" => {
+            let wl = match parse_window_uint(&params, "windowLimit", 1, 96) {
+                Ok(v) => v,
+                Err((msg, field)) => {
+                    return Some(native_error_response(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        &msg,
+                        Some(field),
+                        request_id,
+                    ));
+                }
+            };
+            if wl > 0 {
+                return Some(native_error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "windowLimit requires a bounded conversation tail",
+                    Some("windowLimit"),
+                    request_id,
+                ));
+            }
+            None
+        }
+        Some([tw]) if tw == "tail-96" => {
+            let wl = match parse_window_uint(&params, "windowLimit", 1, 96) {
+                Ok(v) => v,
+                Err((msg, field)) => {
+                    return Some(native_error_response(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        &msg,
+                        Some(field),
+                        request_id,
+                    ));
+                }
+            };
+            Some(if wl > 0 { wl } else { 96 })
+        }
+        _ => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Invalid conversation snapshot turn window",
+                Some("turnWindow"),
+                request_id,
+            ));
+        }
+    };
+    let max_projection_bytes =
+        match parse_window_uint(&params, "windowBytes", WINDOW_BYTES_MIN, WINDOW_BYTES_MAX) {
+            Ok(v) => v,
+            Err((msg, field)) => {
+                return Some(native_error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    &msg,
+                    Some(field),
+                    request_id,
+                ));
+            }
+        };
+    if max_projection_bytes > 0 && turn_limit.is_none() {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "windowBytes requires a bounded conversation tail",
+            Some("windowBytes"),
+            request_id,
+        ));
+    }
+    let include_artifact_hint = match params.get("artifactHint").map(Vec::as_slice) {
+        None | Some([]) => false,
+        Some([v]) if v == "has-any" => true,
+        _ => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Invalid conversation snapshot artifact hint",
+                Some("artifactHint"),
+                request_id,
+            ));
+        }
+    };
+
+    // Reference-segment rewriting & active worker sessions stay with Python.
+    if segment_payload == "refs" || tool_payload != "full" || provider_replay != "full" {
+        return None;
+    }
+    if conversation_has_active_worker_job(routes, user_id, conv_id).await {
+        return None;
+    }
+
+    let read_start = std::time::Instant::now();
+    let mut cur_limit = turn_limit;
+    let stored = loop {
+        let mut payload = Map::new();
+        payload.insert(
+            "conversation_id".to_owned(),
+            Value::String(conv_id.to_owned()),
+        );
+        payload.insert("user_id".to_owned(), Value::from(user_id));
+        if let Some(lim) = cur_limit {
+            payload.insert("turn_limit".to_owned(), Value::from(lim));
+        }
+        if include_artifact_hint {
+            payload.insert("include_artifact_hint".to_owned(), Value::Bool(true));
+        }
+        if max_projection_bytes > 0 {
+            payload.insert(
+                "max_projection_bytes".to_owned(),
+                Value::from(max_projection_bytes),
+            );
+        }
+        match routes.query("turn.sync.snapshot", payload).await {
+            Ok(val) => break val,
+            Err(err) if err.is_resource_bound_refusal() => {
+                if let Some(lim) = cur_limit.filter(|&l| l > 1) {
+                    cur_limit = Some((lim / 2).max(1));
+                    continue;
+                }
+                return Some(native_storage_error_response(
+                    method,
+                    &err,
+                    "conversation.sync.snapshot",
+                    request_id,
+                ));
+            }
+            Err(err) => {
+                return Some(native_storage_error_response(
+                    method,
+                    &err,
+                    "conversation.sync.snapshot",
+                    request_id,
+                ));
+            }
+        }
+    };
+    let read_ms = read_start.elapsed().as_secs_f64() * 1000.0;
+
+    if stored.is_null() {
+        return Some(native_error_response(
+            method,
+            StatusCode::NOT_FOUND,
+            "Conversation not found",
+            None,
+            request_id,
+        ));
+    }
+    let Some(obj) = stored.as_object() else {
+        return Some(native_storage_error_response(
+            method,
+            &RouteStorageError::new(
+                "database_protocol_error",
+                "Invalid conversation sync snapshot result",
+                false,
+                None,
+                Some("turn.sync.snapshot".to_owned()),
+            ),
+            "conversation.sync.snapshot",
+            request_id,
+        ));
+    };
+    // If autoTranslate is enabled on this conversation, fall through so Python admits recovery.
+    if obj
+        .get("settings")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("autoTranslate"))
+        == Some(&Value::Bool(true))
+    {
+        return None;
+    }
+
+    let sequence = obj.get("syncSequence").and_then(Value::as_i64).unwrap_or(0);
+    let epoch = obj
+        .get("authorityEpoch")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !is_lineage_value(epoch) {
+        return Some(native_storage_error_response(
+            method,
+            &RouteStorageError::new(
+                "database_protocol_error",
+                "turn.sync.snapshot result carries no replay lineage",
+                false,
+                None,
+                Some("turn.sync.snapshot".to_owned()),
+            ),
+            "conversation.sync.snapshot",
+            request_id,
+        ));
+    }
+    let head_digest = match obj.get("headDigest") {
+        Some(Value::Null) => String::new(),
+        Some(Value::String(s)) if is_lineage_value(s) => s.clone(),
+        _ => {
+            return Some(native_storage_error_response(
+                method,
+                &RouteStorageError::new(
+                    "database_protocol_error",
+                    "turn.sync.snapshot result carries no replay lineage",
+                    false,
+                    None,
+                    Some("turn.sync.snapshot".to_owned()),
+                ),
+                "conversation.sync.snapshot",
+                request_id,
+            ));
+        }
+    };
+    let Ok(cursor) = encode_cursor(
+        conv_id,
+        user_id,
+        &ReplayPosition {
+            sequence,
+            epoch: epoch.to_owned(),
+            digest: head_digest,
+        },
+    ) else {
+        return Some(native_storage_error_response(
+            method,
+            &RouteStorageError::new(
+                "database_protocol_error",
+                "turn.sync.snapshot result carries no replay lineage",
+                false,
+                None,
+                Some("turn.sync.snapshot".to_owned()),
+            ),
+            "conversation.sync.snapshot",
+            request_id,
+        ));
+    };
+
+    let mut turns = obj
+        .get("turns")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for turn in &mut turns {
+        if let Some(tobj) = turn.as_object_mut() {
+            let needs_pres = tobj
+                .get("presentationId")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
+            if needs_pres {
+                let tid = tobj
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                tobj.insert("presentationId".to_owned(), Value::String(tid));
+            }
+        }
+        adapt_turn_read(turn);
+        if !normalize_public_turn(turn) {
+            return None;
+        }
+    }
+
+    let settings = public_settings(obj.get("settings"), false);
+    let mut env = Map::new();
+    env.insert("ok".to_owned(), Value::Bool(true));
+    env.insert(
+        "contract".to_owned(),
+        Value::String("tofu.conversation-sync.snapshot/v1".to_owned()),
+    );
+    env.insert(
+        "scope".to_owned(),
+        json!({
+            "kind": "conversation",
+            "ownerId": user_id,
+            "threadId": conv_id,
+        }),
+    );
+    env.insert(
+        "conversationId".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    env.insert(
+        "conversationRevision".to_owned(),
+        Value::from(
+            obj.get("conversationRevision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        ),
+    );
+    env.insert("syncSeq".to_owned(), Value::from(sequence));
+    env.insert("cursor".to_owned(), Value::String(cursor));
+    env.insert(
+        "serverBootId".to_owned(),
+        Value::String(server_boot_id().to_owned()),
+    );
+    env.insert(
+        "heartbeatIntervalMs".to_owned(),
+        Value::from(SYNC_HEARTBEAT_INTERVAL_MS),
+    );
+    env.insert("settings".to_owned(), settings);
+    env.insert("turns".to_owned(), Value::Array(turns));
+    env.insert(
+        "attempts".to_owned(),
+        Value::Array(
+            obj.get("attempts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    );
+    env.insert(
+        "queueItems".to_owned(),
+        Value::Array(
+            obj.get("queueItems")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    );
+    env.insert("pushWithheld".to_owned(), Value::Bool(false));
+    if let Some(Value::Object(phase)) = obj.get("activeAttemptPhase") {
+        env.insert(
+            "activeAttemptPhase".to_owned(),
+            Value::Object(phase.clone()),
+        );
+    }
+    if let Some(Value::Object(window)) = obj.get("turnWindow") {
+        env.insert("turnWindow".to_owned(), Value::Object(window.clone()));
+    }
+    if include_artifact_hint {
+        if let Some(Value::Bool(has_art)) = obj.get("hasArtifacts") {
+            env.insert("hasArtifacts".to_owned(), Value::Bool(*has_art));
+        }
+    }
+
+    let enc_start = std::time::Instant::now();
+    let bytes = serde_json::to_vec(&Value::Object(env)).unwrap_or_else(|_| b"{}".to_vec());
+    let encode_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
+    let mut extra = Vec::new();
+    if let Ok(st) = HeaderValue::from_str(&format!(
+        "snapshot;dur={read_ms:.2}, encode;dur={encode_ms:.2}"
+    )) {
+        extra.push((HeaderName::from_static("server-timing"), st));
+    }
+    Some(json_bytes_response(
+        method,
+        StatusCode::OK,
+        bytes,
+        None,
+        &extra,
+    ))
+}
+
+// ── 13-15. Chat Autopilot Arm/Disarm + Flow Trace ─────────────────────
+
+async fn queue_has_goal_or_autopilot_items(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    conv_id: &str,
+) -> bool {
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let Ok(Value::Array(rows)) = routes.query("queue.list", payload).await else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        row.get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.contains("autopilot") || k.contains("goal"))
+    })
+}
+
+async fn handle_autopilot_arm(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let parsed = match parse_json_body(body, headers, false, true, Some(&["convId"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let conv_id = py_truthy_str(parsed.get("convId")).trim().to_owned();
+    if conv_id.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "convId is required",
+            path,
+            request_id,
+        ));
+    }
+    if conversation_has_active_worker_job(routes, owner_id, &conv_id).await
+        || queue_has_goal_or_autopilot_items(routes, owner_id, &conv_id).await
+    {
+        return None;
+    }
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("updates".to_owned(), json!({"autopilotEnabled": true}));
+    let cmd_id = http_idempotency_command_id(
+        "conversation.settings.update",
+        owner_id,
+        &conv_id,
+        headers,
+        request_id,
+    );
+    let result = match routes
+        .command("conversation.settings.update", payload, Some(cmd_id))
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => {
+            return Some(v4_problem(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "Service unavailable",
+                "goal_setting_unavailable",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let applied = result.as_object().is_some_and(|obj| {
+        obj.get("applied").and_then(Value::as_bool) == Some(true)
+            && obj.get("missing").and_then(Value::as_bool) != Some(true)
+    });
+    if !applied {
+        return Some(v4_not_found(
+            method,
+            "conversation_not_found",
+            path,
+            request_id,
+        ));
+    }
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "armed": true,
+            "taskIds": [],
+            "deferred": true,
+            "continuationQueued": false,
+            "queueId": Value::Null,
+            "error": Value::Null,
+            "markerAdded": false,
+            "markerCleared": false,
+            "settingPersisted": true,
+            "modeEnabled": true,
+        }),
+        request_id,
+    ))
+}
+
+async fn handle_autopilot_disarm(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let parsed = match parse_json_body(body, headers, false, true, Some(&["convId"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let conv_id = py_truthy_str(parsed.get("convId")).trim().to_owned();
+    if conv_id.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "convId is required",
+            path,
+            request_id,
+        ));
+    }
+    if conversation_has_active_worker_job(routes, owner_id, &conv_id).await
+        || queue_has_goal_or_autopilot_items(routes, owner_id, &conv_id).await
+    {
+        return None;
+    }
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("updates".to_owned(), json!({"autopilotEnabled": false}));
+    let cmd_id = http_idempotency_command_id(
+        "conversation.settings.update",
+        owner_id,
+        &conv_id,
+        headers,
+        request_id,
+    );
+    let (setting_persisted, setting_error): (bool, Value) = match routes
+        .command("conversation.settings.update", payload, Some(cmd_id))
+        .await
+    {
+        Ok(v) => {
+            let ok = v.as_object().is_some_and(|obj| {
+                obj.get("applied").and_then(Value::as_bool) == Some(true)
+                    && obj.get("missing").and_then(Value::as_bool) != Some(true)
+            });
+            if ok {
+                (true, Value::Null)
+            } else {
+                (false, Value::String("conversation_not_found".to_owned()))
+            }
+        }
+        Err(_) => (false, Value::String("goal_setting_unavailable".to_owned())),
+    };
+    let mode_enabled = if setting_persisted {
+        Value::Bool(false)
+    } else {
+        Value::Null
+    };
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "disarmed": false,
+            "markerCleared": false,
+            "queuedContinuationsCleared": 0,
+            "taskIds": [],
+            "legacyConfigTaskIds": [],
+            "settingPersisted": setting_persisted,
+            "modeEnabled": mode_enabled,
+            "error": setting_error,
+        }),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_chat_flow_trace(
+    routes: &NativeRoutes,
+    task_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    // If an active durable worker job matches this task_id, fall through to Python's live registry.
+    let mut active_payload = Map::new();
+    active_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    active_payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
+    if let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", active_payload).await {
+        if rows.iter().any(|row| {
+            row.get("taskId").and_then(Value::as_str) == Some(task_id)
+                || row.get("jobId").and_then(Value::as_str) == Some(task_id)
+        }) {
+            return None;
+        }
+    }
+    let mut get_payload = Map::new();
+    get_payload.insert(
+        "namespace".to_owned(),
+        Value::String("task_results".to_owned()),
+    );
+    get_payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
+    let record = match routes.query("record.get", get_payload).await {
+        Ok(v) => v,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let Some(val) = record.get("value").and_then(Value::as_object) else {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    };
+    let row_uid = val
+        .get("user_id")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .unwrap_or(0);
+    if row_uid != owner_id {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    }
+    let Some(meta_raw) = val.get("metadata").filter(|v| json_val_truthy(Some(v))) else {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    };
+    let meta = match meta_raw {
+        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        Value::Object(m) => Value::Object(m.clone()),
+        _ => json!({}),
+    };
+    let flow_label = meta
+        .get("flowLabel")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let trace = meta
+        .get("flowTrace")
+        .filter(|v| json_val_truthy(Some(v)))
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "taskId": task_id,
+            "flowLabel": flow_label,
+            "trace": trace,
+        }),
+        request_id,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4373,5 +8447,44 @@ mod tests {
         let before = live.clone();
         assert!(normalize_public_turn(&mut live));
         assert_eq!(live, before);
+    }
+
+    #[test]
+    fn blake2s_owner_scope_matches_golden_vectors() {
+        assert_eq!(
+            turn_image_owner_scope(1, "conv-1"),
+            "522fa7558dd7a0475b345859"
+        );
+        assert_eq!(
+            turn_image_owner_scope(7, "conv"),
+            "1036b372ac269774a405c9b8"
+        );
+        let long_cn = format!("中文会话-{}", "x".repeat(80));
+        assert_eq!(
+            turn_image_owner_scope(42, &long_cn),
+            "f4995c5b1a3fff0a1e90cd6a"
+        );
+    }
+
+    #[test]
+    fn resolve_conv_config_canonicalises_legacy_presets_and_plan_precedence() {
+        let mut ov = Map::new();
+        ov.insert("model".to_owned(), json!("high"));
+        ov.insert("planMode".to_owned(), json!(true));
+        ov.insert("autopilot".to_owned(), json!(true));
+        let cfg = resolve_conv_config_map(&Map::new(), &ov, &Map::new(), true);
+        assert_eq!(cfg["model"], json!("aws.claude-opus-4.7"));
+        assert_eq!(cfg["thinkingDepth"], json!("high"));
+        assert_eq!(cfg["planMode"], json!(true));
+        assert_eq!(cfg["autopilot"], json!(false));
+        assert_eq!(cfg["humanGuidanceEnabled"], json!(true));
+    }
+
+    #[test]
+    fn base64_decoder_and_mime_sniffer_roundtrip() {
+        // 4-byte PNG signature + 4 zero bytes -> "iVBORwAAAAA="
+        let raw = decode_standard_base64("iVBORwAAAAA=").expect("valid b64");
+        assert_eq!(sniff_image_mime(&raw), Some("image/png"));
+        assert!(decode_standard_base64("not base64!").is_none());
     }
 }

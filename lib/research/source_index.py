@@ -16,6 +16,7 @@ from pathlib import Path
 from threading import Lock
 
 from lib.identity import require_user_id
+from lib.research import _rust_bridge as _rb
 from lib.storage.errors import StorageError
 
 from lib.log import get_logger
@@ -38,27 +39,19 @@ def digest(value):
 
 
 def empty_reference(version=1):
-    return {'version': version, 'root': '', 'count': 0}
+    return _rb.call('research_empty_source_index_reference', {'version': version}, sanitize=True)
 
 
 def normalize_reference(value):
-    if (not isinstance(value, dict) or set(value) != {'version', 'root', 'count'}
-            or type(value['version']) is not int or value['version'] not in (0, 1)
-            or type(value['count']) is not int or value['count'] < 0
-            or not isinstance(value['root'], str) or (value['root'] and not HEX.fullmatch(value['root']))
-            or bool(value['root']) != bool(value['count'])
-            or (value['version'] == 0 and value['count'])):
-        raise ValueError('Invalid Research receipt source index')
-    return dict(value)
+    return _rb.call('research_normalize_source_index_reference', {'value': value}, sanitize=True)
 
 
 def receipt_key(row):
-    task, call = row.get('source_task_id'), row.get('call_id')
-    return digest([task, call]) if isinstance(task, str) and task and isinstance(call, str) and call else None
+    return _rb.call('research_receipt_source_key', {'row': row}, sanitize=True)
 
 
 def receipt_digest(row):
-    return digest({key: value for key, value in row.items() if key != 'observed_at'})
+    return str(_rb.call('research_receipt_source_digest', {'row': row}, sanitize=True))
 
 
 @lru_cache(maxsize=1)

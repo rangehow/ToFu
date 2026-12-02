@@ -43,6 +43,7 @@ from lib.paper.tools import (
 from lib.tool_input_repair import parse_and_repair_tool_args
 
 from .capabilities import build_capability_catalog, validate_bindings
+from . import _rust_bridge as _rb
 from .manuscript import scaffold_source_files
 from .program import (
     MAX_RUNS,
@@ -88,10 +89,7 @@ _CAPABILITY_PREFIXES = {
 
 
 def _binding_applies(action: str, capability: str) -> bool:
-    return any(
-        capability == prefix or capability.startswith(prefix)
-        for prefix in _CAPABILITY_PREFIXES[action]
-    )
+    return bool(_rb.call('research_binding_applies', {'action': action, 'capability': capability}))
 
 
 def build_action_tool_epoch(
@@ -204,13 +202,11 @@ def _bounded_workspace_context(workspace: Mapping[str, Any], action: str) -> dic
 
 def _research_context(direction: str, lang: str, user_id: int, workspace=None) -> dict:
     source_task_id = (workspace or {}).get('selected_idea_source_task_id', '')
+    idea_id = (workspace or {}).get('selected_idea_id', '')
     if source_task_id:
         from .records import load_idea_source
-        idea_id = workspace.get('selected_idea_id', '')
         artifacts = load_idea_source(source_task_id, user_id=user_id,
             direction=direction, lang=lang, idea_id=idea_id)
-        accepted = [idea for idea in artifacts['accepted']
-                    if isinstance(idea, Mapping) and str(idea.get('id') or '') == idea_id]
     else:
         try:
             from .persistence import load_research_artifacts
@@ -220,143 +216,46 @@ def _research_context(direction: str, lang: str, user_id: int, workspace=None) -
         except Exception as exc:
             logger.warning('[ResearchAction] artifact context unavailable: %s', exc)
             return {}
-        accepted = list(artifacts.get('accepted') or [])[:12]
-    survey = str(artifacts.get('survey_md') or '')
-    gaps = list((artifacts.get('open_gaps') or {}).get('open_gaps') or [])
-    # Bound execution needs its complete original evidence. The final wire
-    # admission uses the selected model's capacity, including tools/output.
-    survey_limit = len(survey) if source_task_id else 16_000
-    projected_gaps = gaps if source_task_id else gaps[:20]
-    return {
-        **({'source_task_id':source_task_id} if source_task_id else {}),
-        'survey_markdown': survey[:survey_limit],
-        'gap_map': projected_gaps,
-        'context_projection': {
-            'survey_total_chars': len(survey),
-            'survey_omitted_chars': max(0, len(survey) - survey_limit),
-            'gap_total_count': len(gaps),
-            'gap_source_range': {'start': 0, 'end': len(projected_gaps)},
-            'gap_omitted_count': len(gaps) - len(projected_gaps),
-            'instruction': 'Omitted evidence is not observed. Do not infer full-source coverage from this excerpt.',
-        },
-        'coverage': (artifacts.get('open_gaps') or {}).get('coverage') or {},
-        'research_cycle': {
-            key: (artifacts.get('research_cycle') or {}).get(key)
-            for key in ('status', 'issues', 'next_action')
-        },
-        'accepted': accepted,
-        'corpus_size': artifacts.get('corpus_size'),
-        'updated_at': artifacts.get('updated_at'),
-    }
+    return _rb.call(
+        'research_project_research_context',
+        {'artifacts': artifacts, 'source_task_id': source_task_id, 'idea_id': idea_id},
+        sanitize=True,
+    )
 
 
 def _action_instructions(action: str) -> str:
-    common = (
-        'Return one JSON object only, without markdown fences. Never invent a '
-        'paper, citation, metric, artifact, tool call, or project URL. Keep '
-        'claims falsifiable and distinguish observed evidence from inference. '
-        'Use only tools visible in this request. A tool call is not evidence '
-        'until its result returns successfully. '
-        'A frozen protocol decision_rule governs scientific_outcome; do not invent or change its direction, threshold, or uncertainty multiplier after measuring. '
-        'Execution completion is not scientific support. Report scientific_outcome '
-        'as supported, refuted, or inconclusive only from measured results. '
-
-        'Claims must declare outcome_scope (supported/refuted/inconclusive): a '
-        'negative result supports only a scoped negative claim, not the original '
-        'hypothesis. Follow the current decision and prioritized next_actions; '
-        'never execute a follow-up without owner confirmation. Structured result '
-        'scientific_audit checks baseline_fairness, uncertainty, seeds and '
-        'validation_split require evidence_refs and computable scientific_observations; '
-        'a claimed verified status is not proof. Emit measurements in the tool result, '
-        'not only the final model proposal. For run_command, emit one complete JSON '
-        'object on stdout and send diagnostic logs to stderr; only an observed '
-        'zero-exit result can supply measurements. Use the supplied scientific observation '
-        'contract, actual paired metric values, the frozen protocol seeds and named '
-        'baseline, and complete disjoint half-open dataset partition intervals. '
-        'Report full-precision mean differences and standard errors; the server '
-        'recomputes them. Consistency does not establish independent reproduction. '
-        'When Tofu Python modules are available, lib.research.measurements.build_paired_observation '
-        'aligns measured {seed,value} records and validates the payload. Supply observed '
-        'comparison identities and partitions; it does not discover them or certify execution. '
-        'When measurement_scope freezes candidate_digest and baseline_digest, report '
-        'the inspected executed generations in comparison.method.system_digest and '
-        'comparison.baseline.system_digest. Compare them with the expected identities; '
-        'do not copy expected digests without inspecting the actual generation or hide '
-        'a mismatch. Unknown generation identities remain unverified. '
-        'Compare a baseline and a falsifier under matched budgets including '
-        'detector, tool, token, compute and wall-time costs. Separate exploratory '
-        'tuning from held-out validation; do not tune on validation results. '
-    )
-    instructions = {
-        'experiment': (
-            'Execute the smallest decisive experiment allowed by the frozen '
-            'protocol and central hypothesis. Do not return revisions to them; a changed plan requires a new confirmed workspace revision. Return {"summary":str,"run":'
-            '{"id":str,"label":str,"status":"passed|failed|inconclusive",'
-            '"metric":str,"baseline":str,"delta":str,"backend":str,'
-            '"remote_job_id":str,"artifact_refs":[str],"notes":str},'
-            '"claims":[{"id":str,"text":str,"status":str,'
-            '"evidence_refs":[str]}]}.'),
-        'analyze': (
-            'Analyze existing run evidence, compute uncertainty/ablations when '
-            'possible, and design reproducible figures/tables. Return '
-            '{"summary":str,"claims":[...],"figures":[{"id":str,'
-            '"title":str,"caption":str,"data_ref":str,"script_ref":str,'
-            '"output_ref":str,"status":str}],"tables":[same shape]}.'),
-        'manuscript': (
-            'Write at top-conference standard: precise novelty positioning, '
-            'reproducible method, quantitative results, honest limitations. '
-            'Return {"summary":str,"manuscript":{"title":str,"venue":str,'
-            '"abstract":str,"keywords":str,"introduction":str,'
-            '"related_work":str,"method":str,"experiments":str,'
-            '"results":str,"limitations":str,"conclusion":str,'
-            '"ethics":str},"source_updates":[{"path":str,"content":str}]}.'),
-        'publish': (
-            'Create or synchronize the exact current source tree using the '
-            'bound publication tool. Return {"summary":str,"status":'
-            '"published|conflict|failed","provider":str,"project_ref":str,'
-            '"project_url":str,"detail":str}. Published is accepted only '
-            'when the bound tool completed in this action.'),
-    }
-    return common + instructions[action]
+    return str(_rb.call('research_action_instructions', {'action': action}))
 
 
 def _messages(task: Mapping[str, Any], workspace: Mapping[str, Any],
               bindings: list[dict[str, Any]]) -> list[dict[str, str]]:
     action = str(task['action'])
-    payload = {
-        'action': action,
-        'direction': task['direction'],
-        'language': task['lang'],
-        'workspace': _bounded_workspace_context(workspace, action),
-        'research_artifacts': _research_context(
-            task['direction'], task['lang'], int(task['user_id']), workspace),
-        'capability_bindings': bindings,
-    }
+    artifacts = _research_context(
+        task['direction'], task['lang'], int(task['user_id']), workspace)
+    base_schema = None
     if action in {'experiment', 'analyze'}:
-        from .observation_audit import observation_contract
-        payload['scientific_observation_contract'] = observation_contract(workspace.get('protocol'))
-    return [
-        {'role': 'system', 'content': (
-            'You are Tofu Research Foundry, an evidence-first autonomous '
-            'research agent. ' + _action_instructions(action))},
-        {'role': 'user', 'content': json.dumps(
-            payload, ensure_ascii=False, separators=(',', ':'), default=str)},
-    ]
+        from .observation_audit import _observation_schema
+        base_schema = _observation_schema()
+    return _rb.call(
+        'research_build_action_messages',
+        {
+            'action': action,
+            'direction': task['direction'],
+            'lang': task['lang'],
+            'workspace': workspace,
+            'research_artifacts': artifacts,
+            'bindings': bindings,
+            'observation_base_schema': base_schema,
+        },
+        sanitize=True,
+    )
 
 
-def _observed_tool_payload(row: Mapping[str, Any], content: str):
-    """Decode complete JSON evidence, respecting the command producer envelope."""
-    command_state = None
-    body = content
-    if (row.get('toolName') in {'run_command', paper_effective_tool_name('run_command')}
-            and content.startswith('$ ')):
+def _command_envelope_meta(row: Mapping[str, Any], content: str, effective_run_cmd: str):
+    if row.get('toolName') in {'run_command', effective_run_cmd} and content.startswith('$ '):
         from lib.background_command_projection import command_result_status
         outcome = command_result_status(content)
-        if not outcome:
-            return None, 'pending'
-        if outcome['exitCode'] != 0 or outcome.get('timedOut') or outcome.get('interrupted'):
-            return None, 'error'
-        command_state = 'done'
+        display_cmd = None
         arguments = row.get('toolArgs')
         if isinstance(arguments, str):
             try:
@@ -365,101 +264,51 @@ def _observed_tool_payload(row: Mapping[str, Any], content: str):
                 arguments = None
         if isinstance(arguments, Mapping) and isinstance(arguments.get('command'), str):
             from lib.project_mod.run_command import _display_command
-            header = '$ ' + _display_command(arguments['command']) + '\n'
-            if not content.startswith(header):
-                return None, 'error'
-            body = content[len(header):]
-        else:
-            _, separator, body = content.partition('\n')
-            if not separator:
-                return None, 'error'
-        body = body[:body.rfind('\n[exit code: ')]
-        body = body.partition('\n[stderr]\n')[0]
-    try:
-        return decode_observation_json(body), command_state
-    except (TypeError, ValueError, RecursionError):
-        # A log prefix, multiple JSON values or incomplete body is not repaired.
-        return None, command_state
+            display_cmd = _display_command(arguments['command'])
+        return outcome, display_cmd
+    return None, None
+
+
+def _observed_tool_payload(row: Mapping[str, Any], content: str):
+    """Decode complete JSON evidence, respecting the command producer envelope."""
+    effective_run_cmd = paper_effective_tool_name('run_command')
+    outcome, display_cmd = _command_envelope_meta(row, content, effective_run_cmd)
+    obs, state = _rb.call(
+        'research_observed_tool_payload',
+        {
+            'row': row,
+            'content': content,
+            'effective_run_cmd': effective_run_cmd,
+            'command_outcome': outcome,
+            'display_command': display_cmd,
+        },
+        sanitize=True,
+    )
+    return obs, state
 
 
 def _tool_receipts(rounds: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    receipts = []
-    observed_at = int(time.time())
-    from .program import MAX_TOOL_RECEIPTS
-    if len(rounds) > MAX_TOOL_RECEIPTS:
-        raise ValueError('research_tool_receipts_overflow: complete evidence requires paged receipt storage')
+    effective_run_cmd = paper_effective_tool_name('run_command')
+    outcomes, displays = [], []
     for row in rounds:
-        captured = row.get('_researchReceipt')
-        if isinstance(captured, Mapping):
-            receipt = dict(captured)
-            artifact = row.get('outputArtifact')
-            artifact = artifact if isinstance(artifact, Mapping) else {}
-            reference = row.get('toolResultArtifactRef') or artifact.get('artifactRef')
-            if reference:
-                receipt['artifact_ref'] = str(reference)
-            receipts.append(receipt)
-            continue
-        content = str(row.get('toolContent') or '')
-        excerpt = content[:4_000]
-        status = str(row.get('status') or '').strip().lower()
-        structured, command_state = _observed_tool_payload(row, content)
-        structured_error = isinstance(structured, Mapping) and (
-            structured.get('isError') is True
-            or structured.get('ok') is False
-            or structured.get('success') is False
-            or bool(structured.get('error'))
-            or str(structured.get('status') or '').lower()
-                in {'error', 'failed', 'rejected'}
-        )
-        if status == 'rejected':
-            normalized_status = 'rejected'
-        elif command_state == 'error' or status in {'error', 'failed', 'aborted', 'cancelled', 'canceled'} or structured_error or excerpt.lower().startswith((
-                'error:', 'error ', 'mcp tool error:', 'unknown tool:',
-                'failed:', 'failure:')):
-            normalized_status = 'error'
-        elif command_state == 'pending':
-            normalized_status = 'pending'
-        elif status == 'done':
-            normalized_status = 'done'
+        if isinstance(row.get('_researchReceipt'), Mapping):
+            outcomes.append(None)
+            displays.append(None)
         else:
-            normalized_status = 'pending'
-        # Fingerprint the complete observation without allocating a full UTF-8 copy.
-        hasher = hashlib.sha256()
-        for offset in range(0, len(content), 65_536):
-            hasher.update(content[offset:offset + 65_536].encode('utf-8'))
-        digest = hasher.hexdigest()
-        output_artifact = row.get('outputArtifact')
-        output_artifact = output_artifact if isinstance(output_artifact, Mapping) else {}
-        artifact_ref = str(
-            row.get('toolResultArtifactRef')
-            or output_artifact.get('artifactRef') or '')
-        if not artifact_ref and normalized_status == 'done':
-            artifact_ref = f'evidence:{digest[:24]}'
-        receipt = {
-            'tool': str(row.get('toolName') or ''),
-            'call_id': str(row.get('toolCallId') or ''),
-            'status': normalized_status,
-            'artifact_ref': artifact_ref,
-            'result_digest': digest,
-            'result_excerpt': excerpt,
-            'observed_at': observed_at,
-        }
-        from .execution_observation import extract_execution_observation
-        execution = extract_execution_observation(structured)
-        if execution is None and command_state is not None:
-            execution = {'state': {'done': 'completed', 'error': 'failed', 'pending': 'planned'}[command_state]}
-        if execution is not None:
-            receipt['execution_observation'] = execution
-        scientific_keys = ('scientific_observations', 'scientific_audit', 'scientific_outcome')
-        if isinstance(structured, Mapping) and any(key in structured for key in scientific_keys):
-            measurement = {key: structured[key] for key in scientific_keys if key in structured}
-            compact = json.dumps(measurement, ensure_ascii=False, separators=(',', ':'))
-            if len(compact) <= 4_000:
-                receipt['observation_excerpt'] = compact
-            else:
-                receipt['observation_incomplete'] = True
-        receipts.append(receipt)
-    return receipts
+            outcome, disp = _command_envelope_meta(row, str(row.get('toolContent') or ''), effective_run_cmd)
+            outcomes.append(outcome)
+            displays.append(disp)
+    return _rb.call(
+        'research_build_tool_receipts',
+        {
+            'rounds': rounds,
+            'observed_at': int(time.time()),
+            'effective_run_cmd': effective_run_cmd,
+            'command_outcomes': outcomes,
+            'display_commands': displays,
+        },
+        sanitize=True,
+    )
 
 
 def capture_research_result(round_entry: dict, result: Any) -> None:
@@ -471,19 +320,12 @@ def capture_research_result(round_entry: dict, result: Any) -> None:
     round_entry['toolContent'] = receipt['result_excerpt']
 
 
-
 def _merge_by_id(existing: Any, proposed: Any, *, prefix: str) -> list[dict]:
-    merged = {
-        str(row.get('id') or f'{prefix}-{index + 1}'): dict(row)
-        for index, row in enumerate(list(existing or []))
-        if isinstance(row, Mapping)
-    }
-    for index, row in enumerate(list(proposed or [])):
-        if not isinstance(row, Mapping):
-            continue
-        key = str(row.get('id') or f'{prefix}-{len(merged) + index + 1}')
-        merged[key] = dict(row) | {'id': key}
-    return list(merged.values())
+    return _rb.call(
+        'research_merge_by_id',
+        {'existing': existing, 'proposed': proposed, 'prefix': prefix},
+        sanitize=True,
+    )
 
 
 def _merge_bound_arguments(
@@ -492,14 +334,16 @@ def _merge_bound_arguments(
     bindings: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Apply owner-saved provider defaults before schema validation."""
-    effective_name = paper_effective_tool_name(name)
-    defaults: Mapping[str, Any] = {}
-    for binding in bindings:
-        if binding.get('tool') in {name, effective_name}:
-            candidate = binding.get('argument_defaults')
-            defaults = candidate if isinstance(candidate, Mapping) else {}
-            break
-    return copy.deepcopy(dict(defaults)) | dict(arguments)
+    return _rb.call(
+        'research_merge_bound_arguments',
+        {
+            'name': name,
+            'effective_name': paper_effective_tool_name(name),
+            'arguments': dict(arguments),
+            'bindings': bindings,
+        },
+        sanitize=True,
+    )
 
 
 def _observed_reference(
@@ -508,37 +352,15 @@ def _observed_reference(
     allowed_refs: set[str] | None = None,
 ) -> str:
     """Keep a model-proposed reference only when a receipt or ledger saw it."""
-    reference = str(value or '').strip()[:1_000]
-    if not reference:
-        return ''
-    known = set(allowed_refs or ())
-    known.update(
-        str(row.get('artifact_ref') or '') for row in receipts
-        if row.get('status') == 'done' and row.get('artifact_ref')
-    )
-    if reference in known:
-        return reference
-    for row in receipts:
-        if row.get('status') != 'done':
-            continue
-        execution = row.get('execution_observation')
-        if isinstance(execution, Mapping) and execution.get('job_id') == reference:
-            return reference
-        excerpt = str(row.get('result_excerpt') or '')
-        try:
-            observed = decode_observation_json(excerpt)
-        except (ValueError, TypeError, RecursionError):
-            continue
-        pending = [observed]
-        while pending:
-            value = pending.pop()
-            if isinstance(value, str) and value == reference:
-                return reference
-            if isinstance(value, Mapping):
-                pending.extend(value.values())
-            elif isinstance(value, list):
-                pending.extend(value)
-    return ''
+    return str(_rb.call(
+        'research_observed_reference',
+        {
+            'value': value,
+            'receipts': receipts,
+            'allowed_refs': list(allowed_refs) if allowed_refs is not None else None,
+        },
+        sanitize=True,
+    ))
 
 
 def _sanitize_claims(
@@ -547,21 +369,11 @@ def _sanitize_claims(
     receipts: list[dict[str, Any]],
     allowed_refs: set[str],
 ) -> list[dict[str, Any]]:
-    claims = []
-    for row in list(proposed or [])[:32]:
-        if not isinstance(row, Mapping):
-            continue
-        claim = dict(row)
-        claim['evidence_refs'] = list(dict.fromkeys(
-            observed for observed in (
-                _observed_reference(ref, receipts, allowed_refs)
-                for ref in list(row.get('evidence_refs') or [])[:24]
-            ) if observed
-        ))
-        if claim.get('status') == 'supported' and not claim['evidence_refs']:
-            claim['status'] = 'draft'
-        claims.append(claim)
-    return claims
+    return _rb.call(
+        'research_sanitize_claims',
+        {'proposed': proposed, 'receipts': receipts, 'allowed_refs': list(allowed_refs)},
+        sanitize=True,
+    )
 
 
 def _sanitize_visuals(
@@ -570,48 +382,20 @@ def _sanitize_visuals(
     receipts: list[dict[str, Any]],
     allowed_refs: set[str],
 ) -> list[dict[str, Any]]:
-    visuals = []
-    for row in list(proposed or [])[:24]:
-        if not isinstance(row, Mapping):
-            continue
-        visual = dict(row)
-        for field in ('data_ref', 'script_ref', 'output_ref'):
-            visual[field] = _observed_reference(
-                row.get(field), receipts, allowed_refs)
-        if visual.get('status') == 'verified' and not all(
-                visual.get(field) for field in (
-                    'data_ref', 'script_ref', 'output_ref')):
-            visual['status'] = 'generated' if visual.get('output_ref') else 'planned'
-        elif visual.get('status') == 'generated' and not visual.get('output_ref'):
-            visual['status'] = 'planned'
-        visuals.append(visual)
-    return visuals
-
+    return _rb.call(
+        'research_sanitize_visuals',
+        {'proposed': proposed, 'receipts': receipts, 'allowed_refs': list(allowed_refs)},
+        sanitize=True,
+    )
 
 
 def _retain_completed_run(workspace: Mapping[str, Any], run: dict) -> dict:
     """Model-proposed IDs never replace a different completed observation."""
-    existing = {str(row.get('id')): row for row in workspace.get('runs') or []
-                if isinstance(row, Mapping)}
-    prior = existing.get(run['id'])
-    if prior is None:
-        return run
-    completed = (prior.get('execution_status') == 'completed'
-                 or (not prior.get('execution_status')
-                     and prior.get('status') in {'passed', 'inconclusive'}))
-    identity = run_result_identity(run)
-    if not completed:
-        return run
-    if run_result_identity(prior) == identity:
-        return copy.deepcopy(dict(prior))
-    witness = json.dumps([run['id'], identity], separators=(',', ':')).encode('utf-8')
-    retained = dict(run, id='run-' + hashlib.sha256(witness).hexdigest()[:40])
-    collision = existing.get(retained['id'])
-    if collision is not None:
-        if run_result_identity(collision) != identity:
-            raise ValueError('Research result identity conflicts with retained evidence')
-        return copy.deepcopy(dict(collision))
-    return retained
+    return _rb.call(
+        'research_retain_completed_run',
+        {'workspace': workspace, 'run': run},
+        sanitize=True,
+    )
 
 
 def _receipt_facts(row):
@@ -620,25 +404,11 @@ def _receipt_facts(row):
 
 def _completed_receipt_replay(runs, receipts):
     """Recognize consumed explicit sources independently of model-proposed IDs."""
-    if not receipts:
-        return False
-    consumed = {}
-    for run in runs:
-        if run.get('execution_status') != 'completed':
-            continue
-        for row in run.get('tool_receipts') or []:
-            identity = (row.get('source_task_id'), row.get('call_id'))
-            if identity[0] and identity[1]:
-                consumed.setdefault(identity, []).append(row)
-    all_consumed = True
-    for incoming in receipts:
-        identity = (incoming.get('source_task_id'), incoming.get('call_id'))
-        matches = consumed.get(identity, []) if identity[0] and identity[1] else []
-        if not matches:
-            all_consumed = False
-        elif any(_receipt_facts(row) != _receipt_facts(incoming) for row in matches):
-            raise ValueError('Research receipt source identity conflicts with retained observation')
-    return all_consumed
+    return bool(_rb.call(
+        'research_completed_receipt_replay',
+        {'runs': list(runs), 'receipts': list(receipts)},
+        sanitize=True,
+    ))
 
 
 def _continue_pending_receipts(prior, receipts, workspace, history_reader=None, history_observer=None, indexed_progress=None):
@@ -646,54 +416,53 @@ def _continue_pending_receipts(prior, receipts, workspace, history_reader=None, 
     if prior is None or prior.get('execution_status') not in {'planned', 'queued', 'running'}:
         return receipts
     paged = prior.get('receipt_history', {}).get('head')
-    if paged and history_reader is None and indexed_progress is None:
+    if not paged:
+        return _rb.call(
+            'research_continue_pending_receipts_inline',
+            {'prior': prior, 'receipts': list(receipts), 'workspace': workspace},
+            sanitize=True,
+        )
+    if history_reader is None and indexed_progress is None:
         raise ValueError('Research paged receipt continuation requires a complete streamed evidence reducer')
     basis = dependency_digests(workspace)
     if any(prior.get(key) and prior[key] != value for key, value in basis.items()):
         raise ValueError('Research pending run cannot be rebound to a different scientific basis')
-    if paged:
-        from .program import _normalize_tool_receipts
-        receipts = _normalize_tool_receipts(receipts)
-        wanted = {}
-        for row in receipts:
-            if row.get('source_task_id') and row.get('call_id'):
-                wanted.setdefault((row['source_task_id'], row['call_id']), []).append(row)
-        seen = set()
-        if indexed_progress is not None:
-            from .source_index import receipt_digest
-            repository, checkpoint = indexed_progress
-            for identity, incoming_rows in wanted.items():
-                found = repository.indexes.lookup_source(checkpoint['index'], incoming_rows[0])
-                if found is not None:
-                    if any(receipt_digest(row) != found for row in incoming_rows):
+    from .program import _normalize_tool_receipts
+    receipts = _normalize_tool_receipts(receipts)
+    wanted = {}
+    for row in receipts:
+        if row.get('source_task_id') and row.get('call_id'):
+            wanted.setdefault((row['source_task_id'], row['call_id']), []).append(row)
+    seen = set()
+    if indexed_progress is not None:
+        from .source_index import receipt_digest
+        repository, checkpoint = indexed_progress
+        for identity, incoming_rows in wanted.items():
+            found = repository.indexes.lookup_source(checkpoint['index'], incoming_rows[0])
+            if found is not None:
+                if any(receipt_digest(row) != found for row in incoming_rows):
+                    raise ValueError('Research receipt source identity conflicts with retained observation')
+                seen.add(identity)
+    else:
+        with history_reader(prior) as historical:
+            for old in historical:
+                identity = (old.get('source_task_id'), old.get('call_id'))
+                matches = wanted.get(identity, [])
+                if matches:
+                    if any(_receipt_facts(old) != _receipt_facts(incoming) for incoming in matches):
                         raise ValueError('Research receipt source identity conflicts with retained observation')
                     seen.add(identity)
-        else:
-            with history_reader(prior) as historical:
-                for old in historical:
-                    identity = (old.get('source_task_id'), old.get('call_id'))
-                    matches = wanted.get(identity, [])
-                    if matches:
-                        if any(_receipt_facts(old) != _receipt_facts(incoming) for incoming in matches):
-                            raise ValueError('Research receipt source identity conflicts with retained observation')
-                        seen.add(identity)
-                    if history_observer is not None:
-                        history_observer(old)
-        receipts = [row for row in receipts if (row.get('source_task_id'), row.get('call_id')) not in seen]
-    merged = copy.deepcopy(prior.get('tool_receipts') or [])
-    for incoming in receipts:
-        identity = (incoming.get('source_task_id'), incoming.get('call_id'))
-        matches = [row for row in merged if identity[0] and identity[1]
-                   and (row.get('source_task_id'), row.get('call_id')) == identity]
-        if matches:
-            if any(_receipt_facts(row) != _receipt_facts(incoming) for row in matches):
-                raise ValueError('Research receipt source identity conflicts with retained observation')
-            continue
-        merged.append(copy.deepcopy(incoming))
-    from .program import MAX_TOOL_RECEIPTS
-    if len(merged) > MAX_TOOL_RECEIPTS:
-        raise ValueError('research_tool_receipts_overflow: complete evidence requires paged receipt storage')
-    return merged
+                if history_observer is not None:
+                    history_observer(old)
+    return _rb.call(
+        'research_normalize_and_dedup_pending_receipts',
+        {
+            'prior': prior,
+            'receipts': receipts,
+            'seen_identities': [[a, b] for a, b in seen],
+        },
+        sanitize=True,
+    )
 
 
 def apply_action_result(
@@ -709,239 +478,83 @@ def apply_action_result(
     pending_progress_reader=None,
 ) -> dict[str, Any]:
     """Apply model proposals under deterministic evidence gates."""
-    draft = copy.deepcopy(dict(workspace))
     now = int(time.time())
-    done = [row for row in receipts if row.get('status') == 'done']
+    effective_run_cmd = paper_effective_tool_name('run_command')
+    consumed_replay = False
+    pre_continued_receipts = None
+    pre_execution_status = None
+    parsed_publish_provider = None
+
     if action == 'experiment':
-        draft['runs'] = normalize_run_evidence(draft.get('runs'))
-        # Execution cannot silently revise the owner-confirmed frozen protocol.
+        runs = normalize_run_evidence(workspace.get('runs'))
         proposed = payload.get('run') if isinstance(payload.get('run'), Mapping) else {}
         run_id = str(proposed.get('id') or (
             'run-' + hashlib.sha256(str(task_id).encode('utf-8')).hexdigest()[:40]))[:96]
-        from .execution_observation import provider_scope_for_tool, normalize_execution_observation
-        receipts = copy.deepcopy(receipts)
-        for receipt in receipts:
-            receipt['source_task_id'] = task_id
-            observation = receipt.get('execution_observation')
-            if isinstance(observation, Mapping):
-                observation = dict(observation)
-                scope = provider_scope_for_tool(receipt.get('tool') or '', bindings)
-                if observation.get('provider_scope') not in (None, scope):
-                    raise ValueError('Research execution observation cannot replace its provider scope')
-                observation['provider_scope'] = scope
-                receipt['execution_observation'] = normalize_execution_observation(observation)
-        prior = next((row for row in draft['runs'] if row['id'] == run_id), None)
+        stamped = _rb.call(
+            'research_stamp_experiment_receipts',
+            {'receipts': receipts, 'task_id': task_id, 'bindings': bindings},
+            sanitize=True,
+        )
+        prior = next((row for row in runs if row['id'] == run_id), None)
         paged_pending = bool(prior and prior.get('receipt_history', {}).get('head')
                              and prior.get('execution_status') in {'planned', 'queued', 'running'})
-        if (_completed_receipt_replay(draft['runs'], receipts)
-                or (consumed_source_lookup is not None and consumed_source_lookup(receipts))):
-            draft.update(normalize_program_fields(draft))
-            return draft
-        from .execution_observation import (iter_execution_states, reduce_execution_state,
-                                             execution_state_parser, ExecutionStateReducer)
-        indexed_progress = pending_progress_reader(prior) if paged_pending and prior.get('receipt_progress') and pending_progress_reader else None
-        historical_state = ExecutionStateReducer() if paged_pending else None
-        parse_history = execution_state_parser(bindings)
-        def observe_history(row):
-            state = parse_history(row)
-            if state is not None:
-                historical_state.observe(row, state)
-        receipts = _continue_pending_receipts(prior, receipts, workspace, pending_receipt_reader,
-            history_observer=observe_history if paged_pending else None, indexed_progress=indexed_progress)
-
-        parsed_states = list(iter_execution_states(receipts, bindings))
-        execution_receipts = [row for row, _ in parsed_states]
-        execution_states = [state for _, state in parsed_states]
-        execution_status = reduce_execution_state(iter(parsed_states))
-        if indexed_progress is not None:
-            repository, checkpoint = indexed_progress
-            execution_status = repository.indexes.preview_status(checkpoint['index'], receipts, bindings)
+        if _completed_receipt_replay(runs, stamped) or (
+                consumed_source_lookup is not None and consumed_source_lookup(stamped)):
+            consumed_replay = True
         elif paged_pending:
-            for row, state in parsed_states:
-                historical_state.observe(row, state)
-            execution_status = historical_state.status
-        evidence_receipts = [
-            row for row, state in zip(execution_receipts, execution_states)
-            if state == 'completed' and row.get('status') == 'done'
-        ]
-        if execution_status != 'completed':
-            evidence_receipts = []
-        evidence_refs = [
-            str(row.get('artifact_ref')) for row in evidence_receipts
-            if row.get('artifact_ref')
-        ]
-        evidence_refs.extend(
-            observed for observed in (
-                _observed_reference(ref, evidence_receipts)
-                for ref in list(proposed.get('artifact_refs') or [])[:24]
-            ) if observed
-        )
-        evidence_refs = list(dict.fromkeys(evidence_refs))
-        requested_status = str(proposed.get('status') or 'inconclusive')
-        if requested_status not in {'passed', 'failed', 'inconclusive'}:
-            requested_status = 'inconclusive'
-        if not evidence_receipts:
-            requested_status = 'planned'
-        elif requested_status == 'passed' and not evidence_refs:
-            requested_status = 'inconclusive'
-        if execution_status == 'failed' and prior and prior.get('receipt_history', {}).get('head'):
-            requested_status = 'failed'
-        spec_digest = hashlib.sha256(json.dumps({
-            'hypothesis': draft.get('hypothesis'),
-            'protocol': draft.get('protocol'),
-            'label': proposed.get('label'),
-        }, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')).hexdigest()
-        remote_job_id = _observed_reference(
-            proposed.get('remote_job_id'), execution_receipts)
-        backend = next((
-            str(row.get('tool') or '') for row in execution_receipts
-            if row.get('tool')), '')
-        outcomes = set()
-        for receipt in evidence_receipts:
-            try:
-                observed = decode_observation_json(str(receipt.get('observation_excerpt') or receipt.get('result_excerpt') or ''))
-            except (ValueError, TypeError):
-                continue
-            if (isinstance(observed, Mapping) and isinstance(observed.get('scientific_outcome'), str)
-                    and observed['scientific_outcome'] in {'supported', 'refuted', 'inconclusive'}):
-                outcomes.add(observed['scientific_outcome'])
-        outcome = next(iter(outcomes)) if len(outcomes) == 1 else 'inconclusive'
-        if any(row.get('observation_incomplete') for row in evidence_receipts):
-            outcome = 'inconclusive'
-        run = dict(proposed) | {
-            'id': run_id,
-            'status': requested_status,
-            **dependency_digests(workspace),
-            'execution_status': execution_status,
-            'scientific_outcome': outcome,
-            'artifact_ref': evidence_refs[0] if evidence_refs else '',
-            'artifact_refs': evidence_refs,
-            'task_id': task_id,
-            'backend': backend,
-            'remote_job_id': remote_job_id,
-            'spec_digest': spec_digest,
-            'tool_receipts': receipts,
-            **({'receipt_history': copy.deepcopy(prior['receipt_history'])}
-               if paged_pending else {}),
-            'finished_at': now if execution_status in {'completed', 'failed'} else 0,
-            'updated_at': now,
-        }
-        run.pop('receipt_evidence', None)
-        run.pop('receipt_progress', None)
-        if paged_pending and prior.get('receipt_progress'):
-            run['receipt_progress'] = prior['receipt_progress']
-        if not paged_pending:
-            run.pop('receipt_history', None)
-        run = _retain_completed_run(draft, run)
-        draft['runs'] = _merge_by_id(draft.get('runs'), [run], prefix='run')
-        proposed_claims = copy.deepcopy(payload.get('claims') or [])
-        if run['id'] != run_id and isinstance(proposed_claims, list):
-            for claim in proposed_claims:
-                if isinstance(claim, dict):
-                    claim['evidence_refs'] = [run['id'] if ref == run_id else ref
-                                             for ref in list(claim.get('evidence_refs') or [])]
-        claims = _sanitize_claims(
-            proposed_claims, receipts=evidence_receipts,
-            allowed_refs=set(evidence_refs) | {run['id'], task_id})
-        draft['claims'] = _merge_by_id(
-            draft.get('claims'), claims, prefix='claim')
-        draft['stage'] = 'evidence' if evidence_receipts else 'experiment'
-    elif action == 'analyze':
-        allowed_refs = {
-            str(ref)
-            for run in list(draft.get('runs') or []) if isinstance(run, Mapping)
-            for ref in (
-                list(run.get('artifact_refs') or [])
-                + [run.get('artifact_ref'), run.get('id'), run.get('task_id')]
+            from .execution_observation import (
+                ExecutionStateReducer, execution_state_parser, iter_execution_states,
             )
-            if str(ref or '').strip()
-        }
-        claims = _sanitize_claims(
-            payload.get('claims'), receipts=done, allowed_refs=allowed_refs)
-        figures = _sanitize_visuals(
-            payload.get('figures'), receipts=done, allowed_refs=allowed_refs)
-        tables = _sanitize_visuals(
-            payload.get('tables'), receipts=done, allowed_refs=allowed_refs)
-        draft['claims'] = _merge_by_id(
-            draft.get('claims'), claims, prefix='claim')
-        draft['figures'] = _merge_by_id(
-            draft.get('figures'), figures, prefix='figure')
-        draft['tables'] = _merge_by_id(
-            draft.get('tables'), tables, prefix='table')
-        draft['stage'] = 'evidence'
-    elif action == 'manuscript':
-        proposed = payload.get('manuscript')
-        from .program import scientific_dependency_digest
+            indexed_progress = (
+                pending_progress_reader(prior)
+                if prior.get('receipt_progress') and pending_progress_reader else None
+            )
+            historical_state = ExecutionStateReducer()
+            parse_history = execution_state_parser(bindings)
 
-        reviewed = isinstance(proposed, Mapping) and any(
-            key != 'scientific_dependency_digest' for key in proposed)
-        if isinstance(proposed, Mapping):
-            draft['manuscript'] = dict(draft.get('manuscript') or {}) | dict(proposed)
-        current = {
-            str(row.get('path')): dict(row)
-            for row in list(draft.get('source_files') or [])
-            if isinstance(row, Mapping) and row.get('path')
-        }
-        for row in list(payload.get('source_updates') or [])[:24]:
-            if not isinstance(row, Mapping):
-                continue
-            path = normalize_source_path(row.get('path'))
-            if path:
-                reviewed = True
-                current[path] = {
-                    'path': path, 'content': str(row.get('content') or ''),
-                    'updated_at': now,
-                }
-        draft['source_files'] = list(current.values())
-        draft['source_files'] = scaffold_source_files(draft)
+            def observe_history(row):
+                state = parse_history(row)
+                if state is not None:
+                    historical_state.observe(row, state)
 
-        # Snapshot is application-owned, never accepted from model output.
-        draft['manuscript']['scientific_dependency_digest'] = (
-            scientific_dependency_digest(draft) if reviewed else
-            (workspace.get('manuscript') or {}).get('scientific_dependency_digest', ''))
-        draft['stage'] = 'writing'
-    elif action == 'compile':
-        raise ValueError('Model output cannot create a Research compilation receipt')
+            pre_continued_receipts = _continue_pending_receipts(
+                prior, stamped, workspace, pending_receipt_reader,
+                history_observer=observe_history, indexed_progress=indexed_progress,
+            )
+            if indexed_progress is not None:
+                repository, checkpoint = indexed_progress
+                pre_execution_status = repository.indexes.preview_status(
+                    checkpoint['index'], pre_continued_receipts, bindings,
+                )
+            else:
+                for row, state in iter_execution_states(pre_continued_receipts, bindings):
+                    historical_state.observe(row, state)
+                pre_execution_status = historical_state.status
     elif action == 'publish':
         publish_binding = next((
             binding for binding in bindings
-            if binding['capability'] == 'publication.push'), {})
-        publication_receipts = [
-            row for row in receipts
-            if row.get('status') == 'done'
-            and publish_binding.get('tool') == row.get('tool')
-        ]
-        published = bool(publication_receipts)
-        requested = str(payload.get('status') or 'failed')
-        status = 'published' if requested == 'published' and published else (
-            requested if requested in {'conflict', 'failed'} else 'failed')
-        parsed_provider = parse_namespaced_name(
-            str(publish_binding.get('tool') or ''))
-        draft['publication'] = {
-            'provider': parsed_provider[0] if parsed_provider else str(
-                publish_binding.get('tool') or ''),
-            'status': status,
-            'project_ref': _observed_reference(
-                payload.get('project_ref'), publication_receipts),
-            'project_url': _observed_reference(
-                payload.get('project_url'), publication_receipts),
-            'source_digest': source_tree_digest(draft.get('source_files')),
-            'published_at': now if status == 'published' else 0,
-            'detail': str(payload.get('detail') or payload.get('summary') or ''),
-        }
-        draft['stage'] = 'submission'
-    if action in {'experiment', 'analyze'}:
-        # Stamp only newly reviewed proposals, never rebind existing claims on edit.
-        proposed_ids = {str(c.get('id') or '') for c in claims}
-        normalized_runs = normalize_program_fields(draft)['runs']
-        for claim in draft.get('claims') or []:
-            if claim.get('id') in proposed_ids:
-                claim.update(dependency_digests(draft))
-                claim['evidence_digest'] = claim_evidence_digest(claim, normalized_runs)
-    normalized = normalize_program_fields(draft)
-    for key, value in normalized.items():
-        draft[key] = value
-    return draft
+            if binding.get('capability') == 'publication.push'), {})
+        parsed_provider = parse_namespaced_name(str(publish_binding.get('tool') or ''))
+        parsed_publish_provider = parsed_provider[0] if parsed_provider else None
+
+    return _rb.call(
+        'research_apply_action_result_core',
+        {
+            'action': action,
+            'workspace': workspace,
+            'payload': payload,
+            'receipts': receipts,
+            'task_id': task_id,
+            'bindings': bindings,
+            'now': now,
+            'consumed_replay': consumed_replay,
+            'pre_continued_receipts': pre_continued_receipts,
+            'pre_execution_status': pre_execution_status,
+            'parsed_publish_provider': parsed_publish_provider,
+            'effective_run_cmd': effective_run_cmd,
+        },
+        sanitize=True,
+    )
 
 
 def _run_agent(task: dict, workspace: Mapping[str, Any], epoch: PaperToolEpochV2,
@@ -1264,37 +877,30 @@ def _run_agent(task: dict, workspace: Mapping[str, Any], epoch: PaperToolEpochV2
 
 def _frozen_basis_identity(value, *, kind="protocol"):
     try:
-        encoded=json.dumps(value,sort_keys=True,ensure_ascii=False,
-            separators=(',',':'),allow_nan=False).encode('utf-8')
-    except (TypeError,ValueError) as exc:
+        return str(_rb.call(
+            'research_frozen_basis_identity',
+            {'value': value, 'kind': kind},
+            strict=True,
+        ))
+    except (TypeError, ValueError) as exc:
         raise ValueError(f'research_{kind}_nonportable') from exc
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _frozen_hypothesis_identity(workspace):
-    from .program import hypothesis_identity_payload
-    return _frozen_basis_identity(hypothesis_identity_payload(workspace),kind='hypothesis')
+    return str(_rb.call(
+        'research_frozen_hypothesis_identity',
+        {'workspace': workspace},
+        sanitize=True,
+    ))
 
 
 def require_experiment_decision_rule(workspace: Mapping[str, Any]) -> None:
     """Admission before effects; existing observations remain readable."""
-    from .observation_audit import normalize_decision_rule
-    protocol = workspace.get('protocol')
-    if not isinstance(protocol, Mapping) or 'decision_rule' not in protocol:
-        raise BadRequest('research_decision_rule_required: freeze metric direction, '
-                         'effect threshold and SE multiplier before execution',
-                         field='decision_rule')
-    normalize_decision_rule(protocol['decision_rule'])
-    seeds=protocol.get('random_seeds')
-    if (not isinstance(seeds,list) or not 2<=len(seeds)<=32
-            or any(type(seed) is not int for seed in seeds) or len(set(seeds))!=len(seeds)):
-        raise BadRequest('research_paired_seeds_required: freeze 2..32 distinct integer seeds before execution',
-                         field='random_seeds')
-    missing=[key for key in ('dataset','primary_metric','baseline')
-             if not isinstance(protocol.get(key),str) or not protocol[key].strip()]
-    if missing:
-        raise BadRequest('research_measurement_context_required: freeze '+', '.join(missing)+' before execution',
-                         field='protocol')
+    _rb.call(
+        'research_require_experiment_decision_rule',
+        {'workspace': workspace},
+        sanitize=True,
+    )
 
 
 def run_research_action(task: dict, *, continuation=None) -> None:

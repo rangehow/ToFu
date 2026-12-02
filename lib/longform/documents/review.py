@@ -1,26 +1,15 @@
-"""Venue-style review prompt and its calibration against real decisions.
-
-Responsibility: the one reviewer prompt the pipeline's critique stage and the
-calibration evaluation (``evaluations/paper_review_calibration/``) both use,
-and the reading of that evaluation's committed result. The review gate's
-accept/reject threshold applies only to an admitted time-separated,
-license-verified calibration for the current prompt and judge model. Older
-same-year hash-split summaries remain diagnostic and cannot trigger a verdict.
-
-Entry points: ``review_messages``, ``parse_review``, ``prompt_digest``,
-``review_verdict``.
-"""
+"""Venue-style review prompt and its calibration against real decisions (Rust-backed)."""
 from __future__ import annotations
 
 import base64
 import concurrent.futures
-import hashlib
 import json
-import re
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from pathlib import Path
+
+from lib.research import _rust_bridge as _rb
 
 __all__ = ['review_messages', 'parse_review', 'prompt_digest',
            'review_verdict', 'CALIBRATION_PATH',
@@ -29,66 +18,61 @@ __all__ = ['review_messages', 'parse_review', 'prompt_digest',
            'committee_review', 'format_committee_review_md']
 
 CALIBRATION_PATH = Path(__file__).with_name('calibration') / 'paper_review.json'
-_JSON_RE = re.compile(r'\{.*\}', re.DOTALL)
+PC_REVIEWER_ROLES: tuple[dict[str, str], ...] = tuple(_rb.call('longform_pc_reviewer_roles'))
+_MAX_VISUAL_REVIEW_PAGES = 6
+
+
+def _doc_type_dict(doc_type) -> dict:
+    return {
+        'name': doc_type.name,
+        'reviewer': doc_type.reviewer,
+        'rubric': [[a, b] for a, b in doc_type.rubric],
+    }
+
+
+def _checklist_list(checklist) -> list[dict]:
+    return [{'id': r.id, 'text': r.text, 'origin': r.origin} for r in checklist]
 
 
 def review_messages(doc_type, *, venue: str, text: str,
                     checklist: tuple = (), section_ids: tuple = ()) -> list[dict]:
-    rubric = '\n'.join(f'- {name}: {meaning}' for name, meaning in doc_type.rubric)
-    items = '\n'.join(f'- {rule.id}: {rule.text} (origin: {rule.origin})' for rule in checklist)
-    sections = ', '.join(section_ids) or 'any'
-    instruction = (
-        f'{doc_type.reviewer} Venue: {venue}.\n'
-        f'Score each criterion from 1 (very weak) to 10 (outstanding):\n{rubric}\n'
-        'Then give "overall" from 1 to 10: how likely this submission is to be '
-        'accepted at the venue as written (1 = certain reject, 10 = certain '
-        'accept).\n'
-        + (f'Mark each checklist item pass or fail, quoting the text that '
-           f'decides it:\n{items}\n' if items else '')
-        + 'List concrete findings a revision can fix, each tied to one section '
-          f'id ({sections}).\n'
-        'Reply with ONLY JSON: {"scores":{"<criterion>":0},"overall":0,'
-        '"checklist":[{"rule":"<id>","pass":true,"quote":"..."}],'
-        '"findings":[{"section":"<id>","issue":"...","fix":"...",'
-        '"rule":"<id or empty>"}],"summary":"..."}')
-    return [{'role': 'system', 'content': instruction},
-            {'role': 'user', 'content': 'Submission:\n\n' + text}]
+    return _rb.call(
+        'longform_review_messages',
+        {
+            'doc_type': _doc_type_dict(doc_type),
+            'venue': venue,
+            'text': text,
+            'checklist': _checklist_list(checklist),
+            'section_ids': list(section_ids),
+        },
+        sanitize=True,
+    )
 
 
 def prompt_digest(doc_type, checklist: tuple = ()) -> str:
-    messages = review_messages(doc_type, venue='{venue}', text='{text}',
-                               checklist=checklist, section_ids=('{sections}',))
-    return hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()
+    return str(_rb.call(
+        'longform_prompt_digest',
+        {
+            'doc_type': _doc_type_dict(doc_type),
+            'checklist': _checklist_list(checklist),
+        },
+        sanitize=True,
+    ))
 
 
 def parse_review(content: str, doc_type, *, checklist: tuple = (),
                  section_ids: tuple = ()) -> tuple[dict, list[str]]:
     """Parse a review reply; return (review, structural errors)."""
-    match = _JSON_RE.search(content or '')
-    if not match:
-        return {}, ['review reply has no JSON object']
-    review = json.loads(match.group(0))
-    errors = []
-    scores = review.get('scores') if isinstance(review.get('scores'), dict) else {}
-    for name, _meaning in doc_type.rubric:
-        value = scores.get(name)
-        if not isinstance(value, int) or not 1 <= value <= 10:
-            errors.append(f'review score {name!r} is not an integer 1..10')
-    overall = review.get('overall')
-    if not isinstance(overall, int) or not 1 <= overall <= 10:
-        errors.append('review overall is not an integer 1..10')
-    marked = {row.get('rule') for row in review.get('checklist') or []
-              if isinstance(row, dict) and isinstance(row.get('pass'), bool)}
-    missing = [rule.id for rule in checklist if rule.id not in marked]
-    if missing:
-        errors.append(f'review left checklist items unmarked: {missing}')
-    findings = [row for row in review.get('findings') or [] if isinstance(row, dict)]
-    if section_ids:
-        stray = [row.get('section') for row in findings
-                 if row.get('section') not in section_ids]
-        if stray:
-            errors.append(f'review findings name unknown sections: {stray}')
-    review['findings'] = findings
+    review, errors = _rb.call(
+        'longform_parse_review',
+        {
+            'content': content or '',
+            'doc_type': _doc_type_dict(doc_type),
+            'checklist': _checklist_list(checklist),
+            'section_ids': list(section_ids),
+        },
+        sanitize=True,
+    )
     return review, errors
 
 
@@ -100,62 +84,16 @@ def load_calibration() -> dict | None:
 
 def review_verdict(overall: int, *, judge_model: str, digest: str) -> dict:
     """Accept/reject prediction only when the historical calibration is admissible."""
-    calibration = load_calibration()
-    if calibration is None:
-        return {'calibrated': False, 'reason': 'no calibration has been run'}
-    if calibration.get('judge_model') != judge_model:
-        return {'calibrated': False,
-                'reason': f'calibrated for judge {calibration.get("judge_model")!r}, '
-                          f'not {judge_model!r}'}
-    if calibration.get('prompt_digest') != digest:
-        return {'calibrated': False,
-                'reason': 'the review prompt changed since calibration'}
-    if calibration.get('heldout_partition') != 'conference_year' or not calibration.get('license_verified'):
-        return {'calibrated': False,
-                'reason': 'time-separated holdout or source license is unverified; historical AUC is diagnostic only'}
-    threshold = calibration['threshold']
-    return {'calibrated': True, 'threshold': threshold,
-            'predicted': 'accept' if overall >= threshold else 'reject',
-            'heldout_auc': calibration.get('heldout_auc'),
-            'heldout_balanced_accuracy': calibration.get('heldout_balanced_accuracy'),
-            'dataset': calibration.get('dataset')}
-
-
-# ── Simulated CCF-A Program Committee (3 reviewers + Area Chair) ────────────
-
-PC_REVIEWER_ROLES: tuple[dict[str, str], ...] = (
-    {
-        'id': 'soundness_experiments',
-        'title': 'Reviewer 1 — Technical Soundness & Experiments',
-        'focus': (
-            'Audit mathematical correctness, experimental design, baseline fairness, '
-            'ablation completeness, statistical rigor, and exact attribution of each '
-            'metric to the exact variant that produced it. Flag any unsupported claim, '
-            'missing baseline, or accounting inconsistency.'
-        ),
-    },
-    {
-        'id': 'novelty_positioning',
-        'title': 'Reviewer 2 — Novelty, Significance & Related Work',
-        'focus': (
-            'Audit originality, scientific significance for a CCF-A venue, honest '
-            'positioning against 2025-2026 prior art, and whether the claimed delta '
-            'over closest published methods is genuinely evidenced and non-trivial.'
-        ),
-    },
-    {
-        'id': 'clarity_presentation',
-        'title': 'Reviewer 3 — Clarity, Story & Visual Presentation',
-        'focus': (
-            'Audit narrative arc from abstract through conclusion, first-paragraph '
-            'problem/gap/contribution clarity, table/figure readability and caption '
-            'takeaways, notation consistency, typography, and formatting hygiene.'
-        ),
-    },
-)
-
-_PC_DECISIONS = ('accept', 'borderline_accept', 'borderline_reject', 'reject')
-_MAX_VISUAL_REVIEW_PAGES = 6
+    return _rb.call(
+        'longform_review_verdict',
+        {
+            'overall': int(overall),
+            'judge_model': judge_model,
+            'digest': digest,
+            'calibration': load_calibration(),
+        },
+        sanitize=True,
+    )
 
 
 def render_pdf_pages_png(pdf_path: str | Path, out_dir: str | Path, *,
@@ -175,114 +113,49 @@ def render_pdf_pages_png(pdf_path: str | Path, out_dir: str | Path, *,
     return sorted(target.glob('page-*.png'))[:max_pages]
 
 
-def _encode_png_part(path: Path) -> dict:
-    data = base64.b64encode(path.read_bytes()).decode('ascii')
-    return {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{data}'}}
-
-
 def pc_reviewer_messages(role: dict[str, str], *, venue: str, text: str,
                          rubric: tuple[tuple[str, str], ...],
                          page_images: list[Path] | None = None) -> list[dict]:
     """Prompt one specialist CCF-A Program Committee reviewer."""
-    rubric_lines = '\n'.join(f'- {name}: {meaning}' for name, meaning in rubric)
-    system = (
-        f'You are a strict Program Committee reviewer for {venue} (CCF-A tier), '
-        f'acting in the specialist role: {role["title"]}.\n'
-        f'Focus: {role["focus"]}\n'
-        f'Score each rubric criterion from 1 (very weak) to 10 (outstanding):\n{rubric_lines}\n'
-        'Give an overall score 1..10 (1-3 clear reject, 4-5 weak/borderline reject, '
-        '6 borderline accept, 7-8 solid accept, 9-10 award/oral) and confidence 1..5.\n'
-        'Reply ONLY JSON: {"role":"' + role['id'] + '","scores":{"<criterion>":0},'
-        '"overall":0,"confidence":0,"recommendation":"accept|borderline_accept|borderline_reject|reject",'
-        '"strengths":["..."],"weaknesses":["..."],"questions":["..."],'
-        '"actionable_fixes":[{"section":"...","issue":"...","fix":"..."}],"summary":"..."}'
+    b64s = [base64.b64encode(p.read_bytes()).decode('ascii') for p in (page_images or ())]
+    return _rb.call(
+        'longform_pc_reviewer_messages',
+        {
+            'role': role,
+            'venue': venue,
+            'text': text,
+            'rubric': [[a, b] for a, b in rubric],
+            'page_image_b64s': b64s,
+        },
+        sanitize=True,
     )
-    user_text = 'Submission to review:\n\n' + text
-    if page_images:
-        content: list[dict] | str = [
-            {'type': 'text', 'text': user_text + f'\n\nAttached: {len(page_images)} rendered PDF page image(s) for layout/figure/table inspection.'},
-            *[_encode_png_part(p) for p in page_images],
-        ]
-    else:
-        content = user_text
-    return [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}]
-
-
-def _extract_json_obj(content: str) -> dict | None:
-    text = content or ''
-    fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL | re.IGNORECASE)
-    candidates = [fenced.group(1)] if fenced else []
-    match = _JSON_RE.search(text)
-    if match:
-        candidates.append(match.group(0))
-    for cand in candidates:
-        try:
-            obj = json.loads(cand)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            continue
-    return None
 
 
 def parse_pc_review(content: str, *, role_id: str,
                     rubric: tuple[tuple[str, str], ...]) -> tuple[dict, list[str]]:
-    obj = _extract_json_obj(content)
-    if obj is None:
-        return {}, [f'{role_id}: reply has no valid JSON object']
-    errors: list[str] = []
-    scores = obj.get('scores') if isinstance(obj.get('scores'), dict) else {}
-    for name, _meaning in rubric:
-        val = scores.get(name)
-        if not isinstance(val, int) or not 1 <= val <= 10:
-            errors.append(f'{role_id}: score {name!r} is not an integer 1..10')
-    overall = obj.get('overall')
-    if not isinstance(overall, int) or not 1 <= overall <= 10:
-        errors.append(f'{role_id}: overall is not an integer 1..10')
-    conf = obj.get('confidence')
-    if not isinstance(conf, int) or not 1 <= conf <= 5:
-        obj['confidence'] = 3
-    rec = str(obj.get('recommendation') or '').strip().lower()
-    if rec not in _PC_DECISIONS:
-        obj['recommendation'] = (
-            'accept' if isinstance(overall, int) and overall >= 7 else
-            'borderline_accept' if isinstance(overall, int) and overall == 6 else
-            'borderline_reject' if isinstance(overall, int) and overall in (4, 5) else
-            'reject'
-        )
-    obj['role'] = role_id
+    obj, errors = _rb.call(
+        'longform_parse_pc_review',
+        {
+            'content': content or '',
+            'role_id': role_id,
+            'rubric': [[a, b] for a, b in rubric],
+        },
+        sanitize=True,
+    )
     return obj, errors
 
 
 def ac_meta_messages(*, venue: str, title: str, reviews: list[dict]) -> list[dict]:
     """Prompt the Area Chair to synthesize a consensus CCF-A decision."""
-    system = (
-        f'You are a Senior Area Chair for {venue} (CCF-A tier). Read the independent '
-        'Program Committee reviews and write an impartial meta-review and consensus '
-        'decision calibrated to real CCF-A acceptance standards. Distinguish genuine '
-        'fatal flaws from fixable presentation issues.\n'
-        'Reply ONLY JSON: {"decision":"accept|borderline_accept|borderline_reject|reject",'
-        '"overall":0,"confidence":0,"consensus_strengths":["..."],'
-        '"consensus_weaknesses":["..."],"fatal_flaws":["..."],'
-        '"revision_plan":[{"priority":"high|medium|low","section":"...","action":"..."}],'
-        '"meta_review":"..."}'
+    return _rb.call(
+        'longform_ac_meta_messages',
+        {'venue': venue, 'title': title, 'reviews': reviews},
+        sanitize=True,
     )
-    payload = {'venue': venue, 'title': title, 'reviews': reviews}
-    return [{'role': 'system', 'content': system},
-            {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False, indent=2)}]
 
 
 def parse_ac_meta(content: str) -> tuple[dict, list[str]]:
-    obj = _extract_json_obj(content)
-    if obj is None:
-        return {}, ['area_chair: reply has no valid JSON object']
-    errors: list[str] = []
-    decision = str(obj.get('decision') or '').strip().lower()
-    if decision not in _PC_DECISIONS:
-        errors.append(f'area_chair: invalid decision {decision!r}')
-    overall = obj.get('overall')
-    if not isinstance(overall, int) or not 1 <= overall <= 10:
-        errors.append('area_chair: overall is not an integer 1..10')
+    obj, errors = _rb.call('longform_parse_ac_meta', {'content': content or ''})
     return obj, errors
 
 
@@ -297,11 +170,7 @@ def committee_review(
     pdf_path: str | Path | None = None,
     abort_check=None,
 ) -> dict:
-    """Run a 3-reviewer CCF-A Program Committee + Area Chair simulation.
-
-    ``chat_fn(messages, model, label) -> (content, reported_model)`` may be injected
-    for deterministic unit tests; by default calls ``lib.longform.documents.pipeline._llm_chat``.
-    """
+    """Run a 3-reviewer CCF-A Program Committee + Area Chair simulation."""
     chosen_models = [str(m).strip() for m in models if str(m).strip()]
     if not chosen_models:
         raise ValueError('committee_review requires at least one judge model')
@@ -384,47 +253,4 @@ def committee_review(
 
 def format_committee_review_md(report: dict) -> str:
     """Human-readable Markdown summary of a simulated CCF-A PC review."""
-    ac = (report.get('area_chair') or {}).get('meta') or {}
-    lines = [
-        f'# Simulated Program Committee Review — {report.get("venue")}',
-        '',
-        f'- **Paper:** {report.get("title")}',
-        f'- **Models:** {", ".join(report.get("models") or [])}',
-        f'- **Visual PDF pages inspected:** {report.get("visual_pages_inspected", 0)}',
-        f'- **Consensus decision:** **{report.get("decision")}** '
-        f'(Area Chair overall: **{report.get("overall")}/10**, '
-        f'reviewer mean: **{report.get("mean_overall")}/10**)',
-        '',
-        '## Mean rubric scores',
-        '',
-        '| criterion | mean score |',
-        '|---|---|',
-    ]
-    for name, val in (report.get('mean_scores') or {}).items():
-        lines.append(f'| {name} | {val} |')
-    lines += ['', '## Area Chair meta-review', '', str(ac.get('meta_review') or '(none)'), '']
-    if ac.get('fatal_flaws'):
-        lines += ['### Fatal flaws', ''] + [f'- {x}' for x in ac['fatal_flaws']] + ['']
-    if ac.get('consensus_strengths'):
-        lines += ['### Consensus strengths', ''] + [f'- {x}' for x in ac['consensus_strengths']] + ['']
-    if ac.get('consensus_weaknesses'):
-        lines += ['### Consensus weaknesses', ''] + [f'- {x}' for x in ac['consensus_weaknesses']] + ['']
-    if ac.get('revision_plan'):
-        lines += ['### Actionable revision plan', '']
-        for item in ac['revision_plan']:
-            lines.append(
-                f'- [{item.get("priority", "medium")}] ({item.get("section", "general")}) '
-                f'{item.get("action", "")}')
-        lines.append('')
-    lines += ['## Individual PC reviewers', '']
-    for row in report.get('reviewers') or []:
-        rev = row.get('review') or {}
-        lines += [
-            f'### {row.get("title")} (`{row.get("reported_model")}`)',
-            f'- Overall: **{rev.get("overall")}/10** (confidence {rev.get("confidence")}/5) '
-            f'— recommendation: `{rev.get("recommendation")}`',
-            f'- Scores: `{json.dumps(rev.get("scores") or {}, ensure_ascii=False)}`',
-            f'- Summary: {rev.get("summary") or ""}',
-            '',
-        ]
-    return '\n'.join(lines) + '\n'
+    return str(_rb.call('longform_format_committee_review_md', {'report': report}, sanitize=True))

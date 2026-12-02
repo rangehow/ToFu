@@ -15,6 +15,7 @@ import re
 from collections.abc import Mapping
 
 from lib.identity import require_user_id
+from lib.research import _rust_bridge as _rb
 from lib.storage.errors import StorageError
 from lib.error_envelope import BadRequest
 from .decisions import AUDIT_CHECKS
@@ -40,83 +41,34 @@ def digest(value):
 
 
 def scope_digest(program):
-    from .program import dependency_digests
-    return digest(dependency_digests(program))
+    return str(_rb.call('research_scope_digest', {'program': program}, sanitize=True))
 
 
 def empty_history(program):
-    from .source_index import empty_reference
-    return {'source_index': empty_reference(), 'head': '', 'count': 0, 'scope': scope_digest(program), 'audit_version': AUDIT_VERSION,
-            'outcomes': dict.fromkeys(OUTCOMES, 0), 'evidence_sum': '0' * 64,
-            'audit_failures': dict.fromkeys(CHECKS, 0), 'artifact_count': 0}
+    return _rb.call('research_empty_history', {'program': program}, sanitize=True)
 
 
 def normalize_history(value):
-    if not isinstance(value, Mapping):
-        raise ValueError('Invalid research history descriptor')
-    result = copy.deepcopy(dict(value))
-    result.setdefault('audit_version', 0)
-    from .source_index import empty_reference, normalize_reference
-    result['source_index'] = normalize_reference(result.get('source_index', empty_reference(0)))
-    keys = {'head', 'count', 'scope', 'outcomes', 'evidence_sum', 'audit_failures', 'artifact_count', 'audit_version', 'source_index'}
-    if (type(result['audit_version']) is not int or result['audit_version'] not in range(AUDIT_VERSION + 1)
-            or set(result) != keys or type(result['count']) is not int or result['count'] < 0
-            or type(result['artifact_count']) is not int or result['artifact_count'] < 0
-            or not isinstance(result['head'], str)
-            or (result['head'] and not HEX.fullmatch(result['head']))
-            or bool(result['head']) != bool(result['count'])
-            or any(not isinstance(result[k], str) or not HEX.fullmatch(result[k])
-                   for k in ('scope', 'evidence_sum'))):
-        raise ValueError('Invalid research history descriptor')
-    for name, fields in [('outcomes', OUTCOMES), ('audit_failures', CHECKS)]:
-        counts = result[name]
-        if (not isinstance(counts, Mapping) or set(counts) != set(fields)
-                or any(type(v) is not int or v < 0 for v in counts.values())):
-            raise ValueError('Invalid research history aggregate')
-    eligible = sum(result['outcomes'].values())
-    if (eligible > result['count'] or result['artifact_count'] > eligible
-            or (not eligible and result['evidence_sum'] != '0' * 64)
-            or any(v > eligible for v in result['audit_failures'].values())):
-        raise ValueError('Invalid research history aggregate')
-    return result
+    return _rb.call('research_normalize_history', {'value': value}, sanitize=True)
 
 
 def summary_for_program(program):
-    value = program.get('history')
-    if value is None:
-        return empty_history(program)
-    history = normalize_history(value)
-    if history['scope'] != scope_digest(program):
-        return empty_history(program)
-    if history['audit_version'] != AUDIT_VERSION:
-        eligible = sum(history['outcomes'].values())
-        history['audit_failures'] = dict.fromkeys(CHECKS, eligible)
-        history['outcomes'] = dict.fromkeys(OUTCOMES, 0)
-        history['outcomes']['inconclusive'] = eligible
-    return history
+    return _rb.call('research_summary_for_program', {'program': program}, sanitize=True)
 
 
 def observation_commitment(run):
-    from .program import normalize_run_evidence
-    return int(digest(normalize_run_evidence([run])[0]), 16)
+    hex_str = _rb.call('research_observation_commitment_hex', {'run': run}, sanitize=True)
+    return int(hex_str, 16)
 
 
 def aggregate_observation(history, run, program):
-    from .program import dependency_digests
-    from .decisions import authoritative, manuscript_audit, effective_outcome
-    dependencies = dependency_digests(program)
-    if not all(run.get(key) == value for key, value in dependencies.items()):
-        return
-    current = dict(run, validity='current')
-    if not authoritative(current):
-        return
-    history['outcomes'][effective_outcome(current, program.get('protocol'))] += 1
-    history['evidence_sum'] = f"{(int(history['evidence_sum'], 16) + observation_commitment(run)) % MODULUS:064x}"
-    history['artifact_count'] += bool(run.get('artifact_ref') or run.get('artifact_refs'))
-    audit = manuscript_audit([current], [], protocol=program.get('protocol'))
-    for check in audit['checks']:
-        if check['id'] in CHECKS and not check['ok']:
-            history['audit_failures'][check['id']] += 1
+    updated = _rb.call(
+        'research_aggregate_observation',
+        {'history': history, 'run': run, 'program': program},
+        sanitize=True,
+    )
+    history.clear()
+    history.update(updated)
 
 
 class ResearchHistoryRepository:
@@ -226,27 +178,5 @@ class ResearchHistoryRepository:
 
 def compact_observations(program):
     """Keep in-flight/cited evidence; archive by record or document pressure."""
-    from .program import normalize_run_evidence, normalize_program_fields, MAX_PROGRAM_BYTES
-    runs = normalize_run_evidence(program.get('runs'))
-
-    def pressured(rows):
-        # User source bytes have their own durable workspace owner; their size
-        # cannot force unrelated observation history out of the working window.
-        proposal = dict(program, runs=rows, source_files=[])
-        canonical = dict(proposal, **normalize_program_fields(proposal))
-        # Reserve the bounded scope aggregate and newly derived claim reasons;
-        # this is document headroom, not an execution/concurrency throttle.
-        return len(encoded(canonical)) > MAX_PROGRAM_BYTES - 4096
-
-    if len(runs) < ROLLOVER_RUNS and not pressured(runs):
-        return runs, []
-    refs = {ref for claim in program.get('claims') or [] for ref in claim.get('evidence_refs') or []}
-    retained, archived = list(runs), []
-    for run in runs:
-        if len(retained) <= WORKING_RUNS and not pressured(retained):
-            break
-        identities = {run['id'], run['task_id'], run['artifact_ref'], *run['artifact_refs']} - {''}
-        if run['execution_status'] == 'completed' and not refs.intersection(identities):
-            archived.append(run)
-            retained.remove(run)
+    retained, archived = _rb.call('research_compact_observations', {'program': program}, sanitize=True)
     return retained, archived

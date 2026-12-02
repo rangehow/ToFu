@@ -9,6 +9,8 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
+from lib.research import _rust_bridge as _rb
+
 ACTION_OUTPUT_TOKEN_CEILING = 8_000
 UNKNOWN_MODEL_CONTEXT_WINDOW = 32_000
 CONTEXT_SAFETY_RESERVE = 2048
@@ -24,27 +26,15 @@ def action_window(model: str) -> int:
 
 
 def output_budget(model: str) -> int:
-    return min(ACTION_OUTPUT_TOKEN_CEILING, max(512, action_window(model) // 8))
+    return int(_rb.call('research_output_budget_for_window', {'window': action_window(model)}))
 
 
 def project_workspace(workspace, action):
-    context = deepcopy(dict(workspace))
-    context.pop('publication', None)
-    context.pop('capability_bindings', None)  # sent once, outside workspace
-    omitted = []
-    if action not in {'manuscript', 'compile', 'publish'}:
-        context.pop('source_files', None)
-    for run in context.get('runs') or []:
-        for receipt in run.get('tool_receipts') or []:
-            if receipt.get('result_excerpt'):
-                receipt.pop('result_excerpt', None)
-                receipt['excerpt_omitted'] = True
-                omitted.append('historical_receipt_excerpts')
-    context['context_projection'] = {
-        'omitted': sorted(set(omitted)),
-        'note': 'Use recorded artifact references to inspect original evidence; omitted text is not verified.',
-    }
-    return context
+    return _rb.call(
+        'research_project_workspace',
+        {'workspace': workspace, 'action': str(action or '')},
+        sanitize=True,
+    )
 
 
 def admit_messages(messages, *, model, tools=None, max_output=None, input_limit=None):

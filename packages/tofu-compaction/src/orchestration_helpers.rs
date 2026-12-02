@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::common::{nonneg_finite, py_is_truthy, strict_int};
+use crate::common::{char_len, char_prefix, nonneg_finite, py_is_truthy, strict_int};
 use crate::layer2_helpers::summary_request_key_from_identity;
 
 const ESTIMATED_SOURCES: &[&str] = &["default_estimate", "qwen_default_estimate"];
@@ -648,13 +648,62 @@ pub fn methods_summarize_turn_blob(messages: &[Value], indices: &[usize]) -> Val
 }
 
 pub fn faithful_openclaw_plan(ctx_window: i64, reserve: i64, total: i64) -> Value {
+    faithful_openclaw_plan_full(ctx_window, reserve, total, None, 20_000, "", 0, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn faithful_openclaw_plan_full(
+    ctx_window: i64,
+    reserve: i64,
+    total: i64,
+    messages: Option<&[Value]>,
+    keep_recent: usize,
+    conv_id: &str,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+) -> Value {
     let threshold = (ctx_window - reserve).max(0);
-    json!({
+    let trigger = total > threshold;
+    let lid = if conv_id.is_empty() {
+        "?"
+    } else {
+        char_prefix(conv_id, 12)
+    };
+    let mut out = json!({
         "threshold": threshold,
-        "trigger": total > threshold,
+        "trigger": trigger,
         "prompt": "Summarize the earlier portion of this AI coding agent session into a compact entry so the agent can continue. IDENTIFIER PRESERVATION IS STRICT: reproduce every file path, opaque ID, symbol name, and error string EXACTLY — never paraphrase or invent identifiers. Cover the goal, what was done, key decisions, and what remains. Output only the summary.",
         "header": "[Compaction entry — earlier turns summarized (identifiers preserved)]",
-    })
+        "skipLog": format!("[OpenClaw] conv={lid} under threshold ({total}≤{threshold}) — skip"),
+    });
+    if trigger {
+        if let Some(msgs) = messages {
+            let sel = crate::methods::select_middle_turns(
+                msgs,
+                keep_recent,
+                1,
+                1,
+                cache_prefix_count,
+                ignore_cache_prefix,
+            );
+            let turns = sel
+                .get("turns")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let text = sel
+                .get("renderedText")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let usable = !turns.is_empty() && char_len(text) >= 400;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("turns".into(), Value::Array(turns));
+                obj.insert("renderedText".into(), Value::String(text.to_owned()));
+                obj.insert("usable".into(), Value::Bool(usable));
+            }
+        }
+    }
+    out
 }
 
 pub fn summary_codex_resolve_full(

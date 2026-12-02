@@ -26,13 +26,14 @@ from .generated_v2 import (
     MAX_OPERATION_BYTES,
 )
 
-import hashlib
+import base64
 import json
 import select
 import socket
 import time
 from contextlib import nullcontext
 
+from . import _ops_rust_bridge as _ops_bridge
 from ._loopback import _remaining, create_connection
 import struct
 from dataclasses import dataclass
@@ -394,18 +395,35 @@ def crc32c(data: bytes, crc: int = 0) -> int:
     return implementation(data, crc)
 
 
+def _b64(data: bytes | bytearray) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _call_wire(op: str, payload: dict[str, Any], **kwargs: Any) -> Any:
+    try:
+        return _ops_bridge.call(op, payload, **kwargs)
+    except _ops_bridge.RustRpcError as exc:
+        if exc.error_type == "StorageV2ProtocolError":
+            raise StorageV2ProtocolError(exc.message) from None
+        if exc.error_type == "StorageV2Error":
+            details = exc.extra.get("details") or {}
+            raise StorageV2Error(
+                int(details.get("status", -1)),
+                str(details.get("code") or "unknown"),
+                str(details.get("message") or ""),
+                bool(details.get("retryable", False)),
+            ) from None
+        raise
+
+
 def derive_auth_token(secret: bytes) -> bytes:
     """Derive the 32-byte Hello capability from the shared ASCII secret.
 
     Mirrors ``derive_auth_token`` in packages/tofu-db/src/daemon.rs; the
     daemon additionally requires 32..256 ASCII bytes for the secret itself.
     """
-    if not 32 <= len(secret) <= 256:
-        raise ValueError("storage.v2 secret must contain 32..256 bytes")
-    digest = hashlib.sha256()
-    digest.update(_AUTH_TOKEN_DOMAIN)
-    digest.update(secret)
-    return digest.digest()
+    res = _call_wire("tofu_db.derive_auth_token", {"secret_b64": _b64(secret)})
+    return base64.b64decode(res["token_b64"])
 
 
 # ── Canonical MessagePack subset encoder ────────────────────────────────
@@ -575,13 +593,12 @@ def _admit_request_text(operation: str, command_id: str | None) -> None:
     cannot tell from an availability failure: it would replay a request that
     can never succeed. Same bounds and wording as ``protocol.rs::validate_text``.
     """
-    for value, maximum, name in ((operation, MAX_OPERATION_BYTES, 'operation'),
-                                 (command_id, MAX_COMMAND_ID_BYTES, 'command ID')):
-        if value is None and name == 'command ID':
-            continue
-        encoded = value.encode('utf-8')
-        if not encoded or len(encoded) > maximum or b'\0' in encoded:
-            raise ValueError(f'invalid storage.v2 {name}')
+    _call_wire("tofu_db.admit_request_text", {
+        "operation": operation,
+        "command_id": command_id,
+        "max_operation_bytes": MAX_OPERATION_BYTES,
+        "max_command_id_bytes": MAX_COMMAND_ID_BYTES,
+    })
 
 
 def pack_frame(body: bytes) -> bytes:
@@ -660,12 +677,16 @@ class StorageV2Response:
         result = self.json()
         if not isinstance(result, dict) or '_storageCommitContract' not in result:
             return result
-        events = result.get('events')
-        if (result.get('_storageCommitContract') != COMMITTED_EVENTS_CONTRACT
-                or 'value' not in result or not isinstance(events, list)
-                or len(events) > MAX_COMMIT_NOTICE_KEYS
-                or not all(isinstance(event, dict) for event in events)):
-            raise StorageV2ProtocolError('Malformed committed-event envelope')
+        probe = {k: (None if k == 'value' else v) for k, v in result.items()}
+        _call_wire(
+            'tofu_db.validate_commit_envelope',
+            {
+                'envelope': probe,
+                'contract': COMMITTED_EVENTS_CONTRACT,
+                'max_keys': MAX_COMMIT_NOTICE_KEYS,
+            },
+            strict=False,
+        )
         return result['value']
 
     def raise_for_error(self) -> None:
@@ -695,14 +716,14 @@ class StorageV2Session:
         response_admission: Any = None,
         cancellation=None,
     ):
-        if (type(owner_id) is not int or not 0 < owner_id < 2**64
-                or (tenant_id is not None and (
-                    type(tenant_id) is not int or not 0 < tenant_id < 2**64))):
-            raise ValueError("storage.v2 owner/tenant IDs must be positive uint64 integers")
-        token = derive_auth_token(secret)
-        schemas = sorted(set(schema_ids))
-        if not schemas or any(type(value) is not int or not 0 < value < 2**32 for value in schemas):
-            raise ValueError("storage.v2 requires positive schema IDs")
+        hello_args = _call_wire("tofu_db.validate_hello_args", {
+            "owner_id": owner_id,
+            "tenant_id": tenant_id,
+            "schema_ids": list(schema_ids),
+            "secret_b64": _b64(secret),
+        })
+        token = base64.b64decode(hello_args["token_b64"])
+        schemas = hello_args["schemas"]
         self._owner_id = owner_id
         self._tenant_id = tenant_id
         self._counter = correlation_seed & 0xFFFFFFFF
@@ -735,21 +756,19 @@ class StorageV2Session:
                 acknowledgement = recv_frame(self._sock)
                 if cancellation is not None:
                     self._sock.settimeout(timeout)
-            if (acknowledgement.get(FIELD_KIND) != KIND_RESPONSE
-                    or acknowledgement.get(FIELD_CORRELATION_ID) != correlation):
-                raise StorageV2ProtocolError("storage.v2 hello acknowledgement mismatch")
-            status = acknowledgement.get(FIELD_STATUS, -1)
-            if status != 0:
-                raise StorageV2Error(
-                    status,
-                    acknowledgement.get(FIELD_ERROR_CODE) or "unknown",
-                    acknowledgement.get(FIELD_ERROR_MESSAGE) or "",
-                    bool(acknowledgement.get(FIELD_RETRYABLE)),
-                )
-            selected = acknowledgement.get(FIELD_SCHEMA_ID)
-            if type(selected) is not int or selected not in schemas:
-                raise StorageV2ProtocolError("storage.v2 hello selected an unoffered schema")
-            self.schema_id = selected
+            ack_corr = acknowledgement.get(FIELD_CORRELATION_ID)
+            ack = _call_wire("tofu_db.validate_hello_ack", {
+                "kind": acknowledgement.get(FIELD_KIND),
+                "correlation_b64": _b64(ack_corr) if isinstance(ack_corr, (bytes, bytearray)) else None,
+                "expected_correlation_b64": _b64(correlation),
+                "status": acknowledgement.get(FIELD_STATUS, -1),
+                "error_code": acknowledgement.get(FIELD_ERROR_CODE),
+                "error_message": acknowledgement.get(FIELD_ERROR_MESSAGE),
+                "retryable": acknowledgement.get(FIELD_RETRYABLE),
+                "schema_id": acknowledgement.get(FIELD_SCHEMA_ID),
+                "offered_schemas": schemas,
+            })
+            self.schema_id = int(ack["schema_id"])
         except BaseException:
             self.close()
             raise
@@ -872,8 +891,13 @@ class StorageV2Session:
         """
         frames, slots = self._request_frames(requests, deadline_unix_ms)
         send_capacity = self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
-        if (not frames or None in slots
-                or sum(len(frame) for _, frame in frames) > send_capacity):
+        if not frames or None in slots:
+            return None
+        plan = _call_wire("tofu_db.plan_request_segments", {
+            "frame_lengths": [len(frame) for _, frame in frames],
+            "send_capacity": int(send_capacity),
+        })
+        if not plan["fits_single_segment"]:
             return None
         self._sock.sendall(b"".join(frame for _, frame in frames))
         session = self
@@ -939,20 +963,18 @@ class StorageV2Session:
         from ._frame_body import ReceiveBuffer
         received = ReceiveBuffer(self._sock, _closed_receive)
         send_capacity = self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        plan = _call_wire("tofu_db.plan_request_segments", {
+            "frame_lengths": [len(frame) for _, frame in frames],
+            "send_capacity": int(send_capacity),
+        })
         responses: list[StorageV2Response] = []
-        start = 0
-        while start < len(frames):
-            end, size = start + 1, len(frames[start][1])
-            while end < len(frames) and size + len(frames[end][1]) <= send_capacity:
-                size += len(frames[end][1])
-                end += 1
+        for start, end in plan["segments"]:
             self._sock.sendall(b"".join(frame for _, frame in frames[start:end]))
             for correlation, _ in frames[start:end]:
                 responses.append(self._receive_response(
                     correlation, command_id=None,
                     read_frame=lambda before_payload: _recv_frame(
                         received.read_exact, before_payload=before_payload)))
-            start = end
         if not received.drained:
             raise StorageV2ProtocolError("storage.v2 peer sent bytes after the pipelined responses")
         return [None if slot is None else responses[slot] for slot in slots]
@@ -960,7 +982,6 @@ class StorageV2Session:
     def _receive_response(self, correlation: bytes, *, command_id: str | None,
                           read_frame: Any) -> StorageV2Response:
         response_payload = bytearray()
-        response_stream_id: bytes | None = None
         response_final = False
         response_chunks = 0
         admission = self._response_admission
@@ -994,69 +1015,60 @@ class StorageV2Session:
             reserved_bytes += frame_body_bytes
             admission.observe_frame("response", frame_body_bytes)
 
+        expected_corr_b64 = _b64(correlation)
+        expected_stream_b64: str | None = None
         try:
             while True:
                 message = read_frame(_admit_response_frame if admission is not None else None)
-                if message.get(FIELD_CORRELATION_ID) != correlation:
-                    raise StorageV2ProtocolError("storage.v2 response correlation mismatch")
-                if int(message.get(FIELD_SCHEMA_ID, 0)) != self.schema_id:
-                    raise StorageV2ProtocolError("storage.v2 response schema mismatch")
+                msg_corr = message.get(FIELD_CORRELATION_ID)
+                corr_b64 = _b64(msg_corr) if isinstance(msg_corr, (bytes, bytearray)) else None
+                raw_schema = message.get(FIELD_SCHEMA_ID, 0)
+                schema_val = int(raw_schema) if isinstance(raw_schema, (int, str)) else None
+                field_ids = list(message) if all(type(k) is int for k in message) else None
                 if message.get(FIELD_KIND) == KIND_RESPONSE_CHUNK:
-                    if set(message) != {
-                        FIELD_KIND,
-                        FIELD_PROTOCOL_VERSION,
-                        FIELD_CORRELATION_ID,
-                        FIELD_SCHEMA_ID,
-                        FIELD_PAYLOAD,
-                        FIELD_STREAM_ID,
-                        FIELD_CHUNK_INDEX,
-                        FIELD_FINAL,
-                    } or message.get(FIELD_PROTOCOL_VERSION) != PROTOCOL_VERSION:
-                        raise StorageV2ProtocolError("invalid storage.v2 response chunk fields")
                     chunk = message.get(FIELD_PAYLOAD)
                     stream_id = message.get(FIELD_STREAM_ID)
-                    if (
-                        response_final
-                        or not isinstance(chunk, bytes)
-                        or not 0 < len(chunk) <= MAX_BLOB_CHUNK_BYTES
-                        or not isinstance(stream_id, bytes)
-                        or len(stream_id) != 16
-                        or not any(stream_id)
-                        or int(message.get(FIELD_CHUNK_INDEX, -1)) != response_chunks
-                    ):
-                        raise StorageV2ProtocolError("invalid storage.v2 response chunk sequence")
-                    if response_stream_id is None:
-                        response_stream_id = stream_id
-                    elif stream_id != response_stream_id:
-                        raise StorageV2ProtocolError("storage.v2 response stream identity changed")
+                    raw_idx = message.get(FIELD_CHUNK_INDEX, -1)
+                    res = _call_wire("tofu_db.validate_response_chunk", {
+                        "correlation_b64": corr_b64,
+                        "expected_correlation_b64": expected_corr_b64,
+                        "schema_id": schema_val,
+                        "expected_schema_id": self.schema_id,
+                        "field_ids": field_ids,
+                        "protocol_version": message.get(FIELD_PROTOCOL_VERSION),
+                        "response_final": response_final,
+                        "chunk_is_bytes": isinstance(chunk, bytes),
+                        "chunk_len": len(chunk) if isinstance(chunk, (bytes, bytearray)) else 0,
+                        "stream_id_is_bytes": isinstance(stream_id, bytes),
+                        "stream_id_b64": _b64(stream_id) if isinstance(stream_id, bytes) else None,
+                        "expected_stream_id_b64": expected_stream_b64,
+                        "chunk_index": int(raw_idx) if isinstance(raw_idx, (int, str)) else -1,
+                        "expected_chunk_index": response_chunks,
+                        "final": message.get(FIELD_FINAL),
+                    })
+                    expected_stream_b64 = res["stream_id_b64"]
                     response_payload += chunk
-                    response_chunks += 1
-                    response_final = bool(message.get(FIELD_FINAL))
+                    response_chunks = int(res["next_chunk_index"])
+                    response_final = bool(res["final"])
                     continue
-                if message.get(FIELD_KIND) != KIND_RESPONSE:
-                    raise StorageV2ProtocolError("storage.v2 request answered by non-response")
-                if set(message) != {
-                    FIELD_KIND,
-                    FIELD_PROTOCOL_VERSION,
-                    FIELD_CORRELATION_ID,
-                    FIELD_SCHEMA_ID,
-                    FIELD_PAYLOAD,
-                    FIELD_STATUS,
-                    FIELD_ERROR_CODE,
-                    FIELD_ERROR_MESSAGE,
-                    FIELD_RETRYABLE,
-                } or message.get(FIELD_PROTOCOL_VERSION) != PROTOCOL_VERSION:
-                    raise StorageV2ProtocolError("invalid storage.v2 response fields")
-                if response_chunks:
-                    if (
-                        not response_final
-                        or int(message.get(FIELD_STATUS, -1)) != 0
-                        or message.get(FIELD_PAYLOAD) not in (b"", None)
-                        or message.get(FIELD_ERROR_CODE) is not None
-                        or message.get(FIELD_ERROR_MESSAGE) is not None
-                        or bool(message.get(FIELD_RETRYABLE))
-                    ):
-                        raise StorageV2ProtocolError("invalid storage.v2 streamed response terminator")
+                raw_status = message.get(FIELD_STATUS, -1)
+                frame_res = _call_wire("tofu_db.validate_response_frame", {
+                    "correlation_b64": corr_b64,
+                    "expected_correlation_b64": expected_corr_b64,
+                    "schema_id": schema_val,
+                    "expected_schema_id": self.schema_id,
+                    "kind": message.get(FIELD_KIND),
+                    "field_ids": field_ids,
+                    "protocol_version": message.get(FIELD_PROTOCOL_VERSION),
+                    "response_chunks": response_chunks,
+                    "response_final": response_final,
+                    "status": int(raw_status) if isinstance(raw_status, (int, str)) else -1,
+                    "payload_empty": message.get(FIELD_PAYLOAD) in (b"", None),
+                    "error_code_is_none": message.get(FIELD_ERROR_CODE) is None,
+                    "error_message_is_none": message.get(FIELD_ERROR_MESSAGE) is None,
+                    "retryable": message.get(FIELD_RETRYABLE),
+                })
+                if frame_res["use_streamed_payload"]:
                     message[FIELD_PAYLOAD] = response_payload
                 break
         finally:

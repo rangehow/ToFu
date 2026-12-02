@@ -716,6 +716,31 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         "channels.outbox.prepare_first_plan" => op_prepare_first_plan(payload),
         "channels.outbox.prepare_retry_updates" => op_prepare_retry_updates(payload),
         "channels.outbox.acknowledged_wechat_part" => op_acknowledged_wechat_part(payload),
+        "channels.outbox.transition_robot_texts" => op_transition_robot_texts(payload),
+        "channels.outbox.transition_robot_posted" => op_transition_robot_posted(payload),
+        "channels.outbox.robot_echo_match" => op_robot_echo_match(payload),
+        "channels.outbox.delivery_text_check" => op_delivery_text_check(payload),
+        "channels.outbox.transition_apply_delivery_text" => {
+            op_transition_apply_delivery_text(payload)
+        }
+        "channels.outbox.unbound_file_check" => op_unbound_file_check(payload),
+        "channels.outbox.transition_refuse_unbound_wechat" => {
+            op_transition_refuse_unbound_wechat(payload)
+        }
+        "channels.outbox.transition_with_notes" => op_transition_with_notes(payload),
+        "channels.outbox.transition_begin_part_submission" => {
+            op_transition_begin_part_submission(payload)
+        }
+        "channels.outbox.transition_apply_prepare" => op_transition_apply_prepare(payload),
+        "channels.outbox.plan_prepare_inputs" => op_plan_prepare_inputs(payload),
+        "channels.outbox.pick_history_query" => op_pick_history_query(payload),
+        "channels.outbox.transition_resume_wechat" => op_transition_resume_wechat(payload),
+        "channels.outbox.transition_resume_parts" => op_transition_resume_parts(payload),
+        "channels.outbox.plan_execute_pass" => op_plan_execute_pass(payload),
+        "channels.outbox.announce_draft_plan" => op_announce_draft_plan(payload),
+        "channels.outbox.announce_failure_plan" => op_announce_failure_plan(payload),
+        "channels.outbox.settle_flags" => op_settle_flags(payload),
+        "channels.outbox.part_send_action" => op_part_send_action(payload),
         _ => Err(RpcError::unknown_op(op)),
     }
 }
@@ -2348,4 +2373,718 @@ fn op_acknowledged_wechat_part(payload: &Value) -> Result<Value, RpcError> {
         }
     }
     Ok(json!({ "marker": Value::Null }))
+}
+
+fn op_transition_robot_texts(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    if rec.get("state").and_then(Value::as_str) != Some("sending") {
+        return Ok(json!({ "changed": false }));
+    }
+    let values: Vec<Value> = payload
+        .get("texts")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(|v| json!(py_str(v))).collect())
+        .unwrap_or_default();
+    if values.is_empty() {
+        rec.remove("robotTexts");
+    } else {
+        rec.insert("robotTexts".into(), Value::Array(values));
+    }
+    Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+}
+
+fn op_transition_robot_posted(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    if rec.get("state").and_then(Value::as_str) != Some("sending") {
+        return Ok(json!({ "changed": false }));
+    }
+    let values: Vec<Value> = payload
+        .get("message_ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(|v| json!(py_str(v))).collect())
+        .unwrap_or_default();
+    rec.insert("robotPosted".into(), Value::Array(values));
+    Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+}
+
+fn op_robot_echo_match(payload: &Value) -> Result<Value, RpcError> {
+    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+    let items = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let matched = items.iter().any(|item| {
+        item.get("robotTexts")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(text)))
+    });
+    Ok(json!({ "matched": matched }))
+}
+
+fn op_delivery_text_check(payload: &Value) -> Result<Value, RpcError> {
+    let rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let kind = rec
+        .get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ready = rec
+        .get("deliveryTextReady")
+        .map(is_py_truthy)
+        .unwrap_or(false);
+    let translate = matches!(
+        kind,
+        "router_receipt" | "router_content" | "router_progress" | "router_reply" | "router_status"
+    ) && !ready;
+    let item_text = rec.get("text").and_then(Value::as_str).unwrap_or("");
+    let authored = py_str_or_empty(rec.get("authoredText"));
+    let authored = if authored.is_empty() {
+        item_text.to_string()
+    } else {
+        authored
+    };
+    let conv_id = rec
+        .get("origin")
+        .and_then(|o| o.get("conversationId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Ok(json!({
+        "translate": translate,
+        "authored": authored,
+        "conversation_id": conv_id,
+    }))
+}
+
+fn op_transition_apply_delivery_text(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    if rec.get("state").and_then(Value::as_str) != Some("sending") {
+        return Ok(json!({ "changed": false }));
+    }
+    let item_text = rec.get("text").and_then(Value::as_str).unwrap_or("");
+    let authored = payload
+        .get("authored")
+        .and_then(Value::as_str)
+        .unwrap_or(item_text);
+    let translated = payload.get("translated").and_then(Value::as_str);
+    let merged = merge_translated_text(item_text, authored, translated);
+    rec.insert("text".into(), json!(merged));
+    rec.insert("deliveryTextReady".into(), json!(true));
+    Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+}
+
+fn op_unbound_file_check(payload: &Value) -> Result<Value, RpcError> {
+    let rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let thread = rec.get("thread").and_then(Value::as_str).unwrap_or("");
+    if !thread.starts_with("wechat:") {
+        return Ok(json!({ "unbound": false, "draft_source_id": Value::Null }));
+    }
+    let kind = rec
+        .get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if rec
+        .get("degradedAttachments")
+        .map(is_py_truthy)
+        .unwrap_or(false)
+        || kind == "attachment_notice"
+    {
+        return Ok(json!({ "unbound": true, "draft_source_id": Value::Null }));
+    }
+    if kind == "draft_notice" {
+        if payload.get("has_source").and_then(Value::as_bool) == Some(true) {
+            let source = payload.get("source_record").filter(|v| !v.is_null());
+            let unbound = match source {
+                None => true,
+                Some(s) => {
+                    s.get("attachments").map(is_py_truthy).unwrap_or(false)
+                        || s.get("degradedAttachments")
+                            .map(is_py_truthy)
+                            .unwrap_or(false)
+                }
+            };
+            return Ok(json!({ "unbound": unbound, "draft_source_id": Value::Null }));
+        }
+        let ik = rec
+            .get("idempotencyKey")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let src_id = ik.strip_prefix("draft-notice:").unwrap_or(ik);
+        return Ok(json!({ "unbound": false, "draft_source_id": src_id }));
+    }
+    Ok(json!({ "unbound": false, "draft_source_id": Value::Null }))
+}
+
+fn op_transition_refuse_unbound_wechat(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    if rec.get("state").and_then(Value::as_str) != Some("queued") {
+        return Ok(json!({ "changed": false }));
+    }
+    rec.insert("state".into(), json!("failed"));
+    rec.insert("error".into(), json!("unsupported_target"));
+    rec.insert(
+        "errorDetail".into(),
+        json!("微信 needs a new inbound message before this file can be sent"),
+    );
+    Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+}
+
+fn op_transition_with_notes(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    if rec.get("state").and_then(Value::as_str) != Some("sending")
+        || rec
+            .get("attachmentNotesAdded")
+            .map(is_py_truthy)
+            .unwrap_or(false)
+    {
+        return Ok(json!({ "changed": false }));
+    }
+    let notes: Vec<String> = rec
+        .get("attachmentNotes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+        .unwrap_or_default();
+    if notes.is_empty() {
+        return Ok(json!({ "changed": false }));
+    }
+    let base_text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| rec.get("text").and_then(Value::as_str))
+        .unwrap_or("");
+    rec.insert(
+        "text".into(),
+        json!(format!("{}\n\n{}", base_text.trim_end(), notes.join("\n"))),
+    );
+    rec.insert("attachmentNotesAdded".into(), json!(true));
+    Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+}
+
+fn op_transition_begin_part_submission(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let claim = payload.get("claim").and_then(Value::as_str);
+    let index = py_int_or_zero(payload.get("index"));
+    let nonce = payload.get("nonce").and_then(Value::as_str).unwrap_or("");
+    if rec.get("state").and_then(Value::as_str) != Some("sending")
+        || rec.get("partClaim").and_then(Value::as_str) != claim
+    {
+        return Ok(json!({ "changed": false }));
+    }
+    if index == TEXT_INDEX {
+        let mut tp = rec
+            .get("textPart")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut m = Map::new();
+                m.insert("state".into(), json!("pending"));
+                m
+            });
+        let tp_val = Value::Object(tp.clone());
+        if !part_unsent(&tp_val) || tp.get("submission").map(is_py_truthy).unwrap_or(false) {
+            return Ok(json!({ "changed": false }));
+        }
+        tp.insert("submission".into(), json!(nonce));
+        rec.insert("textPart".into(), Value::Object(tp));
+    } else if let Some(atts) = rec.get_mut("attachments").and_then(Value::as_array_mut) {
+        let Some(part) = atts.get_mut(index as usize) else {
+            return Ok(json!({ "changed": false }));
+        };
+        if !part_unsent(part) || part.get("submission").map(is_py_truthy).unwrap_or(false) {
+            return Ok(json!({ "changed": false }));
+        }
+        if let Some(pobj) = part.as_object_mut() {
+            pobj.insert("submission".into(), json!(nonce));
+        }
+    } else {
+        return Ok(json!({ "changed": false }));
+    }
+    Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+}
+
+fn op_transition_apply_prepare(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    if rec.get("state").and_then(Value::as_str) != Some("sending") {
+        return Ok(json!({ "changed": false }));
+    }
+    let first = payload
+        .get("first")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if first {
+        if rec.contains_key("partOrder") {
+            return Ok(json!({ "changed": false }));
+        }
+        rec.insert(
+            "attachments".into(),
+            payload.get("records").cloned().unwrap_or_else(|| json!([])),
+        );
+        rec.insert(
+            "partOrder".into(),
+            payload.get("order").cloned().unwrap_or_else(|| json!([])),
+        );
+        rec.insert(
+            "attachmentNotes".into(),
+            payload.get("notes").cloned().unwrap_or_else(|| json!([])),
+        );
+        return Ok(json!({ "changed": true, "record": Value::Object(rec) }));
+    }
+    let updates = payload
+        .get("updates")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut changed = false;
+    if let Some(atts) = rec.get_mut("attachments").and_then(Value::as_array_mut) {
+        for (k, fields) in updates {
+            let Ok(idx) = k.parse::<usize>() else {
+                continue;
+            };
+            if let Some(part) = atts.get_mut(idx) {
+                if part_unsent(part) {
+                    if let (Some(pobj), Some(fobj)) = (part.as_object_mut(), fields.as_object()) {
+                        for (fk, fv) in fobj {
+                            pobj.insert(fk.clone(), fv.clone());
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+    } else {
+        Ok(json!({ "changed": false }))
+    }
+}
+
+fn op_plan_prepare_inputs(payload: &Value) -> Result<Value, RpcError> {
+    let rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let first = !rec.contains_key("partOrder");
+    let thread = rec.get("thread").and_then(Value::as_str).unwrap_or("");
+    let channel = ThreadKey::parse(thread)?.channel;
+    let records = rec
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let rendition_sources: HashSet<String> = channels_contract()["x-dxAttachments"]["renditionSources"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut pending_copies: HashSet<usize> = HashSet::new();
+    for r in records {
+        if let Some(ro) = r.get("renditionOf").and_then(Value::as_u64) {
+            if part_unsent(r) {
+                pending_copies.insert(ro as usize);
+            }
+        }
+    }
+    let mut tasks = Vec::new();
+    for (idx, r) in records.iter().enumerate() {
+        if r.get("renditionOf").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let name = r.get("name").and_then(Value::as_str).unwrap_or("");
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let wants_copies =
+            (channel == "dx" && first && rendition_sources.contains(&ext)) || pending_copies.contains(&idx);
+        let unsent = part_unsent(r);
+        if unsent || wants_copies {
+            tasks.push(json!({
+                "index": idx,
+                "unsent": unsent,
+                "wants_copies": wants_copies,
+            }));
+        }
+    }
+    Ok(json!({ "first": first, "channel": channel, "tasks": tasks }))
+}
+
+fn op_pick_history_query(payload: &Value) -> Result<Value, RpcError> {
+    let rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let atts = rec
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut min_accepted: Option<i64> = None;
+    for r in atts {
+        if r.get("acked").map(is_py_truthy).unwrap_or(false)
+            && r.get("state").and_then(Value::as_str) == Some("pending")
+        {
+            let ext = py_str_or_empty(r.get("externalId"));
+            if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(v) = ext.parse::<i64>() {
+                    min_accepted = Some(min_accepted.map_or(v, |m| m.min(v)));
+                }
+            }
+        }
+    }
+    if let Some(floor) = min_accepted {
+        Ok(json!({ "kind": "from", "external_id": floor.to_string(), "floor": floor }))
+    } else {
+        Ok(json!({
+            "kind": "since",
+            "since_ms": py_int_or_zero(rec.get("attemptAtMs")),
+            "floor": Value::Null,
+        }))
+    }
+}
+
+fn op_transition_resume_wechat(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+    let expected_claim = payload.get("expected_claim").and_then(Value::as_str);
+    let now = py_int_or_zero(payload.get("now_ms"));
+    if !matches!(state, "sending" | "unknown")
+        || rec.get("partClaim").and_then(Value::as_str) != expected_claim
+    {
+        return Ok(json!({ "changed": false }));
+    }
+    for p in item_parts(&rec) {
+        if part_unsent(&p)
+            && (p.get("submission").map(is_py_truthy).unwrap_or(false)
+                || p.get("attempted").map(is_py_truthy).unwrap_or(false))
+        {
+            return Ok(json!({ "changed": false }));
+        }
+    }
+    rec.insert("state".into(), json!("queued"));
+    rec.insert("error".into(), Value::Null);
+    rec.remove("partClaim");
+    if py_int_or_zero(rec.get("queuedAtMs")) == 0 {
+        rec.insert("queuedAtMs".into(), json!(now));
+    }
+    Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+}
+
+fn op_transition_resume_parts(payload: &Value) -> Result<Value, RpcError> {
+    let mut rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+    let now = py_int_or_zero(payload.get("now_ms"));
+    if !matches!(state, "sending" | "unknown") || !item_blocks(&rec) {
+        return Ok(json!({ "changed": false }));
+    }
+    rec.insert("state".into(), json!("queued"));
+    if py_int_or_zero(rec.get("queuedAtMs")) == 0 {
+        rec.insert("queuedAtMs".into(), json!(now));
+    }
+    Ok(json!({ "changed": true, "record": Value::Object(rec) }))
+}
+
+fn op_plan_execute_pass(payload: &Value) -> Result<Value, RpcError> {
+    let items = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut order: Vec<String> = Vec::new();
+    let mut by_thread: HashMap<String, Vec<(i64, String, usize)>> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        let thread = item
+            .get("thread")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let seq = py_int_or_zero(item.get("queueSeq"));
+        if !by_thread.contains_key(&thread) {
+            order.push(thread.clone());
+        }
+        by_thread.entry(thread).or_default().push((seq, id, idx));
+    }
+    let mut groups: Vec<Value> = Vec::new();
+    for thread in order {
+        let mut entries = by_thread.remove(&thread).unwrap_or_default();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let indices: Vec<usize> = entries
+            .into_iter()
+            .filter(|(_, _, idx)| {
+                let st = items[*idx]
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                !matches!(st, "draft" | "failed")
+            })
+            .map(|(_, _, idx)| idx)
+            .collect();
+        if !indices.is_empty() {
+            groups.push(json!(indices));
+        }
+    }
+    Ok(json!({ "groups": groups }))
+}
+
+fn op_announce_draft_plan(payload: &Value) -> Result<Value, RpcError> {
+    let rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let command_chat = payload
+        .get("command_chat")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let thread_title = payload
+        .get("thread_title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let thread = rec.get("thread").and_then(Value::as_str).unwrap_or("");
+    let channel = ThreadKey::parse(thread)?.channel;
+    let binding = rec.get("attachmentBinding").filter(|v| !v.is_null());
+    let has_atts = rec.get("attachments").map(is_py_truthy).unwrap_or(false);
+    if command_chat.is_empty()
+        || (channel == "wechat" && has_atts && binding.is_none())
+        || (binding.is_some() && ThreadKey::parse(command_chat)?.channel != channel)
+    {
+        return Ok(json!({ "enqueue": false }));
+    }
+    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+    let text = crate::channels::delivery::draft_notice_text(&Value::Object(rec.clone()), thread_title);
+    let origin = rec.get("origin");
+    Ok(json!({
+        "enqueue": true,
+        "target": command_chat,
+        "text": text,
+        "idempotency_key": format!("draft-notice:{id}"),
+        "required_binding": binding.cloned().unwrap_or(Value::Null),
+        "origin": {
+            "kind": "draft_notice",
+            "conversationId": py_str_or_empty(origin.and_then(|o| o.get("conversationId"))),
+            "turnId": py_str_or_empty(origin.and_then(|o| o.get("turnId"))),
+        },
+    }))
+}
+
+fn op_announce_failure_plan(payload: &Value) -> Result<Value, RpcError> {
+    let rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let has_failed = rec
+        .get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|atts| {
+            atts.iter()
+                .any(|r| r.get("state").and_then(Value::as_str) == Some("failed"))
+        });
+    if !has_failed {
+        return Ok(json!({ "enqueue": false }));
+    }
+    let thread = rec.get("thread").and_then(Value::as_str).unwrap_or("");
+    let tk = ThreadKey::parse(thread)?;
+    let account = payload.get("account").filter(|v| !v.is_null());
+    let binding = rec.get("attachmentBinding").filter(|v| !v.is_null());
+    if tk.channel == "wechat" {
+        let has_login = account
+            .and_then(|a| a.get("login"))
+            .map(is_py_truthy)
+            .unwrap_or(false);
+        if binding.is_none()
+            || has_login
+            || !attachment_binding_matches(account, &Value::Object(rec.clone()))
+        {
+            return Ok(json!({ "enqueue": false }));
+        }
+    }
+    let fallback_chat = payload
+        .get("notice_command_chat")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let target = if is_command_chat(thread, account) {
+        thread.to_string()
+    } else {
+        fallback_chat.to_string()
+    };
+    if target.is_empty() || (tk.channel == "wechat" && ThreadKey::parse(&target)?.channel != "wechat") {
+        return Ok(json!({ "enqueue": false }));
+    }
+    let title = payload
+        .get("thread_title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+    let origin = rec.get("origin");
+    Ok(json!({
+        "enqueue": true,
+        "target": target,
+        "text": attachment_failure_text(rec, title),
+        "idempotency_key": format!("attachment-notice:{id}"),
+        "required_binding": if tk.channel == "wechat" {
+            binding.cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+        "origin": {
+            "kind": "attachment_notice",
+            "conversationId": py_str_or_empty(origin.and_then(|o| o.get("conversationId"))),
+            "turnId": py_str_or_empty(origin.and_then(|o| o.get("turnId"))),
+        },
+    }))
+}
+
+fn op_settle_flags(payload: &Value) -> Result<Value, RpcError> {
+    let rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let moved = payload
+        .get("changed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+    let err = rec.get("error").and_then(Value::as_str).unwrap_or("");
+    let unconfirmed = moved && state == "unknown" && UNCONFIRMED.contains(&err);
+    let announce_failure = moved && state == "failed";
+    let report_fault = state == "failed"
+        || (state == "unknown" && item_blocks(rec))
+        || unconfirmed
+        || (moved && err == "delivery_unconfirmed");
+    Ok(json!({
+        "unconfirmed": unconfirmed,
+        "announce_failure": announce_failure,
+        "report_fault": report_fault,
+    }))
+}
+
+fn op_part_send_action(payload: &Value) -> Result<Value, RpcError> {
+    let rec = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let index = py_int_or_zero(payload.get("index"));
+    let claim = payload.get("claim").and_then(Value::as_str);
+    let result = payload.get("result");
+    let rec_state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+    let rec_claim = rec.get("partClaim").and_then(Value::as_str);
+    let parts = item_parts(rec);
+    let saved = parts.get((index + 1) as usize);
+    let mut remember_echo = Value::Null;
+    if let Some(res) = result {
+        let ext = py_str_or_empty(res.get("externalId"));
+        let cid = py_str_or_empty(res.get("clientId"));
+        if res.get("ok").map(is_py_truthy).unwrap_or(false) {
+            if let Some(sp) = saved {
+                let saved_ext = sp.get("externalId").and_then(Value::as_str).unwrap_or("");
+                let expected_ext = if ext.is_empty() { None } else { Some(ext.as_str()) };
+                let saved_ext_opt = if saved_ext.is_empty() { None } else { Some(saved_ext) };
+                if saved_ext_opt == expected_ext
+                    && (sp.get("state").and_then(Value::as_str) == Some("sent")
+                        || sp.get("acked").map(is_py_truthy).unwrap_or(false))
+                {
+                    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+                    let marker = if index == TEXT_INDEX {
+                        id.to_string()
+                    } else {
+                        part_marker(id, index)
+                    };
+                    let channel = ThreadKey::parse(
+                        rec.get("thread").and_then(Value::as_str).unwrap_or(""),
+                    )?
+                    .channel;
+                    remember_echo = json!({
+                        "channel": channel,
+                        "marker": marker,
+                        "external_id": if ext.is_empty() { Value::Null } else { json!(ext) },
+                        "client_id": if cid.is_empty() { Value::Null } else { json!(cid) },
+                    });
+                }
+            }
+        }
+    }
+    if index == TEXT_INDEX && rec_state == "sending" && rec_claim != claim {
+        return Ok(json!({ "remember_echo": remember_echo, "next": "return" }));
+    }
+    if let Some(res) = result {
+        if let Some((code, retry)) = deferral_of(res) {
+            return Ok(json!({
+                "remember_echo": remember_echo,
+                "next": if claim.is_some() { "return" } else { "defer" },
+                "defer_code": code,
+                "retry_after_ms": retry,
+            }));
+        }
+    }
+    if index == TEXT_INDEX {
+        let st = saved
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let next = if st == "failed" {
+            "abandon_break"
+        } else if st != "sent" {
+            "break"
+        } else {
+            "continue"
+        };
+        return Ok(json!({ "remember_echo": remember_echo, "next": next }));
+    }
+    let next = if saved.is_some_and(part_unsent) {
+        "break"
+    } else {
+        "continue"
+    };
+    Ok(json!({ "remember_echo": remember_echo, "next": next }))
 }

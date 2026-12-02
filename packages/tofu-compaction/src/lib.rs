@@ -33,6 +33,11 @@ pub mod summary_evidence;
 pub mod summary_failure;
 pub mod summary_policy;
 pub mod tokens;
+pub mod wave2_admission_resume;
+pub mod wave2_budget;
+pub mod wave2_compact;
+pub mod wave2_steps_misc;
+pub mod wave2_summary_routing;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -306,5 +311,61 @@ mod tests {
 
         let steps = pipeline_resume::layer1_default_steps(None, true, true);
         assert_eq!(steps.as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn step_and_method_plans_emit_structured_logs() {
+        let mut st = rpc::RpcState::new();
+        let msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "reasoning_content": "r".repeat(200), "content": "a".repeat(2500)}),
+            json!({"role": "tool", "name": "read_files", "content": "File: a.py\n".to_owned() + &"x".repeat(3000)}),
+            json!({"role": "tool", "name": "read_files", "content": "File: a.py\nlatest"}),
+            json!({"role": "user", "content": "q2"}),
+            json!({"role": "assistant", "reasoning_content": "r2", "content": "done"}),
+        ];
+
+        let st_plan = rpc::dispatch_op(
+            &mut st,
+            "step_plan_strip_thinking",
+            &json!({"messages": msgs, "thinking_hot_tail": 1, "ignore_cache_prefix": true, "conv_id": "conv-1"}),
+        )
+        .unwrap();
+        assert_eq!(st_plan["logLevel"], "info");
+        assert!(st_plan["logMessage"]
+            .as_str()
+            .unwrap()
+            .contains("[L1-think]"));
+
+        let dedup = rpc::dispatch_op(
+            &mut st,
+            "methods_plan_latest_state_dedup",
+            &json!({"messages": msgs, "micro_hot_tail": 1, "ignore_cache_prefix": true, "conv_id": "conv-1"}),
+        )
+        .unwrap();
+        assert_eq!(dedup["logLevel"], "info");
+        assert!(dedup["logMessage"].as_str().unwrap().contains("[M1-dedup]"));
+
+        let oc_prune = rpc::dispatch_op(
+            &mut st,
+            "methods_plan_prune_opencode",
+            &json!({"messages": msgs, "ignore_cache_prefix": true, "conv_id": "conv-1"}),
+        )
+        .unwrap();
+        assert_eq!(oc_prune["logLevel"], "debug");
+        assert!(oc_prune["logMessage"]
+            .as_str()
+            .unwrap()
+            .contains("[OCprune]"));
+
+        let drop_p = rpc::dispatch_op(
+            &mut st,
+            "methods_plan_drop_turns",
+            &json!({"messages": msgs, "turns": [[1, 5]], "ignore_cache_prefix": true, "conv_id": "conv-1"}),
+        )
+        .unwrap();
+        assert_eq!(drop_p["logLevel"], "info");
+        assert!(drop_p["logMessage"].as_str().unwrap().contains("[Editor]"));
     }
 }

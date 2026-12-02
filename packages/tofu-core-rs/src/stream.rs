@@ -15,6 +15,7 @@
 mod anthropic;
 mod errors;
 mod framer;
+mod gemini;
 mod pattern;
 mod py;
 mod reasoning;
@@ -34,6 +35,7 @@ pub use usage::Normalized;
 use anthropic::AnthropicTranslator;
 use errors::{handle_sse_error, ErrorContext, Flow, Stop};
 use framer::Frame;
+use gemini::GeminiTranslator;
 use py::truthy;
 use responses::ResponsesTranslator;
 
@@ -47,6 +49,7 @@ enum Translator {
     Chat,
     Anthropic(Box<AnthropicTranslator>),
     Responses(Box<ResponsesTranslator>),
+    Gemini(Box<GeminiTranslator>),
 }
 
 const MAX_CONSECUTIVE_PARSE_ERRORS: u32 = 10;
@@ -186,6 +189,7 @@ impl StreamParser {
             Protocol::OpenAi => Translator::Chat,
             Protocol::Anthropic => Translator::Anthropic(Box::default()),
             Protocol::Responses => Translator::Responses(Box::default()),
+            Protocol::Gemini => Translator::Gemini(Box::default()),
         };
         let mut accumulator = Accumulator::new(model, trace_id, translator);
         accumulator.max_tokens = max_tokens.unwrap_or(0);
@@ -427,6 +431,7 @@ pub fn parse_request(
         Protocol::OpenAi => Translator::Chat,
         Protocol::Anthropic => Translator::Anthropic(Box::default()),
         Protocol::Responses => Translator::Responses(Box::default()),
+        Protocol::Gemini => Translator::Gemini(Box::default()),
     };
     let mut accumulator = Accumulator::new(model, trace_id, translator);
     accumulator.max_tokens = max_tokens.unwrap_or(0);
@@ -612,6 +617,7 @@ impl Accumulator {
         let items = match &mut self.translator {
             Translator::Anthropic(translator) => translator.translate(event)?,
             Translator::Responses(translator) => translator.translate(event)?,
+            Translator::Gemini(translator) => translator.translate(event)?,
             Translator::Chat => unreachable!("chat payloads are not translated"),
         };
         for item in items {
@@ -996,6 +1002,7 @@ impl Accumulator {
             Translator::Chat => false,
             Translator::Anthropic(translator) => translator.is_block_stopped(slot_i64),
             Translator::Responses(translator) => translator.is_slot_completed(slot_i64),
+            Translator::Gemini(translator) => translator.is_slot_closed(upstream_idx),
         }
     }
 
@@ -1146,6 +1153,7 @@ impl Accumulator {
         let usage = self.usage.take().unwrap_or_default();
         let model_refusal = match &self.translator {
             Translator::Anthropic(translator) => translator.model_refusal.clone(),
+            Translator::Gemini(translator) => translator.model_refusal.clone(),
             _ => None,
         };
         let normalized = usage::normalize_usage(&usage)?;

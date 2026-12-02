@@ -25,14 +25,16 @@ pub enum Protocol {
     OpenAi,
     Anthropic,
     Responses,
+    Gemini,
 }
 
 impl Protocol {
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "openai" => Some(Self::OpenAi),
-            "anthropic" => Some(Self::Anthropic),
-            "responses" => Some(Self::Responses),
+        match name.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai_chat" | "chat" => Some(Self::OpenAi),
+            "anthropic" | "anthropic_messages" => Some(Self::Anthropic),
+            "responses" | "openai_responses" => Some(Self::Responses),
+            "gemini" | "google" | "google_gemini" | "gemini_native" => Some(Self::Gemini),
             _ => None,
         }
     }
@@ -640,15 +642,296 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
     Ok(out)
 }
 
+// ── Google Gemini (`streamGenerateContent?alt=sse`) ────────────────────────
+
+fn sanitize_gemini_schema(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "$schema" | "$id" | "additionalProperties" | "strict" | "title" | "default"
+                ) {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_gemini_schema(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_gemini_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+fn gemini_text_from_content(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut buf = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    buf.push_str(text);
+                }
+            }
+            buf
+        }
+        _ => String::new(),
+    }
+}
+
+fn to_gemini(body: &Msg) -> Result<Msg> {
+    let messages = body["messages"].as_array().expect("canonical messages");
+    let mut out = Msg::new();
+    let mut system_parts: Vec<Value> = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+    let mut call_id_to_name: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for message in messages {
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        let text = gemini_text_from_content(message.get("content"));
+        match role {
+            "system" | "developer" => {
+                if !py_blank(&text) {
+                    system_parts.push(json!({"text": text}));
+                }
+            }
+            "user" => {
+                let text = if text.is_empty() {
+                    "[empty message]".to_owned()
+                } else {
+                    text
+                };
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{"text": text}],
+                }));
+            }
+            "assistant" => {
+                let mut parts: Vec<Value> = Vec::new();
+                if !py_blank(&text) {
+                    parts.push(json!({"text": text}));
+                }
+                if let Some(Value::Array(calls)) = message.get("tool_calls") {
+                    for call in calls {
+                        let id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                        let function = call.get("function").cloned().unwrap_or_else(|| json!({}));
+                        let name = function
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if !id.is_empty() && !name.is_empty() {
+                            call_id_to_name.insert(id.to_owned(), name.clone());
+                        }
+                        let args = match function.get("arguments") {
+                            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                                .ok()
+                                .filter(Value::is_object)
+                                .unwrap_or_else(|| json!({})),
+                            Some(val @ Value::Object(_)) => val.clone(),
+                            _ => json!({}),
+                        };
+                        let mut fc = json!({"name": name, "args": args});
+                        if !id.is_empty() {
+                            fc["id"] = json!(id);
+                        }
+                        parts.push(json!({"functionCall": fc}));
+                    }
+                }
+                if parts.is_empty() {
+                    parts.push(json!({"text": "[empty response]"}));
+                }
+                contents.push(json!({
+                    "role": "model",
+                    "parts": parts,
+                }));
+            }
+            "tool" => {
+                let call_id = message
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let name = call_id_to_name
+                    .get(call_id)
+                    .cloned()
+                    .or_else(|| {
+                        message
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "tool".to_owned());
+                let mut fr = json!({
+                    "name": name,
+                    "response": {"output": text},
+                });
+                if !call_id.is_empty() {
+                    fr["id"] = json!(call_id);
+                }
+                let part = json!({"functionResponse": fr});
+                let merged_into_last = contents.last_mut().is_some_and(|last| {
+                    last.get("role").and_then(Value::as_str) == Some("user")
+                        && last
+                            .get("parts")
+                            .and_then(Value::as_array)
+                            .is_some_and(|p| {
+                                p.first()
+                                    .is_some_and(|x| x.get("functionResponse").is_some())
+                            })
+                });
+                if merged_into_last {
+                    if let Some(parts) = contents
+                        .last_mut()
+                        .and_then(|last| last.get_mut("parts"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        parts.push(part);
+                    }
+                } else {
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [part],
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !system_parts.is_empty() {
+        out.insert(
+            "systemInstruction".to_owned(),
+            json!({"parts": system_parts}),
+        );
+    }
+    out.insert("contents".to_owned(), Value::Array(contents));
+
+    if let Some(Value::Array(tools)) = body.get("tools").filter(|t| truthy(Some(t))) {
+        let mut decls = Vec::new();
+        for tool in tools {
+            let Some(function) = tool.get("function").filter(|f| truthy(Some(f))) else {
+                continue;
+            };
+            let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let mut decl = Map::new();
+            decl.insert("name".to_owned(), json!(name));
+            if let Some(desc) = function.get("description").and_then(Value::as_str) {
+                decl.insert("description".to_owned(), json!(desc));
+            }
+            if let Some(params) = function.get("parameters") {
+                decl.insert("parameters".to_owned(), sanitize_gemini_schema(params));
+            }
+            decls.push(Value::Object(decl));
+        }
+        if !decls.is_empty() {
+            out.insert("tools".to_owned(), json!([{"functionDeclarations": decls}]));
+        }
+    }
+
+    let mut gen_cfg = Map::new();
+    if let Some(max_tok) = body.get("max_tokens") {
+        gen_cfg.insert("maxOutputTokens".to_owned(), max_tok.clone());
+    }
+    if let Some(temp) = body.get("temperature") {
+        gen_cfg.insert("temperature".to_owned(), temp.clone());
+    }
+    if let Some(top_p) = body.get("top_p") {
+        gen_cfg.insert("topP".to_owned(), top_p.clone());
+    }
+    if let Some(top_k) = body.get("top_k") {
+        gen_cfg.insert("topK".to_owned(), top_k.clone());
+    }
+    if let Some(stop) = body.get("stop_sequences").or_else(|| body.get("stop")) {
+        gen_cfg.insert("stopSequences".to_owned(), stop.clone());
+    }
+    if let Some(effort) = body
+        .get("reasoning_effort")
+        .or_else(|| body.get("effort"))
+        .and_then(Value::as_str)
+    {
+        let budget = match effort.to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(0),
+            "minimal" | "low" => Some(1024),
+            "medium" => Some(8192),
+            "high" | "max" => Some(24576),
+            _ => None,
+        };
+        if let Some(budget) = budget {
+            gen_cfg.insert(
+                "thinkingConfig".to_owned(),
+                json!({"includeThoughts": budget > 0, "thinkingBudget": budget}),
+            );
+        }
+    } else if let Some(Value::Object(thinking)) = body.get("thinking") {
+        if thinking.get("type").and_then(Value::as_str) == Some("enabled") {
+            let budget = thinking
+                .get("budget_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(8192);
+            gen_cfg.insert(
+                "thinkingConfig".to_owned(),
+                json!({"includeThoughts": true, "thinkingBudget": budget}),
+            );
+        }
+    }
+    if !gen_cfg.is_empty() {
+        out.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
+    }
+    Ok(out)
+}
+
+fn gemini_stream_url(base: &str, model: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.contains(":streamGenerateContent") {
+        if trimmed.contains("alt=sse") {
+            trimmed.to_owned()
+        } else if trimmed.contains('?') {
+            format!("{trimmed}&alt=sse")
+        } else {
+            format!("{trimmed}?alt=sse")
+        }
+    } else {
+        let model_path = model.strip_prefix("models/").unwrap_or(model);
+        if trimmed.ends_with("/v1beta") || trimmed.ends_with("/v1") || trimmed.ends_with("/v1alpha")
+        {
+            format!("{trimmed}/models/{model_path}:streamGenerateContent?alt=sse")
+        } else {
+            format!("{trimmed}/v1beta/models/{model_path}:streamGenerateContent?alt=sse")
+        }
+    }
+}
+
 // ── prepare + seal ─────────────────────────────────────────────────────────
 
 fn sent_tool_names(payload: &Msg) -> Vec<String> {
     match payload.get("tools") {
-        Some(Value::Array(tools)) => tools
-            .iter()
-            .filter_map(tool_name)
-            .map(str::to_owned)
-            .collect(),
+        Some(Value::Array(tools)) => {
+            let mut names: Vec<String> = tools
+                .iter()
+                .filter_map(tool_name)
+                .map(str::to_owned)
+                .collect();
+            if names.is_empty() {
+                for group in tools {
+                    if let Some(decls) = group.get("functionDeclarations").and_then(Value::as_array)
+                    {
+                        for decl in decls {
+                            if let Some(n) = decl.get("name").and_then(Value::as_str) {
+                                if !n.is_empty() {
+                                    names.push(n.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            names
+        }
         _ => Vec::new(),
     }
 }
@@ -659,6 +942,7 @@ impl Protocol {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
             Self::Responses => "responses",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -758,6 +1042,15 @@ pub fn prepare(mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Resu
                 format!("{base}/responses"),
                 headers,
             )
+        }
+        Protocol::Gemini => {
+            let url = gemini_stream_url(base, &model);
+            let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+            if !api_key.is_empty() {
+                headers.push(("x-goog-api-key".to_owned(), api_key.to_owned()));
+            }
+            headers.extend(extra);
+            (to_gemini(&body)?, url, headers)
         }
     };
     merge_affinity_headers(

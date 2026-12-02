@@ -1,35 +1,23 @@
-"""In-memory file tree and the deterministic archive writer (README §2).
-
-Entry points: ``Tree`` (entries keyed by archive path, with symlink-aware
-parent resolution for merged-/usr userlands), ``Tree.import_tar`` and
-``Tree.import_dir`` (sources), ``write_archive`` (tar + ``.manifest.json`` +
-``gzip -n -9``), ``canonical_json``. Content lives in files on disk: either
-the staged source file itself or a content-addressed copy in a blob store.
-Dependencies: stdlib, the ``gzip`` executable.
-"""
+"""In-memory file tree and deterministic archive writer (README §2)."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 import hashlib
-import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
-import stat
-import subprocess
 import tarfile
 import tempfile
 
+from .elf import _call_rust
+
 MANIFEST_NAME = '.manifest.json'
 MANIFEST_FORMAT = 1
-# A gzip stream named .tgz, never .gz: the Android Gradle Plugin's asset merger
-# un-gzips every *.gz asset (sdk-common AssetItem.shouldBeUnGzipped), which
-# would break the index's file name and SHA-256 (contract v1.1).
+# A gzip stream named .tgz, never .gz: AGP un-gzips every *.gz asset (contract v1.1).
 ARCHIVE_SUFFIX = '.tgz'
 ENTRY_TYPES = ('file', 'dir', 'symlink', 'hardlink')
 VERSION_DIGEST_HEX = 12
-# Linux's own bound on symlinks followed during one path resolution
-# (MAXSYMLINKS in fs/namei.c).
 SYMLINK_HOPS = 40
 _READ_CHUNK = 1024 * 1024
 
@@ -40,17 +28,12 @@ class TreeError(RuntimeError):
 
 def canonical_json(value) -> str:
     """Compact, key-sorted JSON: the one serialization of manifests and digests."""
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return _call_rust('android.canonical_json', {'value': value})
 
 
 def sha256_file(path: Path) -> tuple[str, int]:
-    digest = hashlib.sha256()
-    size = 0
-    with open(path, 'rb') as handle:
-        for chunk in iter(lambda: handle.read(_READ_CHUNK), b''):
-            digest.update(chunk)
-            size += len(chunk)
-    return digest.hexdigest(), size
+    result = _call_rust('android.sha256_file', {'path': os.fspath(path)})
+    return result['sha256'], result['size']
 
 
 @dataclass
@@ -63,26 +46,24 @@ class Entry:
     size: int = 0
     sha256: str = ''
 
+    def _to_rpc(self) -> dict:
+        return {
+            'path': self.path,
+            'type': self.type,
+            'mode': self.mode,
+            'target': self.target,
+            'source': os.fspath(self.source) if self.source is not None else None,
+            'size': self.size,
+            'sha256': self.sha256,
+        }
+
     def manifest_row(self) -> dict:
-        row = {'path': self.path, 'type': self.type, 'mode': f'{self.mode & 0o7777:04o}'}
-        if self.type in ('file', 'hardlink'):
-            row['size'] = self.size
-            row['sha256'] = self.sha256
-        if self.type in ('symlink', 'hardlink'):
-            row['target'] = self.target
-        return row
+        return _call_rust('android.manifest_rows', {'entries': [self._to_rpc()]})[0]
 
 
 def normalize_path(path: str) -> str:
     """Archive path form: relative, '/'-separated, no '.', '..' or empty parts."""
-    text = path.replace('\\', '/')
-    while text.startswith('./'):
-        text = text[2:]
-    text = text.strip('/')
-    parts = [part for part in text.split('/') if part not in ('', '.')]
-    if not parts or '..' in parts:
-        raise TreeError(f'unsafe archive path {path!r}')
-    return '/'.join(parts)
+    return _call_rust('android.normalize_path', {'path': path}, error_cls=TreeError)
 
 
 class BlobStore:
@@ -124,41 +105,15 @@ class Tree:
         self.blobs = blobs
         self.entries: dict[str, Entry] = {}
 
-    # ── lookup ──────────────────────────────────────────────────────────
     def get(self, path: str) -> Entry | None:
         return self.entries.get(path)
 
     def resolve_parent(self, path: str) -> str:
-        """Follow directory symlinks in the parent chain, as dpkg does.
+        symlinks = {k: e.target for k, e in self.entries.items() if e.type == 'symlink'}
+        return _call_rust(
+            'android.resolve_parent', {'path': path, 'symlinks': symlinks}, error_cls=TreeError
+        )
 
-        ``lib/aarch64-linux-gnu/x`` becomes ``usr/lib/aarch64-linux-gnu/x``
-        when ``lib`` is a symlink to ``usr/lib``. The last component is not
-        followed. Targets resolve inside the tree: absolute ones from its root.
-        """
-        parts = normalize_path(path).split('/')
-        pending = parts[:-1]
-        resolved: list[str] = []
-        hops = 0
-        while pending:
-            part = pending.pop(0)
-            if part == '..':
-                if resolved:
-                    resolved.pop()
-                continue
-            entry = self.entries.get('/'.join([*resolved, part]))
-            if entry is not None and entry.type == 'symlink':
-                hops += 1
-                if hops > SYMLINK_HOPS:
-                    raise TreeError(f'symlink loop resolving {path}')
-                if entry.target.startswith('/'):
-                    resolved = []
-                pending = [piece for piece in entry.target.split('/')
-                           if piece not in ('', '.')] + pending
-                continue
-            resolved.append(part)
-        return '/'.join([*resolved, parts[-1]])
-
-    # ── mutation ────────────────────────────────────────────────────────
     def _ensure_parents(self, path: str) -> None:
         parent = PurePosixPath(path).parent
         missing = []
@@ -204,8 +159,7 @@ class Tree:
     def add_symlink(self, path: str, target: str, *, replace: bool = False) -> None:
         if not target:
             raise TreeError(f'{path}: empty symlink target')
-        self._place(Entry(normalize_path(path), 'symlink', 0o777, target=target),
-                    replace=replace)
+        self._place(Entry(normalize_path(path), 'symlink', 0o777, target=target), replace=replace)
 
     def add_hardlink(self, path: str, target: str, *, replace: bool = False) -> None:
         target = normalize_path(target)
@@ -230,17 +184,9 @@ class Tree:
         if path not in self.entries:
             self.add_dir(path, mode)
 
-    # ── sources ─────────────────────────────────────────────────────────
     def import_tar(self, archive: tarfile.TarFile, *, prefix: str = '',
                    follow_parent_links: bool = False, replace: bool = False,
                    skip=None) -> list[str]:
-        """Import every member with its exact mode; return the archive paths.
-
-        ``follow_parent_links`` places members through directory symlinks
-        already in the tree (dpkg semantics); a directory member that lands
-        on a symlink to a directory keeps the symlink. ``skip(path, member)``
-        drops a member from the tree; its path is still returned.
-        """
         imported: list[str] = []
         for member in archive:
             raw = member.name
@@ -260,8 +206,7 @@ class Tree:
                     continue
                 self.add_dir(name, mode, replace=replace)
             elif member.isfile():
-                stream = archive.extractfile(member)
-                source, digest, size = self.blobs.put_stream(stream)
+                source, digest, size = self.blobs.put_stream(archive.extractfile(member))
                 self.add_file(name, mode, source, sha256=digest, size=size, replace=replace)
             elif member.issym():
                 self.add_symlink(name, member.linkname, replace=replace)
@@ -275,145 +220,69 @@ class Tree:
                 raise TreeError(f'{raw}: unsupported tar member type {member.type!r}')
         return imported
 
-    def import_dir(self, root: Path, *, prefix: str, file_mode=None,
-                   skip=None) -> None:
-        """Import a staged directory; modes are normalized by ``file_mode``.
+    def import_dir(self, root: Path, *, prefix: str, file_mode=None, skip=None) -> None:
+        rows = _call_rust(
+            'android.import_dir', {'root': os.fspath(root), 'prefix': prefix}, error_cls=TreeError
+        )
+        skipped_dirs: set[str] = set()
+        for row in rows:
+            rel = row['relative']
+            if any(rel.startswith(d + '/') for d in skipped_dirs):
+                continue
+            if skip is not None and skip(rel):
+                if row['type'] == 'dir':
+                    skipped_dirs.add(rel)
+                continue
+            kind, path = row['type'], row['path']
+            if kind == 'symlink':
+                self.add_symlink(path, row['target'])
+            elif kind == 'dir':
+                self.add_dir(path, row['mode'])
+            elif kind == 'hardlink' and row['target'] in self.entries:
+                self.add_hardlink(path, row['target'])
+            else:
+                mode = file_mode(rel, row['raw_mode']) if file_mode is not None else row['mode']
+                self.add_file(path, mode, Path(row['source']), sha256=row['sha256'], size=row['size'])
 
-        ``file_mode(path, st_mode)`` returns the mode to record; by default
-        directories are 0755, files 0755 when any execute bit is set, else
-        0644. Hard links on disk become hardlink entries.
-        """
-        seen_inodes: dict[tuple[int, int], str] = {}
-        for directory, dirnames, filenames in os.walk(root):
-            dirnames.sort()
-            relative_dir = Path(directory).relative_to(root).as_posix()
-            for name in sorted(dirnames + filenames):
-                relative = name if relative_dir == '.' else f'{relative_dir}/{name}'
-                if skip is not None and skip(relative):
-                    if name in dirnames:
-                        dirnames.remove(name)
-                    continue
-                full = Path(directory) / name
-                status = full.lstat()
-                path = f'{prefix}/{relative}' if prefix else relative
-                if stat.S_ISLNK(status.st_mode):
-                    self.add_symlink(path, os.readlink(full))
-                elif stat.S_ISDIR(status.st_mode):
-                    self.add_dir(path, 0o755)
-                elif stat.S_ISREG(status.st_mode):
-                    mode = (file_mode(relative, status.st_mode) if file_mode is not None
-                            else (0o755 if status.st_mode & 0o111 else 0o644))
-                    key = (status.st_dev, status.st_ino)
-                    if status.st_nlink > 1 and key in seen_inodes:
-                        self.add_hardlink(path, seen_inodes[key])
-                        continue
-                    seen_inodes[key] = normalize_path(path)
-                    self.add_file(path, mode, full)
-                else:
-                    raise TreeError(f'{full}: unsupported file type')
-
-    # ── output ──────────────────────────────────────────────────────────
     def ordered(self) -> list[Entry]:
-        """Entries in archive order. Hard links are written as regular files.
-
-        Android apps cannot create hard links (AOSP sepolicy neverallow on
-        ``file link`` for untrusted apps), so every path of a hard-link set
-        becomes its own copy of the content (contract v1.1).
-        """
-        ordered = sorted(self.entries.values(), key=lambda entry: entry.path.encode('utf-8'))
-        for entry in ordered:
-            if entry.type == 'hardlink':
-                entry.type, entry.target = 'file', ''
-        for entry in ordered:
-            parent = str(PurePosixPath(entry.path).parent)
-            if parent != '.':
-                holder = self.entries.get(parent)
-                if holder is None or holder.type != 'dir':
-                    raise TreeError(f'{entry.path}: parent is not a directory entry')
+        rows = _call_rust(
+            'android.order_tree_entries',
+            {'entries': [entry._to_rpc() for entry in self.entries.values()]},
+            error_cls=TreeError,
+        )
+        ordered: list[Entry] = []
+        for row in rows:
+            entry = self.entries[row['path']]
+            entry.type, entry.target = row['type'], row['target']
+            ordered.append(entry)
         return ordered
 
 
 def manifest_rows(entries: list[Entry]) -> list[dict]:
-    return [entry.manifest_row() for entry in entries]
+    return _call_rust('android.manifest_rows', {'entries': [entry._to_rpc() for entry in entries]})
 
 
 def version_for(label: str, body: dict) -> str:
-    """``<label>-<digest>`` over the manifest without its version field.
-
-    The manifest pins every entry's metadata and content digest, and the tar
-    is a pure function of it, so equal versions mean byte-identical archives.
-    """
-    digest = hashlib.sha256(canonical_json(body).encode('utf-8')).hexdigest()
-    return f'{label}-{digest[:VERSION_DIGEST_HEX]}'
-
-
-class _CountingWriter:
-    def __init__(self, sink) -> None:
-        self.sink = sink
-        self.count = 0
-
-    def write(self, data) -> int:
-        self.count += len(data)
-        self.sink.write(data)
-        return len(data)
-
-    def flush(self) -> None:
-        self.sink.flush()
-
-
-def _tarinfo(path: str, kind: str, mode: int, *, size: int = 0, target: str = '') -> tarfile.TarInfo:
-    info = tarfile.TarInfo(path)
-    info.mode = mode & 0o7777
-    info.uid = info.gid = 0
-    info.uname = info.gname = ''
-    info.mtime = 0
-    info.size = 0
-    if kind == 'dir':
-        info.type = tarfile.DIRTYPE
-    elif kind == 'file':
-        info.type = tarfile.REGTYPE
-        info.size = size
-    elif kind == 'symlink':
-        info.type = tarfile.SYMTYPE
-        info.linkname = target
-    elif kind == 'hardlink':
-        info.type = tarfile.LNKTYPE
-        info.linkname = target
-    else:
-        raise TreeError(f'{path}: unknown entry type {kind}')
-    return info
+    return _call_rust('android.version_for', {'label': label, 'body': body})
 
 
 def write_tar_stream(sink, entries: list[Entry], manifest: bytes | None) -> int:
     """Write the deterministic pax tar; return the uncompressed byte count."""
-    counter = _CountingWriter(sink)
-    with tarfile.open(fileobj=counter, mode='w|', format=tarfile.PAX_FORMAT,
-                      encoding='utf-8') as archive:
-        if manifest is not None:
-            info = _tarinfo(MANIFEST_NAME, 'file', 0o644, size=len(manifest))
-            archive.addfile(info, _BytesReader(manifest))
-        for entry in entries:
-            info = _tarinfo(entry.path, entry.type, entry.mode, size=entry.size,
-                            target=entry.target)
-            if entry.type == 'file':
-                with open(entry.source, 'rb') as handle:
-                    archive.addfile(info, handle)
-            else:
-                archive.addfile(info)
-    counter.flush()
-    return counter.count
-
-
-class _BytesReader:
-    def __init__(self, data: bytes) -> None:
-        self.data = data
-        self.offset = 0
-
-    def read(self, size: int = -1) -> bytes:
-        end = len(self.data) if size < 0 else min(len(self.data), self.offset + size)
-        chunk = self.data[self.offset:end]
-        self.offset = end
-        return chunk
+    payload: dict = {'entries': [entry._to_rpc() for entry in entries]}
+    if manifest is not None:
+        payload['manifest_b64'] = base64.b64encode(manifest).decode('ascii')
+    with tempfile.NamedTemporaryFile(delete=False) as handle:
+        temp_path = Path(handle.name)
+    try:
+        payload['out_path'] = os.fspath(temp_path)
+        result = _call_rust('android.write_pax_tar', payload, error_cls=TreeError)
+        with open(temp_path, 'rb') as source:
+            shutil.copyfileobj(source, sink, _READ_CHUNK)
+        sink.flush()
+        return result['tar_size']
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
 
 
 @dataclass
@@ -438,25 +307,24 @@ def write_archive(tree: Tree, *, kind: str, abi: str, label: str, inputs: dict,
                   out_dir: Path) -> ArchiveResult:
     """Write ``<kind>-<version>.tgz`` with its manifest first."""
     entries = tree.ordered()
-    body = {
-        'abi': abi, 'entries': manifest_rows(entries), 'format': MANIFEST_FORMAT,
-        'inputs': inputs, 'kind': kind,
-    }
-    version = version_for(label, body)
-    manifest = {**body, 'version': version}
-    manifest_bytes = (canonical_json(manifest) + '\n').encode('utf-8')
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f'{kind}-{version}{ARCHIVE_SUFFIX}'
-    partial = path.with_name(path.name + '.partial')
-    with open(partial, 'wb') as output:
-        process = subprocess.Popen(gzip_command(), stdin=subprocess.PIPE, stdout=output)
-        try:
-            tar_size = write_tar_stream(process.stdin, entries, manifest_bytes)
-        finally:
-            process.stdin.close()
-            status = process.wait()
-    if status != 0:
-        raise TreeError(f'gzip failed with status {status}')
-    os.replace(partial, path)
-    digest, size = sha256_file(path)
-    return ArchiveResult(kind, version, path, digest, size, tar_size, manifest)
+    result = _call_rust(
+        'android.write_archive',
+        {
+            'entries': [entry._to_rpc() for entry in entries],
+            'kind': kind,
+            'abi': abi,
+            'label': label,
+            'inputs': inputs,
+            'out_dir': os.fspath(out_dir),
+        },
+        error_cls=TreeError,
+    )
+    return ArchiveResult(
+        result['kind'],
+        result['version'],
+        Path(result['path']),
+        result['sha256'],
+        result['size'],
+        result['tar_size'],
+        result['manifest'],
+    )

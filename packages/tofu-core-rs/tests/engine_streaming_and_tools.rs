@@ -270,6 +270,7 @@ fn make_resilient_provider(
         working_dir: "/tmp".into(),
         trace_id: "trace-w6b".into(),
         sleep_fn,
+        circuit_breaker: None,
     }
 }
 

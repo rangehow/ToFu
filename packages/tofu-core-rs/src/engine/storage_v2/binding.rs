@@ -945,6 +945,77 @@ impl DurableStore for StorageV2DurableStore {
         Ok(())
     }
 
+    fn save_compaction_archive(&self, archive: &Value) -> Result<(), StoreError> {
+        let archive_id = archive
+            .get("archiveId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| refused("Compaction archive missing archiveId"))?;
+        let trigger = archive
+            .get("trigger")
+            .and_then(Value::as_str)
+            .unwrap_or("window");
+        let pre_messages = archive
+            .get("messages")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let post_messages = archive
+            .get("postMessages")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let summary = archive.get("summary").and_then(Value::as_str).unwrap_or("");
+        let tokens_after = archive
+            .get("tokensAfter")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let msgs_after = post_messages.as_array().map_or(0, Vec::len);
+        let receipt = archive.get("receipt").cloned().unwrap_or_else(|| {
+            json!({
+                "status": "completed",
+                "trigger": trigger,
+                "turnId": self.identity.turn_id,
+                "attemptId": self.identity.attempt_id,
+            })
+        });
+        let create = json!({
+            "archive_id": archive_id,
+            "conversation_id": self.identity.conversation_id,
+            "archive_scope": "",
+            "user_id": self.identity.owner_user_id,
+            "messages": pre_messages,
+            "summary": "",
+            "trigger": trigger,
+            "task_id": self.identity.task_id,
+            "created_at_ms": self.archive.created_at_ms,
+            "receipt": {"status": "pending", "trigger": trigger},
+        });
+        let id = self.command_id("compaction_archive.create", &create);
+        let created = self.command("compaction_archive.create", &create, &id)?;
+        if created["archiveId"] != archive_id {
+            return Err(acknowledgement(
+                "Storage did not acknowledge the compaction archive identity",
+            ));
+        }
+        let update = json!({
+            "archive_id": archive_id,
+            "archive_scope": "",
+            "user_id": self.identity.owner_user_id,
+            "summary": summary,
+            "tokens_after": tokens_after,
+            "msgs_after": msgs_after,
+            "receipt": receipt,
+            "post_messages": post_messages,
+        });
+        let id = self.command_id("compaction_archive.update_summary", &update);
+        let result = self.command("compaction_archive.update_summary", &update, &id)?;
+        if result["updated"] != true {
+            return Err(acknowledgement(
+                "Storage did not update the compaction archive",
+            ));
+        }
+        Ok(())
+    }
+
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
         if events.iter().any(|event| {
             matches!(

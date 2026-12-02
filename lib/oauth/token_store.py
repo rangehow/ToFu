@@ -1,17 +1,12 @@
 """lib/oauth/token_store.py — Persistent token storage for OAuth credentials.
 
-Tokens are stored in data/config/oauth/<provider>.json. ``token_snapshot``
-scopes one projection pass (e.g. one status response) to a single resolution
-per provider.
+Provider validation, singleflight key/merge policy, save-payload validation,
+and shared-snapshot merging execute in pure Rust via ``packages/tofu-oauth``.
 """
-
 import contextlib
 import contextvars
 import copy
-import hashlib
-import math
 import os
-import re
 import stat
 import threading
 import time
@@ -19,6 +14,7 @@ import time
 from lib.config_dir import config_path as _config_path
 from lib.json_store import locked_path, read_json, write_json_atomic
 from lib.log import get_logger
+from lib.oauth._rust_bridge import call as call_rust
 from lib.weak_lock_pool import WeakLockPool
 
 logger = get_logger(__name__)
@@ -27,20 +23,12 @@ __all__ = ['load_token', 'save_token', 'delete_token', 'token_path',
            'OAuthExchangeError', 'refresh_singleflight', 'token_snapshot',
            'forget_token_snapshot']
 
-# One status response reads the same credential for several projections
-# (catalog account fingerprint, provider card, reset offer, reconciliation).
-# Resolving a shared Codex login revalidates native launcher metadata with
-# dozens of filesystem probes, and every probe releases the GIL: on a loaded
-# server each read cost seconds. Inside ``token_snapshot`` each provider is
-# resolved at most once; writes in the same context drop that provider's
-# snapshot, and nothing outlives the block.
-_token_snapshots: contextvars.ContextVar = contextvars.ContextVar(
-    'oauth_token_snapshots', default=None)
-
-
-# A manager-driven login can fence its final write without coupling this
-# storage module to transient OAuth flow state. Refresh has no such scope.
+_token_snapshots: contextvars.ContextVar = contextvars.ContextVar('oauth_token_snapshots', default=None)
 _login_write_guard = contextvars.ContextVar('oauth_login_write_guard', default=None)
+_sf_locks = WeakLockPool(threading.Lock)
+_store_locks: dict[str, threading.RLock] = {}
+_store_guard = threading.Lock()
+_SUPPORTED_PROVIDERS = frozenset({'claude', 'codex', 'kimi'})
 
 
 @contextlib.contextmanager
@@ -52,29 +40,8 @@ def guarded_login_write(guard):
         _login_write_guard.reset(scope)
 
 
-# ══════════════════════════════════════════════════════════
-#  Refresh singleflight (S2 — CLIProxyAPI codexRefreshGroup parity)
-# ══════════════════════════════════════════════════════════
-# Provider refresh tokens are SINGLE-USE. Two concurrent callers that both
-# see "token expiring" and both refresh will have the SECOND refresh burn
-# the FIRST refresh's freshly-issued refresh_token → refresh_token_reused →
-# the subscription is force-logged-out. Desktop-egress latency (1-2s agent
-# RTT vs ~300ms direct) widens that race window 4-6×, so concurrent
-# refreshes of the SAME refresh token are merged here: the winner calls
-# upstream, the waiters reuse its result.
-# Refresh tokens rotate, so retaining one lock for every historical token is a
-# process-lifetime leak. Active holders/waiters keep their lock strongly alive;
-# the shared weak pool reclaims it as soon as that refresh generation is idle.
-_sf_locks = WeakLockPool(threading.Lock)
-_store_locks: dict[str, threading.RLock] = {}
-_store_guard = threading.Lock()
-_PROVIDER_RE = re.compile(r'^[a-z][a-z0-9_-]{0,31}$')
-_SUPPORTED_PROVIDERS = frozenset({'claude', 'codex', 'kimi'})
-
-
 def _sf_lock(provider: str, refresh_tok: str) -> threading.Lock:
-    fp = hashlib.sha256(f'{provider}:{refresh_tok}'.encode()).hexdigest()[:16]
-    return _sf_locks.lock_for(fp)
+    return _sf_locks.lock_for(call_rust('token_store_sf_key', {'provider': provider, 'refresh_tok': refresh_tok}))
 
 
 def _store_lock(provider: str) -> threading.RLock:
@@ -82,76 +49,42 @@ def _store_lock(provider: str) -> threading.RLock:
         return _store_locks.setdefault(provider, threading.RLock())
 
 
-def refresh_singleflight(provider: str, refresh_tok: str, fn, load=None,
-                         *, lock_path: str = ''):
-    """Serialize + merge concurrent refreshes of one refresh token.
-
-    ``fn(refresh_tok)`` performs the actual upstream refresh (and persists).
-    ``load()`` re-reads the stored token; when a concurrent refresh has
-    already replaced ``refresh_tok`` with a fresh, unexpired token, the
-    waiter returns THAT instead of firing a second upstream call.
-
-    ``lock_path`` enables the production cross-process guarantee. OAuth
-    callers pass a stable provider-scoped path next to the token store; tests
-    and pure in-memory users may omit it and retain thread-only singleflight.
-    """
-    lock = _sf_lock(provider, refresh_tok)
-    with lock:
+def refresh_singleflight(provider: str, refresh_tok: str, fn, load=None, *, lock_path: str = ''):
+    """Serialize + merge concurrent refreshes of one refresh token."""
+    with _sf_lock(provider, refresh_tok):
         if lock_path:
             with locked_path(lock_path):
-                return _refresh_once(
-                    provider, refresh_tok, fn, load=load,
-                    require_current=True)
+                return _refresh_once(provider, refresh_tok, fn, load=load, require_current=True)
         return _refresh_once(provider, refresh_tok, fn, load=load)
 
 
-def _refresh_once(provider: str, refresh_tok: str, fn, *, load=None,
-                  require_current: bool = False):
-    """Re-check persisted state then refresh; caller owns singleflight."""
+def _refresh_once(provider: str, refresh_tok: str, fn, *, load=None, require_current: bool = False):
     if load is not None:
         try:
             current = load() or {}
         except Exception as e:
             logger.debug('[TokenStore] singleflight reload failed: %s', e)
             current = {}
-        cur_rt = current.get('refresh_token') or ''
-        if require_current and not cur_rt:
-            logger.info('[TokenStore] %s refresh cancelled — credential was '
-                        'deleted or became unreadable', provider)
+        dec = call_rust('token_store_eval_singleflight', {
+            'current': current if isinstance(current, dict) else {},
+            'refresh_tok': refresh_tok, 'now': time.time(), 'require_current': bool(require_current),
+        }, sanitize=True)
+        if dec['action'] == 'cancel':
+            logger.info('[TokenStore] %s refresh cancelled — credential was deleted or became unreadable', provider)
             return None
-        if cur_rt and cur_rt != refresh_tok:
-            try:
-                expires_at = float(current.get('expire') or 0)
-            except (TypeError, ValueError, OverflowError) as error:
-                logger.debug('[TokenStore] %s stored expiry is malformed: %s',
-                             provider, error)
-                expires_at = 0
-            if math.isfinite(expires_at) and expires_at > time.time() + 60:
-                logger.info('[TokenStore] %s refresh merged — reusing '
-                            'concurrent result', provider)
-                return current
-            # The originally supplied refresh token was single-use and has
-            # already been replaced. If the replacement also needs refresh,
-            # advance from THAT token; retrying the obsolete one can revoke
-            # the concurrently-issued credential.
-            logger.info('[TokenStore] %s refresh advanced to the newest '
-                        'stored refresh token', provider)
-            return fn(cur_rt)
+        if dec['action'] == 'reuse':
+            logger.info('[TokenStore] %s refresh merged — reusing concurrent result', provider)
+            return current
+        if dec['action'] == 'advance':
+            logger.info('[TokenStore] %s refresh advanced to the newest stored refresh token', provider)
+            return fn(dec['refresh_tok'])
     return fn(refresh_tok)
 
 
 class OAuthExchangeError(Exception):
-    """Raised when an OAuth token exchange/refresh fails upstream.
+    """Raised when an OAuth token exchange/refresh fails upstream."""
 
-    Carries the real HTTP status and a human-readable detail so the route
-    layer can surface the ACTUAL upstream reason (e.g. a 403 geo-block)
-    instead of a generic "code may have expired" message. ``reason`` is an
-    optional machine-readable failure class (e.g. the egress layer's
-    ``egress_blocked``) that clients may branch on without string matching.
-    """
-
-    def __init__(self, message: str, *, status_code: int = 0, detail: str = '',
-                 reason: str = ''):
+    def __init__(self, message: str, *, status_code: int = 0, detail: str = '', reason: str = ''):
         super().__init__(message)
         self.status_code = status_code
         self.detail = detail or message
@@ -159,17 +92,12 @@ class OAuthExchangeError(Exception):
 
 
 def token_path(provider: str) -> str:
-    """Return the file path for a provider's token store."""
-    if (not isinstance(provider, str)
-            or not _PROVIDER_RE.fullmatch(provider)
-            or provider not in _SUPPORTED_PROVIDERS):
-        raise ValueError(f'unsupported OAuth provider: {provider!r}')
-    return _config_path(os.path.join('oauth', f'{provider}.json'))
+    validated = call_rust('token_store_validate_provider', {'provider': provider if isinstance(provider, str) else None})
+    return _config_path(os.path.join('oauth', f'{validated}.json'))
 
 
 @contextlib.contextmanager
 def live_token_resolution():
-    """Credential authority must not read a status projection's cached rows."""
     scope = _token_snapshots.set(None)
     try:
         yield
@@ -179,20 +107,11 @@ def live_token_resolution():
 
 @contextlib.contextmanager
 def token_snapshot(*, stored_only: bool = False):
-    """Resolve each provider's credential at most once inside this block.
-
-    Nested blocks share the outermost snapshot. ``save_token``,
-    ``delete_token`` and ``forget_token_snapshot`` invalidate one provider so
-    a pass that changes or refreshes a credential re-reads it.
-    """
     if not stored_only and _token_snapshots.get() is not None:
         yield
         return
-    # Seed the whole offline projection, including nested catalog/status
-    # reads, without invoking a borrowed-login command or desktop relay.
     scope = _token_snapshots.set({
-        provider: load_stored_token(provider, strict=True)
-        for provider in sorted(_SUPPORTED_PROVIDERS)
+        provider: load_stored_token(provider, strict=True) for provider in sorted(_SUPPORTED_PROVIDERS)
     } if stored_only else {})
     try:
         yield
@@ -201,48 +120,30 @@ def token_snapshot(*, stored_only: bool = False):
 
 
 def forget_token_snapshot(provider: str) -> None:
-    """Drop one provider from the active snapshot after its source changed."""
-    snapshots = _token_snapshots.get()
-    if snapshots is not None:
+    if (snapshots := _token_snapshots.get()) is not None:
         snapshots.pop(provider, None)
 
 
+def _tighten_mode(path: str, current_mode: int, private_mode: int) -> None:
+    if stat.S_IMODE(current_mode) != private_mode:
+        try:
+            os.chmod(path, private_mode)
+        except OSError as e:
+            logger.warning('[TokenStore] Could not restrict %s: %s', path, e)
+
+
 def _harden_token_permissions(path: str) -> None:
-    """Best-effort migration of legacy token stores to private modes."""
     parent = os.path.dirname(path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(parent, 0o700)
-    except OSError as e:
-        logger.warning('[TokenStore] Could not restrict token directory %s: %s',
-                       parent, e)
-    if os.path.exists(path):
-        try:
-            os.chmod(path, 0o600)
-        except OSError as e:
-            logger.warning('[TokenStore] Could not restrict token file %s: %s',
-                           path, e)
-
-
-def _tighten_mode(path: str, current_mode: int, private_mode: int) -> None:
-    if stat.S_IMODE(current_mode) == private_mode:
-        return
-    try:
-        os.chmod(path, private_mode)
-    except OSError as e:
-        logger.warning('[TokenStore] Could not restrict %s: %s', path, e)
+    for target, mode in ((parent, 0o700), (path, 0o600)):
+        if target == parent or os.path.exists(target):
+            try:
+                os.chmod(target, mode)
+            except OSError as e:
+                logger.warning('[TokenStore] Could not restrict %s: %s', target, e)
 
 
 def load_stored_token(provider: str, *, strict: bool = False) -> dict | None:
-    """Load stored OAuth token for a provider.
-
-    Legacy stores are tightened to private modes on read, exactly as
-    ``_harden_token_permissions`` would, but an already private store costs
-    two stats instead of a mkdir and two chmods on every read.
-
-    Returns:
-        Token dict or None if not found / invalid.
-    """
     path = token_path(provider)
     try:
         with _store_lock(provider):
@@ -258,8 +159,7 @@ def load_stored_token(provider: str, *, strict: bool = False) -> dict | None:
             try:
                 _tighten_mode(parent, os.stat(parent).st_mode, 0o700)
             except OSError as e:
-                logger.warning('[TokenStore] Could not inspect token directory %s: %s',
-                               parent, e)
+                logger.warning('[TokenStore] Could not inspect token directory %s: %s', parent, e)
             _tighten_mode(path, info.st_mode, 0o600)
             data = read_json(path, default=None)
         if not isinstance(data, dict):
@@ -267,8 +167,7 @@ def load_stored_token(provider: str, *, strict: bool = False) -> dict | None:
                 raise ValueError('invalid stored token')
             logger.warning('[TokenStore] Invalid token file for %s (not a dict)', provider)
             return None
-        logger.debug('[TokenStore] Loaded token for %s (email=%s)',
-                     provider, data.get('email', '?'))
+        logger.debug('[TokenStore] Loaded token for %s (email=%s)', provider, data.get('email', '?'))
         return data
     except Exception as e:
         if strict:
@@ -278,7 +177,6 @@ def load_stored_token(provider: str, *, strict: bool = False) -> dict | None:
 
 
 def load_token(provider: str) -> dict | None:
-    """Resolve a reference without persisting borrowed bearer credentials."""
     snapshots = _token_snapshots.get()
     if snapshots is None:
         return _resolve_token(provider)
@@ -293,34 +191,19 @@ def _resolve_token(provider: str) -> dict | None:
     if provider != 'codex' or not isinstance(reference, dict):
         return stored
     from lib.oauth.codex_shared_login import resolve_reference
-    snapshot = resolve_reference(reference)
-    return {**snapshot, 'codex_shared_reference': reference,
-            'credential_source': ('desktop_codex' if reference.get('kind') == 'desktop'
-                                  else 'local_codex'),
-            'account_id': snapshot.get('account_id') or reference.get('account_id', '')}
+    return call_rust('token_store_merge_shared_snapshot', {
+        'snapshot': resolve_reference(reference), 'reference': reference,
+    }, sanitize=True)
 
 
 def save_token(provider: str, token_data: dict) -> bool:
-    """Save OAuth token data for a provider.
-
-    Args:
-        provider: Provider name ('claude' or 'codex').
-        token_data: Token dict to persist.
-
-    Returns:
-        True on success.
-    """
     path = token_path(provider)
-    if isinstance(token_data, dict) and token_data.get('credential_source') in {'local_codex', 'desktop_codex'}:
-        logger.error('[TokenStore] Refusing to persist borrowed Codex credentials')
+    prepared = call_rust('token_store_prepare_save', {'token_data': token_data, 'now': time.time()}, sanitize=True)
+    if not prepared['ok']:
+        logger.error('[TokenStore] Refusing to persist %s token for %s', prepared['reason'], provider)
         return False
-    if not isinstance(token_data, dict):
-        logger.error('[TokenStore] Refusing non-object token for %s', provider)
-        return False
+    payload = prepared['payload']
     try:
-        payload = dict(token_data)
-        payload['_saved_at'] = time.strftime(
-            '%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         guard = _login_write_guard.get()
         with _store_lock(provider), locked_path(path):
             with (guard(provider) if guard else contextlib.nullcontext(True)) as allowed:
@@ -328,8 +211,7 @@ def save_token(provider: str, token_data: dict) -> bool:
                     return False
                 _harden_token_permissions(path)
                 write_json_atomic(path, payload, mode=0o600)
-        logger.info('[TokenStore] Saved token for %s (email=%s)',
-                    provider, payload.get('email', '?'))
+        logger.info('[TokenStore] Saved token for %s (email=%s)', provider, payload.get('email', '?'))
         return True
     except Exception as e:
         logger.error('[TokenStore] Failed to save token for %s: %s', provider, e, exc_info=True)
@@ -339,22 +221,16 @@ def save_token(provider: str, token_data: dict) -> bool:
 
 
 def delete_token(provider: str) -> bool:
-    """Delete stored OAuth token for a provider."""
     path = token_path(provider)
     try:
-        # Serialize logout with the whole refresh transaction. If refresh is
-        # already in flight, deletion waits and wins afterwards; if logout
-        # wins first, the refresh's locked re-read sees no credential and
-        # cancels instead of resurrecting it.
-        with locked_path(path + '.refresh'):
-            with _store_lock(provider):
-                if provider == 'codex':
-                    write_json_atomic(path + '.shared-disabled', True, mode=0o600)
-                    from lib.oauth.codex_shared_login import clear_shared_cache
-                    clear_shared_cache()
-                if os.path.isfile(path):
-                    os.remove(path)
-                    logger.info('[TokenStore] Deleted token for %s', provider)
+        with locked_path(path + '.refresh'), _store_lock(provider):
+            if provider == 'codex':
+                write_json_atomic(path + '.shared-disabled', True, mode=0o600)
+                from lib.oauth.codex_shared_login import clear_shared_cache
+                clear_shared_cache()
+            if os.path.isfile(path):
+                os.remove(path)
+                logger.info('[TokenStore] Deleted token for %s', provider)
         return True
     except Exception as e:
         logger.warning('[TokenStore] Failed to delete token for %s: %s', provider, e)

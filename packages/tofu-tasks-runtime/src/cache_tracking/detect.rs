@@ -976,15 +976,28 @@ pub fn build_l2_roi_event(payload: &Value) -> Value {
 }
 
 pub fn format_round_cache_stats(payload: &Value) -> Value {
-    let cache_read = payload
-        .get("cache_read")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let cache_write = payload.get("cache_write").and_then(Value::as_i64);
-    let total_input = payload
-        .get("total_input")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let usage = payload.get("usage").filter(|v| v.is_object());
+    let (cache_read, cache_write, total_input) = if payload.get("total_input").is_some()
+        || payload.get("cache_read").is_some()
+    {
+        (
+            payload
+                .get("cache_read")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            payload.get("cache_write").and_then(Value::as_i64),
+            payload
+                .get("total_input")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        )
+    } else if let Some(u) = usage {
+        let (_, cr, cw) = crate::cache_tracking::round_pipeline::normalize_usage_counts(Some(u));
+        let (_, tot) = crate::cache_tracking::round_pipeline::split_input_tokens_raw(Some(u));
+        (cr, Some(cw), tot)
+    } else {
+        return Value::Null;
+    };
     if cache_write.unwrap_or(0) == 0 && cache_read == 0 && total_input < MIN_CACHEABLE_PROMPT_TOKENS
     {
         return Value::Null;
@@ -995,11 +1008,32 @@ pub fn format_round_cache_stats(payload: &Value) -> Value {
     } else {
         ""
     };
-    let tid_tag = payload
+    let tid_tag_owned;
+    let tid_tag = match payload
         .get("tid_tag")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or("???");
+    {
+        Some(t) => t,
+        None => match payload
+            .get("tid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(tid) => {
+                tid_tag_owned = tid
+                    .strip_prefix("conversation-attempt:")
+                    .unwrap_or(tid)
+                    .to_string();
+                if tid_tag_owned.is_empty() {
+                    "???"
+                } else {
+                    &tid_tag_owned
+                }
+            }
+            None => "???",
+        },
+    };
     let conv_id = payload
         .get("conv_id")
         .and_then(Value::as_str)
@@ -1010,16 +1044,39 @@ pub fn format_round_cache_stats(payload: &Value) -> Value {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
+    let disp = usage
+        .and_then(Value::as_object)
+        .and_then(|u| u.get("_dispatch"))
+        .and_then(Value::as_object);
     let key = payload
         .get("dispatch_key")
         .map(value_to_py_str)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            disp.and_then(|d| d.get("key"))
+                .map(value_to_py_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "?".into());
-    let retries = payload.get("retries").and_then(Value::as_i64).unwrap_or(0);
+    let retries = payload
+        .get("retries")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            disp.and_then(|d| d.get("429_retries"))
+                .and_then(Value::as_i64)
+        })
+        .unwrap_or(0);
     let trace = payload
         .get("trace_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            usage
+                .and_then(Value::as_object)
+                .and_then(|u| u.get("trace_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("-");
     let cw_str = cache_write
         .map(|v| v.to_string())

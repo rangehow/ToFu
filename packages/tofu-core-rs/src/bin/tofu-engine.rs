@@ -59,6 +59,10 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
     let mut mcp_host_bin: Option<PathBuf> = None;
     let mut search_cli_bin: Option<PathBuf> = None;
     let mut search_endpoint: Option<String> = None;
+    let mut pyhost_bin: Option<PathBuf> = None;
+    let mut pyhost_worker: Option<PathBuf> = None;
+    let mut pyhost_python: Option<PathBuf> = None;
+    let mut allow_plugins: Vec<String> = Vec::new();
     let mut worker_id: Option<String> = None;
     let mut service_id: Option<String> = None;
     let mut manager_pid: Option<u32> = None;
@@ -131,6 +135,34 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     .get(idx)
                     .ok_or_else(|| "--search-endpoint requires a URL".to_owned())?;
                 search_endpoint = Some(value.clone());
+            }
+            "--pyhost-bin" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--pyhost-bin requires a path".to_owned())?;
+                pyhost_bin = Some(PathBuf::from(value));
+            }
+            "--pyhost-worker" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--pyhost-worker requires a path".to_owned())?;
+                pyhost_worker = Some(PathBuf::from(value));
+            }
+            "--pyhost-python" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--pyhost-python requires a path".to_owned())?;
+                pyhost_python = Some(PathBuf::from(value));
+            }
+            "--allow-plugin" => {
+                idx += 1;
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| "--allow-plugin requires a plugin name".to_owned())?;
+                allow_plugins.push(value.clone());
             }
             "--worker-id" => {
                 idx += 1;
@@ -232,6 +264,10 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
         mcp_host_bin,
         search_cli_bin,
         search_endpoint,
+        pyhost_bin,
+        pyhost_worker,
+        pyhost_python,
+        allow_plugins,
         worker_id,
         service_id,
         manager_pid,

@@ -48,6 +48,7 @@ logger = get_logger(__name__)
 
 _JSON_DUMPS = json.dumps
 _JSON_LOADS = json.loads
+_SUBPROCESS_POPEN = subprocess.Popen
 
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parent.parent
@@ -64,6 +65,19 @@ _daemon_gen: int = 0
 _daemon_proc: subprocess.Popen[str] | None = None
 _req_id_counter = itertools.count(1)
 _pending_drops: deque[tuple[str, dict[str, Any], int | None]] = deque()
+
+
+def _reset_after_fork() -> None:
+    global _lock, _daemon_proc, _daemon_bin, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_pid = 0
+    _pending_drops.clear()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def daemon_generation() -> int:
@@ -269,7 +283,7 @@ def _ensure_daemon_locked() -> subprocess.Popen[str]:
         _daemon_bin = ''
         _daemon_pid = 0
     _close_daemon_locked()
-    _daemon_proc = subprocess.Popen(
+    _daemon_proc = _SUBPROCESS_POPEN(
         [binary, 'jsonl'],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -352,6 +366,15 @@ def raise_rpc_error(resp: dict[str, Any], op: str) -> None:
     if error_type == 'StorageError':
         from lib.storage_contracts.errors import StorageError
         raise StorageError(code=str(resp.get('code') or 'database_internal'), message=message)
+    if error_type == 'LifecycleNotFound':
+        from lib.turn_lifecycle import LifecycleNotFound
+        raise LifecycleNotFound(message)
+    if error_type == 'LifecycleConflict':
+        from lib.turn_lifecycle import LifecycleConflict
+        raise LifecycleConflict(str(resp.get('code') or 'conflict'), message)
+    if error_type == 'ResearchRecordContractError':
+        from lib.research.record_store import ResearchRecordContractError
+        raise ResearchRecordContractError(message)
     if error_type == 'TypeError':
         raise TypeError(message)
     if error_type == 'KeyError':

@@ -480,15 +480,22 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> RpcResult
                 .unwrap_or_default();
             let runtime_roots = as_string_vec(payload, "runtime_roots");
             let live_modified_files = as_slice(payload, "live_modified_files");
+            let external_source = payload
+                .get("all_live_modified_files")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(live_modified_files);
             let (scan_roots, configured_roots) = commit_round::collect_scan_roots(
                 project_path,
                 &project_paths,
                 &runtime_roots,
                 live_modified_files,
             );
+            let external = commit_round::extract_external_file_entries(external_source);
             Ok(json!({
                 "scan_roots": scan_roots,
                 "configured_roots": configured_roots,
+                "external": external,
             }))
         }
         "commit_round.filter_own_mods" => {
@@ -1456,6 +1463,432 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> RpcResult
             crate::wave3_ops::rpc_slice_branch_messages(payload)
         }
 
+        // ------------------------------------------------------------------
+        // Wave 4 pure-domain helpers (handlers, stream/llm, pipeline, manager)
+        // ------------------------------------------------------------------
+        // Wave 4 Cluster 1A: handlers/ (project, tool_gateway, _human, motion_video, gates)
+        "handlers.plan_remote_run_command" => {
+            crate::wave4_handlers_a::rpc_plan_remote_run_command(payload)
+        }
+        "handlers.format_remote_run_command_outcome" => {
+            crate::wave4_handlers_a::rpc_format_remote_run_command_outcome(payload)
+        }
+        "handlers.prepare_remote_project_tool_call" => {
+            crate::wave4_handlers_a::rpc_prepare_remote_project_tool_call(payload)
+        }
+        "handlers.resolve_fabric_workspace_target" => {
+            crate::wave4_handlers_a::rpc_resolve_fabric_workspace_target(payload)
+        }
+        "handlers.extract_fabric_placement_context" => {
+            crate::wave4_handlers_a::rpc_extract_fabric_placement_context(payload)
+        }
+        "handlers.plan_fabric_ssh_action" => {
+            crate::wave4_handlers_a::rpc_plan_fabric_ssh_action(payload)
+        }
+        "handlers.format_fabric_ssh_result" => {
+            crate::wave4_handlers_a::rpc_format_fabric_ssh_result(payload)
+        }
+        "handlers.evaluate_project_remote_preflight" => {
+            crate::wave4_handlers_a::rpc_evaluate_project_remote_preflight(payload)
+        }
+        "handlers.plan_batch_edit_gate_outcome" => {
+            crate::wave4_handlers_a::rpc_plan_batch_edit_gate_outcome(payload)
+        }
+        "handlers.partition_delegated_gateway_children" => {
+            crate::wave4_handlers_a::rpc_partition_delegated_gateway_children(payload)
+        }
+        "handlers.merge_delegated_and_executed_receipts" => {
+            crate::wave4_handlers_a::rpc_merge_delegated_and_executed_receipts(payload)
+        }
+        "handlers.plan_program_limits_and_init" => {
+            crate::wave4_handlers_a::rpc_plan_program_limits_and_init(payload)
+        }
+        "handlers.settle_program_outcome" => {
+            crate::wave4_handlers_a::rpc_settle_program_outcome(payload)
+        }
+        "handlers.annotate_disabled_gateway_error" => {
+            crate::wave4_handlers_a::rpc_annotate_disabled_gateway_error(payload)
+        }
+        "handlers.evaluate_program_gate" => {
+            crate::wave4_handlers_a::rpc_evaluate_program_gate(payload)
+        }
+        "handlers.compose_execute_gateway_settlement" => {
+            crate::wave4_handlers_a::rpc_compose_execute_gateway_settlement(payload)
+        }
+        "handlers.finalize_search_tools_payload" => {
+            crate::wave4_handlers_a::rpc_finalize_search_tools_payload(payload)
+        }
+        "handlers.prepare_ask_human_request" => {
+            crate::wave4_handlers_a::rpc_prepare_ask_human_request(payload)
+        }
+        "handlers.build_ask_human_outcome" => {
+            crate::wave4_handlers_a::rpc_build_ask_human_outcome(payload)
+        }
+        "handlers.build_withdraw_question_outcome" => {
+            crate::wave4_handlers_a::rpc_build_withdraw_question_outcome(payload)
+        }
+        "handlers.parse_motion_video_tool_args" => {
+            crate::wave4_handlers_a::rpc_parse_motion_video_tool_args(payload)
+        }
+        "handlers.format_motion_video_tool_result" => {
+            crate::wave4_handlers_a::rpc_format_motion_video_tool_result(payload)
+        }
+        "handlers.build_video_revision_result" => {
+            crate::wave4_handlers_a::rpc_build_video_revision_result(payload)
+        }
+        "handlers.validate_deck_manifest" => {
+            crate::wave4_handlers_a::rpc_validate_deck_manifest(payload)
+        }
+        "handlers.plan_produce_work_unit_submission" => {
+            crate::wave4_handlers_a::rpc_plan_produce_work_unit_submission(payload)
+        }
+        "handlers.extract_read_gate_candidates_from_rounds" => {
+            crate::wave4_handlers_a::rpc_extract_read_gate_candidates_from_rounds(payload)
+        }
+        "handlers.extract_read_gate_candidates_from_messages" => {
+            crate::wave4_handlers_a::rpc_extract_read_gate_candidates_from_messages(payload)
+        }
+        "handlers.evaluate_read_gate_targets" => {
+            crate::wave4_handlers_a::rpc_evaluate_read_gate_targets(payload)
+        }
+        "handlers.extract_batch_edit_targets" => {
+            crate::wave4_handlers_a::rpc_extract_batch_edit_targets(payload)
+        }
+        "handlers.partition_flagged_edits" => {
+            crate::wave4_handlers_a::rpc_partition_flagged_edits(payload)
+        }
+
+        // Wave 4 Cluster 1B: handlers/ (search, artifacts, code_exec, poll, memory, background, misc, mcp)
+        "handlers.build_download_outcome" => {
+            crate::wave4_handlers_b::rpc_build_download_outcome(payload)
+        }
+        "handlers.check_fetch_url_scheme" => {
+            crate::wave4_handlers_b::rpc_check_fetch_url_scheme(payload)
+        }
+        "handlers.classify_fetch_url_outcome" => {
+            crate::wave4_handlers_b::rpc_classify_fetch_url_outcome(payload)
+        }
+        "handlers.prepare_web_search_options" => {
+            crate::wave4_handlers_b::rpc_prepare_web_search_options(payload)
+        }
+        "handlers.finalize_web_search_outcome" => {
+            crate::wave4_handlers_b::rpc_finalize_web_search_outcome(payload)
+        }
+        "handlers.validate_browser_staging_receipt" => {
+            crate::wave4_handlers_b::rpc_validate_browser_staging_receipt(payload)
+        }
+        "handlers.assemble_web_search_result" => {
+            crate::wave4_handlers_b::rpc_assemble_web_search_result(payload)
+        }
+        "handlers.format_fetch_url_content" => {
+            crate::wave4_handlers_b::rpc_format_fetch_url_content(payload)
+        }
+        "handlers.assemble_fetch_batch_parts" => {
+            crate::wave4_handlers_b::rpc_assemble_fetch_batch_parts(payload)
+        }
+        "handlers.validate_and_format_server_download" => {
+            crate::wave4_handlers_b::rpc_validate_and_format_server_download(payload)
+        }
+        "handlers.dedup_batch_result_bodies" => {
+            crate::wave4_handlers_b::rpc_dedup_batch_result_bodies(payload)
+        }
+        "handlers.retain_fetch_sources_plan" => {
+            crate::wave4_handlers_b::rpc_retain_fetch_sources_plan(payload)
+        }
+        "handlers.format_focused_fetch_passages" => {
+            crate::wave4_handlers_b::rpc_format_focused_fetch_passages(payload)
+        }
+        "handlers.fetch_failure_text" => crate::wave4_handlers_b::rpc_fetch_failure_text(payload),
+        "handlers.finalize_artifact_batch_wrapper" => {
+            crate::wave4_handlers_b::rpc_finalize_artifact_batch_wrapper(payload)
+        }
+        "handlers.compute_artifact_refit_limit" => {
+            crate::wave4_handlers_b::rpc_compute_artifact_refit_limit(payload)
+        }
+        "handlers.build_artifact_unavailable_result" => {
+            crate::wave4_handlers_b::rpc_build_artifact_unavailable_result(payload)
+        }
+        "handlers.finalize_artifact_handler_view" => {
+            crate::wave4_handlers_b::rpc_finalize_artifact_handler_view(payload)
+        }
+        "handlers.append_bounded_partial_output" => {
+            crate::wave4_handlers_b::rpc_append_bounded_partial_output(payload)
+        }
+        "handlers.build_code_exec_terminal_meta" => {
+            crate::wave4_handlers_b::rpc_build_code_exec_terminal_meta(payload)
+        }
+        "handlers.build_code_exec_preflight_meta" => {
+            crate::wave4_handlers_b::rpc_build_code_exec_preflight_meta(payload)
+        }
+        "handlers.format_kill_background_result" => {
+            crate::wave4_handlers_b::rpc_format_kill_background_result(payload)
+        }
+        "handlers.build_poll_dashboard_meta" => {
+            crate::wave4_handlers_b::rpc_build_poll_dashboard_meta(payload)
+        }
+        "handlers.assemble_poll_sections" => {
+            crate::wave4_handlers_b::rpc_assemble_poll_sections(payload)
+        }
+        "handlers.format_kill_batch_outcome" => {
+            crate::wave4_handlers_b::rpc_format_kill_batch_outcome(payload)
+        }
+        "handlers.plan_memory_operation" => {
+            crate::wave4_handlers_b::rpc_plan_memory_operation(payload)
+        }
+        "handlers.format_memory_outcome" => {
+            crate::wave4_handlers_b::rpc_format_memory_outcome(payload)
+        }
+        "handlers.is_round_awaiting_stdin" => {
+            crate::wave4_handlers_b::rpc_is_round_awaiting_stdin(payload)
+        }
+        "handlers.evaluate_command_handoff_state" => {
+            crate::wave4_handlers_b::rpc_evaluate_command_handoff_state(payload)
+        }
+        "handlers.format_background_completion_envelope" => {
+            crate::wave4_handlers_b::rpc_format_background_completion_envelope(payload)
+        }
+        "handlers.build_browser_tool_meta" => {
+            crate::wave4_handlers_b::rpc_build_browser_tool_meta(payload)
+        }
+        "handlers.build_paper_build_request" => {
+            crate::wave4_handlers_b::rpc_build_paper_build_request(payload)
+        }
+        "handlers.format_paper_build_outcome" => {
+            crate::wave4_handlers_b::rpc_format_paper_build_outcome(payload)
+        }
+        "handlers.finalize_skill_tool_outcome" => {
+            crate::wave4_handlers_b::rpc_finalize_skill_tool_outcome(payload)
+        }
+        "handlers.plan_agent_desktop_outcome" => {
+            crate::wave4_handlers_b::rpc_plan_agent_desktop_outcome(payload)
+        }
+        "handlers.validate_mcp_local_path_declaration" => {
+            crate::wave4_handlers_b::rpc_validate_mcp_local_path_declaration(payload)
+        }
+        "handlers.evaluate_mcp_local_path_policy" => {
+            crate::wave4_handlers_b::rpc_evaluate_mcp_local_path_policy(payload)
+        }
+        "handlers.format_mcp_local_path_receipt" => {
+            crate::wave4_handlers_b::rpc_format_mcp_local_path_receipt(payload)
+        }
+        "handlers.format_paper_citation_insert_outcome" => {
+            crate::wave4_handlers_b::rpc_format_paper_citation_insert_outcome(payload)
+        }
+        "handlers.format_paper_quality_outcome" => {
+            crate::wave4_handlers_b::rpc_format_paper_quality_outcome(payload)
+        }
+        "handlers.validate_overleaf_write_capability" => {
+            crate::wave4_handlers_b::rpc_validate_overleaf_write_capability(payload)
+        }
+        "handlers.validate_overleaf_write_receipt" => {
+            crate::wave4_handlers_b::rpc_validate_overleaf_write_receipt(payload)
+        }
+
+        // Wave 4 Cluster 2: stream_handler/ & llm_fallback/
+        "stream_handler.plan_program_continuation" => {
+            crate::wave4_stream_llm::rpc_plan_program_continuation(payload)
+        }
+        "stream_handler.plan_prose_continuation" => {
+            crate::wave4_stream_llm::rpc_plan_prose_continuation(payload)
+        }
+        "stream_handler.plan_direct_stream_exit" => {
+            crate::wave4_stream_llm::rpc_plan_direct_stream_exit(payload)
+        }
+        "stream_handler.plan_abnormal_terminal_recovery" => {
+            crate::wave4_stream_llm::rpc_plan_abnormal_terminal_recovery(payload)
+        }
+        "stream_handler.plan_output_limit_recovery" => {
+            crate::wave4_stream_llm::rpc_plan_output_limit_recovery(payload)
+        }
+        "stream_handler.plan_empty_abnormal_recovery" => {
+            crate::wave4_stream_llm::rpc_plan_empty_abnormal_recovery(payload)
+        }
+        "stream_handler.extract_steer_authors_to_verify" => {
+            crate::wave4_stream_llm::rpc_extract_steer_authors_to_verify(payload)
+        }
+        "stream_handler.evaluate_silence_turn_eligibility" => {
+            crate::wave4_stream_llm::rpc_evaluate_silence_turn_eligibility(payload)
+        }
+        "stream_handler.plan_terminal_silence_control" => {
+            crate::wave4_stream_llm::rpc_plan_terminal_silence_control(payload)
+        }
+        "stream_handler.evaluate_closed_stream_state" => {
+            crate::wave4_stream_llm::rpc_evaluate_closed_stream_state(payload)
+        }
+        "stream_handler.validate_recovery_decision" => {
+            crate::wave4_stream_llm::rpc_validate_recovery_decision(payload)
+        }
+        "llm_fallback.plan_primary_error_settlement" => {
+            crate::wave4_stream_llm::rpc_plan_primary_error_settlement(payload)
+        }
+        "llm_fallback.finalize_failed_fallback_envelope" => {
+            crate::wave4_stream_llm::rpc_finalize_failed_fallback_envelope(payload)
+        }
+        "llm_fallback.plan_same_request_rebuild_args" => {
+            crate::wave4_stream_llm::rpc_plan_same_request_rebuild_args(payload)
+        }
+        "llm_fallback.plan_reactive_compact_step" => {
+            crate::wave4_stream_llm::rpc_plan_reactive_compact_step(payload)
+        }
+        "llm_fallback.build_round_result" => {
+            crate::wave4_stream_llm::rpc_build_round_result(payload)
+        }
+        "llm_fallback.plan_primary_failure_route" => {
+            crate::wave4_stream_llm::rpc_plan_primary_failure_route(payload)
+        }
+        "llm_fallback.plan_configured_fallback_transition" => {
+            crate::wave4_stream_llm::rpc_plan_configured_fallback_transition(payload)
+        }
+        "llm_fallback.plan_configured_fallback_error" => {
+            crate::wave4_stream_llm::rpc_plan_configured_fallback_error(payload)
+        }
+        "llm_fallback.plan_pool_rescue_launch" => {
+            crate::wave4_stream_llm::rpc_plan_pool_rescue_launch(payload)
+        }
+        "llm_fallback.settle_pool_rescue_result" => {
+            crate::wave4_stream_llm::rpc_settle_pool_rescue_result(payload)
+        }
+
+        // Wave 4 Cluster 3: conv_message_builder, segments, tool_display, executor, commit_round
+        "conv_message_builder.prepare_transform_plan" => {
+            crate::wave4_pipeline::rpc_prepare_transform_plan(payload)
+        }
+        "conv_message_builder.finalize_user_message" => {
+            crate::wave4_pipeline::rpc_finalize_user_message(payload)
+        }
+        "conv_message_builder.prepare_and_assemble_assistant_messages" => {
+            crate::wave4_pipeline::rpc_prepare_and_assemble_assistant_messages(payload)
+        }
+        "conv_message_builder.transform_message_batch" => {
+            crate::wave4_pipeline::rpc_transform_message_batch(payload)
+        }
+        "segments.release_continuation_prose" => {
+            crate::wave4_pipeline::rpc_release_continuation_prose(payload)
+        }
+        "segments.assemble_rounds_and_tail" => {
+            crate::wave4_pipeline::rpc_assemble_rounds_and_tail(payload)
+        }
+        "tool_display.resolve_display_family" => {
+            crate::wave4_pipeline::rpc_resolve_display_family(payload)
+        }
+        "tool_display.split_round_and_event_fields" => {
+            crate::wave4_pipeline::rpc_split_round_and_event_fields(payload)
+        }
+        "tool_display.extract_mcp_link_targets" => {
+            crate::wave4_pipeline::rpc_extract_mcp_link_targets(payload)
+        }
+        "tool_display.plan_arg_enrichment" => {
+            crate::wave4_pipeline::rpc_plan_arg_enrichment(payload)
+        }
+        "executor.build_executor_refusal_spec" => {
+            crate::wave4_pipeline::rpc_build_executor_refusal_spec(payload)
+        }
+        "executor.plan_handler_error_outcome" => {
+            crate::wave4_pipeline::rpc_plan_handler_error_outcome(payload)
+        }
+        "executor.build_tool_effect_event" => {
+            crate::wave4_pipeline::rpc_build_tool_effect_event(payload)
+        }
+        "executor.build_effect_reconciliation_payload" => {
+            crate::wave4_pipeline::rpc_build_effect_reconciliation_payload(payload)
+        }
+        "executor.fold_file_recovery_observations" => {
+            crate::wave4_pipeline::rpc_fold_file_recovery_observations(payload)
+        }
+        "executor.build_file_recovery_refusal_spec" => {
+            crate::wave4_pipeline::rpc_build_file_recovery_refusal_spec(payload)
+        }
+        "executor.evaluate_file_recovery_inspection" => {
+            crate::wave4_pipeline::rpc_evaluate_file_recovery_inspection(payload)
+        }
+        "commit_round.build_round_committed_event" => {
+            crate::wave4_pipeline::rpc_build_round_committed_event(payload)
+        }
+        "commit_round.merge_external_file_entries" => {
+            crate::wave4_pipeline::rpc_merge_external_file_entries(payload)
+        }
+        "commit_round.classify_live_stamp_miss" => {
+            crate::wave4_pipeline::rpc_classify_live_stamp_miss(payload)
+        }
+
+        // Wave 4 Cluster 4: manager/
+        "manager.abort_request_attribution" => {
+            crate::wave4_manager::rpc_abort_request_attribution(payload)
+        }
+        "manager.advance_transport_wait_beat" => {
+            crate::wave4_manager::rpc_advance_transport_wait_beat(payload)
+        }
+        "manager.prepare_model_request_start" => {
+            crate::wave4_manager::rpc_prepare_model_request_start(payload)
+        }
+        "manager.build_provider_attempt_event" => {
+            crate::wave4_manager::rpc_build_provider_attempt_event(payload)
+        }
+        "manager.fold_ingress_observation" => {
+            crate::wave4_manager::rpc_fold_ingress_observation(payload)
+        }
+        "manager.settle_stream_completion" => {
+            crate::wave4_manager::rpc_settle_stream_completion(payload)
+        }
+        "manager.evaluate_checkpoint_witness" => {
+            crate::wave4_manager::rpc_evaluate_checkpoint_witness(payload)
+        }
+        "manager.build_checkpoint_payload" => {
+            crate::wave4_manager::rpc_build_checkpoint_payload(payload)
+        }
+        "manager.classify_checkpoint_storage_error" => {
+            crate::wave4_manager::rpc_classify_checkpoint_storage_error(payload)
+        }
+        "manager.classify_terminal_result_diagnostic" => {
+            crate::wave4_manager::rpc_classify_terminal_result_diagnostic(payload)
+        }
+        "manager.build_initial_task_fields" => {
+            crate::wave4_manager::rpc_build_initial_task_fields(payload)
+        }
+        "manager.resolve_routed_model_id" => {
+            crate::wave4_manager::rpc_resolve_routed_model_id(payload)
+        }
+        "manager.project_running_tasks_batch" => {
+            crate::wave4_manager::rpc_project_running_tasks_batch(payload)
+        }
+        "manager.build_reap_verdict_actions" => {
+            crate::wave4_manager::rpc_build_reap_verdict_actions(payload)
+        }
+        "manager.select_pending_terminal_retry_ids" => {
+            crate::wave4_manager::rpc_select_pending_terminal_retry_ids(payload)
+        }
+        "manager.format_orphan_summary" => crate::wave4_manager::rpc_format_orphan_summary(payload),
+        "manager.prepare_ordered_event" => crate::wave4_manager::rpc_prepare_ordered_event(payload),
+        "manager.should_emit_power_of_two_throttle" => {
+            crate::wave4_manager::rpc_should_emit_power_of_two_throttle(payload)
+        }
+        "manager.plan_partial_checkpoint" => {
+            crate::wave4_manager::rpc_plan_partial_checkpoint(payload)
+        }
+        "manager.ingress_guard_init_state" => {
+            crate::wave4_manager::rpc_ingress_guard_init_state(payload)
+        }
+        "manager.ingress_guard_backoff_s" => {
+            crate::wave4_manager::rpc_ingress_guard_backoff_s(payload)
+        }
+        "manager.ingress_guard_finalize_receipt" => {
+            crate::wave4_manager::rpc_ingress_guard_finalize_receipt(payload)
+        }
+        "manager.parse_pending_resume" => crate::wave4_manager::rpc_parse_pending_resume(payload),
+        "manager.dismiss_pending_resume_ids" => {
+            crate::wave4_manager::rpc_dismiss_pending_resume_ids(payload)
+        }
+        "manager.validate_interrupted_birth" => {
+            crate::wave4_manager::rpc_validate_interrupted_birth(payload)
+        }
+        "manager.validate_prepared_restore" => {
+            crate::wave4_manager::rpc_validate_prepared_restore(payload)
+        }
+        "manager.converge_floor_retry_state" => {
+            crate::wave4_manager::rpc_converge_floor_retry_state(payload)
+        }
+        "manager.fold_recovery_rows" => crate::wave4_manager::rpc_fold_recovery_rows(payload),
+
         other => Err(RpcError::value_error(format!(
             "unknown tofu-tasks-handlers operation: {other}"
         ))),
@@ -1556,5 +1989,222 @@ mod tests {
             dispatch_op(&mut st, "handlers.mime_ext", &json!({"mime": "image/png"})).unwrap(),
             json!("png")
         );
+    }
+
+    #[test]
+    fn dispatch_smoke_wave4_all_domains() {
+        let mut st = RpcState::new();
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "handlers.check_fetch_url_scheme",
+                &json!({"target_url": "https://example.com"})
+            )
+            .unwrap()["allowed"],
+            json!(true)
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "handlers.extract_batch_edit_targets",
+                &json!({"fn_args": {"edits": [{"path": "a.py"}]}})
+            )
+            .unwrap()["unique_raws"],
+            json!(["a.py"])
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "stream_handler.evaluate_closed_stream_state",
+                &json!({"state": "client_aborted", "round_num": 1})
+            )
+            .unwrap()["decision"]["stream_state"],
+            json!("client_aborted")
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "llm_fallback.build_round_result",
+                &json!({"model": "m1", "msg": {"content": "ok"}, "finish_reason": "stop"})
+            )
+            .unwrap()["model"],
+            json!("m1")
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "conv_message_builder.prepare_transform_plan",
+                &json!({"raw_messages": []})
+            )
+            .unwrap()["attachment_count"],
+            json!(0)
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "segments.release_continuation_prose",
+                &json!({"existing_content": "", "existing_thinking": "", "new_content": "", "new_thinking": ""})
+            )
+            .unwrap()["released"],
+            json!(false)
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "tool_display.resolve_display_family",
+                &json!({"fn_name": "run_command", "project_enabled": false})
+            )
+            .unwrap()["family"],
+            json!("code_exec")
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "executor.build_tool_effect_event",
+                &json!({"mode": "finish", "returned": true, "effect": {"state": "entered"}})
+            )
+            .unwrap()["effect"]["state"],
+            json!("returned")
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "commit_round.classify_live_stamp_miss",
+                &json!({"probe": null})
+            )
+            .unwrap()["registered"],
+            json!(false)
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "manager.should_emit_power_of_two_throttle",
+                &json!({"prev_count": 7})
+            )
+            .unwrap(),
+            json!({"count": 8, "should_log": true})
+        );
+    }
+
+    #[test]
+    fn dispatch_smoke_wave4_extended_existing_ops() {
+        let mut st = RpcState::new();
+        // 1. manager.build_result_meta_base raw task mode
+        let meta = dispatch_op(
+            &mut st,
+            "manager.build_result_meta_base",
+            &json!({
+                "task": {
+                    "id": "t1",
+                    "model": "m1",
+                    "_contentEpoch": 3,
+                    "usage": {"input_tokens": 10, "_wire_fp": "strip-me"},
+                    "apiRounds": [{"usage": {"output_tokens": 5, "_wire_routing": "x"}}],
+                },
+                "is_conversation_attempt": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(meta["contentEpoch"], 3);
+        assert_eq!(meta["usage"], json!({"input_tokens": 10}));
+        assert_eq!(meta["apiRounds"][0]["usage"], json!({"output_tokens": 5}));
+
+        // 2. manager.prepare_checkpoint_state extended fields
+        let cp = dispatch_op(
+            &mut st,
+            "manager.prepare_checkpoint_state",
+            &json!({"status": "running", "parent_required": false}),
+        )
+        .unwrap();
+        assert_eq!(cp["best_effort_checkpoint"], true);
+        assert_eq!(cp["maximum_attempts"], 2);
+        assert_eq!(cp["command_options"], json!({"priority": "maintenance"}));
+
+        // 3. manager.waiting_phase_fields extended quota recovery
+        let wp = dispatch_op(
+            &mut st,
+            "manager.waiting_phase_fields",
+            &json!({"cooldown_cause": "quota", "cooldown_until": 0.0, "now_epoch": 100.0, "label": "m1"}),
+        )
+        .unwrap();
+        assert_eq!(wp["useWaitPhaseFields"], true);
+        assert_eq!(wp["detailKey"], "stream.phase.waitingQuotaRecovery");
+
+        // 4. manager.evaluate_terminal_stamp extended taskUpdates & rejectLog
+        let ts = dispatch_op(
+            &mut st,
+            "manager.evaluate_terminal_stamp",
+            &json!({
+                "current_status": "running",
+                "already_stamped": false,
+                "target_status": "done",
+                "target_finish_reason": "stop",
+                "now": 123.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(ts["accepted"], true);
+        assert_eq!(ts["taskUpdates"]["finished_at"], 123.0);
+
+        // 5. commit_round.collect_scan_roots external extraction
+        let roots = dispatch_op(
+            &mut st,
+            "commit_round.collect_scan_roots",
+            &json!({
+                "project_path": "/tmp/p",
+                "live_modified_files": [{"path": "a.tex", "source": "overleaf", "changeId": "chg1"}],
+            }),
+        )
+        .unwrap();
+        assert_eq!(roots["external"].as_array().unwrap().len(), 1);
+
+        // 6. handlers.project_tool_postprocess_meta extended
+        let pp = dispatch_op(
+            &mut st,
+            "handlers.project_tool_postprocess_meta",
+            &json!({
+                "fn_name": "edit_file",
+                "tool_content": "ok",
+                "tool_content_is_str": true,
+                "status": "done",
+                "gate_skip_note": "skipped",
+                "has_project_path": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(pp["final_status"], "done");
+        assert!(pp["prepend_text"].as_str().unwrap().contains("skipped"));
+
+        // 7. llm_fallback.build_model_switch_plan phaseKwargs/eventKwargs
+        let sw = dispatch_op(
+            &mut st,
+            "llm_fallback.build_model_switch_plan",
+            &json!({
+                "previous_model": "m1",
+                "next_model": "m2",
+                "fallback_from": "m1",
+                "kind": "rate_limit",
+                "detail": "429",
+            }),
+        )
+        .unwrap();
+        assert!(sw["phaseKwargs"].is_object());
+        assert!(sw["eventKwargs"].is_object());
+
+        // 8. executor.classify_tool_exception_spec auto-derivation
+        let ex = dispatch_op(
+            &mut st,
+            "executor.classify_tool_exception_spec",
+            &json!({
+                "tool_name": "read_file",
+                "exc_type": "TimeoutError",
+                "exc_detail": "timed out",
+                "policy": "read_only",
+                "is_timeout_error": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(ex["retryable"], true);
+        assert!(ex["message"].as_str().unwrap().contains("TimeoutError"));
     }
 }

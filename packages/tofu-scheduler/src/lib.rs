@@ -11,6 +11,7 @@ pub mod cron;
 pub mod executor;
 pub mod manager;
 pub mod proactive;
+pub mod process_runner;
 pub mod rpc;
 pub mod timer;
 pub mod tool_defs;

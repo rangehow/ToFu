@@ -283,7 +283,7 @@ def test_native_rejected_human_declaration_does_not_report_completion(
     autoreply.on_task_terminal(_done(content='', finishReason='abnormal_stop',
                                     error={'kind': 'abnormal_stop', 'detail': 'Invalid control declaration'}))
     [item] = store.active_outbox()
-    assert item.text == autoreply._TERMINAL_LABELS['error']
+    assert item.text == autoreply._labels()['terminal']['error']
     assert item.idempotency_key == 'out-1:terminal:error'
 
 

@@ -922,17 +922,119 @@ pub fn rpc_classify_tool_timeout_spec(payload: &Value) -> RpcResult<Value> {
 }
 
 pub fn rpc_classify_tool_exception_spec(payload: &Value) -> RpcResult<Value> {
-    Ok(classify_tool_exception_spec(
-        payload
-            .get("tool_name")
+    let tool_name = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let effect = payload.get("effect").filter(|v| !v.is_null());
+    let cancelled = payload
+        .get("cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let paused_by_restart = payload
+        .get("paused_by_restart")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pause_subject = payload
+        .get("pause_subject")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let explicit_msg = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty());
+    let derived_msg: String;
+    let message: &str = if let Some(m) = explicit_msg {
+        m
+    } else if cancelled && paused_by_restart {
+        let subj = if pause_subject.is_empty() {
+            "a server restart"
+        } else {
+            pause_subject
+        };
+        derived_msg = format!(
+            "Tool \"{tool_name}\" was interrupted by {subj} before it returned; whether it took effect is unknown."
+        );
+        &derived_msg
+    } else if let Some(exc_type) = payload
+        .get("exc_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let exc_detail = payload
+            .get("exc_detail")
             .and_then(Value::as_str)
-            .unwrap_or(""),
-        payload.get("message").and_then(Value::as_str).unwrap_or(""),
-        payload
-            .get("repeatable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        payload.get("effect").filter(|v| !v.is_null()),
+            .unwrap_or("");
+        derived_msg = format!("Tool \"{tool_name}\" failed with {exc_type}: {exc_detail}");
+        &derived_msg
+    } else {
+        ""
+    };
+
+    let repeatable = match payload.get("repeatable").and_then(Value::as_bool) {
+        Some(b) => b,
+        None => {
+            let policy = payload.get("policy").and_then(Value::as_str).unwrap_or("");
+            matches!(policy, "read_only" | "idempotent")
+                && (effect.is_none()
+                    || effect
+                        .and_then(Value::as_object)
+                        .and_then(|e| e.get("recovery"))
+                        .and_then(Value::as_str)
+                        == Some(policy))
+        }
+    };
+
+    if payload
+        .get("is_timeout_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(classify_tool_timeout_spec(
+            tool_name,
+            repeatable,
+            effect,
+            if message.is_empty() {
+                None
+            } else {
+                Some(message)
+            },
+        ));
+    }
+
+    let never_entered = match payload.get("never_entered").and_then(Value::as_bool) {
+        Some(b) => b,
+        None => {
+            let has_round = payload
+                .get("has_round_entry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_task = payload
+                .get("has_task")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let actuals_ok = payload
+                .get("execution_actuals_complete")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            has_round
+                && has_task
+                && actuals_ok
+                && (effect.is_none()
+                    || effect
+                        .and_then(Value::as_object)
+                        .and_then(|e| e.get("state"))
+                        .and_then(Value::as_str)
+                        == Some("not_started"))
+        }
+    };
+
+    Ok(classify_tool_exception_spec(
+        tool_name,
+        message,
+        repeatable,
+        effect,
         payload
             .get("is_storage_error")
             .and_then(Value::as_bool)
@@ -945,22 +1047,10 @@ pub fn rpc_classify_tool_exception_spec(payload: &Value) -> RpcResult<Value> {
         payload
             .get("storage_retry_after_ms")
             .and_then(Value::as_i64),
-        payload
-            .get("cancelled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        payload
-            .get("never_entered")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        payload
-            .get("paused_by_restart")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        payload
-            .get("pause_subject")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
+        cancelled,
+        never_entered,
+        paused_by_restart,
+        pause_subject,
         payload
             .get("exc_class")
             .and_then(Value::as_str)

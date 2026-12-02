@@ -39,10 +39,11 @@ def run_sql_authority_cli(
     *,
     timeout: float = 600.0,
     environ: dict[str, str] | None = None,
+    binary: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run one compiled Rust ``tofu-sql-authority`` CLI subcommand (``--json``)."""
-    binary = _resolve_sql_authority_binary()
-    if binary is None:
+    resolved = str(binary) if binary is not None else _resolve_sql_authority_binary()
+    if not resolved:
         raise RuntimeError(
             'SQL storage authority CLI requires the compiled Rust '
             'tofu-sql-authority binary; build packages/tofu-sql-authority '
@@ -50,7 +51,7 @@ def run_sql_authority_cli(
         )
     env = dict(environ) if environ is not None else os.environ.copy()
     completed = subprocess.run(
-        [binary, *args, '--json'],
+        [resolved, *args, '--json'],
         env=env,
         capture_output=True,
         text=True,
@@ -75,15 +76,33 @@ def run_sql_authority_cli(
     return parsed
 
 
-def init_sqlite_schema(db_path: str | Path, *, timeout: float = 600.0) -> int:
+def init_sqlite_schema(
+    db_path: str | Path,
+    *,
+    timeout: float = 600.0,
+    binary: str | Path | None = None,
+) -> int:
     """Initialize a SQLite database file with the canonical Rust schema."""
-    result = run_sql_authority_cli(['init-sqlite', '--db', str(db_path)], timeout=timeout)
+    result = run_sql_authority_cli(
+        ['init-sqlite', '--db', str(db_path)],
+        timeout=timeout,
+        binary=binary,
+    )
     return int(result['schema_version'])
 
 
-def migrate_external_postgres(dsn: str, *, timeout: float = 600.0) -> int:
+def migrate_external_postgres(
+    dsn: str,
+    *,
+    timeout: float = 600.0,
+    binary: str | Path | None = None,
+) -> int:
     """Migrate an external PostgreSQL database using Rust tofu-sql-authority."""
-    result = run_sql_authority_cli(['pg-migrate', '--dsn', dsn], timeout=timeout)
+    result = run_sql_authority_cli(
+        ['pg-migrate', '--dsn', dsn],
+        timeout=timeout,
+        binary=binary,
+    )
     return int(result['schema_version'])
 
 

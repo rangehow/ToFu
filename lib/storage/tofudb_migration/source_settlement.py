@@ -24,7 +24,13 @@ class SettlementRefused(RuntimeError):
     """The source cannot be settled safely; nothing was written."""
 
 
-def settle_source(path: Path, *, execute: bool, max_rows: int = 8) -> dict:
+def settle_source(
+    path: Path,
+    *,
+    execute: bool,
+    max_rows: int = 8,
+    binary: str | Path | None = None,
+) -> dict:
     source_path = Path(path)
     if not source_path.is_absolute():
         raise SettlementRefused('--db requires an absolute path')
@@ -34,13 +40,13 @@ def settle_source(path: Path, *, execute: bool, max_rows: int = 8) -> dict:
         raise SettlementRefused(
             f'{source_path.parent / ".server.lock"} exists; stop the server before settling a source'
         )
-    binary = _resolve_sql_authority_binary()
-    if binary is None:
+    resolved = str(binary) if binary is not None else _resolve_sql_authority_binary()
+    if not resolved:
         raise SettlementRefused(
             'source settlement requires the compiled Rust tofu-sql-authority '
             'binary; build packages/tofu-sql-authority or place tofu-sql-authority on PATH'
         )
-    argv = [binary, 'settle-source', '--db', str(source_path), '--max-rows', str(int(max_rows)), '--json']
+    argv = [resolved, 'settle-source', '--db', str(source_path), '--max-rows', str(int(max_rows)), '--json']
     if execute:
         argv.append('--execute')
     completed = subprocess.run(

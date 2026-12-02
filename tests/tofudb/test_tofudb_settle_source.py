@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 
 import pytest
 
 from scripts.tofudb_settle_source import SettlementRefused, settle_source
-from tests.support.rust_sql_authority import init_sqlite_db
+from tests.support.rust_sql_authority import init_sqlite_db, rust_authority_binary
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _ensure_sql_authority_on_path(monkeypatch):
+    binary = rust_authority_binary()
+    current = os.environ.get('PATH', '')
+    monkeypatch.setenv('PATH', f'{binary.parent}{os.pathsep}{current}' if current else str(binary.parent))
 
 
 def _authority(tmp_path):

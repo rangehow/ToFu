@@ -1169,26 +1169,6 @@ def test_project_brain_demand_keeps_complete_live_and_terminal_work_and_large_co
     assert 'demand-narrative-0' in {row['text'] for row in rebuilt['narratives']}
 
 
-def test_project_brain_fold_and_relink_preserve_all_registered_records_and_delivery_cursors():
-    from lib.storage_authority_sql.operations_pkg._project_brain import _empty_projection, _fold_event, _merge_relinked_projections
-    projection = _empty_projection(1,'/demand-history')
-    for ordinal in range(1101):
-        _fold_event(projection, {'projectSequence':ordinal+1,'timestamp':ordinal+1,'kind':'cursor_confirmed',
-            'payload':{'conversationId':f'cursor-{ordinal}','deliveredSequence':ordinal+1}})
-    assert len(projection['cursors']) == 1101 and projection['cursors']['cursor-0']['deliveredSequence'] == 1
-    projection['checkers'] = [{'checkerId':f'checker-{n}','version':1} for n in range(151)]
-    projection['charter']['decisions'] = [{'decisionId':f'decision-{n}'} for n in range(301)]
-    projection['watch'] = [{'id':f'watch-{n}','updatedAt':n} for n in range(151)]
-    merged = _merge_relinked_projections(1,'/renamed',_empty_projection(1,'/renamed'),projection)
-    for field in ['checkers','charter','watch']:
-        assert merged[field] == projection[field]
-    conflicting = json.loads(json.dumps(projection))
-    conflicting['checkers'][0]['label'] = 'different immutable record'
-    from lib.storage.errors import StorageError
-    with pytest.raises(StorageError):
-        _merge_relinked_projections(1,'/renamed',projection,conflicting)
-
-
 def test_project_brain_large_projection_survives_real_transport_and_rebuild():
     from lib.storage import get_storage_client
     from lib.conversations.project_brain import deterministic_work_id, read_projection

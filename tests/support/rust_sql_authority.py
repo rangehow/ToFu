@@ -11,10 +11,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 from typing import Any, Iterator
 
 import orjson
@@ -54,17 +56,130 @@ class OperationSpec:
     transaction_timeout_s: float | None = None
 
 
+_CACHED_RUST_BINARY: Path | None = None
+
+
+def _sql_authority_newest_source_mtime() -> float:
+    crate_dir = REPOSITORY_ROOT / 'packages' / 'tofu-sql-authority'
+    newest = 0.0
+    for rel in ('Cargo.toml', 'Cargo.lock'):
+        candidate = crate_dir / rel
+        if candidate.is_file():
+            newest = max(newest, candidate.stat().st_mtime)
+    src_dir = crate_dir / 'src'
+    if src_dir.is_dir():
+        for path in src_dir.rglob('*.rs'):
+            newest = max(newest, path.stat().st_mtime)
+    return newest
+
+
+def _binary_is_fresh(path: Path, newest_source_mtime: float) -> bool:
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return False
+    if newest_source_mtime <= 0.0:
+        return True
+    try:
+        return path.stat().st_mtime >= newest_source_mtime
+    except OSError:
+        return False
+
+
+def _git_common_checkout_binary() -> Path | None:
+    try:
+        completed = subprocess.run(
+            ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            cwd=REPOSITORY_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    common = completed.stdout.strip()
+    if not common:
+        return None
+    name = 'tofu-sql-authority.exe' if os.name == 'nt' else 'tofu-sql-authority'
+    return Path(common).parent / 'packages' / 'tofu-sql-authority' / 'target' / 'release' / name
+
+
+def _build_checkout_binary() -> Path | None:
+    crate_dir = REPOSITORY_ROOT / 'packages' / 'tofu-sql-authority'
+    if not (crate_dir / 'Cargo.toml').is_file():
+        return None
+    name = 'tofu-sql-authority.exe' if os.name == 'nt' else 'tofu-sql-authority'
+    target_dir = crate_dir / 'target'
+    target_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = target_dir / '.tofu-sql-authority-build.lock'
+    built = target_dir / 'release' / name
+    newest = _sql_authority_newest_source_mtime()
+    with lock_path.open('a+', encoding='utf-8') as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            if _binary_is_fresh(built, newest):
+                return built.resolve()
+            completed = subprocess.run(
+                [
+                    'cargo', 'build', '--locked', '--offline',
+                    '--release', '--bin', 'tofu-sql-authority',
+                ],
+                cwd=crate_dir,
+                capture_output=True,
+                text=True,
+                timeout=600,
+                check=False,
+            )
+            if completed.returncode != 0 or not built.is_file():
+                return None
+            return built.resolve()
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def rust_authority_binary(*, skip_if_missing: bool = False) -> Path:
-    """Return the compiled Rust ``tofu-sql-authority`` binary."""
+    """Return an up-to-date compiled Rust ``tofu-sql-authority`` binary.
+
+    Resolution order:
+      1. explicit ``TOFU_TEST_SQL_AUTHORITY_BIN`` override;
+      2. fresh binary from ``_resolve_sql_authority_binary()`` (this checkout's
+         release build or ``PATH``);
+      3. fresh release binary from the git common checkout (worktree sibling);
+      4. one-time locked ``cargo build --locked --offline --release`` inside
+         ``packages/tofu-sql-authority`` so fresh worktrees (e.g. Green Spine)
+         always have an up-to-date binary supporting ``init-sqlite`` and
+         ``settle-source``.
+    """
+    global _CACHED_RUST_BINARY
     explicit = os.environ.get('TOFU_TEST_SQL_AUTHORITY_BIN', '').strip()
     if explicit:
         path = Path(explicit).expanduser().resolve()
         if not path.is_file() or not os.access(path, os.X_OK):
             pytest.fail(f'TOFU_TEST_SQL_AUTHORITY_BIN={explicit} is not an executable file')
         return path
+    newest = _sql_authority_newest_source_mtime()
+    if _CACHED_RUST_BINARY is not None and _binary_is_fresh(_CACHED_RUST_BINARY, newest):
+        return _CACHED_RUST_BINARY
+    candidates: list[Path] = []
     resolved = _resolve_sql_authority_binary()
     if resolved:
-        return Path(resolved).resolve()
+        candidates.append(Path(resolved).resolve())
+    common = _git_common_checkout_binary()
+    if common is not None:
+        candidates.append(common.resolve())
+    for candidate in candidates:
+        if _binary_is_fresh(candidate, newest):
+            _CACHED_RUST_BINARY = candidate
+            return candidate
+    built = _build_checkout_binary()
+    if built is not None:
+        _CACHED_RUST_BINARY = built
+        return built
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            _CACHED_RUST_BINARY = candidate
+            return candidate
     msg = (
         'Compiled Rust tofu-sql-authority binary not found; build '
         'packages/tofu-sql-authority or set TOFU_TEST_SQL_AUTHORITY_BIN'
@@ -103,7 +218,7 @@ def rust_sql_authority(
 
 def init_sqlite_db(path: Path) -> int:
     """Initialize a SQLite file on disk using the Rust ``init-sqlite`` CLI."""
-    return init_sqlite_schema(path)
+    return init_sqlite_schema(path, binary=rust_authority_binary())
 
 
 def _sqlite_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -35,6 +36,37 @@ def test_control_requires_the_exact_pipe_and_endpoint_direction():
     finally:
         for descriptor in (reader, writer, other_reader, other_writer):
             os.close(descriptor)
+
+
+def test_a_rust_engine_record_is_matched_by_its_planned_binary(tmp_path):
+    """The Rust cutover runs ``tofu-engine serve``, not the Python host module.
+
+    The boot phase's readiness check and every recovery/stop guard share
+    ``host_matches``; matching only ``serverctl_pkg.execution_host`` made a
+    live, ready Rust engine report "The execution owner is unavailable" and
+    left the application in a failed boot phase (2026-12-02).
+    """
+    from server_manager import proc_start_ticks
+    binary = str(tmp_path / 'tofu-engine')
+    child = subprocess.Popen(
+        [sys.executable, '-c', 'import time; time.sleep(60)', binary, 'serve',
+         '--service-id', 'rust-service'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        service = ExecutionService(str(tmp_path), sys.executable)
+        record = {
+            'host': socket.gethostname(), 'pid': child.pid,
+            'processStartTime': proc_start_ticks(child.pid),
+            'serviceId': 'rust-service', 'implementation': 'rust',
+            'plan': {'binary': binary}, 'state': 'ready',
+        }
+        assert service.host_matches(record)
+        assert service.readiness_error(record, {}) == ''
+        record['implementation'] = 'python'
+        assert not service.host_matches(record)
+    finally:
+        child.kill()
+        child.wait()
 
 
 def wait_for(predicate):

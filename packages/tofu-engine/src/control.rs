@@ -206,26 +206,32 @@ pub fn write_control_state(vfs: &dyn Vfs, data_dir: &Path, state: &ControlState)
 /// slots fail validation (fail-closed!).
 pub fn read_control_state(vfs: &dyn Vfs, data_dir: &Path) -> Result<Option<ControlRecovery>> {
     let path = control_path(data_dir);
-    if !vfs.exists(&path)? {
-        return Ok(None);
+    let file = match vfs.open(&path, OpenRequest::read_only()) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+
+    // Read both 4 KiB slots in a single positional read (falls back to loop on short reads).
+    let mut raw = [0u8; CONTROL_FILE_SIZE];
+    let mut total_read = 0usize;
+    while total_read < CONTROL_FILE_SIZE {
+        let n = file.read_at(total_read as u64, &mut raw[total_read..])?;
+        if n == 0 {
+            break;
+        }
+        total_read += n;
     }
 
-    let file = vfs.open(&path, OpenRequest::read_only())?;
-    let len = file.len()?;
-    if len < CONTROL_SLOT_SIZE as u64 {
+    if total_read < CONTROL_SLOT_SIZE {
         return Err(EngineError::ControlCorrupted(format!(
-            "CONTROL file truncated to {len} bytes"
+            "CONTROL file truncated to {total_read} bytes"
         )));
     }
 
-    let mut slot0 = [0u8; CONTROL_SLOT_SIZE];
-    file.read_exact_at(0, &mut slot0)?;
-    let res0 = decode_control_slot(&slot0);
-
-    let res1 = if len >= CONTROL_FILE_SIZE as u64 {
-        let mut slot1 = [0u8; CONTROL_SLOT_SIZE];
-        file.read_exact_at(CONTROL_SLOT_SIZE as u64, &mut slot1)?;
-        decode_control_slot(&slot1)
+    let res0 = decode_control_slot(&raw[..CONTROL_SLOT_SIZE]);
+    let res1 = if total_read >= CONTROL_FILE_SIZE {
+        decode_control_slot(&raw[CONTROL_SLOT_SIZE..CONTROL_FILE_SIZE])
     } else {
         Err(EngineError::ControlCorrupted(
             "slot 1 absent (file shorter than 8 KiB)".into(),

@@ -116,4 +116,12 @@ pub enum EngineError {
     /// Backup or restore target directory failed precondition checks.
     #[error("backup/restore error: {0}")]
     BackupError(String),
+
+    /// Compare-and-swap or distributed manifest conflict (prevents split-brain writes).
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    /// Cloud object store transport, protocol, or remote I/O error.
+    #[error("object store error: {0}")]
+    ObjectStore(String),
 }

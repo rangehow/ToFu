@@ -1,10 +1,4 @@
-"""Context-cost request strategies and their independently pinned digest.
-
-Entry point: :func:`strategy_providers`.  This module knows request policy
-fields but has no dependency on experiment specs, analyzers, routes, or stores.
-Keeping it separate means an analysis-plan edit cannot invalidate a persisted
-strategy implementation fingerprint.
-"""
+"""Context-cost request strategies and their independently pinned digest."""
 
 from __future__ import annotations
 
@@ -12,56 +6,43 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from lib.error_envelope import _rust_bridge
+
 from .registry import StrategyProvider, implementation_digest
 
-
-CONTROL_POLICY = {"mcpToolExposure": "inline"}
-OPTIMIZED_POLICY = {"mcpToolExposure": "auto"}
+_DEFS: dict[str, Any] = _rust_bridge.call("exp_builtin_defs")["contextCost"]
+CONTROL_POLICY: dict[str, Any] = _DEFS["controlPolicy"]
+OPTIMIZED_POLICY: dict[str, Any] = _DEFS["optimizedPolicy"]
 _IMPLEMENTATION_DIGEST = implementation_digest(Path(__file__))
 
 
-def _fixed_policy(expected: Mapping[str, Any]):
-    def resolve(raw: Mapping[str, Any]) -> dict[str, Any]:
-        supplied = dict(raw)
-        if supplied and supplied != dict(expected):
-            raise ValueError("context-cost arm policy is fixed by its plugin version")
-        return dict(expected)
-
-    return resolve
+def _resolve(strategy_id: str):
+    return lambda raw: _rust_bridge.call(
+        "exp_context_cost_strategy_op", {"action": "resolve", "strategy_id": strategy_id, "raw": dict(raw)},
+    )
 
 
-def _request_conflict(config: Mapping[str, Any]) -> str | None:
-    if "mcpToolExposure" in config:
-        return "request_override"
-    return None
+def _conflict(config: Mapping[str, Any]) -> str | None:
+    return _rust_bridge.call(
+        "exp_context_cost_strategy_op", {"action": "conflict", "config": config}, sanitize=True,
+    )
 
 
-def _apply_policy(config: Mapping[str, Any], policy: Mapping[str, Any]) -> dict[str, Any]:
-    updated = dict(config)
-    updated["mcpToolExposure"] = str(policy["mcpToolExposure"])
-    return updated
+def _apply(config: Mapping[str, Any], policy: Mapping[str, Any]) -> dict[str, Any]:
+    return _rust_bridge.call(
+        "exp_context_cost_strategy_op", {"action": "apply", "config": dict(config), "policy": dict(policy)},
+    )
 
 
 def strategy_providers(plugin_id: str, version: str) -> tuple[StrategyProvider, ...]:
     """Build the two fixed strategy providers for one plugin version."""
-    schema = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "mcpToolExposure": {"enum": ["inline", "auto"]},
-        },
-    }
-    return (
+    schema = _DEFS["strategySchema"]
+    return tuple(
         StrategyProvider(
-            plugin_id, "control", version, _IMPLEMENTATION_DIGEST,
-            "Inline MCP schemas and window-safety-only compaction",
-            schema, _fixed_policy(CONTROL_POLICY), _request_conflict, _apply_policy,
-        ),
-        StrategyProvider(
-            plugin_id, "optimized", version, _IMPLEMENTATION_DIGEST,
-            "On-demand MCP disclosure and window-safety-only compaction",
-            schema, _fixed_policy(OPTIMIZED_POLICY), _request_conflict, _apply_policy,
-        ),
+            plugin_id, item["id"], version, _IMPLEMENTATION_DIGEST,
+            item["description"], schema, _resolve(item["id"]), _conflict, _apply,
+        )
+        for item in _DEFS["strategies"]
     )
 
 

@@ -1,209 +1,145 @@
-"""Content-free source maps owned by actual message transformations.
-
-Seed from producer receipts, carry spans through explicit merges/replacements,
-then remove all transient fields. Unknown projections lose their witness at the
-named stage; equality or substring searches never invent occurrence identity.
-No registry policy, provider I/O, persistence, cache verdict or global state.
-"""
+"""Content-free transformation lineage tracking backed by `tofu-core-utils`."""
 from copy import deepcopy
 
 from lib.conversation_sync.settled_rows import is_settled, memo_get, memo_put
+from lib.error_envelope._rust_bridge import call as _rust_call
 from lib.llm_sanitize.context_sections import context_sections, memoized_text
-from lib.utils import sha256_holding_gil
 
 SPAN_FIELD = '_contextLineageSpans'
 BODY_FIELD = '_context_lineage'
-
-
-def _part_text(part):
-    if isinstance(part, str):
-        return part
-    if isinstance(part, dict) and part.get('type') in ('text', 'input_text', 'output_text'):
-        value = part.get('text')
-        return value if isinstance(value, str) else None
-    return None
+_SPAN_HASH_KEY = 'lineage-span-hash'
 
 
 def text_parts(content):
-    parts = content if isinstance(content, list) else [content]
-    return [(i, text) for i, part in enumerate(parts) if (text := _part_text(part)) is not None]
+    return [(i, t) for i, t in _rust_call('ls_text_parts', {'content': content})]
 
 
 def span_hash(text):
-    # Carriers are whole prompt sections: hashlib would hand the GIL away for
-    # each one (lib/utils.py).
-    return sha256_holding_gil(text.encode('utf-8')).hexdigest()
+    return _rust_call('ls_span_hash', {'text': text})
 
 
 def range_hash(text, start, end):
-    """``span_hash(text[start:end])``, memoized per text in the Turn's text memo.
-
-    The canonical builder (``MessageLineage``), the protocol emitters and
-    request sealing see the same immutable prompt strings each round, so a
-    range one stage hashed is a lookup for the next.
-    """
     return memoized_text(('span-sha256', text, start, end),
                          lambda: span_hash(text[start:end]))
 
 
-def _location(message, part, start, end, *, region='messages'):
-    return {'region': region, 'message': message, 'part': part,
-            'start': start, 'end': end}
-
-
-def observed_span(document, location):
-    """Resolve one explicit source range; malformed or absent ranges are unknown."""
-    observed = _observed_range(document, location)
-    if observed is None:
-        return None
-    text, start, end = observed
-    return text[start:end]
-
-
-def _observed_range(document, location):
-    """``(text, start, end)`` of a well-formed source range, else None."""
+def _locate_target(document, location):
     if not isinstance(location, dict):
-        return None
+        return None, None, None, None, None
     region = location.get('region')
-    part, start, end = (location.get(key) for key in ('part', 'start', 'end'))
-    if any(type(value) is not int for value in (part, start, end)) or not 0 <= start <= end:
-        return None
+    part, start, end = (location.get(k) for k in ('part', 'start', 'end'))
+    if any(type(v) is not int for v in (part, start, end)):
+        return None, None, None, None, None
+    carrier = memo_key = None
     if region in ('messages', 'input'):
         index, messages = location.get('message'), document.get(region)
         if (type(index) is not int or not isinstance(messages, list)
                 or not 0 <= index < len(messages) or not isinstance(messages[index], dict)):
-            return None
-        content = messages[index].get('content')
-    elif region in ('system', 'instructions'):
-        content = document.get(region)
-    else:
-        return None
-    parts = content if isinstance(content, list) else [content]
-    text = _part_text(parts[part]) if 0 <= part < len(parts) else None
-    return (text, start, end) if isinstance(text, str) and end <= len(text) else None
-
-
-def observed_span_hash(document, location):
-    """``span_hash(observed_span(document, location))``, or None when unknown.
-
-    A range inside a settled carrier (a settled message, or a settled block of
-    a system/instructions list) is hashed once per carrier: the carrier is
-    immutable, so the hash of its range is too, and a request over unchanged
-    history re-hashes only ranges in changed carriers.
-    """
-    carrier, key = _settled_carrier(document, location)
-    if carrier is None:
-        observed = _observed_range(document, location)
-        return None if observed is None else range_hash(*observed)
-    held = memo_get(carrier, key)
-    if held is None:
-        text = observed_span(document, location)
-        held = memo_put(carrier, key, (None if text is None else span_hash(text),))
-    return held[0]
-
-
-_SPAN_HASH_KEY = 'lineage-span-hash'
-
-
-def _settled_carrier(document, location):
-    """The settled row a well-formed range reads from, and its memo key."""
-    if not isinstance(location, dict):
-        return None, None
-    region = location.get('region')
-    part, start, end = (location.get(key) for key in ('part', 'start', 'end'))
-    if any(type(value) is not int for value in (part, start, end)):
-        return None, None
-    if region in ('messages', 'input'):
-        index, messages = location.get('message'), document.get(region)
-        if (type(index) is int and isinstance(messages, list)
-                and 0 <= index < len(messages) and is_settled(messages[index])):
-            return messages[index], (_SPAN_HASH_KEY, part, start, end)
+            return None, None, None, None, None
+        row = messages[index]
+        if is_settled(row):
+            carrier, memo_key = row, (_SPAN_HASH_KEY, part, start, end)
+        content = row.get('content')
     elif region in ('system', 'instructions'):
         content = document.get(region)
         if isinstance(content, list) and 0 <= part < len(content) and is_settled(content[part]):
-            return content[part], (_SPAN_HASH_KEY, start, end)
-    return None, None
+            carrier, memo_key = content[part], (_SPAN_HASH_KEY, start, end)
+    else:
+        return None, None, None, None, None
+    parts = content if isinstance(content, list) else [content]
+    selected = parts[part] if 0 <= start <= end and 0 <= part < len(parts) else None
+    return selected, carrier, memo_key, start, end
+
+
+def _slice_part(selected, start, end):
+    if selected is None:
+        return None
+    res = _rust_call('ls_slice_part_text', {'part': selected, 'start': start, 'end': end})
+    return None if res['slice'] is None else (res['text'], res['slice'])
+
+
+def observed_span(document, location):
+    selected, _carrier, _key, start, end = _locate_target(document, location)
+    sliced = _slice_part(selected, start, end)
+    return None if sliced is None else sliced[1]
+
+
+def observed_span_hash(document, location):
+    selected, carrier, key, start, end = _locate_target(document, location)
+    if carrier is None:
+        sliced = _slice_part(selected, start, end)
+        return None if sliced is None else range_hash(sliced[0], start, end)
+    held = memo_get(carrier, key)
+    if held is None:
+        sliced = _slice_part(selected, start, end)
+        held = memo_put(carrier, key, (None if sliced is None else span_hash(sliced[1]),))
+    return held[0]
 
 
 def copy_trace(trace):
-    """A detached copy of a JSON lineage trace (``deepcopy`` for JSON trees)."""
-    if type(trace) is dict:
-        return {key: copy_trace(value) for key, value in trace.items()}
-    if type(trace) is list:
-        return [copy_trace(value) for value in trace]
-    if type(trace) in (str, int, float, bool, type(None)):
-        return trace
     return deepcopy(trace)
 
 
 def verify_lineage(trace, document, stage):
-    """A transformation witness cannot survive an unobserved intervening edit."""
-    for source in trace.get('sources', ()):
-        if source.get('status') != 'located':
-            continue
-        digest = observed_span_hash(document, source.get('output'))
-        if digest is None or digest != source.get('spanHash'):
-            source.update(status='unmapped', lostAt=stage)
-            source.pop('output', None)
-
-
-def _receipt_hash(receipt):
-    value = receipt.get('hash')
-    return (value if isinstance(value, str) and len(value) == 16
-            and all(char in '0123456789abcdef' for char in value) else None)
-
-
-def _source_spans(message):
-    content = message.get('content')
-    sections = context_sections(content) if message.get('_contextComposer') else ()
-    metadata = message.get('_contextBlocks')
-    metadata = metadata if isinstance(metadata, list) else []
-    for section in sections:
-        yield {'id': section.id, 'hash': section.content_hash,
-               'evidence': 'managed_carrier',
-               'receiptHash': next((_receipt_hash(row) for row in metadata
-                                    if isinstance(row, dict) and row.get('id') == section.id), None),
-               'part': section.part, 'start': section.start, 'end': section.end}
-    receipt = message.get('_contextInjection')
-    if (isinstance(content, str) and isinstance(receipt, dict)
-            and isinstance(receipt.get('id'), str) and receipt['id']
-            and message.get('_contextInjectionId') == receipt['id']):
-        yield {'id': receipt['id'],
-               'eventId': receipt.get('eventId') if isinstance(receipt.get('eventId'), str) else None,
-               'hash': span_hash(content)[:16], 'receiptHash': _receipt_hash(receipt),
-               'evidence': 'event_receipt', 'part': 0, 'start': 0, 'end': len(content)}
+    sources = trace.get('sources')
+    if not sources:
+        return
+    observed = {
+        str(i): observed_span_hash(document, src.get('output'))
+        for i, src in enumerate(sources) if src.get('status') == 'located'
+    }
+    if observed:
+        trace['sources'] = _rust_call('ls_verify_lineage', {
+            'sources': sources, 'stage': stage, 'observed_hashes': observed,
+        })
 
 
 class MessageLineage:
     """One builder's source map; only JSON hashes/positions survive finish()."""
 
     def __init__(self, original, cleaned):
-        self.sources = []
-        self._hashes = {}
+        self.sources, self._hashes, entries = [], {}, []
         valid = [(i, msg) for i, msg in enumerate(original) if isinstance(msg, dict)]
-        for (index, message), clean in zip(valid, cleaned):
-            sources = list(_source_spans(message))
-            if not sources:
+        for clean_idx, ((input_idx, msg), _clean) in enumerate(zip(valid, cleaned)):
+            composer, receipt = bool(msg.get('_contextComposer')), msg.get('_contextInjection')
+            if not composer and not isinstance(receipt, dict):
                 continue
-            spans = []
-            parts = dict(text_parts(message.get('content')))
-            for source in sources:
-                part, start, end = (source.pop(key) for key in ('part', 'start', 'end'))
-                text = parts.get(part)
-                if not isinstance(text, str):
-                    continue
-                digest = self._span_hash(text, start, end)
-                spans.append({'source': len(self.sources), 'part': part,
-                              'start': start, 'end': end, 'spanHash': digest})
-                self.sources.append({**source, 'input': _location(index, part, start, end),
-                                     'spanHash': digest, 'status': 'located'})
-            if spans:
-                clean[SPAN_FIELD] = spans
+            content = msg.get('content')
+            parts = dict(text_parts(content)) if composer else {}
+            sec_rows = [
+                {'id': s.id, 'content_hash': s.content_hash, 'part': s.part,
+                 'start': s.start, 'end': s.end,
+                 'span_hash': self._span_hash(parts[s.part], s.start, s.end)}
+                for s in (context_sections(content) if composer else ())
+                if isinstance(parts.get(s.part), str)
+            ]
+            is_str = isinstance(content, str)
+            ev_hash = (
+                self._span_hash(content, 0, len(content))
+                if (is_str and isinstance(receipt, dict)
+                    and isinstance(receipt.get('id'), str) and receipt['id']
+                    and msg.get('_contextInjectionId') == receipt['id'])
+                else None
+            )
+            if sec_rows or ev_hash is not None:
+                blocks = msg.get('_contextBlocks')
+                entries.append({
+                    'input_index': input_idx, 'clean_index': clean_idx,
+                    'context_blocks': blocks if isinstance(blocks, list) else [],
+                    'sections': sec_rows,
+                    'context_injection': receipt if isinstance(receipt, dict) else None,
+                    'context_injection_id': msg.get('_contextInjectionId'),
+                    'content_is_str': is_str, 'content_len': len(content) if is_str else 0,
+                    'event_span_hash': ev_hash,
+                })
+        if entries:
+            seeded = _rust_call('ls_lineage_seed', {'entries': entries})
+            self.sources = seeded['sources']
+            for row in seeded['message_spans']:
+                cleaned[row['clean_index']][SPAN_FIELD] = row['spans']
         self.observe('field_projection', cleaned)
 
     def _span_hash(self, text, start, end):
-        # Request-local exact cache: immutable text is retained with its id, so
-        # id reuse cannot certify another string. No cross-request lifetime.
         _, ranges = self._hashes.setdefault(id(text), (text, {}))
         key = (start, end)
         if key not in ranges:
@@ -213,75 +149,56 @@ class MessageLineage:
     def observe(self, stage, messages):
         if not self.sources:
             return
-        seen = set()
+        observations = []
         for index, message in enumerate(messages):
-            if SPAN_FIELD not in message:
+            if not isinstance(message, dict) or SPAN_FIELD not in message:
                 continue
             parts = dict(text_parts(message.get('content')))
-            for span in message.get(SPAN_FIELD, ()):
-                ordinal = span['source']
-                row = self.sources[ordinal]
-                if row['status'] != 'located':
-                    continue
-                text = parts.get(span['part'])
-                start, end = span['start'], span['end']
-                if (not isinstance(text, str) or not 0 <= start <= end <= len(text)
-                        or self._span_hash(text, start, end) != span['spanHash']):
-                    continue
-                seen.add(ordinal)
-                if span['spanHash'] != row['spanHash']:
-                    row.setdefault('changedAt', stage)
-                row['spanHash'] = span['spanHash']
-                row['output'] = _location(index, span['part'], start, end)
-        for ordinal, row in enumerate(self.sources):
-            if row['status'] == 'located' and ordinal not in seen:
-                row.update(status='unmapped', lostAt=stage)
-                row.pop('output', None)
+            obs_spans = [
+                {**sp, 'actualHash': (
+                    self._span_hash(parts[sp['part']], sp['start'], sp['end'])
+                    if (isinstance(parts.get(sp['part']), str)
+                        and type(sp['start']) is int and type(sp['end']) is int
+                        and 0 <= sp['start'] <= sp['end'] <= len(parts[sp['part']]))
+                    else None
+                )}
+                for sp in message.get(SPAN_FIELD, ())
+            ]
+            observations.append({'message': index, 'spans': obs_spans})
+        self.sources = _rust_call('ls_lineage_observe', {
+            'sources': self.sources, 'stage': stage, 'observations': observations,
+        })
 
     def finish(self, messages, stage='canonical'):
         self.observe(stage, messages)
         for message in messages:
-            message.pop(SPAN_FIELD, None)
+            if isinstance(message, dict):
+                message.pop(SPAN_FIELD, None)
         return {'version': 1, 'stage': stage, 'sources': copy_trace(self.sources)}
 
 
 def merge_spans(left, right, old_content, new_content):
-    """Called by the same-role owner after it emits the actual concatenation."""
-    left_spans = left.get(SPAN_FIELD, [])
-    right_spans = right.get(SPAN_FIELD, [])
+    left_spans, right_spans = left.get(SPAN_FIELD, []), right.get(SPAN_FIELD, [])
     if not left_spans and not right_spans:
         return
-    shifted = []
-    for span in right_spans:
-        span = dict(span)
-        if isinstance(old_content, list) or isinstance(new_content, list):
-            span['part'] += len(old_content) if isinstance(old_content, list) else int(bool(old_content))
-        else:
-            offset = len(old_content) + (2 if old_content and new_content else 0)
-            span['start'] += offset
-            span['end'] += offset
-        shifted.append(span)
-    left[SPAN_FIELD] = [*left_spans, *shifted]
+    merged = _rust_call('ls_merge_spans', {
+        'left_spans': left_spans, 'right_spans': right_spans,
+        'old_is_list': isinstance(old_content, list),
+        'new_is_list': isinstance(new_content, list),
+        'old_len': len(old_content) if isinstance(old_content, (list, str)) else 0,
+        'old_truthy': bool(old_content), 'new_truthy': bool(new_content),
+    })
+    if merged is not None:
+        left[SPAN_FIELD] = merged
 
 
 def replace_spans(spans, part, text, old, new):
-    """Map the exact replacements that the gateway owner is about to perform."""
-    edits = []
-    cursor = 0
-    while (start := text.find(old, cursor)) >= 0:
-        edits.append((start, start + len(old)))
-        cursor = start + len(old)
-    for span in spans:
-        if span['part'] != part or not span['spanHash']:
-            continue
-        start, end = span['start'], span['end']
-        if any(a < start < b or a < end < b for a, b in edits):
-            span['spanHash'] = ''
-            continue
-        delta = len(new) - len(old)
-        span['start'] += delta * sum(b <= start for _, b in edits)
-        span['end'] += delta * sum(b <= end for _, b in edits)
-        span['spanHash'] = span_hash(text[start:end].replace(old, new))
+    updated = _rust_call('ls_replace_spans', {
+        'spans': list(spans), 'part': part, 'text': text, 'old': old, 'new': new,
+    })
+    for orig, row in zip(spans, updated):
+        orig.clear()
+        orig.update(row)
 
 
 class ProjectionLineage:
@@ -290,51 +207,32 @@ class ProjectionLineage:
     def __init__(self, body, stage):
         self.trace = copy_trace(body.get(BODY_FIELD) or {})
         verify_lineage(self.trace, body, 'canonical_ingress')
-        self.stage = stage
-        self.by_message = {}
-        self.mapped = set()
+        self.stage, self.by_message, self.mapped = stage, {}, set()
         for ordinal, source in enumerate(self.trace.get('sources', ())):
-            location = source.get('output') or {}
-            if source.get('status') == 'located' and location.get('region') == 'messages':
-                self.by_message.setdefault(location['message'], []).append((ordinal, source))
+            loc = source.get('output') or {}
+            if source.get('status') == 'located' and loc.get('region') == 'messages':
+                self.by_message.setdefault(loc['message'], []).append((ordinal, source))
 
     def emit(self, source_index, source_content, target_content, *,
              message=None, region='messages', part_offset=0):
         sources = self.by_message.get(source_index)
         if not sources:
             return
-        old_parts = text_parts(source_content)
-        new_parts = text_parts(target_content)
-        new_text = dict(new_parts)
-        positions = {}
-        if isinstance(target_content, str) and ''.join(text for _, text in old_parts) == target_content:
-            offset = 0
-            for part, text in old_parts:
-                positions[part] = (0, offset)
-                offset += len(text)
-        elif len(old_parts) == len(new_parts):
-            for (part, old), (target_part, new) in zip(old_parts, new_parts):
-                if old == new:
-                    positions[part] = (target_part, 0)
-        for ordinal, source in sources:
-            old = source['output']
-            mapped = positions.get(old['part'])
-            if mapped is None:
-                continue
-            part, offset = mapped
-            text = new_text[part]
-            start, end = old['start'] + offset, old['end'] + offset
-            if range_hash(text, start, end) != source['spanHash']:
-                continue
-            source['output'] = _location(message, part + part_offset, start, end, region=region)
-            self.mapped.add(ordinal)
+        candidates = _rust_call('ls_projection_emit', {
+            'source_content': source_content, 'target_content': target_content,
+            'sources': [{'ordinal': o, 'source': s} for o, s in sources],
+            'message': message, 'region': region, 'part_offset': part_offset,
+        })
+        by_ord = dict(sources)
+        for cand in candidates:
+            if range_hash(cand['text'], cand['start'], cand['end']) == cand['expected_hash']:
+                by_ord[cand['ordinal']]['output'] = cand['output']
+                self.mapped.add(cand['ordinal'])
 
     def finish(self, output):
         if not self.trace:
             return
-        for ordinal, source in enumerate(self.trace['sources']):
-            if source['status'] == 'located' and ordinal not in self.mapped:
-                source.update(status='unmapped', lostAt=self.stage)
-                source.pop('output', None)
-        self.trace['stage'] = self.stage
+        self.trace = _rust_call('ls_projection_finish', {
+            'trace': self.trace, 'mapped': sorted(self.mapped), 'stage': self.stage,
+        })
         output[BODY_FIELD] = self.trace

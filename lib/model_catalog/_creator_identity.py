@@ -1,361 +1,58 @@
-"""Creator identity for provider-decorated model ids.
-
-API service providers (Amazon Bedrock, Azure, Google Vertex, NVIDIA NIM,
-Alibaba DashScope, …) re-publish other creators' models under their own id
-decoration: regional routing prefixes (``au.``/``eu.``/``global.``…), creator
-namespaces (``anthropic.``, ``deepseek-ai/``), Bedrock version suffixes
-(``-v1:0``) and Vertex snapshot markers (``@default``/``@20250805``). The
-catalog and the discovery directory group models by *creator* family, never
-by the API provider that relays them, so this module is the single place
-that strips relay decoration and attributes an id to its creator.
-
-Attribution is deterministic and offline: decoration is stripped first, then
-the bare id is matched against the migration-owned family taxonomy. Anything
-that still does not resolve stays unattributed — a wrong family is worse than
-none.
-"""
+"""Creator identity for provider-decorated model ids (pure-Rust backed)."""
 
 from __future__ import annotations
 
-import re
-
-from lib.model_catalog._creator_families import (
-    CREATOR_PROVIDERS,
-    FAMILY_BRAND_KEYS,
-    FAMILY_ID_PREFIXES,
-)
+from lib.error_envelope import _rust_bridge as _bridge
 
 
-def _normalize_name(value: object) -> str:
-    if not isinstance(value, str):
-        return ''
-    return re.sub(r'[^a-z0-9]', '', value.lower())
-
-# Bedrock-style regional routing prefixes. Only stripped when immediately
-# followed by a creator namespace, so a hypothetical first-party id starting
-# with ``us.``/``global.`` is never mangled.
-_REGIONAL_PREFIX = re.compile(
-    r'^(?:au|ap|ca|eu|jp|sa|us|global)\.(?=[a-z][a-z0-9-]*[./])',
-    re.IGNORECASE)
-
-# Creator namespaces that relay providers prepend (``anthropic.`` Bedrock
-# style) or use as publisher path segments (``deepseek-ai/`` Hugging-Face
-# style on NVIDIA NIM / DashScope).
-_NAMESPACE_PREFIX = re.compile(
-    r'^(?:anthropic|openai|xai|x-ai|meta|google|deepseek(?:-ai)?|mistral(?:ai)?'
-    r'|cohere|ai21|amazon|qwen|minimax(?:ai)?|moonshot(?:ai)?|nvidia'
-    r'|microsoft|bytedance|tencent|zhipu|zai(?:-org)?|alibaba|baai|ibm|openbmb'
-    r'|snowflake|liquid|upstage|stepfun(?:-ai)?|allenai'
-    r'|nous(?:research)?|teknium|stability(?:ai)?)[./]', re.IGNORECASE)
-
-
-# A creator namespace is attribution evidence even when removing it leaves a
-# generic product id (``meta/esmfold``, ``nvidia/usdcode``,
-# ``deepseek.r1-v1:0``). Keep aliases explicit so relay/provider namespaces
-# that are not creators never silently become brands.
-_NAMESPACE_FAMILIES: dict[str, str] = {
-    'anthropic': 'anthropic', 'openai': 'openai', 'xai': 'xai', 'x-ai': 'xai',
-    'meta': 'meta', 'google': 'google', 'deepseek': 'deepseek',
-    'deepseek-ai': 'deepseek', 'mistral': 'mistral',
-    'mistralai': 'mistral', 'cohere': 'cohere', 'amazon': 'amazon',
-    'qwen': 'alibaba', 'minimax': 'minimax', 'minimaxai': 'minimax',
-    'moonshot': 'moonshot', 'moonshotai': 'moonshot',
-    'nvidia': 'nvidia', 'microsoft': 'microsoft',
-    'bytedance': 'bytedance', 'tencent': 'tencent', 'zhipu': 'zhipu',
-    'zai': 'zhipu', 'zai-org': 'zhipu', 'alibaba': 'alibaba',
-    'upstage': 'upstage', 'stepfun': 'stepfun', 'stepfun-ai': 'stepfun',
-    'openbmb': 'openbmb',
-}
-_NAMESPACE_TOKEN = re.compile(r'^([a-z][a-z0-9-]*)[./]', re.IGNORECASE)
-
-# A publisher path namespace no list above names (``thinkingmachines/``,
-# ``z-ai/``, ``inclusionai/``) is still creator decoration when the family
-# taxonomy attributes the namespace and the bare id to the same creator. Two
-# independent pieces of evidence must agree, so a relay or reseller namespace
-# never becomes a brand by itself and a hand-kept list need not grow per
-# creator.
-_PUBLISHER_PATH = re.compile(r'^([a-z][a-z0-9-]*)/(.+)$', re.IGNORECASE)
-
-# Inference relays that republish creator models under their own flower name
-# with a dash/dot/slash separator (``cerebras-llama-4-…``, ``groq-llama-…``,
-# ``zai-glm-…``). Only relays live here — never creators: a creator's own
-# dash-prefixed id (``mistral-large-3``) is its canonical spelling.
-_RELAY_PUBLISHERS = frozenset({
-    'aimlapi', 'anyscale', 'atlascloud', 'baseten', 'cerebras', 'chutes',
-    'cloudflare', 'deepinfra', 'featherless', 'fireworks', 'fireworksai',
-    'friendli', 'gmi', 'gmicloud', 'groq', 'huggingface', 'hyperbolic',
-    'infomaniak', 'lambda', 'lambdaai', 'modelscope', 'nebius', 'novita',
-    'openpipe', 'openrouter', 'parasail', 'predibase', 'replicate',
-    'sambanova', 'siliconflow', 'together', 'togetherai', 'workers-ai',
-    'zai',
-})
-_RELAY_PUBLISHER_PREFIX = re.compile(
-    r'^(?:' + '|'.join(sorted(_RELAY_PUBLISHERS, key=len, reverse=True))
-    + r')[-./]', re.IGNORECASE)
-
-# Bedrock revision markers: ``-v1:0`` is unambiguous and always stripped.
-_VERSION_REVISION_SUFFIX = re.compile(r'[-.]v\d+:\d+$', re.IGNORECASE)
-
-# Bare ``1:0`` revision markers (``gpt-oss-120b-1:0``) name a re-publication
-# revision, not a model; no first-party id ends in ``<digit>:<digit>``.
-_BARE_REVISION_SUFFIX = re.compile(r'[-.]?\d+:\d+$')
-
-# Bare ``-v1``/``.v2`` is also a Bedrock marker, but first-party ids legitimately
-# end this way (``deepseek-v3``), so it is stripped only once a Bedrock-style
-# regional prefix proved the id is a relay SKU. A publisher namespace alone
-# (``deepseek-ai/DeepSeek-V3``) never licenses the strip — the suffix there is
-# the creator's own model name.
-_VERSION_SUFFIX = re.compile(r'[-.]v\d+$', re.IGNORECASE)
-
-# Vertex snapshot markers: ``@default``, ``@20250805``.
-_VERTEX_SUFFIX = re.compile(r'@(?:default|\d{8})$', re.IGNORECASE)
-
-# Google's Generative Language API names every base model by its resource
-# path (``models/gemini-2.5-pro``). The collection selects the API namespace,
-# not a model or creator; the resource name itself is the creator's own id.
-_MODEL_RESOURCE_PREFIX = re.compile(r'^models/(?=[A-Za-z0-9])', re.IGNORECASE)
-
-
-# Aggregator channel suffixes name the access product, not a distinct model.
-# Keep the set explicit: broad suffix stripping would collapse real variants
-# such as ``-turbo``, ``-preview`` or ``-instruct``.
-_RELAY_CHANNEL_SUFFIX = re.compile(r'-(?:maas|contributor)$', re.IGNORECASE)
-# Trailing YYYYMMDD snapshot date on an already-normalized key
-# (``claudeopus4520251101`` → ``claudeopus45``). Six-digit YYMMDD and
-# four-digit version months (``-2507``) are deliberately kept: providers use
-# them to distinguish model versions.
-_SNAPSHOT_DATE_SUFFIX = re.compile(r'20\d{6}$')
-
-# Quantization spellings of one weight set (``-fp8``, ``-awq``) and Llama-4
-# style expert-width tokens (``128e``/``16e``) are re-publication metadata on
-# a dedupe key, never a distinct trained model. Applied only to normalized
-# merge keys — never to attribution, where ``-instruct``/``-thinking`` style
-# training variants must survive.
-_QUANT_KEY_SUFFIX = re.compile(r'(?:fp8|fp16|fp32|bf16|int4|int8|awq|gptq)$')
-_EXPERT_WIDTH_KEY = re.compile(r'\d{2,3}e')
-
-# Bedrock-style regional display names: ``Claude Opus 5 (Global)``.
-_REGION_NAME_TAG = re.compile(
-    r'\s*\((?:Global|AU|AP|CA|EU|JP|SA|US)\)\s*$', re.IGNORECASE)
+def _str_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def strip_region_display_tag(name: object) -> str:
-    """Drop a trailing regional routing tag from a relay display name."""
-    if not isinstance(name, str):
-        return ''
-    return _REGION_NAME_TAG.sub('', name).strip()
-
-
-def _namespace_family(token: str) -> str | None:
-    """The creator family a publisher namespace token names, else None."""
-    token = token.lower()
-    if token in _NAMESPACE_FAMILIES:
-        return _NAMESPACE_FAMILIES[token]
-    normalized = _normalize_name(token)
-    families = {family for family, keys in FAMILY_BRAND_KEYS.items()
-                if any(_normalize_name(key) and _normalize_name(key) in normalized
-                       for key in keys)}
-    return families.pop() if len(families) == 1 else None
-
-
-def _id_prefix_family(model_id: str) -> str | None:
-    """The creator family whose id prefix *model_id* starts with, else None."""
-    text = model_id.lower()
-    for family, prefixes in FAMILY_ID_PREFIXES.items():
-        if any(text.startswith(prefix) for prefix in prefixes):
-            return family
-    return None
-
-
-def _strip_one_creator_namespace(text: str) -> str:
-    stripped = _NAMESPACE_PREFIX.sub('', text, count=1)
-    if stripped != text:
-        return stripped
-    path = _PUBLISHER_PATH.match(text)
-    if path:
-        family = _namespace_family(path.group(1))
-        if family is not None and family == _id_prefix_family(
-                strip_creator_namespace(path.group(2))):
-            return path.group(2)
-    return text
+    return str(_bridge.call('mc_strip_region_display_tag', {'name': _str_or_none(name)}))
 
 
 def strip_creator_namespace(model_id: object) -> str:
-    """Return *model_id* minus leading creator namespaces, and nothing else.
-
-    A namespace on the explicit list (``x-ai/``, ``anthropic.``) or a publisher
-    path the family taxonomy attributes to the same creator as the bare id
-    (``thinkingmachines/inkling-2-small``) is creator decoration. Regional
-    prefixes, revision markers and channel suffixes stay: re-keying a stored
-    legacy row needs exactly the namespace part of the decoration.
-    """
-    if not isinstance(model_id, str):
-        return ''
-    text = model_id.strip()
-    while True:
-        stripped = _strip_one_creator_namespace(text)
-        if stripped == text:
-            return text
-        text = stripped
+    return str(_bridge.call('mc_strip_creator_namespace', {'model_id': _str_or_none(model_id)}))
 
 
 def strip_provider_resource_prefix(model_id: object) -> str:
-    """Return *model_id* minus an API resource collection prefix only.
-
-    Google's OpenAI-compatible listing returns ``models/gemini-4-argon``
-    while the creator's public API id is ``gemini-4-argon``. This strips that
-    exact collection path and nothing else, so callers can distinguish a
-    provider resource spelling from relay/SKU decoration they must not
-    attribute to a creator by name alone.
-    """
-    if not isinstance(model_id, str):
-        return ''
-    text = model_id.strip()
-    while True:
-        stripped = _MODEL_RESOURCE_PREFIX.sub('', text, count=1)
-        if stripped == text:
-            return text
-        text = stripped
+    return str(_bridge.call('mc_strip_provider_resource_prefix', {'model_id': _str_or_none(model_id)}))
 
 
 def strip_routing_decoration(model_id: object) -> str:
-    """Return *model_id* minus relay routing decoration.
-
-    Regional prefixes, creator namespaces, Bedrock version markers and Vertex
-    snapshot markers are stripped iteratively (``au.anthropic.claude-x-v1:0``
-    → ``claude-x``). An API resource collection prefix is removed first
-    (``models/gemini-4-argon`` → ``gemini-4-argon``). Snapshot *dates* inside
-    the bare id are kept — they are part of the creator's own API id
-    (``claude-haiku-4-5-20251001``).
-    """
-    if not isinstance(model_id, str):
-        return ''
-    text = model_id.strip()
-    regional = False
-    while True:
-        after_resource = _MODEL_RESOURCE_PREFIX.sub('', text, count=1)
-        stripped = _REGIONAL_PREFIX.sub('', after_resource, count=1)
-        regional = regional or stripped != after_resource
-        stripped = _strip_one_creator_namespace(stripped)
-        stripped = _RELAY_PUBLISHER_PREFIX.sub('', stripped, count=1)
-        stripped = _VERSION_REVISION_SUFFIX.sub('', stripped)
-        stripped = _BARE_REVISION_SUFFIX.sub('', stripped)
-        if regional:
-            stripped = _VERSION_SUFFIX.sub('', stripped)
-        stripped = _VERTEX_SUFFIX.sub('', stripped)
-        stripped = _RELAY_CHANNEL_SUFFIX.sub('', stripped)
-        if stripped == text:
-            return text
-        text = stripped
+    return str(_bridge.call('mc_strip_routing_decoration', {'model_id': _str_or_none(model_id)}))
 
 
 def has_regional_prefix(model_id: object) -> bool:
-    """Whether *model_id* carries a Bedrock-style regional routing prefix."""
-    return isinstance(model_id, str) \
-        and bool(_REGIONAL_PREFIX.match(model_id.strip()))
+    return bool(_bridge.call('mc_has_regional_prefix', {'model_id': _str_or_none(model_id)}))
 
 
 def canonical_key(model_id: object) -> str:
-    """Creator-identity dedupe key for one model id.
-
-    Normalized (lowercase alnum) bare id with any trailing YYYYMMDD snapshot
-    date removed, so the creator's dated id, the relay's undated alias and a
-    regional variant all share one key
-    (``claude-opus-4-5-20251101`` ≡ ``claude-opus-4-5`` ≡
-    ``global.anthropic.claude-opus-4-5``).
-    """
-    key = _normalize_name(strip_routing_decoration(model_id))
-    key = _SNAPSHOT_DATE_SUFFIX.sub('', key)
-    key = _QUANT_KEY_SUFFIX.sub('', key)
-    return _EXPERT_WIDTH_KEY.sub('', key)
+    return str(_bridge.call('mc_canonical_key', {'model_id': _str_or_none(model_id)}))
 
 
 def merge_keys(model_id: object, display_name: object = None) -> frozenset:
-    """Keys under which two rows of one creator are the same trained model.
-
-    Model identity is the trained model; every provider respelling — relay
-    SKUs, dated snapshots, quant suffixes, publisher namespaces, marketing
-    display names — shares at least one key with the canonical row. The id
-    key is :func:`canonical_key`; display keys normalize the marketing name
-    (region tag dropped, same date/quant/expert-width strips) and add a
-    publisher-token-stripped variant so ``Qwen/Qwen3-Next-…`` and
-    ``Qwen3-Next …`` or ``Cerebras-Llama-4-…`` and ``Llama 4 …`` collide.
-    """
-    keys: set[str] = set()
-    id_key = canonical_key(model_id)
-    if id_key:
-        keys.add(id_key)
-    display = strip_region_display_tag(display_name)
-    if display:
-        candidates = [display]
-        head = re.match(r'^([A-Za-z0-9]+)[\s\-_./:]', display)
-        if head and head.group(1).lower() in (
-                _RELAY_PUBLISHERS | _NAMESPACE_FAMILIES.keys()):
-            candidates.append(display[head.end():].strip())
-        for candidate in candidates:
-            key = _normalize_name(candidate)
-            key = _SNAPSHOT_DATE_SUFFIX.sub('', key)
-            key = _QUANT_KEY_SUFFIX.sub('', key)
-            key = _EXPERT_WIDTH_KEY.sub('', key)
-            if len(key) >= 3:
-                keys.add(key)
-    return frozenset(keys)
+    return frozenset(_bridge.call('mc_merge_keys', {
+        'model_id': _str_or_none(model_id),
+        'display_name': _str_or_none(display_name),
+    }))
 
 
 def creator_family(model_id: object) -> str | None:
-    """Attribute one (possibly decorated) model id to its creator family.
-
-    Detection uses the bare id only — never ``brand``, which for relay-sourced
-    rows carries the *provider's* family and is exactly what this function
-    exists to correct.
-    """
-    if not isinstance(model_id, str):
-        return None
-    raw = model_id.strip().lower()
-    if not raw:
-        return None
-    raw = _REGIONAL_PREFIX.sub('', raw, count=1)
-    namespace = _NAMESPACE_TOKEN.match(raw)
-    if namespace and namespace.group(1) in _NAMESPACE_FAMILIES:
-        return _NAMESPACE_FAMILIES[namespace.group(1)]
-    text = strip_routing_decoration(model_id).lower()
-    if not text:
-        return None
-    for family, prefixes in FAMILY_ID_PREFIXES.items():
-        if any(text.startswith(prefix) for prefix in prefixes):
-            return family
-    for family, keys in FAMILY_BRAND_KEYS.items():
-        if any(key in text for key in keys):
-            return family
-    return None
+    return _bridge.call('mc_creator_family', {'model_id': _str_or_none(model_id)})
 
 
 def brand_family(brand: object) -> str | None:
-    """Resolve an explicit model ``brand`` string to a creator family."""
-    if not isinstance(brand, str):
-        return None
-    text = brand.strip().lower()
-    if not text:
-        return None
-    for family, keys in FAMILY_BRAND_KEYS.items():
-        if any(key in text for key in keys):
-            return family
-    return None
+    return _bridge.call('mc_brand_family', {'brand': _str_or_none(brand)})
 
 
 def is_creator_row(provider_id: object, family: str | None) -> bool:
-    """Whether a models.dev row from *provider_id* is a creator's own row.
-
-    Creator providers publish their own models under the provider section
-    listed in the migration taxonomy (``anthropic`` for Claude,
-    ``azure`` for Phi/GPT, ``nova``+``amazon-bedrock`` for Nova). A Bedrock
-    row for ``anthropic.claude-*`` is a relay row; a Bedrock row for
-    ``amazon.nova-*`` is a creator row.
-    """
-    if not family:
-        return False
-    providers = CREATOR_PROVIDERS.get(family) or ()
-    return str(provider_id or '') in providers
+    return bool(_bridge.call('mc_is_creator_row', {
+        'provider_id': str(provider_id or ''),
+        'family': _str_or_none(family),
+    }))
 
 
 __all__ = [

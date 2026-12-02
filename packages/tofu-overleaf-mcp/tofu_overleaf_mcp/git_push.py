@@ -1,8 +1,4 @@
-"""Push one frozen commit with bounded native process lifetime and no retained log.
-
-Git's exit status owns acknowledgement. GitPython's PushInfo parser discards
-successful raw-object refspecs, so it cannot attest this exact-commit operation.
-"""
+"""Push one frozen commit with bounded native process lifetime and no retained log."""
 from __future__ import annotations
 
 import os
@@ -12,14 +8,18 @@ import time
 
 from git.exc import GitCommandError
 
+from . import _ops_rust_bridge as _ops_bridge
+
 
 def push_commit(repo, commit, target, state, *, limits):
     state.check()
-    command = [repo.git.GIT_PYTHON_GIT_EXECUTABLE, '-C', repo.working_tree_dir,
-               '-c', 'pack.threads=1',
-               '-c', f'pack.windowMemory={limits["overleaf_pack_window_bytes"]}',
-               '-c', f'pack.deltaCacheSize={limits["overleaf_pack_delta_bytes"]}',
-               'push', '--porcelain', '--', 'origin', f'{commit}:{target}']
+    command = _ops_bridge.call('overleaf_mcp.git_push_argv', {
+        'git_executable': repo.git.GIT_PYTHON_GIT_EXECUTABLE,
+        'working_tree_dir': str(repo.working_tree_dir),
+        'commit': commit, 'target': target,
+        'pack_window_bytes': limits['overleaf_pack_window_bytes'],
+        'pack_delta_bytes': limits['overleaf_pack_delta_bytes'],
+    })
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
         start_new_session=os.name != 'nt' and not state.process_group_owned)
@@ -31,7 +31,6 @@ def push_commit(repo, commit, target, state, *, limits):
             except subprocess.TimeoutExpired:
                 pass
         if process.returncode != 0:
-            # Do not expose remote URLs or credential-helper diagnostics.
             raise GitCommandError('git push', process.returncode, stderr='Overleaf push was not confirmed')
     finally:
         if process.poll() is None:

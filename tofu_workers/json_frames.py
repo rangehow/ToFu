@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from concurrent.futures import Future
 
 from .executor import DemandThreadPoolExecutor
+from tofu_db import _ops_rust_bridge as _ops_bridge
 
 
 def _json_text(frame: dict) -> str:
@@ -124,8 +125,8 @@ class JsonFrameStore:
         ``encoded=False`` returns the parsed JSON image instead of its text.
         """
         def serialize():
-            text = _json_text(frame)
-            return text if encoded else json.loads(text)
+            result = _ops_bridge.call('tofu_workers.canonical_json_frame', {'frame': frame})
+            return result['text'] if encoded else result['frame']
         try:
             return self._submit(serialize)
         except Exception as error:
@@ -137,13 +138,19 @@ class JsonFrameStore:
         raw = _json_text(frame).encode('utf-8')
         with self._append_lock:
             owner = self._current() if self._current is not None else None
-            if owner is None or owner.byte_count + len(raw) > self._segment_bytes:
+            plan = _ops_bridge.call('tofu_workers.frame_plan_rotation', {
+                'has_owner': owner is not None,
+                'current_bytes': 0 if owner is None else owner.byte_count,
+                'frame_bytes': len(raw),
+                'segment_bytes': self._segment_bytes,
+            })
+            if plan['rotate']:
                 owner = _FrameFile()
                 self._current = weakref.ref(owner)
                 with self._lifecycle:
                     self._files.add(owner)
-            offset = owner.byte_count
-            owner.byte_count += len(raw)
+            offset = int(plan['offset'])
+            owner.byte_count = int(plan['new_byte_count'])
         # Range reservation is short and independent of actual disk I/O. One
         # blocked write/read cannot hold the arena allocator or another range.
         pending = memoryview(raw)
@@ -169,9 +176,8 @@ class JsonFrameStore:
 
     def snapshot(self) -> dict:
         with self._lifecycle:
-            files = tuple(self._files)
-        return {'event_spool_files': len(files),
-                'event_spool_bytes': sum(file.byte_count for file in files)}
+            counts = [file.byte_count for file in self._files]
+        return _ops_bridge.call('tofu_workers.frame_snapshot', {'file_byte_counts': counts})
 
     def close(self, *, wait: bool = True) -> None:
         with self._lifecycle:

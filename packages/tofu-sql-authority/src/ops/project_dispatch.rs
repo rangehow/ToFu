@@ -208,7 +208,8 @@ fn record_list(
     if char_len(cursor) > 512 || (!cursor.is_empty() && !cursor.starts_with(prefix)) {
         return Err(StorageError::protocol("Invalid record list cursor").into());
     }
-    let ordered_key = "record_key COLLATE BINARY";
+    let ordered_key =
+        if session.backend == "postgres" { r#"record_key COLLATE "C""# } else { "record_key COLLATE BINARY" };
     let boundary = if cursor.is_empty() {
         String::new()
     } else if reverse {

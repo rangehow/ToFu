@@ -114,6 +114,7 @@ impl std::error::Error for StorageError {}
 pub enum Failure {
     Storage(StorageError),
     Sqlite(rusqlite::Error),
+    Postgres(Box<crate::pg_wire::PgError>),
     /// Any other Python exception class: the adapter classifies it as
     /// `database_internal` / "Storage operation failed".
     Internal(String),
@@ -128,6 +129,12 @@ impl From<StorageError> for Failure {
 impl From<rusqlite::Error> for Failure {
     fn from(error: rusqlite::Error) -> Self {
         Failure::Sqlite(error)
+    }
+}
+
+impl From<crate::pg_wire::PgError> for Failure {
+    fn from(error: crate::pg_wire::PgError) -> Self {
+        Failure::Postgres(Box::new(error))
     }
 }
 
@@ -152,6 +159,7 @@ const SQLITE_INTEGRITY_CODES: &[i32] = &[11, 19, 26]; // CORRUPT, CONSTRAINT, NO
 pub fn map_failure(failure: Failure, deadline_elapsed: bool) -> StorageError {
     match failure {
         Failure::Storage(error) => error,
+        Failure::Postgres(error) => error.to_storage_error(),
         Failure::Internal(_) => StorageError::new("database_internal", "Storage operation failed"),
         Failure::Sqlite(error) => {
             let code = match &error {

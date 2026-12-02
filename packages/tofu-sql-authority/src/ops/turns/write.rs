@@ -32,6 +32,28 @@ fn uuid4() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// `lib.conversation_sync.execution_identity.bind_accepted_capabilities`.
+/// Consume a null `capabilityBinding` issuance marker atomically with durable
+/// Attempt creation. Never restamp a previously bound capability.
+fn bind_accepted_capabilities(config: Value, conversation_id: &str, turn_id: &str, attempt_id: &str) -> Value {
+    let Value::Object(mut map) = config else {
+        return config;
+    };
+    if let Some(Value::Object(envelope)) = map.get_mut("_conversationExecutionIdentity") {
+        if matches!(envelope.get("capabilityBinding"), Some(Value::Null)) {
+            envelope.insert(
+                "capabilityBinding".into(),
+                json!({
+                    "conversationId": conversation_id,
+                    "turnId": turn_id,
+                    "attemptId": attempt_id,
+                }),
+            );
+        }
+    }
+    Value::Object(map)
+}
+
 fn fetch_turn(session: &Session<'_>, turn_id: &SqlValue) -> OpResult<Option<Row>> {
     session.fetch_one("SELECT * FROM storage_conversation_turns WHERE turn_id=?", std::slice::from_ref(turn_id))
 }
@@ -491,7 +513,12 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
         ],
     )?;
     let config = get(payload, "config");
-    let config = if truthy(config) { config.clone() } else { json!({}) };
+    let config = bind_accepted_capabilities(
+        if truthy(config) { config.clone() } else { json!({}) },
+        &conv_id,
+        &output_turn_id,
+        &attempt_id,
+    );
     session.execute(
         "INSERT INTO storage_generation_attempts (attempt_id,conversation_id,turn_id,command_id,task_id,operation,dispatch_mode,queue_id,queue_state,status,base_projection_revision,resume_anchor_json,config_json,error_json,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &params![
@@ -1557,6 +1584,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     );
     let new_revision = public_revision + 1;
     let attempt_id = uuid4();
+    let accepted_config = bind_accepted_capabilities(Value::Object(accepted_config), &conv_id, &turn_id, &attempt_id);
     session.execute(
         "INSERT INTO storage_generation_attempts (attempt_id,conversation_id,turn_id,command_id,task_id,operation,dispatch_mode,status,base_projection_revision,resume_anchor_json,config_json,error_json,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &params![
@@ -1570,7 +1598,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             "pending",
             public_revision,
             dump_param(&Value::Object(anchor))?,
-            dump_param(&Value::Object(accepted_config))?,
+            dump_param(&accepted_config)?,
             dump_param(&json!({}))?,
             now
         ],

@@ -6,11 +6,21 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::error::{internal, OpResult};
+use crate::error::{internal, OpResult, StorageError};
 use crate::params;
 use crate::session::Session;
 
 const SCHEMA_CONTRACT: &str = include_str!("../../../contracts/sql_authority_schema_v1.json");
+
+pub const OBSOLETE_DEFERRED_INDEX_NAMES: &[&str] = &[
+    "idx_storage_conversation_turns_order",
+    "idx_storage_events_retention",
+    "idx_storage_events_retention_v2",
+    "idx_storage_knowledge_assets_document",
+    "idx_storage_knowledge_chunks_document",
+    "idx_tenant_users_email",
+    "storage_events_task_idx",
+];
 
 pub struct SchemaContract {
     pub version: i64,
@@ -59,12 +69,71 @@ pub fn render_sqlite(sql: &str) -> String {
     JSONDOC.get_or_init(|| Regex::new(r"\bJSONDOC\b").unwrap()).replace_all(sql, "TEXT").into_owned()
 }
 
+/// `_sql_for_backend` for PostgreSQL: JSONDOC -> JSONB, BLOB -> BYTEA, strip WITHOUT ROWID.
+pub fn render_postgres(sql: &str) -> String {
+    static JSONDOC: OnceLock<Regex> = OnceLock::new();
+    static BLOB: OnceLock<Regex> = OnceLock::new();
+    let step1 = BLOB.get_or_init(|| Regex::new(r"\bBLOB\b").unwrap()).replace_all(sql, "BYTEA");
+    let step2 = JSONDOC.get_or_init(|| Regex::new(r"\bJSONDOC\b").unwrap()).replace_all(&step1, "JSONB");
+    step2.replace(" WITHOUT ROWID", "")
+}
+
+pub fn render_for_backend(backend: &str, sql: &str) -> String {
+    if backend == "postgres" {
+        render_postgres(sql)
+    } else {
+        render_sqlite(sql)
+    }
+}
+
+pub fn deferred_index_statements_postgres() -> Vec<String> {
+    contract().deferred_indexes.iter().map(|sql| render_postgres(sql)).collect()
+}
+
+fn render_post_migration_index_postgres(sql: &str) -> String {
+    if sql.contains("idx_swarm_sessions_run") {
+        return "CREATE INDEX IF NOT EXISTS idx_swarm_sessions_run ON swarm_sessions USING hash(task_id)".to_owned();
+    }
+    if sql.contains("idx_swarm_mailbox_run") {
+        return "CREATE INDEX IF NOT EXISTS idx_swarm_mailbox_run \
+                ON storage_records USING hash(((value_json -> 'binding' ->> 'swarmRunId'))) \
+                WHERE namespace = 'swarm.run_messages.v1'"
+            .to_owned();
+    }
+    if sql.contains("idx_swarm_mailbox_disposed_key") {
+        return "CREATE INDEX IF NOT EXISTS idx_swarm_mailbox_disposed_key \
+                ON storage_records USING hash(((value_json -> 'binding' ->> 'swarmKey'))) \
+                WHERE namespace = 'swarm.run_messages.v1' \
+                AND ((value_json ->> 'runDisposition')) IS NOT NULL"
+            .to_owned();
+    }
+    render_postgres(sql)
+}
+
 fn column_exists(session: &Session<'_>, table: &str, column: &str) -> OpResult<bool> {
+    if session.backend == "postgres" {
+        return Ok(session
+            .fetch_one(
+                "SELECT 1 AS present FROM information_schema.columns \
+                 WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
+                &params![table, column],
+            )?
+            .is_some());
+    }
     let rows = session.fetch_all(&format!("PRAGMA table_info(\"{table}\")"), &[])?;
     Ok(rows.iter().any(|row| row.text("name") == column))
 }
 
 fn table_exists(session: &Session<'_>, table: &str) -> OpResult<bool> {
+    if session.backend == "postgres" {
+        return Ok(session
+            .fetch_one(
+                "SELECT 1 AS present FROM information_schema.tables \
+                 WHERE table_schema = current_schema() AND table_name = ?",
+                &params![table],
+            )?
+            .is_some());
+    }
     Ok(session
         .fetch_one("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?", &params![table])?
         .is_some())
@@ -97,11 +166,11 @@ fn all_have_user_id(session: &Session<'_>, tables: &[&str]) -> OpResult<bool> {
     Ok(true)
 }
 
-/// `schema.initialize_schema` for the SQLite backend.
+/// `schema.initialize_schema` for SQLite and PostgreSQL backends.
 pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
     let schema = contract();
     for sql in &schema.tables {
-        session.execute(&render_sqlite(sql), &[])?;
+        session.execute(&render_for_backend(session.backend, sql), &[])?;
     }
     let current =
         session.fetch_one("SELECT meta_value FROM storage_meta WHERE meta_key = ?", &params!["schema_version"])?;
@@ -116,7 +185,7 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
         && !all_have_user_id(session, &["paper_reports", "paper_translations", "paper_podcasts", "paper_notes"])?
     {
         for statement in migration(32) {
-            session.execute(&render_sqlite(statement), &[])?;
+            session.execute(&render_for_backend(session.backend, statement), &[])?;
         }
     }
     if current_version.is_none() && !all_have_user_id(session, &["optimizer_proposals", "optimizer_action_log"])? {
@@ -124,13 +193,13 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
             if statement_already_applied(session, statement)? {
                 continue;
             }
-            session.execute(&render_sqlite(statement), &[])?;
+            session.execute(&render_for_backend(session.backend, statement), &[])?;
         }
     }
     if current_version.is_none() {
         for statement in migration(64) {
             if !statement_already_applied(session, statement)? {
-                session.execute(&render_sqlite(statement), &[])?;
+                session.execute(&render_for_backend(session.backend, statement), &[])?;
             }
         }
     }
@@ -148,7 +217,7 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
                     if statement_already_applied(session, statement)? {
                         continue;
                     }
-                    session.execute(&render_sqlite(statement), &[])?;
+                    session.execute(&render_for_backend(session.backend, statement), &[])?;
                 }
             }
             session.execute(
@@ -159,12 +228,53 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
         Some(_) => {}
     }
     for sql in &schema.chunk_schema {
-        session.execute(&render_sqlite(sql), &[])?;
+        session.execute(&render_for_backend(session.backend, sql), &[])?;
     }
     for sql in &schema.post_migration_indexes {
-        session.execute(sql, &[])?;
+        if session.backend == "postgres" {
+            session.execute(&render_post_migration_index_postgres(sql), &[])?;
+        } else {
+            session.execute(sql, &[])?;
+        }
+    }
+    if session.backend == "postgres" {
+        session.execute(
+            "CREATE INDEX IF NOT EXISTS idx_project_dispatch_record_range \
+             ON storage_records(namespace, record_key COLLATE \"C\") \
+             WHERE namespace IN ('project.dispatch.documents.v2','project.dispatch.heads.v2')",
+            &[],
+        )?;
     }
     Ok(())
+}
+
+/// `schema.validate_schema_version`: verify schema version without executing DDL.
+pub fn validate_schema_version(session: &Session<'_>) -> Result<i64, StorageError> {
+    let required = contract().version;
+    let current = session
+        .fetch_one("SELECT meta_value FROM storage_meta WHERE meta_key = ?", &params!["schema_version"])
+        .map_err(|_| {
+            StorageError::new("database_integrity", "PostgreSQL storage schema is unavailable; run the migration job")
+        })?;
+    let Some(row) = current else {
+        return Err(StorageError::new(
+            "database_integrity",
+            format!("PostgreSQL storage schema version None does not match required version {required}; run the migration job"),
+        ));
+    };
+    let Some(version) = row.get("meta_value").as_int() else {
+        return Err(StorageError::new(
+            "database_integrity",
+            "PostgreSQL storage schema version is invalid; run the migration job",
+        ));
+    };
+    if version != required {
+        return Err(StorageError::new(
+            "database_integrity",
+            format!("PostgreSQL storage schema version {version} does not match required version {required}; run the migration job"),
+        ));
+    }
+    Ok(version)
 }
 
 /// `_deferred_index_name`: the sixth token of `CREATE INDEX IF NOT EXISTS <name>`.

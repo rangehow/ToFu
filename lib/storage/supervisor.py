@@ -1027,7 +1027,7 @@ def _bundled_sql_authority_candidates() -> list[Path]:
 
 
 def _resolve_sql_authority_binary() -> str | None:
-    """Resolve the compiled Rust SQLite authority binary, or ``None`` if absent.
+    """Resolve the compiled Rust SQL authority binary, or ``None`` if absent.
 
     Resolution order, first executable hit wins:
       1. a prebuilt binary bundled inside a packaged install (frozen bundle);
@@ -1492,27 +1492,33 @@ class StorageSupervisor:
         """Select the child command for one SQL storage authority launch.
 
         Explicit ``sql_authority_command`` always wins (preserving exact
-        identity isolation in tests). Otherwise, all SQLite launches fail
-        closed to the compiled Rust ``tofu-sql-authority`` binary (no silent
-        fallback to Python ``lib.storage_authority_sql``); only PostgreSQL
-        continues to launch ``lib.storage_authority_sql``.
+        identity isolation in tests). Otherwise:
+          - SQLite launches fail closed to the compiled Rust
+            ``tofu-sql-authority`` binary (no silent fallback to Python
+            ``lib.storage_authority_sql``).
+          - PostgreSQL launches prefer the compiled Rust
+            ``tofu-sql-authority --backend postgres`` binary when present and
+            fall back to ``python -m lib.storage_authority_sql`` only if no
+            Rust binary is available.
         """
         del environ
         if self._sql_authority_command is not None:
             return list(self._sql_authority_command)
+        rust_binary = _resolve_sql_authority_binary()
+        root = (
+            self._project_root
+            if self._project_root is not None
+            else self._native_data_directory().parent
+        )
         if expected_backend == 'sqlite':
-            rust_binary = _resolve_sql_authority_binary()
             if rust_binary is None:
                 raise RuntimeError(
                     'SQLite storage authority requires the compiled Rust '
                     'tofu-sql-authority binary; build packages/tofu-sql-authority '
                     'or place tofu-sql-authority on PATH')
-            root = (
-                self._project_root
-                if self._project_root is not None
-                else self._native_data_directory().parent
-            )
             return [rust_binary, '--root', str(root)]
+        if expected_backend == 'postgres' and rust_binary is not None:
+            return [rust_binary, '--backend', 'postgres', '--root', str(root)]
         return [sys.executable, '-m', 'lib.storage_authority_sql']
 
     def start(self) -> StorageClient:

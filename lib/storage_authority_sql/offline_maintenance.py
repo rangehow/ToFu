@@ -1,9 +1,8 @@
-"""Explicit offline storage connections for migration and recovery tools.
+"""Explicit offline storage connections for migration and retention tools.
 
-Runtime application code never imports this module. A canonical SQLite write
-requires a live :class:`ProjectLease`; candidate databases must be distinct
-from the declared authority. PostgreSQL connections are always explicitly
-addressed and never trigger application backend discovery.
+Runtime application code never imports this module. Candidate databases must be
+distinct from the declared authority. PostgreSQL connections are always
+explicitly addressed and never trigger application backend discovery.
 """
 
 from __future__ import annotations
@@ -12,12 +11,9 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
-import time
-from typing import Any, Callable, TypeVar
+from typing import Any
 from urllib.parse import quote
 
-from lib.log import get_logger
-from lib.storage_authority_sql.offline import open_readonly_sqlite_authority
 from lib.storage.preflight import ProjectLease
 from lib.task_replay.task_event_contract import (
     STRUCTURAL_EVENT_TYPES,
@@ -26,8 +22,23 @@ from lib.task_replay.task_event_contract import (
 )
 
 
-logger = get_logger(__name__)
-_T = TypeVar('_T')
+def open_readonly_sqlite_authority(path: str | Path) -> sqlite3.Connection:
+    """Open an existing SQLite authority with driver-level write denial."""
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f'SQLite authority does not exist: {resolved}')
+    uri = f'file:{quote(str(resolved))}?mode=ro'
+    connection = sqlite3.connect(
+        uri,
+        uri=True,
+        timeout=30,
+        isolation_level=None,
+        check_same_thread=False,
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute('PRAGMA busy_timeout=30000')
+    connection.execute('PRAGMA query_only=ON')
+    return connection
 
 
 def open_sqlite_tool_connection(
@@ -49,23 +60,6 @@ def open_sqlite_tool_connection(
     connection.row_factory = sqlite3.Row
     connection.execute('PRAGMA busy_timeout=30000')
     return connection
-
-
-def copy_sqlite_database(source: str | Path, destination: str | Path) -> None:
-    """Copy a SQLite database file consistently, WAL contents included.
-
-    The source opens read-only; ``destination`` is a fresh file the caller
-    publishes (a host move copies host-local databases this way).
-    """
-    reader = open_readonly_sqlite_authority(source)
-    try:
-        writer = sqlite3.connect(destination)
-        try:
-            reader.backup(writer)
-        finally:
-            writer.close()
-    finally:
-        reader.close()
 
 
 def open_sqlite_candidate_connection(
@@ -92,44 +86,6 @@ def open_sqlite_candidate_connection(
     return connection
 
 
-def run_sqlite_tool_write(
-    connection: sqlite3.Connection,
-    *,
-    db_path: str | Path,
-    lease: ProjectLease,
-    purpose: str,
-    operation: Callable[[sqlite3.Connection], _T],
-    retries: int = 5,
-) -> _T:
-    """Run one bounded canonical mutation while retaining lease authority."""
-    lease.require_authority(db_path)
-    if not callable(operation):
-        raise TypeError('SQLite tooling operation must be callable')
-    if not str(purpose or '').strip():
-        raise ValueError('SQLite tooling purpose must not be empty')
-    if bool(getattr(connection, 'in_transaction', False)):
-        raise RuntimeError('SQLite tooling received an active transaction')
-    retries = max(1, min(int(retries), 20))
-    for attempt in range(retries):
-        lease.require_authority(db_path)
-        try:
-            connection.execute('BEGIN IMMEDIATE')
-            result = operation(connection)
-            connection.commit()
-            return result
-        except sqlite3.OperationalError as exc:
-            connection.rollback()
-            message = str(exc).lower()
-            if ('locked' not in message and 'busy' not in message) \
-                    or attempt + 1 >= retries:
-                raise
-            time.sleep(min(0.05 * (2 ** attempt), 0.8))
-        except BaseException:
-            connection.rollback()
-            raise
-    raise RuntimeError('unreachable SQLite tooling retry state')
-
-
 @contextmanager
 def write_transaction(connection: sqlite3.Connection):
     """Own one transaction on a disposable non-authority candidate."""
@@ -142,35 +98,6 @@ def write_transaction(connection: sqlite3.Connection):
     except BaseException:
         connection.rollback()
         raise
-
-
-def sqlite_schema_names(
-    connection: sqlite3.Connection,
-    object_type: str,
-) -> set[str]:
-    """Return names for one constrained SQLite schema-object class."""
-    normalized_type = str(object_type).strip().lower()
-    if normalized_type not in {'table', 'index'}:
-        raise ValueError('SQLite schema object type must be table or index')
-    return {
-        str(row[0])
-        for row in connection.execute(
-            "SELECT name FROM sqlite_schema WHERE type=?",
-            (normalized_type,),
-        )
-    }
-
-
-def sqlite_index_exists(
-    connection: sqlite3.Connection,
-    index_name: str,
-) -> bool:
-    """Check one index without giving operator scripts a raw SQL seam."""
-    row = connection.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?",
-        (str(index_name),),
-    ).fetchone()
-    return row is not None
 
 
 def sqlite_transport_retention_candidate_queries(
@@ -287,120 +214,8 @@ def sqlite_transport_retention_candidate_queries(
     }
 
 
-def measure_sqlite_transport_retention(
-    connection: sqlite3.Connection,
-    *,
-    existing_tables: set[str],
-    ttl_days: float,
-    now_ms: int,
-    deadline_at: float,
-) -> dict:
-    """Measure exact expired payload selected by the offline delete pass."""
-    attempt_cutoff_ms = int(now_ms - ttl_days * 86_400_000)
-    queries = sqlite_transport_retention_candidate_queries(
-        attempt_cutoff_ms=attempt_cutoff_ms,
-        now_ms=now_ms,
-        aggregate=True,
-    )
-    sources: dict[str, dict] = {}
-    complete = True
-    timed_out = False
-    for source, spec in queries.items():
-        required_tables = {
-            str(table) for table in spec.get(
-                'required_tables', (spec['table'],))
-        }
-        if not required_tables <= existing_tables:
-            sources[source] = {
-                'measurement': 'not_applicable',
-                'row_count': 0,
-                'payload_bytes': 0,
-            }
-            continue
-        if timed_out or time.monotonic() >= deadline_at:
-            complete = False
-            timed_out = True
-            sources[source] = {
-                'error': 'analysis_budget_exhausted',
-                'measurement': 'not_completed',
-            }
-            continue
-        try:
-            row = connection.execute(
-                str(spec['sql']), tuple(spec['params'])).fetchone()
-            sources[source] = {
-                'measurement': 'exact_expired_payload',
-                'row_count': max(0, int(row[0] or 0)),
-                'payload_bytes': max(0, int(row[1] or 0)),
-            }
-        except sqlite3.OperationalError as exc:
-            interrupted = (
-                'interrupted' in str(exc).lower()
-                and time.monotonic() >= deadline_at
-            )
-            if interrupted:
-                complete = False
-                timed_out = True
-                sources[source] = {
-                    'error': 'analysis_budget_exhausted',
-                    'measurement': 'not_completed',
-                }
-            else:
-                complete = False
-                sources[source] = {
-                    'error': str(exc),
-                    'measurement': 'not_completed',
-                }
-        except sqlite3.Error as exc:
-            complete = False
-            sources[source] = {
-                'error': str(exc),
-                'measurement': 'not_completed',
-            }
-
-    completed = [
-        measurement for measurement in sources.values()
-        if measurement.get('measurement') == 'exact_expired_payload'
-    ]
-    return {
-        'measurement': 'exact_expired_payload',
-        'measurement_complete': complete,
-        'timed_out': timed_out,
-        'ttl_days': float(ttl_days),
-        'candidate_rows': sum(
-            int(measurement['row_count']) for measurement in completed),
-        'candidate_payload_bytes': sum(
-            int(measurement['payload_bytes']) for measurement in completed),
-        'completed_sources': len(completed),
-        'sources': sources,
-    }
-
-
-def checkpoint_sqlite_wal(connection: sqlite3.Connection) -> None:
-    """Bound an offline writer's WAL after one committed maintenance page."""
-    connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-
-
-def prepare_sqlite_compaction_candidate(
-    connection: sqlite3.Connection,
-) -> None:
-    """Make a candidate self-contained before its main file is published."""
-    mode = connection.execute('PRAGMA journal_mode=DELETE').fetchone()[0]
-    if str(mode).lower() != 'delete':
-        raise RuntimeError('SQLite compaction candidate rejected DELETE mode')
-    connection.execute('PRAGMA synchronous=FULL')
-
-
 def _quote_identifier(identifier: str) -> str:
     return '"' + str(identifier).replace('"', '""') + '"'
-
-
-def drop_sqlite_index(
-    connection: sqlite3.Connection,
-    index_name: str,
-) -> None:
-    """Execute one index retirement inside the caller-owned transaction."""
-    connection.execute(f'DROP INDEX {_quote_identifier(index_name)}')
 
 
 def create_portable_archive_table(
@@ -480,20 +295,14 @@ def release_postgres_tool_snapshot(connection) -> None:
 
 __all__ = [
     'add_portable_archive_column',
-    'checkpoint_sqlite_wal',
     'create_portable_archive_table',
-    'drop_sqlite_index',
     'open_postgres_tool_connection',
+    'open_readonly_sqlite_authority',
     'open_sqlite_candidate_connection',
     'open_sqlite_tool_connection',
-    'prepare_sqlite_compaction_candidate',
     'release_postgres_tool_snapshot',
     'restore_index',
-    'run_sqlite_tool_write',
-    'measure_sqlite_transport_retention',
-    'sqlite_index_exists',
     'sqlite_transport_retention_candidate_queries',
-    'sqlite_schema_names',
     'suspend_nonunique_indexes',
     'write_transaction',
 ]

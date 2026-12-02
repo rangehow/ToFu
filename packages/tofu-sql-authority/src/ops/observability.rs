@@ -273,9 +273,12 @@ fn simple_case_fold(text: &str) -> String {
         .collect()
 }
 
-/// `adapters/search_support.py::simple_fold_column` for SQLite.
+/// `adapters/search_support.py::simple_fold_column` for SQLite and PostgreSQL.
 fn simple_fold_column(session: &Session<'_>, column: &str) -> OpResult<String> {
-    session.connection().create_scalar_function(
+    let Some(connection) = session.sqlite_connection() else {
+        return Ok(format!("LOWER({column})"));
+    };
+    connection.create_scalar_function(
         "tofu_simple_fold",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
@@ -283,10 +286,13 @@ fn simple_fold_column(session: &Session<'_>, column: &str) -> OpResult<String> {
             let value = SqlValue::from(context.get_raw(0));
             Ok(match value {
                 SqlValue::Null => None,
+                SqlValue::Bool(flag) => Some(if flag { "true".to_owned() } else { "false".to_owned() }),
                 SqlValue::Text(text) => Some(simple_case_fold(&text)),
                 SqlValue::Integer(integer) => Some(integer.to_string()),
                 SqlValue::Real(real) => Some(simple_case_fold(&crate::json::python_float_repr(real))),
-                SqlValue::Blob(bytes) => Some(simple_case_fold(&format!("b{:?}", String::from_utf8_lossy(&bytes)))),
+                SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => {
+                    Some(simple_case_fold(&format!("b{:?}", String::from_utf8_lossy(&bytes))))
+                }
             })
         },
     )?;

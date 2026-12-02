@@ -508,16 +508,24 @@ fn handoff_checks_authority_records_forced_audit_and_refuses_shadow() {
     assert_eq!(ok["handoff"]["reason"], "");
 
     // --force without --reason is rejected.
-    let no_reason = parse_stderr_error(&run(
-        &["handoff", "--target-host", "host-b", "--force", "--root", root_str, "--json"],
-        &[],
-    ));
+    let no_reason =
+        parse_stderr_error(&run(&["handoff", "--target-host", "host-b", "--force", "--root", root_str, "--json"], &[]));
     assert_eq!(no_reason["ok"], false);
     assert!(no_reason["message"].as_str().unwrap().contains("audit reason"));
 
     // --force with --reason succeeds and writes audit JSONL.
     let forced = parse_stdout(&run(
-        &["handoff", "--target-host", "host-b", "--force", "--reason", "planned failover", "--root", root_str, "--json"],
+        &[
+            "handoff",
+            "--target-host",
+            "host-b",
+            "--force",
+            "--reason",
+            "planned failover",
+            "--root",
+            root_str,
+            "--json",
+        ],
         &[],
     ));
     assert_eq!(forced["ok"], true);
@@ -530,10 +538,7 @@ fn handoff_checks_authority_records_forced_audit_and_refuses_shadow() {
     let shadow_dir = root.join("data/fastpath-shadow");
     fs::create_dir_all(&shadow_dir).unwrap();
     fs::write(shadow_dir.join("manifest.json"), b"{\"generation\":1,\"authority_uuid\":\"abc\"}").unwrap();
-    let shadowed = parse_stderr_error(&run(
-        &["handoff", "--target-host", "host-b", "--root", root_str, "--json"],
-        &[],
-    ));
+    let shadowed = parse_stderr_error(&run(&["handoff", "--target-host", "host-b", "--root", root_str, "--json"], &[]));
     assert_eq!(shadowed["ok"], false);
     assert!(shadowed["message"].as_str().unwrap().contains("fastpath shadow"));
 }
@@ -611,10 +616,8 @@ fn inspect_reads_conversation_turns_archive_and_fails_closed_when_missing_or_sha
         conn.execute_batch("COMMIT;").unwrap();
     }
 
-    let report = parse_stdout(&run(
-        &["inspect", "--conv-id", "conv-1", "--db", db_path.to_str().unwrap(), "--json"],
-        &[],
-    ));
+    let report =
+        parse_stdout(&run(&["inspect", "--conv-id", "conv-1", "--db", db_path.to_str().unwrap(), "--json"], &[]));
     assert_eq!(report["authority"]["source"], "explicit");
     assert_eq!(report["document"]["metadata"]["id"], "conv-1");
     assert_eq!(report["document"]["metadata"]["title"], "Inspect Demo");
@@ -631,10 +634,8 @@ fn inspect_reads_conversation_turns_archive_and_fails_closed_when_missing_or_sha
         .any(|p| p["table"] == "storage_conversation_turns" && p["present"] == true));
 
     // Non-existent conversation returns document=null cleanly.
-    let missing_conv = parse_stdout(&run(
-        &["inspect", "--conv-id", "no-such-conv", "--db", db_path.to_str().unwrap(), "--json"],
-        &[],
-    ));
+    let missing_conv =
+        parse_stdout(&run(&["inspect", "--conv-id", "no-such-conv", "--db", db_path.to_str().unwrap(), "--json"], &[]));
     assert!(missing_conv["document"].is_null());
 }
 
@@ -714,18 +715,14 @@ fn deep_clean_analyze_offline_low_space_no_vacuum_and_retire_rollback() {
     let rollback_name = retained_path.file_name().unwrap().to_str().unwrap();
 
     // 4. --low-space --confirm runs in-place incremental vacuum path.
-    let low_space = parse_stdout(&run(
-        &["deep-clean", "--offline", "--low-space", "--confirm", "--root", root_str, "--json"],
-        &[],
-    ));
+    let low_space =
+        parse_stdout(&run(&["deep-clean", "--offline", "--low-space", "--confirm", "--root", root_str, "--json"], &[]));
     assert_eq!(low_space["ok"], true);
     assert_eq!(low_space["reclaim_mode"], "incremental-low-space");
 
     // 5. --no-vacuum --confirm runs without vacuum.
-    let no_vac = parse_stdout(&run(
-        &["deep-clean", "--offline", "--no-vacuum", "--confirm", "--root", root_str, "--json"],
-        &[],
-    ));
+    let no_vac =
+        parse_stdout(&run(&["deep-clean", "--offline", "--no-vacuum", "--confirm", "--root", root_str, "--json"], &[]));
     assert_eq!(no_vac["ok"], true);
     assert_eq!(no_vac["vacuum"], false);
 

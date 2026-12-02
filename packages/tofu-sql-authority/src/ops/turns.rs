@@ -17,7 +17,7 @@ mod dispatch;
 mod events;
 pub(crate) mod head;
 mod lifecycle;
-mod normalize;
+pub(crate) mod normalize;
 mod pages;
 pub(crate) mod patch;
 mod pyjson;

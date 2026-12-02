@@ -685,10 +685,18 @@ fn legacy_scan(session: &Session<'_>, spec: &Value, payload: &Payload) -> OpResu
     let limit = integer(payload, "limit", Some(100), Some(1), Some(limit_max(spec)))?;
     let offset = integer(payload, "offset", Some(0), Some(0), Some(10_000_000))?;
     let legacy_table = python_str(&spec["legacy_table"]);
-    let exists = session.fetch_one(
-        "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
-        &params![&legacy_table],
-    )?;
+    let exists = if session.backend == "postgres" {
+        session.fetch_one(
+            "SELECT 1 AS present FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_name = ?",
+            &params![&legacy_table],
+        )?
+    } else {
+        session.fetch_one(
+            "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
+            &params![&legacy_table],
+        )?
+    };
     if exists.is_none() {
         return Ok(json!({"exists": false, "rows": [], "next_offset": null}));
     }

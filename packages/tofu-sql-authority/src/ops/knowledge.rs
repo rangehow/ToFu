@@ -407,10 +407,17 @@ fn validated_document(payload: &Payload) -> OpResult<Document> {
 fn value_str(value: &SqlValue) -> String {
     match value {
         SqlValue::Null => "None".into(),
+        SqlValue::Bool(flag) => {
+            if *flag {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
         SqlValue::Integer(value) => value.to_string(),
         SqlValue::Real(value) => python_float_repr(*value),
         SqlValue::Text(text) => text.clone(),
-        SqlValue::Blob(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
     }
 }
 

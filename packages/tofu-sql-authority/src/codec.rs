@@ -242,17 +242,18 @@ pub fn dump(value: &Value) -> OpResult<Vec<u8>> {
 }
 
 pub fn dump_param(value: &Value) -> OpResult<SqlValue> {
-    Ok(SqlValue::Blob(dump(value)?))
+    Ok(SqlValue::JsonBytes(dump(value)?))
 }
 
 /// `_load(column)`: decode stored JSON text/bytes and hydrate projections.
 pub fn load(value: &SqlValue) -> OpResult<Value> {
     let decoded = match value {
         SqlValue::Null => return Ok(Value::Null),
+        SqlValue::Bool(flag) => return Ok(Value::Bool(*flag)),
         SqlValue::Integer(integer) => return Ok(Value::from(*integer)),
         SqlValue::Real(real) => return Ok(json::float_value(*real)),
         SqlValue::Text(text) => json::loads(text.as_bytes()),
-        SqlValue::Blob(bytes) => json::loads(bytes),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => json::loads(bytes),
     };
     let decoded = match decoded {
         Ok(decoded) => decoded,

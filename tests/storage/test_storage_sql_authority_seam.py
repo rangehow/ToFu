@@ -125,7 +125,7 @@ def test_explicit_sql_authority_command_overrides_default_rust_binary(tmp_path, 
     assert supervisor._resolve_sql_authority_command('sqlite') == list(python_oracle)
 
 
-def test_postgres_routes_to_python_while_sqlite_with_native_checkpoint_uses_rust(tmp_path, monkeypatch):
+def test_postgres_prefers_rust_binary_with_python_fallback_and_sqlite_uses_rust(tmp_path, monkeypatch):
     checkout = tmp_path / 'checkout'
     release_binary = _make_executable(
         checkout / 'packages/tofu-sql-authority/target/release'
@@ -137,7 +137,12 @@ def test_postgres_routes_to_python_while_sqlite_with_native_checkpoint_uses_rust
 
     pg_supervisor = StorageSupervisor(project_root=tmp_path, backend='postgres', connection_file='')
     assert pg_supervisor._resolve_sql_authority_command('postgres') == [
-        sys.executable, '-m', 'lib.storage_authority_sql',
+        str(release_binary.resolve()), '--backend', 'postgres', '--root', str(tmp_path.resolve()),
+    ]
+    pg_production = StorageSupervisor(backend='postgres', connection_file='')
+    assert pg_production._resolve_sql_authority_command('postgres') == [
+        str(release_binary.resolve()), '--backend', 'postgres', '--root',
+        str(pg_production._native_data_directory().parent),
     ]
 
     sqlite_supervisor = StorageSupervisor(project_root=tmp_path, backend='sqlite', connection_file='')
@@ -155,3 +160,13 @@ def test_postgres_routes_to_python_while_sqlite_with_native_checkpoint_uses_rust
     assert sqlite_supervisor._resolve_sql_authority_command('sqlite') == [
         str(release_binary.resolve()), '--root', str(tmp_path.resolve()),
     ]
+
+    # When no Rust binary is available, PostgreSQL falls back cleanly to Python while SQLite fails closed.
+    empty_checkout = tmp_path / 'empty'
+    empty_checkout.mkdir()
+    monkeypatch.setattr(supervisor_mod, '_sql_authority_checkout_root', lambda: empty_checkout)
+    assert pg_supervisor._resolve_sql_authority_command('postgres') == [
+        sys.executable, '-m', 'lib.storage_authority_sql',
+    ]
+    with pytest.raises(RuntimeError, match='tofu-sql-authority'):
+        sqlite_supervisor._resolve_sql_authority_command('sqlite')

@@ -3622,11 +3622,6 @@
       "owner": "lib/tasks_pkg/event_log.py",
       "status": "documented"
     },
-    "TOFU_STORAGE_RECOVERY_COPY_BUDGET_MIB": {
-      "description": "Cataloged process resource budget (MiB); personal and distributed launch defaults are owned by contracts/resource_policy_v1.json. Explicit overrides, probe fallback and finite consumer bounds resolve through runtime_guards.resolve_resource_budget. Changes require process restart.",
-      "owner": "runtime_guards.py",
-      "status": "documented"
-    },
     "TOFU_STORAGE_RESTART_CRASH_LIMIT": {
       "description": "Sliding-window restart circuit breaker: more than this many storage crashes/failed starts inside TOFU_STORAGE_RESTART_CRASH_WINDOW_SECONDS stops the restart loop and enters the terminal degraded (fenced) state until process restart (default: 5; hard range: 1..100).",
       "owner": "lib/storage/runtime.py",
@@ -3662,21 +3657,6 @@
       "owner": "lib/storage_authority_sql/native_launch.py",
       "status": "documented"
     },
-    "TOFU_STORAGE_SQLITE_BACKUP_RESERVE_BYTES": {
-      "description": "Existing storage sqlite backup reserve bytes environment override, read through the local configuration adapter in lib/storage_authority_sql/backup_policy.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/backup_policy.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_SQLITE_BACKUP_RETENTION": {
-      "description": "Existing storage sqlite backup retention environment override, read through the local configuration adapter in lib/storage_authority_sql/backup_policy.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/backup_policy.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS": {
-      "description": "Existing storage sqlite backup temp ttl seconds environment override, read through the local configuration adapter in lib/storage_authority_sql/backup_policy.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/backup_policy.py",
-      "status": "documented"
-    },
     "TOFU_STORAGE_SQLITE_BACKUP_TIMEOUT_SECONDS": {
       "description": "Cataloged process resource budget (seconds); personal and distributed launch defaults are owned by contracts/resource_policy_v1.json. Explicit overrides, probe fallback and finite consumer bounds resolve through runtime_guards.resolve_resource_budget. Changes require process restart.",
       "owner": "runtime_guards.py",
@@ -3686,11 +3666,6 @@
       "description": "",
       "owner": "",
       "status": "legacy"
-    },
-    "TOFU_STORAGE_SQLITE_ROLLBACK_RETENTION": {
-      "description": "Existing storage sqlite rollback retention environment override, read through the local configuration adapter in lib/storage_authority_sql/backup_policy.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/backup_policy.py",
-      "status": "documented"
     },
     "TOFU_STORAGE_SQLITE_WRITER_CACHE_MIB": {
       "description": "Existing storage sqlite writer cache mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",

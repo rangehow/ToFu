@@ -112,6 +112,9 @@ fn pragma_int(session: &Session<'_>, pragma: &str) -> OpResult<Option<i64>> {
 
 /// `_system_reclaim`: one bounded incremental-vacuum slice.
 fn system_reclaim(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if session.backend == "postgres" {
+        return Ok(json!({"reclaimed": 0, "skipped": "reclaim applies to SQLite only"}));
+    }
     let max_pages = integer(payload, "max_pages", Some(8192), Some(1), Some(1_048_576))?;
     let min_free_pages = integer(payload, "min_free_pages", Some(1024), Some(0), None)?;
     let budget_ms = integer(payload, "budget_ms", Some(250), Some(10), Some(60_000))?;

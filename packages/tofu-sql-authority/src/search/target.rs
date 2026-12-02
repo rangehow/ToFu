@@ -252,6 +252,7 @@ pub fn failure_type_name(failure: &Failure) -> String {
         }
         .into(),
         Failure::Sqlite(_) => "ProgrammingError".into(),
+        Failure::Postgres(_) => "OperationalError".into(),
         Failure::Internal(reason) => {
             if reason.starts_with("ValueError:") {
                 "ValueError".into()

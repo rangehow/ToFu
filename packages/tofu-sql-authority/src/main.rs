@@ -30,6 +30,8 @@ use tofu_sql_authority::backend::{Backend, Config};
 use tofu_sql_authority::error::StorageError;
 use tofu_sql_authority::lease::ProjectLease;
 use tofu_sql_authority::maintenance;
+use tofu_sql_authority::maintenance_sqlite_cutover;
+use tofu_sql_authority::pg_backend::{self, PgBackend, PgBackendConfig};
 use tofu_sql_authority::server::{Server, PROTOCOL_VERSION};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -42,8 +44,27 @@ extern "C" fn request_stop(_signal: libc::c_int) {
 enum Command {
     Serve {
         root: Option<PathBuf>,
+        backend: Option<String>,
+        dsn: Option<String>,
+        dsn_file: Option<PathBuf>,
+        allow_schema_migration: bool,
     },
     Unported,
+    PgMigrate {
+        dsn: Option<String>,
+        dsn_file: Option<PathBuf>,
+        json_output: bool,
+    },
+    ResolveSqliteAuthority {
+        root: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+        db: Option<PathBuf>,
+        json_output: bool,
+    },
+    SqliteCutover {
+        action: SqliteCutoverAction,
+        json_output: bool,
+    },
     Status {
         root: Option<PathBuf>,
         json_output: bool,
@@ -118,6 +139,35 @@ enum DeepCleanMode {
     RetireRollback(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SqliteCutoverAction {
+    Validate {
+        candidate: PathBuf,
+        report: PathBuf,
+        data_dir: PathBuf,
+    },
+    Activate {
+        candidate: PathBuf,
+        report: PathBuf,
+        canonical: PathBuf,
+        data_dir: PathBuf,
+        owner_approved: bool,
+        source_still_read_only: bool,
+    },
+    VerifyMarker {
+        db: PathBuf,
+        data_dir: PathBuf,
+    },
+    PgHistory {
+        pgdata: PathBuf,
+        data_dir: PathBuf,
+    },
+    PgQuiescence {
+        dsn: Option<String>,
+        dsn_file: Option<PathBuf>,
+    },
+}
+
 fn parse_root_flag(items: &[String], index: &mut usize) -> Result<Option<PathBuf>, String> {
     let arg = items[*index].as_str();
     if arg == "--root" {
@@ -161,6 +211,30 @@ fn parse_simple_maintenance_args(items: &[String]) -> Result<(Option<PathBuf>, b
     Ok((root, json_output))
 }
 
+fn parse_flag_value(items: &[String], index: &mut usize, name: &str) -> Result<Option<String>, String> {
+    let arg = items[*index].as_str();
+    if arg == name {
+        *index += 1;
+        let Some(value) = items.get(*index) else {
+            return Err(format!("{name} requires a value"));
+        };
+        if value.trim().is_empty() {
+            return Err(format!("{name} requires a non-empty value"));
+        }
+        *index += 1;
+        return Ok(Some(value.clone()));
+    }
+    let prefix = format!("{name}=");
+    if let Some(value) = arg.strip_prefix(&prefix) {
+        if value.trim().is_empty() {
+            return Err(format!("{name} requires a non-empty value"));
+        }
+        *index += 1;
+        return Ok(Some(value.to_owned()));
+    }
+    Ok(None)
+}
+
 fn parse_args<I, S>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = S>,
@@ -168,7 +242,13 @@ where
 {
     let items: Vec<String> = args.into_iter().map(|item| item.as_ref().to_owned()).collect();
     if items.is_empty() {
-        return Ok(Command::Serve { root: None });
+        return Ok(Command::Serve {
+            root: None,
+            backend: None,
+            dsn: None,
+            dsn_file: None,
+            allow_schema_migration: false,
+        });
     }
     match items[0].as_str() {
         "unported" => {
@@ -176,6 +256,128 @@ where
                 return Err(format!("unexpected argument {:?} for unported", items[1]));
             }
             return Ok(Command::Unported);
+        }
+        "pg-migrate" => {
+            let mut dsn = None;
+            let mut dsn_file = None;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(v) = parse_flag_value(&items, &mut index, "--dsn")? {
+                    dsn = Some(v);
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--dsn-file")? {
+                    dsn_file = Some(PathBuf::from(v));
+                } else if items[index] == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {:?}", items[index]));
+                }
+            }
+            if dsn.is_none() && dsn_file.is_none() {
+                return Err("pg-migrate requires --dsn or --dsn-file".into());
+            }
+            return Ok(Command::PgMigrate { dsn, dsn_file, json_output });
+        }
+        "resolve-sqlite-authority" => {
+            let mut root = None;
+            let mut data_dir = None;
+            let mut db = None;
+            let mut json_output = false;
+            let mut index = 1usize;
+            while index < items.len() {
+                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
+                    root = Some(parsed_root);
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--data-dir")? {
+                    data_dir = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--db")? {
+                    db = Some(PathBuf::from(v));
+                } else if items[index] == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {:?}", items[index]));
+                }
+            }
+            return Ok(Command::ResolveSqliteAuthority { root, data_dir, db, json_output });
+        }
+        "sqlite-cutover" => {
+            let Some(sub) = items.get(1).map(String::as_str) else {
+                return Err("sqlite-cutover requires a subcommand: validate, activate, verify-marker, pg-history, or pg-quiescence".into());
+            };
+            let mut index = 2usize;
+            let mut candidate = None;
+            let mut report = None;
+            let mut canonical = None;
+            let mut data_dir = None;
+            let mut db = None;
+            let mut pgdata = None;
+            let mut dsn = None;
+            let mut dsn_file = None;
+            let mut owner_approved = false;
+            let mut source_still_read_only = false;
+            let mut json_output = false;
+            while index < items.len() {
+                if let Some(v) = parse_flag_value(&items, &mut index, "--candidate")? {
+                    candidate = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--report")? {
+                    report = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--canonical")? {
+                    canonical = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--data-dir")? {
+                    data_dir = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--db")? {
+                    db = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--pgdata")? {
+                    pgdata = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--dsn")? {
+                    dsn = Some(v);
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--dsn-file")? {
+                    dsn_file = Some(PathBuf::from(v));
+                } else if items[index] == "--owner-approved" {
+                    owner_approved = true;
+                    index += 1;
+                } else if items[index] == "--source-still-read-only" {
+                    source_still_read_only = true;
+                    index += 1;
+                } else if items[index] == "--json" {
+                    json_output = true;
+                    index += 1;
+                } else {
+                    return Err(format!("unknown argument {:?}", items[index]));
+                }
+            }
+            let action = match sub {
+                "validate" => SqliteCutoverAction::Validate {
+                    candidate: candidate.ok_or("sqlite-cutover validate requires --candidate")?,
+                    report: report.ok_or("sqlite-cutover validate requires --report")?,
+                    data_dir: data_dir.ok_or("sqlite-cutover validate requires --data-dir")?,
+                },
+                "activate" => SqliteCutoverAction::Activate {
+                    candidate: candidate.ok_or("sqlite-cutover activate requires --candidate")?,
+                    report: report.ok_or("sqlite-cutover activate requires --report")?,
+                    canonical: canonical.ok_or("sqlite-cutover activate requires --canonical")?,
+                    data_dir: data_dir.ok_or("sqlite-cutover activate requires --data-dir")?,
+                    owner_approved,
+                    source_still_read_only,
+                },
+                "verify-marker" => SqliteCutoverAction::VerifyMarker {
+                    db: db.ok_or("sqlite-cutover verify-marker requires --db")?,
+                    data_dir: data_dir.ok_or("sqlite-cutover verify-marker requires --data-dir")?,
+                },
+                "pg-history" => SqliteCutoverAction::PgHistory {
+                    pgdata: pgdata.ok_or("sqlite-cutover pg-history requires --pgdata")?,
+                    data_dir: data_dir.ok_or("sqlite-cutover pg-history requires --data-dir")?,
+                },
+                "pg-quiescence" => {
+                    if dsn.is_none() && dsn_file.is_none() {
+                        return Err("sqlite-cutover pg-quiescence requires --dsn or --dsn-file".into());
+                    }
+                    SqliteCutoverAction::PgQuiescence { dsn, dsn_file }
+                }
+                other => return Err(format!("unknown sqlite-cutover subcommand {other:?}")),
+            };
+            return Ok(Command::SqliteCutover { action, json_output });
         }
         "status" => {
             let (root, json_output) = parse_simple_maintenance_args(&items)?;
@@ -588,24 +790,50 @@ where
     let mut index = 0usize;
     match items[0].as_str() {
         "serve" => index = 1,
-        other if other == "--root" || other.starts_with("--root=") => {}
+        other
+            if other == "--root"
+                || other.starts_with("--root=")
+                || other == "--backend"
+                || other.starts_with("--backend=")
+                || other == "--dsn"
+                || other.starts_with("--dsn=")
+                || other == "--dsn-file"
+                || other.starts_with("--dsn-file=")
+                || other == "--allow-schema-migration" => {}
         other => {
             return Err(format!(
-                "unknown command {other:?}; expected serve, unported, status, preflight, \
-                 backup, baseline, integrity-check, restore, retire-fastpath, cutover-check, \
-                 handoff, integration-status, inspect, or deep-clean"
+                "unknown command {other:?}; expected serve, unported, pg-migrate, resolve-sqlite-authority, \
+                 sqlite-cutover, status, preflight, backup, baseline, integrity-check, restore, \
+                 retire-fastpath, cutover-check, handoff, integration-status, inspect, or deep-clean"
             ));
         }
     }
     let mut root: Option<PathBuf> = None;
+    let mut backend: Option<String> = None;
+    let mut dsn: Option<String> = None;
+    let mut dsn_file: Option<PathBuf> = None;
+    let mut allow_schema_migration = false;
     while index < items.len() {
         if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
             root = Some(parsed_root);
+        } else if let Some(v) = parse_flag_value(&items, &mut index, "--backend")? {
+            let norm = v.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "sqlite" | "postgres") {
+                return Err("--backend must be sqlite or postgres".into());
+            }
+            backend = Some(norm);
+        } else if let Some(v) = parse_flag_value(&items, &mut index, "--dsn")? {
+            dsn = Some(v);
+        } else if let Some(v) = parse_flag_value(&items, &mut index, "--dsn-file")? {
+            dsn_file = Some(PathBuf::from(v));
+        } else if items[index] == "--allow-schema-migration" {
+            allow_schema_migration = true;
+            index += 1;
         } else {
             return Err(format!("unknown argument {:?}", items[index]));
         }
     }
-    Ok(Command::Serve { root })
+    Ok(Command::Serve { root, backend, dsn, dsn_file, allow_schema_migration })
 }
 
 fn startup_error(code: &str, diagnostic: &str) {
@@ -624,6 +852,7 @@ struct Environment {
     data_dir: PathBuf,
     token: String,
     parent_pid: Option<i32>,
+    backend: String,
 }
 
 fn resolve_requested_root(cli_root: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -642,21 +871,36 @@ fn resolve_requested_root(cli_root: Option<PathBuf>) -> Result<PathBuf, String> 
     Err("the Rust SQL authority requires --root or TOFU_STORAGE_PROJECT_ROOT".into())
 }
 
-fn environment(cli_root: Option<PathBuf>) -> Result<Environment, String> {
+fn environment(
+    cli_root: Option<PathBuf>,
+    cli_backend: Option<String>,
+    has_explicit_dsn: bool,
+) -> Result<Environment, String> {
     let allow_override = std::env::var("TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE").as_deref() == Ok("1");
-    let backend = std::env::var("TOFU_STORAGE_TEST_BACKEND").unwrap_or_default().trim().to_lowercase();
-    if !backend.is_empty() {
+    let env_backend = std::env::var("TOFU_STORAGE_TEST_BACKEND").unwrap_or_default().trim().to_lowercase();
+    let backend = if let Some(b) = cli_backend {
+        b
+    } else if !env_backend.is_empty() {
         if !allow_override {
             return Err("TOFU_STORAGE_TEST_BACKEND requires explicit test authority".into());
         }
-        if backend != "sqlite" {
-            return Err("the Rust SQL authority serves only the SQLite backend".into());
+        if !matches!(env_backend.as_str(), "sqlite" | "postgres") {
+            return Err("TOFU_STORAGE_TEST_BACKEND must be sqlite or postgres".into());
         }
-    }
+        env_backend
+    } else if has_explicit_dsn
+        || std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default().trim().eq_ignore_ascii_case("distributed")
+    {
+        "postgres".to_owned()
+    } else {
+        "sqlite".to_owned()
+    };
     if !std::env::var("TOFU_STORAGE_CONNECTION_FILE").unwrap_or_default().trim().is_empty() {
         return Err("connection-file mode is not ported to the Rust SQL authority".into());
     }
-    let _ = tofu_sql_authority::native_checkpoint::NativeCheckpointConfiguration::from_environment()?;
+    if backend == "sqlite" {
+        let _ = tofu_sql_authority::native_checkpoint::NativeCheckpointConfiguration::from_environment()?;
+    }
     let token = std::env::var("TOFU_STORAGE_TOKEN").unwrap_or_default();
     if token.len() < 32 {
         return Err("TOFU_STORAGE_TOKEN is missing or too short".into());
@@ -685,7 +929,7 @@ fn environment(cli_root: Option<PathBuf>) -> Result<Environment, String> {
             _ => return Err("invalid TOFU_STORAGE_PARENT_PID".into()),
         },
     };
-    Ok(Environment { data_dir, token, parent_pid })
+    Ok(Environment { data_dir, token, parent_pid, backend })
 }
 
 fn watch_parent(parent_pid: i32) {
@@ -716,8 +960,14 @@ fn watch_parent(parent_pid: i32) {
         .expect("ppid watch thread");
 }
 
-fn serve(cli_root: Option<PathBuf>) -> i32 {
-    let environment = match environment(cli_root) {
+fn serve(
+    cli_root: Option<PathBuf>,
+    cli_backend: Option<String>,
+    cli_dsn: Option<String>,
+    cli_dsn_file: Option<PathBuf>,
+    allow_schema_migration: bool,
+) -> i32 {
+    let environment = match environment(cli_root, cli_backend, cli_dsn.is_some() || cli_dsn_file.is_some()) {
         Ok(environment) => environment,
         Err(diagnostic) => {
             startup_error("database_unavailable", &diagnostic);
@@ -731,21 +981,55 @@ fn serve(cli_root: Option<PathBuf>) -> i32 {
             return 2;
         }
     };
-    let config = match Config::from_environment(environment.data_dir.clone()) {
-        Ok(config) => config,
-        Err(diagnostic) => {
-            startup_error("database_unavailable", &diagnostic);
-            return 2;
-        }
+
+    enum BackendClose {
+        Sqlite(Arc<Backend>),
+        Postgres(Arc<PgBackend>),
+    }
+
+    let (server, backend_close, ready_backend) = if environment.backend == "postgres" {
+        let pg_config = match PgBackendConfig::from_environment(
+            environment.data_dir.clone(),
+            cli_dsn,
+            cli_dsn_file,
+            allow_schema_migration,
+        ) {
+            Ok(cfg) => cfg,
+            Err(diagnostic) => {
+                startup_error("database_unavailable", &diagnostic);
+                return 2;
+            }
+        };
+        let pg_backend = match PgBackend::start(pg_config) {
+            Ok(b) => Arc::new(b),
+            Err(error) => {
+                startup_error(&error.code, &error.message);
+                return 2;
+            }
+        };
+        lease.publish_storage_locator(pg_backend.diagnostic_locator());
+        let server = Server::new_postgres(Arc::clone(&pg_backend), environment.token, false);
+        (server, BackendClose::Postgres(pg_backend), "postgres")
+    } else {
+        let config = match Config::from_environment(environment.data_dir.clone()) {
+            Ok(config) => config,
+            Err(diagnostic) => {
+                startup_error("database_unavailable", &diagnostic);
+                return 2;
+            }
+        };
+        let backend = match Backend::start(config) {
+            Ok(backend) => Arc::new(backend),
+            Err(error) => {
+                startup_error(&error.code, &error.message);
+                return 2;
+            }
+        };
+        lease.publish_storage_locator(backend.diagnostic_locator());
+        let server = Server::new(Arc::clone(&backend), environment.token, false);
+        (server, BackendClose::Sqlite(backend), "sqlite")
     };
-    let backend = match Backend::start(config) {
-        Ok(backend) => Arc::new(backend),
-        Err(error) => {
-            startup_error(&error.code, &error.message);
-            return 2;
-        }
-    };
-    lease.publish_storage_locator(backend.diagnostic_locator());
+
     let listener = match Server::bind() {
         Ok(listener) => listener,
         Err(error) => {
@@ -765,13 +1049,12 @@ fn serve(cli_root: Option<PathBuf>) -> i32 {
             return 2;
         }
     }
-    let server = Server::new(Arc::clone(&backend), environment.token, false);
     let accept_server = Arc::clone(&server);
     std::thread::Builder::new()
         .name("storage-accept".into())
         .spawn(move || accept_server.serve(listener))
         .expect("accept thread");
-    let ready = json!({"type": "storage.ready", "protocol": PROTOCOL_VERSION, "port": port, "backend": "sqlite"});
+    let ready = json!({"type": "storage.ready", "protocol": PROTOCOL_VERSION, "port": port, "backend": ready_backend});
     let mut stdout = std::io::stdout();
     let _ = writeln!(stdout, "{ready}");
     let _ = stdout.flush();
@@ -779,9 +1062,43 @@ fn serve(cli_root: Option<PathBuf>) -> i32 {
         std::thread::sleep(Duration::from_millis(200));
     }
     server.stop();
-    backend.close();
+    match backend_close {
+        BackendClose::Sqlite(b) => b.close(),
+        BackendClose::Postgres(b) => b.close(),
+    }
     lease.release();
     0
+}
+
+fn load_cli_dsn(dsn: Option<String>, dsn_file: Option<PathBuf>) -> Result<String, StorageError> {
+    if let Some(raw) = dsn.filter(|v| !v.trim().is_empty()) {
+        return Ok(raw.trim().to_owned());
+    }
+    let Some(path) = dsn_file else {
+        return Err(StorageError::new("database_invalid_payload", "PostgreSQL DSN or --dsn-file is required"));
+    };
+    if !path.is_absolute() {
+        return Err(StorageError::new(
+            "database_invalid_payload",
+            "PostgreSQL DSN secret file must be an absolute path",
+        ));
+    }
+    let meta = std::fs::metadata(&path)
+        .map_err(|_| StorageError::new("database_invalid_payload", "PostgreSQL DSN secret file is unreadable"))?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 16 * 1024 {
+        return Err(StorageError::new(
+            "database_invalid_payload",
+            "PostgreSQL DSN secret file must contain 1..16384 bytes",
+        ));
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|_| {
+        StorageError::new("database_invalid_payload", "PostgreSQL DSN secret file is not readable UTF-8")
+    })?;
+    let trimmed = raw.trim().to_owned();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(StorageError::new("database_invalid_payload", "PostgreSQL DSN secret file is invalid"));
+    }
+    Ok(trimmed)
 }
 
 fn emit_maintenance_result(outcome: Result<Value, StorageError>, _json_output: bool) -> i32 {
@@ -837,12 +1154,85 @@ fn main() {
         }
     };
     let code = match command {
-        Command::Serve { root } => serve(root),
+        Command::Serve { root, backend, dsn, dsn_file, allow_schema_migration } => {
+            serve(root, backend, dsn, dsn_file, allow_schema_migration)
+        }
         Command::Unported => {
             for name in tofu_sql_authority::ops::unported_operations() {
                 println!("{name}");
             }
             0
+        }
+        Command::PgMigrate { dsn, dsn_file, json_output } => {
+            let outcome = load_cli_dsn(dsn, dsn_file)
+                .and_then(|d| pg_backend::migrate_external_postgres(&d))
+                .map(|version| json!({"ok": true, "backend": "postgres", "schema_version": version}));
+            emit_maintenance_result(outcome, json_output)
+        }
+        Command::ResolveSqliteAuthority { root, data_dir, db, json_output } => {
+            let outcome = if let Some(explicit) = db {
+                let resolved = std::fs::canonicalize(&explicit).unwrap_or(explicit);
+                if !resolved.is_file() {
+                    Err(StorageError::new(
+                        "database_not_found",
+                        format!("SQLite authority does not exist: {}", resolved.display()),
+                    ))
+                } else {
+                    Ok(json!({
+                        "path": resolved.to_string_lossy(),
+                        "source": "explicit",
+                        "fastpath_active": false,
+                    }))
+                }
+            } else {
+                let dir = match data_dir {
+                    Some(d) => Ok(d),
+                    None => resolve_requested_root(root)
+                        .map(|r| r.join("data"))
+                        .map_err(|diagnostic| StorageError::new("database_unavailable", diagnostic)),
+                };
+                dir.and_then(|d| maintenance::resolve_readonly_sqlite_authority_info(&d)).map(|loc| {
+                    json!({
+                        "path": loc.path.to_string_lossy(),
+                        "source": loc.source,
+                        "fastpath_active": loc.fastpath_active,
+                    })
+                })
+            };
+            emit_maintenance_result(outcome, json_output)
+        }
+        Command::SqliteCutover { action, json_output } => {
+            let outcome = match action {
+                SqliteCutoverAction::Validate { candidate, report, data_dir } => {
+                    maintenance_sqlite_cutover::validate_candidate(&candidate, &report, &data_dir)
+                }
+                SqliteCutoverAction::Activate {
+                    candidate,
+                    report,
+                    canonical,
+                    data_dir,
+                    owner_approved,
+                    source_still_read_only,
+                } => maintenance_sqlite_cutover::activate_candidate(
+                    &candidate,
+                    &report,
+                    &canonical,
+                    &data_dir,
+                    owner_approved,
+                    source_still_read_only,
+                ),
+                SqliteCutoverAction::VerifyMarker { db, data_dir } => {
+                    maintenance_sqlite_cutover::validate_authority_marker(&db, &data_dir)
+                }
+                SqliteCutoverAction::PgHistory { pgdata, data_dir } => {
+                    let exists = maintenance_sqlite_cutover::pg_history_exists(&pgdata, &data_dir);
+                    Ok(json!({"pg_history_exists": exists}))
+                }
+                SqliteCutoverAction::PgQuiescence { dsn, dsn_file } => {
+                    load_cli_dsn(dsn, dsn_file).and_then(|d| pg_backend::pg_quiescence(&d))
+                }
+            };
+            emit_maintenance_result(outcome, json_output)
         }
         Command::Status { root, json_output } => run_maintenance(root, json_output, |r| maintenance::status(r)),
         Command::Preflight { root, json_output } => run_maintenance(root, json_output, |r| maintenance::preflight(r)),
@@ -871,9 +1261,8 @@ fn main() {
                     .map(|r| Some(r.join("data")))
                     .map_err(|diagnostic| StorageError::new("database_unavailable", diagnostic)),
             };
-            let outcome = resolved_data_dir.and_then(|dir| {
-                maintenance::inspect_conversation(dir.as_deref(), db.as_deref(), &conv_id, user_id)
-            });
+            let outcome = resolved_data_dir
+                .and_then(|dir| maintenance::inspect_conversation(dir.as_deref(), db.as_deref(), &conv_id, user_id));
             emit_maintenance_result(outcome, json_output)
         }
         Command::DeepClean {
@@ -917,13 +1306,7 @@ fn main() {
                 if !confirm {
                     return Err(StorageError::new("database_protocol_error", "--offline requires --confirm"));
                 }
-                maintenance::deep_clean_offline(
-                    r,
-                    ttl_days,
-                    !no_vacuum,
-                    low_space,
-                    retire_legacy_conversation_mirrors,
-                )
+                maintenance::deep_clean_offline(r, ttl_days, !no_vacuum, low_space, retire_legacy_conversation_mirrors)
             }
         }),
         Command::IntegrationStatus { root, data_dir, project_root, user_id, json_output } => {
@@ -961,20 +1344,58 @@ mod tests {
 
     #[test]
     fn parse_args_accepts_serve_root_unported_and_maintenance_subcommands() {
-        assert_eq!(parse_args::<_, &str>([]), Ok(Command::Serve { root: None }));
-        assert_eq!(parse_args(["serve"]), Ok(Command::Serve { root: None }));
-        assert_eq!(
-            parse_args(["--root", "/tmp/project"]),
-            Ok(Command::Serve { root: Some(PathBuf::from("/tmp/project")) })
-        );
+        let default_serve = |root: Option<PathBuf>| Command::Serve {
+            root,
+            backend: None,
+            dsn: None,
+            dsn_file: None,
+            allow_schema_migration: false,
+        };
+        assert_eq!(parse_args::<_, &str>([]), Ok(default_serve(None)));
+        assert_eq!(parse_args(["serve"]), Ok(default_serve(None)));
+        assert_eq!(parse_args(["--root", "/tmp/project"]), Ok(default_serve(Some(PathBuf::from("/tmp/project")))));
         assert_eq!(
             parse_args(["serve", "--root", "/tmp/project"]),
-            Ok(Command::Serve { root: Some(PathBuf::from("/tmp/project")) })
+            Ok(default_serve(Some(PathBuf::from("/tmp/project"))))
+        );
+        assert_eq!(parse_args(["--root=/tmp/project"]), Ok(default_serve(Some(PathBuf::from("/tmp/project")))));
+        assert_eq!(
+            parse_args([
+                "serve",
+                "--backend",
+                "postgres",
+                "--dsn",
+                "postgresql://u:p@127.0.0.1:5432/tofu",
+                "--root",
+                "/tmp/project",
+                "--allow-schema-migration"
+            ]),
+            Ok(Command::Serve {
+                root: Some(PathBuf::from("/tmp/project")),
+                backend: Some("postgres".into()),
+                dsn: Some("postgresql://u:p@127.0.0.1:5432/tofu".into()),
+                dsn_file: None,
+                allow_schema_migration: true,
+            })
         );
         assert_eq!(
-            parse_args(["--root=/tmp/project"]),
-            Ok(Command::Serve { root: Some(PathBuf::from("/tmp/project")) })
+            parse_args(["pg-migrate", "--dsn", "postgresql://127.0.0.1/tofu", "--json"]),
+            Ok(Command::PgMigrate {
+                dsn: Some("postgresql://127.0.0.1/tofu".into()),
+                dsn_file: None,
+                json_output: true,
+            })
         );
+        assert_eq!(
+            parse_args(["resolve-sqlite-authority", "--data-dir", "/tmp/p/data", "--json"]),
+            Ok(Command::ResolveSqliteAuthority {
+                root: None,
+                data_dir: Some(PathBuf::from("/tmp/p/data")),
+                db: None,
+                json_output: true,
+            })
+        );
+        assert!(parse_args(["--backend", "mysql"]).is_err());
         assert_eq!(parse_args(["unported"]), Ok(Command::Unported));
         assert_eq!(
             parse_args(["status", "--root", "/tmp/p", "--json"]),
@@ -1037,7 +1458,17 @@ mod tests {
             Ok(Command::CutoverCheck { root: Some(PathBuf::from("/tmp/p")), json_output: true })
         );
         assert_eq!(
-            parse_args(["handoff", "--target-host", "host-b", "--force", "--reason", "drill", "--root", "/tmp/p", "--json"]),
+            parse_args([
+                "handoff",
+                "--target-host",
+                "host-b",
+                "--force",
+                "--reason",
+                "drill",
+                "--root",
+                "/tmp/p",
+                "--json"
+            ]),
             Ok(Command::Handoff {
                 root: Some(PathBuf::from("/tmp/p")),
                 target_host: "host-b".into(),

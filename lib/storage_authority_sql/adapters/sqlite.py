@@ -29,14 +29,6 @@ from lib.storage_authority_sql.adapters.base import Backend, Operation, receipt_
 from lib.storage_authority_sql.adapters.sqlite_read_pool import (
     DemandSQLiteReadPool, SQLiteReadSlot as _ReadSlot,
 )
-from lib.storage_authority_sql.backup_policy import (
-    capacity_preflight,
-    cleanup_job_artifacts,
-    prune_verified_backups,
-    reclaim_stale_job_artifacts,
-    retire_job_manifest,
-    write_job_manifest,
-)
 from lib.storage_authority_sql.config import SidecarConfig
 from lib.storage.preflight import run_filesystem_preflight
 from lib.storage_authority_sql.receipt_codec import (
@@ -1914,9 +1906,12 @@ class SQLiteBackend(Backend):
             self._backup_lock.release()
 
     def _backup_locked(self, deadline_at: float) -> dict[str, Any]:
+        # Production SQLite backup policy, capacity budgeting, retention, and
+        # stale-job reclamation live in Rust ``tofu-sql-authority``. This
+        # legacy Python oracle path performs a bounded atomic copy + integrity
+        # check + durable manifest publication for legacy unit-test callers.
         backups = self.config.data_dir / 'backups'
         backups.mkdir(parents=True, exist_ok=True)
-        reclaimed = reclaim_stale_job_artifacts(backups)
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         target = backups / f'storage-sqlite-{stamp}-{uuid.uuid4().hex[:8]}.sqlite3'
         temporary = backups / f'.{target.name}.tmp-{uuid.uuid4().hex}'
@@ -1927,31 +1922,16 @@ class SQLiteBackend(Backend):
         try:
             page_count = int(slot.connection.execute('PRAGMA page_count').fetchone()[0])
             page_size = int(slot.connection.execute('PRAGMA page_size').fetchone()[0])
-            capacity = capacity_preflight(backups, page_count * page_size)
-            write_job_manifest(
-                temporary,
-                source=self._authority_path,
-                state='copying',
-                extra={'estimated_bytes': capacity['estimated_bytes']},
-            )
+            estimated_bytes = page_count * page_size
             destination = _open_backup_target(temporary, deadline_at)
-            def progress(_status, remaining, total):
+
+            def progress(_status, _remaining, _total):
                 if self._backup_cancel.is_set():
                     raise StorageError(
                         'database_cancelled', 'SQLite backup was cancelled', False)
                 if time.monotonic() >= deadline_at:
                     raise StorageError(
                         'database_timeout', 'SQLite backup deadline expired', True, 100)
-                if remaining == 0:
-                    write_job_manifest(
-                        temporary,
-                        source=self._authority_path,
-                        state='verifying',
-                        extra={
-                            'estimated_bytes': capacity['estimated_bytes'],
-                            'total_pages': int(total),
-                        },
-                    )
 
             slot.connection.backup(
                 destination, pages=4096, progress=progress, sleep=0.01)
@@ -1974,24 +1954,15 @@ class SQLiteBackend(Backend):
             }
             manifest_path = target.with_name(target.name + '.manifest.json')
             write_json_durable(manifest_path, manifest)
-            pruned = prune_verified_backups(backups, preserve=target)
             return {
                 'ok': True,
                 'backup': str(target.relative_to(self.config.project_root)),
                 'manifest': str(manifest_path.relative_to(self.config.project_root)),
                 'bytes': size,
                 'sha256': checksum,
-                'estimated_bytes': capacity['estimated_bytes'],
-                'recovery_copy_budget_bytes': capacity[
-                    'recovery_copy_budget_bytes'],
-                'retained_recovery_bytes': capacity[
-                    'retained_recovery_bytes'],
-                'projected_recovery_bytes': capacity[
-                    'projected_recovery_bytes'],
-                'same_volume_rollback_bytes': capacity[
-                    'same_volume_rollback_bytes'],
-                'reclaimed_temp_artifacts': reclaimed,
-                'pruned': pruned,
+                'estimated_bytes': estimated_bytes,
+                'reclaimed_temp_artifacts': 0,
+                'pruned': 0,
             }
         except BaseException:
             # Close the copy target BEFORE removing its file: a last-close
@@ -2000,7 +1971,8 @@ class SQLiteBackend(Backend):
             if destination is not None:
                 destination.close()
                 destination = None
-            cleanup_job_artifacts(temporary)
+            for suffix in ('', '-wal', '-shm', '-journal'):
+                Path(f'{temporary}{suffix}').unlink(missing_ok=True)
             if target.exists() and not target.with_name(
                     target.name + '.manifest.json').exists():
                 target.unlink(missing_ok=True)
@@ -2010,10 +1982,7 @@ class SQLiteBackend(Backend):
                 if destination is not None:
                     destination.close()
             finally:
-                try:
-                    self._release_read(slot)
-                finally:
-                    retire_job_manifest(temporary)
+                self._release_read(slot)
 
     def baseline(self, deadline_at: float) -> dict[str, Any]:
         def collect(session: SQLiteSession):

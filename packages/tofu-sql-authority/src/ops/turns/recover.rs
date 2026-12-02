@@ -31,7 +31,8 @@ const INTERRUPTED_WRITE_MESSAGE: &str = "The producing executor was retired befo
 fn projection_hydration_byte_upper_bound(value: &SqlValue) -> i64 {
     let (length, has_codec) = match value {
         SqlValue::Null => return 0,
-        SqlValue::Blob(bytes) => (
+        SqlValue::Bool(flag) => (if *flag { 4 } else { 5 }, false),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => (
             bytes.len(),
             bytes.windows(STORAGE_PROJECTION_CODEC_KEY.len()).any(|w| w == STORAGE_PROJECTION_CODEC_KEY.as_bytes()),
         ),

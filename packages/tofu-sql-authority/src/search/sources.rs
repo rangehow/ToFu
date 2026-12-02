@@ -88,8 +88,9 @@ fn selected(expression: &str) -> String {
 fn loads_column(value: &SqlValue) -> OpResult<Value> {
     let decoded = match value {
         SqlValue::Text(text) => json::loads(text.as_bytes()),
-        SqlValue::Blob(bytes) => json::loads(bytes),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => json::loads(bytes),
         SqlValue::Null => return Ok(Value::Null),
+        SqlValue::Bool(flag) => return Ok(Value::Bool(*flag)),
         SqlValue::Integer(integer) => return Ok(Value::from(*integer)),
         SqlValue::Real(real) => return Ok(json::float_value(*real)),
     };

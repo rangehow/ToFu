@@ -857,10 +857,11 @@ fn activity_timestamp_json(value: &Value) -> OpResult<i64> {
 fn activity_timestamp_sql(value: &SqlValue) -> OpResult<i64> {
     match value {
         SqlValue::Null => Ok(0),
+        SqlValue::Bool(flag) => Ok(*flag as i64),
         SqlValue::Integer(integer) => Ok(*integer),
         SqlValue::Real(real) => activity_timestamp_json(&json::float_value(*real)),
         SqlValue::Text(text) => Ok(python_int_text(text).map(saturate).unwrap_or(0)),
-        SqlValue::Blob(bytes) => {
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => {
             Ok(std::str::from_utf8(bytes).ok().and_then(python_int_text).map(saturate).unwrap_or(0))
         }
     }

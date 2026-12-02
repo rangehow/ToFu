@@ -136,23 +136,29 @@ impl<'s, 'c> Page<'s, 'c> {
     }
 }
 
-/// `continuation_get(session, {...})` for the main lane.
-fn continuation_get(session: &Session<'_>, conv: &str, owner: i64) -> OpResult<Value> {
+/// `continuation_observe(session, {...}, selection=...)` for the main lane.
+fn continuation_observe(session: &Session<'_>, conv: &str, owner: i64, selection: bool) -> OpResult<(bool, Value)> {
     let owned = session
         .fetch_one("SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?", &params![conv, owner])?
         .is_some();
     if !owned {
-        return Ok(Value::Null);
+        return Ok((false, Value::Null));
     }
     let Some(row) = session.fetch_one(
         "SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?",
         &params!["model.continuation.v1", continuation_key(owner, conv, "main")],
     )?
     else {
-        return Ok(Value::Null);
+        return Ok((false, Value::Null));
     };
-    let projection = load(row.get("value_json"))?;
-    Ok(if encode_continuation(&projection).is_some() { projection } else { Value::Null })
+    let projection = match load(row.get("value_json")) {
+        Ok(value) => value,
+        Err(crate::error::Failure::Storage(ref err)) if selection && err.code == "database_integrity" => {
+            return Ok((true, Value::Null));
+        }
+        Err(other) => return Err(other),
+    };
+    Ok((true, if encode_continuation(&projection).is_some() { projection } else { Value::Null }))
 }
 
 struct ContinuePlanRequest {
@@ -160,6 +166,7 @@ struct ContinuePlanRequest {
     revision: i64,
     digest: String,
     requested_anchor: Value,
+    selection: bool,
 }
 
 fn continue_plan_request(
@@ -174,10 +181,9 @@ fn continue_plan_request(
     if replay || after_turn_id.is_some() {
         return fail("database_protocol_error", "Continue planning needs a cold context head");
     }
-    if request
-        .keys()
-        .any(|key| !matches!(key.as_str(), "attempt_id" | "projection_revision" | "history_digest" | "resume_anchor"))
-    {
+    if request.keys().any(|key| {
+        !matches!(key.as_str(), "attempt_id" | "projection_revision" | "history_digest" | "resume_anchor" | "selection")
+    }) {
         return fail("database_protocol_error", "Invalid Continue planning fields");
     }
     let attempt_id = required_text(request, "attempt_id", 128)?;
@@ -192,11 +198,17 @@ fn continue_plan_request(
     if !requested_anchor.is_null() && !requested_anchor.is_object() {
         return fail("database_protocol_error", "Requested resume anchor must be an object");
     }
+    let selection = match request.get("selection") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return fail("database_protocol_error", "Invalid Continue planning selection"),
+    };
     Ok(Some(ContinuePlanRequest {
         attempt_id,
         revision,
         digest: digest.clone(),
         requested_anchor: requested_anchor.clone(),
+        selection,
     }))
 }
 
@@ -252,7 +264,12 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
         return Ok(json!({"supported": false}));
     }
     let target_ordinal = target.int("ordinal")?;
-    let cached = if replay { continuation_get(session, &conv, owner)? } else { Value::Null };
+    let selection = plan_request.as_ref().is_some_and(|request| request.selection);
+    let (present, cached) = if replay || selection {
+        continuation_observe(session, &conv, owner, selection)?
+    } else {
+        (false, Value::Null)
+    };
     let cached_obj = if truthy(&cached) { as_obj(&cached) } else { Obj::new() };
     let proof = match cached_obj.get("historyProof") {
         Some(Value::Object(proof)) => proof.clone(),
@@ -268,10 +285,14 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
         Value::Number(number) if version2 && terminal.len() == 1 => number.as_i64().filter(|value| *value >= 0),
         _ => None,
     };
-    let mut status = if !replay {
+    let mut status = if !(replay || selection) {
         "replay_disabled"
     } else if !truthy(&cached) {
-        "checkpoint_missing"
+        if selection && present {
+            "invalid_checkpoint"
+        } else {
+            "checkpoint_missing"
+        }
     } else if !cached_obj.contains_key("historyProof") {
         "legacy_checkpoint"
     } else if get(&proof, "version") != &json!(2) {
@@ -279,8 +300,8 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
     } else {
         "checkpoint_not_before_target"
     };
-    let legacy = truthy(&cached) && !cached_obj.contains_key("historyProof");
-    let mut page = if anchor.is_none() {
+    let legacy = replay && truthy(&cached) && !cached_obj.contains_key("historyProof");
+    let mut page = if anchor.is_none() || selection {
         Some(Page::new(session, &conv, owner, after_turn_id.clone(), if legacy { Some(&cached) } else { None }))
     } else {
         None
@@ -330,7 +351,7 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
                     }
                 }
             }
-            if covered != 0 {
+            if covered != 0 && replay {
                 if cursor_ordinal.is_some() {
                     return fail("database_protocol_error", CURSOR_OUTSIDE);
                 }
@@ -371,33 +392,41 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
         !truthy(projection.get("attachments").unwrap_or(&Value::Null))
     });
     let history_digest = hex::encode(digest.finalize());
-    let plan = if let Some(request) = &plan_request {
-        if !page.full && turns.iter().all(|turn| turn.get("pagedTurn").is_none()) {
-            let plan =
-                continue_plan_result(session, &target, turns.last().expect("target turn"), request, &history_digest)?;
-            if page.bytes + py_json_dumps(&plan, false).len() as i64 <= page.limit {
-                Some(plan)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     let mut result = json!({
         "supported": true,
-        "covered": covered,
+        "covered": if replay { covered } else { 0 },
         "turns": turns,
         "nextTurnId": next,
-        "continuation": continuation,
-        "continuationStatus": status,
+        "continuation": if replay { continuation.clone() } else { Value::Null },
+        "continuationStatus": if replay { status } else { "replay_disabled" },
         "historyProof": {"version": 2, "count": index, "digest": history_digest},
         "proofEligible": eligible,
     });
-    if let Some(plan) = plan {
-        result["continuePlan"] = plan;
+    if let Some(request) = &plan_request {
+        if !page.full
+            && result["turns"].as_array().is_some_and(|list| list.iter().all(|turn| turn.get("pagedTurn").is_none()))
+        {
+            let target_turn = result["turns"].as_array().and_then(|list| list.last()).expect("target turn").clone();
+            let plan = continue_plan_result(session, &target, &target_turn, request, &history_digest)?;
+            let plan_bytes = py_json_dumps(&plan, false).len() as i64;
+            if page.bytes + plan_bytes <= page.limit {
+                result["continuePlan"] = plan;
+                if selection {
+                    let archives = crate::ops::archives::resume_selection_inputs(session, &conv, owner)?;
+                    let inputs = json!({
+                        "version": 1,
+                        "continuationStatus": status,
+                        "covered": covered,
+                        "continuation": continuation,
+                        "archives": archives,
+                    });
+                    let inputs_bytes = py_json_dumps(&inputs, false).len() as i64;
+                    if page.bytes + plan_bytes + inputs_bytes <= page.limit {
+                        result["continueSelectionInputs"] = inputs;
+                    }
+                }
+            }
+        }
     }
     Ok(result)
 }
@@ -418,6 +447,7 @@ mod tests {
             revision: 3,
             digest: "d".into(),
             requested_anchor: Value::Null,
+            selection: false,
         };
         assert_eq!(
             continue_plan_result(&session, &target, &public, &request, "d").unwrap(),

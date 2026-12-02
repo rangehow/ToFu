@@ -2040,6 +2040,147 @@
    ],
    "runtimeExports": [],
    "runtimeBindings": []
+  },
+  {
+   "name": "cost-popover",
+   "output": "frontend/src/runtime/cost-popover-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/icons.ts",
+     "bindings": [
+      "Icon"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "_featureFlags",
+     "kind": "object"
+    },
+    {
+     "name": "_costCtxByTurnId",
+     "kind": "object"
+    },
+    {
+     "name": "calcCostCny",
+     "kind": "function"
+    },
+    {
+     "name": "normalizeTokenUsage",
+     "kind": "function"
+    },
+    {
+     "name": "_cacheBreakReason",
+     "kind": "function"
+    },
+    {
+     "name": "_cacheBreakState",
+     "kind": "function"
+    },
+    {
+     "name": "_cacheBreakCulprits",
+     "kind": "function"
+    },
+    {
+     "name": "_CP_KEY_SVG",
+     "kind": "value"
+    },
+    {
+     "name": "_CP_WARN_SVG",
+     "kind": "value"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/finish_info_rich.js",
+     "path": "ui/finish_info_rich.js"
+    }
+   ],
+   "runtimeExports": [
+    "_toggleCostPopover"
+   ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "translation",
+   "output": "frontend/src/runtime/translation-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "_i18nLang"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "errorEnvelopeMessage",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushOnReconnect",
+     "kind": "function"
+    },
+    {
+     "name": "composerTranslationStatus",
+     "kind": "object"
+    },
+    {
+     "name": "TRANSLATION_CLAIMS",
+     "kind": "object"
+    },
+    {
+     "name": "conversations",
+     "kind": "object"
+    },
+    {
+     "name": "activeConvId",
+     "kind": "value"
+    }
+   ],
+   "sections": [
+    {
+     "source": "translation.js",
+     "path": "translation.js"
+    }
+   ],
+   "runtimeExports": [
+    "_uiTranslateTarget",
+    "_isAlreadyChinese",
+    "_isAlreadyInTarget",
+    "_callTranslateAPI",
+    "_runManualTurnTranslation",
+    "_runTranslationPipeline",
+    "_resumePendingTranslations",
+    "_handleTranslatePushFrame"
+   ],
+   "runtimeBindings": []
   }
  ],
  "sections": [
@@ -2148,8 +2289,8 @@
    "path": "ui/stream_lifecycle.js"
   },
   {
-   "source": "translation.js",
-   "path": "translation.js"
+   "source": "translation_proxy.js",
+   "path": "translation_proxy.js"
   },
   {
    "source": "upload.js",
@@ -2234,10 +2375,6 @@
   {
    "source": "execution-interactions.js",
    "path": "execution-interactions.js"
-  },
-  {
-   "source": "ui/finish_info_rich.js",
-   "path": "ui/finish_info_rich.js"
   }
  ]
 }

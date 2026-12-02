@@ -76,13 +76,13 @@ const diagnosticsPresenterEntries = new Set([
 const compactionViewerEntries = new Set(['openCompactionViewer']);
 const slidesEntries = new Set(['openSlidesEditor']);
 const conversationToolsEntries = new Set(['toggleConvToolsPopover']);
+const costPopoverEntries = new Set(['_toggleCostPopover']);
 const miscEntries = new Set([
   'resolveWriteApproval', 'rejectAndDisableTool', 'submitStdinInput', 'submitStdinEof',
   'submitHumanGuidanceChoice',
   'submitHumanGuidanceFreeText', 'selectBatchChoice', 'submitBatchAnswers',
   'undoConvModifications', 'undoAllModifications',
   'redoConvModifications', 'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
-  '_toggleCostPopover',
 ]);
 
 const routedFeatureEntries = new Set([
@@ -90,7 +90,7 @@ const routedFeatureEntries = new Set([
   ...projectBrainEntries, ...mydayEntries, ...utilityPanelEntries,
   ...projectEntries, ...browserExtensionEntries,
   ...diagnosticsPresenterEntries, ...compactionViewerEntries,
-  ...miscEntries, ...paperEntries,
+  ...costPopoverEntries, ...miscEntries, ...paperEntries,
   ...paperPreviewEntries, ...slidesEntries, ...conversationToolsEntries,
   'openOrchestration', '_wireConvSyncPush',
 ]);
@@ -110,6 +110,7 @@ const domainLoaders = Object.freeze({
   browserExtension: () => import('./features/browser-extension'),
   diagnosticsPresenters: () => import('./features/diagnostics-presenters'),
   compactionViewer: () => import('./features/compaction-viewer'),
+  costPopover: () => import('./features/cost-popover'),
   misc: () => import('./features/misc'),
   slides: () => import('./features/slides'),
   conversationTools: () => import('./features/conversation-tools'),
@@ -138,6 +139,7 @@ function domainLoader(name: string): () => Promise<DomainModule> {
   if (compactionViewerEntries.has(name)) {
     return domainLoaders.compactionViewer;
   }
+  if (costPopoverEntries.has(name)) return domainLoaders.costPopover;
   if (miscEntries.has(name)) return domainLoaders.misc;
   if (slidesEntries.has(name)) return domainLoaders.slides;
   if (conversationToolsEntries.has(name)) return domainLoaders.conversationTools;
@@ -326,6 +328,9 @@ registerAction('previewLogClean', () => {
 /* Artifacts panel lazy runtime: loaded on demand when a conversation has
  * artifacts or the user opens an artifact/library view. */
 setRuntimeService('_loadArtifactsRuntime', () => import('./runtime/artifacts-runtime.generated.js'));
+/* Async translation lazy runtime: loaded on demand when a user translates a
+ * turn or receives/resumes an active translation task. */
+setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation-runtime.generated.js'));
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 

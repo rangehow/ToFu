@@ -50,6 +50,7 @@ enum ResearchRoute {
     Lookup,
     List,
     Workspace,
+    Capabilities,
     ManuscriptSourceZip,
     RecordsList,
     RecordGet(String),
@@ -66,6 +67,7 @@ fn match_route(path: &str) -> Option<ResearchRoute> {
         "/api/v4/research/lookup" => return Some(ResearchRoute::Lookup),
         "/api/v4/research/list" => return Some(ResearchRoute::List),
         "/api/v4/research/workspace" => return Some(ResearchRoute::Workspace),
+        "/api/v4/research/capabilities" => return Some(ResearchRoute::Capabilities),
         "/api/v4/research/manuscript/source.zip" => {
             return Some(ResearchRoute::ManuscriptSourceZip)
         }
@@ -2067,6 +2069,40 @@ pub(crate) async fn handle(
                 response.headers_mut().insert(ETAG, etag);
             }
             Some(response)
+        }
+        ResearchRoute::Capabilities => {
+            if routes.has_recent_mcp_activity() {
+                return None;
+            }
+            if crate::routes::mcp::owner_has_enabled_servers(routes, owner_id)? {
+                return None;
+            }
+            // Mirrors `lib/research/capabilities.py:build_capability_catalog` when 0 MCP tools are connected:
+            // fingerprint = sha256(b"[]").hexdigest() = 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+            let catalog = json!({
+                "contract_version": "tofu.research-capabilities/v1",
+                "capabilities": [
+                    {"id": "literature.search", "write": false},
+                    {"id": "literature.read", "write": false},
+                    {"id": "literature.citations", "write": false},
+                    {"id": "experiment.execute", "write": true},
+                    {"id": "experiment.status", "write": false},
+                    {"id": "experiment.artifacts", "write": false},
+                    {"id": "compute.submit", "write": true},
+                    {"id": "compute.status", "write": false},
+                    {"id": "evaluation.run", "write": true},
+                    {"id": "figure.render", "write": true},
+                    {"id": "publication.push", "write": true},
+                ],
+                "tools": [],
+                "fingerprint": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            });
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({"catalog": catalog}),
+                request_id,
+            ))
         }
     }
 }

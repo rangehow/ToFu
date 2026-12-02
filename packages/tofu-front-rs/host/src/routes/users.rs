@@ -17,11 +17,12 @@
 //!   session cookie minting/clearing).
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES};
+use crate::routes::fernet::{hash_password_pbkdf2, verify_password_pbkdf2};
 use crate::routes::{
-    now_seconds, optional_list_str, parse_json_body, percent_decode_segment, query_param,
-    random_hex, require_owner_id, require_str, sha256_hex, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_not_found, v4_storage_problem,
-    v4_unauthorized, NativeRoutes, RouteStorageError,
+    now_seconds, optional_list_str, optional_str, parse_json_body, percent_decode_segment,
+    query_param, random_hex, require_owner_id, require_str, sha256_hex, v4_bad_request,
+    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -85,7 +86,11 @@ fn match_user_keys_path(path: &str) -> Option<String> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    if path == "/api/v4/users/logout" && *method == Method::POST {
+    if matches!(
+        path,
+        "/api/v4/users" | "/api/v4/users/signup" | "/api/v4/users/login" | "/api/v4/users/logout"
+    ) && *method == Method::POST
+    {
         return true;
     }
     if path == "/api/v4/users/me/ui-language" && matches!(method, &Method::POST | &Method::PUT) {
@@ -111,6 +116,18 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/users/signup" {
+        if *method != Method::POST {
+            return None;
+        }
+        return Some(handle_signup(routes, method, headers, body, request_id).await);
+    }
+    if path == "/api/v4/users/login" {
+        if *method != Method::POST {
+            return None;
+        }
+        return handle_login(routes, method, headers, body, request_id).await;
+    }
     if path == "/api/v4/users/logout" {
         if *method != Method::POST {
             return None;
@@ -144,10 +161,15 @@ pub(crate) async fn handle(
         };
     }
     if path == "/api/v4/users" {
-        if !matches!(method, &Method::GET | &Method::HEAD) {
-            return None;
-        }
-        return Some(handle_list_users(routes, method, query, headers, request_id).await);
+        return match *method {
+            Method::GET | Method::HEAD => {
+                Some(handle_list_users(routes, method, query, headers, request_id).await)
+            }
+            Method::POST => {
+                Some(handle_admin_create_user(routes, method, headers, body, request_id).await)
+            }
+            _ => None,
+        };
     }
     if let Some(user_id) = match_user_keys_path(path) {
         if method != Method::POST {
@@ -1070,6 +1092,582 @@ async fn handle_mint_user_key(
         &json!({"key": row, "token": plaintext}),
         request_id,
     )
+}
+
+const SESSION_COOKIE_MAX_AGE: i64 = 2_592_000;
+const BASE_SESSION_SCOPES: [&str; 13] = [
+    "chat",
+    "tasks",
+    "conversations",
+    "files",
+    "agents:paper",
+    "agents:translate",
+    "agents:memory",
+    "agents:browser",
+    "agents:search",
+    "agents:image",
+    "webhooks",
+    "capabilities",
+    "usage",
+];
+
+fn valid_email(email: &str) -> bool {
+    if email.is_empty() || email.len() > 255 || email.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let Some((d_left, d_right)) = domain.split_once('.') else {
+        return false;
+    };
+    !d_left.is_empty() && !d_right.is_empty()
+}
+
+fn read_relay_config(routes: &NativeRoutes) -> Map<String, Value> {
+    let relay_path = routes.config_dir().join("relay.json");
+    std::fs::read_to_string(relay_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn relay_bool_field(map: &Map<String, Value>, key: &str, default: bool) -> bool {
+    match map.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Null) => false,
+        _ => default,
+    }
+}
+
+fn session_scopes(routes: &NativeRoutes) -> Vec<String> {
+    let mut scopes: Vec<String> = BASE_SESSION_SCOPES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    if !model_relay_enabled(routes) {
+        scopes.retain(|s| s != "chat");
+        for extra in ["providers", "agents:run"] {
+            if !scopes.iter().any(|s| s == extra) {
+                scopes.push(extra.to_owned());
+            }
+        }
+    }
+    scopes
+}
+
+fn append_session_cookie(response: &mut Response<BoxBody>, headers: &HeaderMap, token: &str) {
+    let is_secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let cookie = if is_secure {
+        format!(
+            "tofu_session={token}; Max-Age={SESSION_COOKIE_MAX_AGE}; Secure; HttpOnly; Path=/; SameSite=Lax"
+        )
+    } else {
+        format!(
+            "tofu_session={token}; Max-Age={SESSION_COOKIE_MAX_AGE}; HttpOnly; Path=/; SameSite=Lax"
+        )
+    };
+    if let Ok(val) = http::HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(http::header::SET_COOKIE, val);
+    }
+}
+
+async fn mint_session_key_for_user(
+    routes: &NativeRoutes,
+    user_row: &Value,
+) -> Result<(Value, String), RouteStorageError> {
+    let user_obj = user_row.as_object().ok_or_else(|| {
+        RouteStorageError::new(
+            "database_integrity",
+            "user row must be an object",
+            false,
+            None,
+            None,
+        )
+    })?;
+    let user_id = user_obj
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let email = user_obj
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let role = user_obj
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("user");
+    let owner_user_id = json_exact_i64(user_obj.get("owner_user_id")).ok_or_else(|| {
+        RouteStorageError::new(
+            "database_integrity",
+            "user missing owner_user_id",
+            false,
+            None,
+            None,
+        )
+    })?;
+
+    let is_admin = role == "admin";
+    let token_kind = if is_admin { "admin" } else { "live" };
+    let token_rand = random_hex(16).map_err(|msg| {
+        RouteStorageError::new("database_unavailable", msg, true, Some(100), None)
+    })?;
+    let key_rand = random_hex(8).map_err(|msg| {
+        RouteStorageError::new("database_unavailable", msg, true, Some(100), None)
+    })?;
+    let plaintext = format!("tofu_{token_kind}_{token_rand}");
+    let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
+    let key_id = format!("k_{key_rand}");
+    let secret_hash = sha256_hex(plaintext.as_bytes());
+    let scopes: Vec<Value> = if is_admin {
+        vec![Value::String(ADMIN_SCOPE.to_owned())]
+    } else {
+        let set: BTreeSet<String> = session_scopes(routes).into_iter().collect();
+        set.into_iter().map(Value::String).collect()
+    };
+
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    payload.insert("tenant_id".to_owned(), Value::String(String::new()));
+    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
+    payload.insert(
+        "account_user_id".to_owned(),
+        Value::String(user_id.to_owned()),
+    );
+    payload.insert("name".to_owned(), Value::String(format!("session:{email}")));
+    payload.insert("prefix".to_owned(), Value::String(prefix));
+    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
+    payload.insert("scopes".to_owned(), Value::Array(scopes));
+    payload.insert("rate_limit_rpm".to_owned(), Value::from(60));
+    payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
+    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
+    payload.insert("expires_at".to_owned(), Value::Null);
+    payload.insert(
+        "metadata".to_owned(),
+        json!({"origin": "login", "email": email}),
+    );
+
+    let row = routes
+        .command(
+            "credential.create",
+            payload,
+            Some(format!("credential.create:{key_id}")),
+        )
+        .await?;
+    Ok((row, plaintext))
+}
+
+async fn create_tenant_user_record(
+    routes: &NativeRoutes,
+    email: &str,
+    password: &str,
+    display_name: &str,
+    role: &str,
+) -> Result<Value, Result<String, RouteStorageError>> {
+    if !valid_email(email) {
+        return Err(Ok(format!(
+            "Invalid email: {}",
+            py_single_quote_repr(email)
+        )));
+    }
+    if !USER_ROLES.contains(&role) {
+        return Err(Ok(format!("Invalid role: {}", py_single_quote_repr(role))));
+    }
+    let pw = password.to_owned();
+    let password_hash = tokio::task::spawn_blocking(move || hash_password_pbkdf2(&pw))
+        .await
+        .map_err(|e| {
+            Err(RouteStorageError::new(
+                "database_unavailable",
+                e.to_string(),
+                true,
+                None,
+                None,
+            ))
+        })?
+        .map_err(|e| {
+            Err(RouteStorageError::new(
+                "database_unavailable",
+                e,
+                true,
+                None,
+                None,
+            ))
+        })?;
+    let rand_id = random_hex(6).map_err(|e| {
+        Err(RouteStorageError::new(
+            "database_unavailable",
+            e,
+            true,
+            None,
+            None,
+        ))
+    })?;
+    let user_id = format!("usr_{rand_id}");
+    let created_at = now_seconds() as i64;
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::String(user_id.clone()));
+    payload.insert("email".to_owned(), Value::String(email.to_owned()));
+    payload.insert("password_hash".to_owned(), Value::String(password_hash));
+    payload.insert(
+        "display_name".to_owned(),
+        Value::String(display_name.to_owned()),
+    );
+    payload.insert("role".to_owned(), Value::String(role.to_owned()));
+    payload.insert("metadata".to_owned(), Value::Object(Map::new()));
+    payload.insert("created_at".to_owned(), Value::from(created_at));
+
+    match routes
+        .command(
+            "tenant.user.create",
+            payload,
+            Some(format!("tenant.user.create:{user_id}")),
+        )
+        .await
+    {
+        Ok(doc) => Ok(doc),
+        Err(err) if err.code == "database_conflict" => {
+            Err(Ok("email already registered".to_owned()))
+        }
+        Err(err) => Err(Err(err)),
+    }
+}
+
+async fn handle_admin_create_user(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/users";
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["display_name", "email", "password", "role"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let email = match require_str(&parsed, "email", Some(255)) {
+        Ok(val) => val.to_ascii_lowercase(),
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let password = match optional_str(&parsed, "password", "", Some(255)) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let display_name = match optional_str(&parsed, "display_name", "", Some(80)) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let role = match optional_str(&parsed, "role", "user", Some(20)) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    if !USER_ROLES.contains(&role.as_str()) {
+        return v4_bad_request(
+            method,
+            &format!("Bad role: {}", py_single_quote_repr(&role)),
+            instance,
+            request_id,
+        );
+    }
+    let row = match create_tenant_user_record(routes, &email, &password, &display_name, &role).await
+    {
+        Ok(r) => r,
+        Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
+        Err(Err(err)) => return v4_storage_problem(method, &err, instance, request_id, false),
+    };
+    let projected = match user_payload(&row) {
+        Ok(p) => p,
+        Err(err) => return v4_storage_problem(method, &err, instance, request_id, false),
+    };
+    v4_json_response(
+        method,
+        StatusCode::CREATED,
+        &json!({ "user": projected }),
+        request_id,
+    )
+}
+
+async fn handle_signup(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/users/signup";
+    let settings = read_relay_config(routes);
+    if !relay_bool_field(&settings, "signup_enabled", false) {
+        return v4_forbidden(
+            method,
+            "Signup is disabled on this relay. Contact the operator for a redemption code or an invitation.",
+            instance,
+            request_id,
+        );
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["display_name", "email", "password"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let email = match require_str(&parsed, "email", Some(255)) {
+        Ok(val) => val.to_ascii_lowercase(),
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let password = match require_str(&parsed, "password", Some(255)) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    if password.chars().count() < 8 {
+        return v4_bad_request(
+            method,
+            "password must be at least 8 chars",
+            instance,
+            request_id,
+        );
+    }
+    let display_name = match optional_str(&parsed, "display_name", "", Some(80)) {
+        Ok(val) => val,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let role = settings
+        .get("signup_default_role")
+        .and_then(Value::as_str)
+        .filter(|r| USER_ROLES.contains(r))
+        .unwrap_or("user");
+
+    let row = match create_tenant_user_record(routes, &email, &password, &display_name, role).await
+    {
+        Ok(r) => r,
+        Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
+        Err(Err(err)) => return v4_storage_problem(method, &err, instance, request_id, false),
+    };
+    let projected = match user_payload(&row) {
+        Ok(p) => p,
+        Err(err) => return v4_storage_problem(method, &err, instance, request_id, false),
+    };
+    let welcome = settings
+        .get("signup_welcome_credit_micro")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().map(|f| f as i64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .unwrap_or(0);
+    if welcome > 0 {
+        if let Some(uid) = projected.get("id").and_then(Value::as_str) {
+            let idemp_seed = format!("bonus:signup:{uid}:{uid}:{welcome}");
+            let digest = sha256_hex(idemp_seed.as_bytes());
+            let ledger_id = format!("led_{}", &digest[..16]);
+            let cmd_id = format!("billing.wallet.apply:{}", &digest[..24]);
+            let mut wallet_payload = Map::new();
+            wallet_payload.insert("user_id".to_owned(), Value::String(uid.to_owned()));
+            wallet_payload.insert("amount_micro".to_owned(), Value::from(welcome));
+            wallet_payload.insert("kind".to_owned(), Value::String("bonus".to_owned()));
+            wallet_payload.insert("ref_type".to_owned(), Value::String("signup".to_owned()));
+            wallet_payload.insert("ref_id".to_owned(), Value::String(uid.to_owned()));
+            wallet_payload.insert(
+                "note".to_owned(),
+                Value::String("signup welcome credit".to_owned()),
+            );
+            wallet_payload.insert("allow_negative".to_owned(), Value::Bool(false));
+            wallet_payload.insert("ledger_id".to_owned(), Value::String(ledger_id));
+            wallet_payload.insert("created_at".to_owned(), Value::from(now_seconds() as i64));
+            let _ = routes
+                .command("billing.wallet.apply", wallet_payload, Some(cmd_id))
+                .await;
+        }
+    }
+    let (key_row, token) = match mint_session_key_for_user(routes, &row).await {
+        Ok(pair) => pair,
+        Err(err) => return v4_storage_problem(method, &err, instance, request_id, false),
+    };
+    let mut response = v4_json_response(
+        method,
+        StatusCode::CREATED,
+        &json!({
+            "user": projected,
+            "token": token,
+            "key": key_row,
+            "welcome_credit_micro": welcome,
+        }),
+        request_id,
+    );
+    append_session_cookie(&mut response, headers, &token);
+    response
+}
+
+async fn handle_login(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let instance = "/api/v4/users/login";
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["email", "password"])) {
+        Ok(map) => map,
+        Err(detail) => return Some(v4_bad_request(method, &detail, instance, request_id)),
+    };
+    let email = match require_str(&parsed, "email", Some(255)) {
+        Ok(val) => val.to_ascii_lowercase(),
+        Err(detail) => return Some(v4_bad_request(method, &detail, instance, request_id)),
+    };
+    let password = match require_str(&parsed, "password", Some(255)) {
+        Ok(val) => val,
+        Err(detail) => return Some(v4_bad_request(method, &detail, instance, request_id)),
+    };
+    let mut auth_payload = Map::new();
+    auth_payload.insert("email".to_owned(), Value::String(email));
+    let material = match routes
+        .query("tenant.user.authentication", auth_payload)
+        .await
+    {
+        Ok(Value::Null) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Invalid email or password",
+                instance,
+                request_id,
+            ));
+        }
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => {
+            return Some(v4_internal_error(
+                method,
+                "Invalid user authentication record",
+                instance,
+                request_id,
+            ));
+        }
+        Err(err) => {
+            return Some(v4_storage_problem(
+                method, &err, instance, request_id, false,
+            ))
+        }
+    };
+    let Some(user_row) = material.get("user").filter(|v| v.is_object()) else {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Invalid email or password",
+            instance,
+            request_id,
+        ));
+    };
+    let status = user_row
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("active");
+    let stored_hash = material
+        .get("password_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if status != "active" || stored_hash.is_empty() {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Invalid email or password",
+            instance,
+            request_id,
+        ));
+    }
+    if stored_hash.starts_with("bcrypt$") {
+        // Legacy bcrypt rows fall through cleanly to Python's bcrypt.checkpw.
+        return None;
+    }
+    let pw_owned = password.clone();
+    let hash_owned = stored_hash.to_owned();
+    let verified = tokio::task::spawn_blocking(move || {
+        verify_password_pbkdf2(&pw_owned, &hash_owned).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if !verified {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Invalid email or password",
+            instance,
+            request_id,
+        ));
+    }
+    let user_id = user_row
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let login_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+    let mut rec_payload = Map::new();
+    rec_payload.insert("user_id".to_owned(), Value::String(user_id));
+    rec_payload.insert(
+        "last_login_at".to_owned(),
+        Value::from(now_seconds() as i64),
+    );
+    if let Err(err) = routes
+        .command(
+            "tenant.user.record_login",
+            rec_payload,
+            Some(format!("tenant.user.record_login:{login_suffix}")),
+        )
+        .await
+    {
+        return Some(v4_storage_problem(
+            method, &err, instance, request_id, false,
+        ));
+    }
+    let projected = match user_payload(user_row) {
+        Ok(p) => p,
+        Err(err) => {
+            return Some(v4_storage_problem(
+                method, &err, instance, request_id, false,
+            ))
+        }
+    };
+    let (key_row, token) = match mint_session_key_for_user(routes, user_row).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            return Some(v4_storage_problem(
+                method, &err, instance, request_id, false,
+            ))
+        }
+    };
+    let mut response = v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "user": projected,
+            "token": token,
+            "key": key_row,
+        }),
+        request_id,
+    );
+    append_session_cookie(&mut response, headers, &token);
+    Some(response)
 }
 
 #[cfg(test)]

@@ -1,9 +1,11 @@
 //! Native Rust handlers for admin subscription account directory, inventory,
-//! and usage reads (mirrors `routes/api_v1/oauth_accounts.py` +
+//! usage, flow status, and plan quota reads (mirrors `routes/api_v1/oauth_accounts.py` +
 //! `packages/tofu-oauth/src/{accounts,subscriptions,account_usage}.rs`):
 //! - `GET` / `HEAD` `/api/v4/oauth/subscriptions` (scope `admin`, owner-scoped)
 //! - `GET` / `HEAD` `/api/v4/oauth/accounts?provider=...` (scope `admin`, owner-scoped)
+//! - `GET` / `HEAD` `/api/v4/oauth/accounts/flows/{flow_id}` (scope `admin`, idle fast-path)
 //! - `GET` / `HEAD` `/api/v4/oauth/usage` (scope `admin`, owner-scoped)
+//! - `GET` / `HEAD` `/api/v4/oauth/usage/quotas` (scope `admin`, zero-plan fast-path)
 //!
 //! Dynamic fallthrough invariant:
 //! - Serves clean/empty and standard owner-scoped `model_routing.get` documents
@@ -15,8 +17,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, parse_query_pairs, require_owner_id, tenant_id_str, v4_bad_request,
-    v4_conditional_read_response, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    now_millis, now_seconds, parse_query_pairs, percent_decode_segment, require_owner_id,
+    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_not_found,
+    v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
@@ -578,6 +581,144 @@ pub async fn handle(
                 request_id,
             ))
         }
-        _ => None,
+        "/api/v4/oauth/usage/quotas" => {
+            let Some(ctx) = principal else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            if !ctx.has_scope("admin") {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: admin",
+                    path,
+                    request_id,
+                ));
+            }
+            let Some(owner) = require_owner_id(principal) else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            if !parse_query_pairs(query).is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "Unexpected quota parameters",
+                    path,
+                    request_id,
+                ));
+            }
+            let mut payload = Map::new();
+            payload.insert("owner_user_id".to_owned(), Value::from(owner));
+            payload.insert(
+                "tenant_id".to_owned(),
+                Value::String(tenant_id_str(principal)),
+            );
+            let doc = match routes.query("model_routing.get", payload).await {
+                Ok(Value::Object(row)) => row
+                    .get("document")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default(),
+                Ok(Value::Null) => Map::new(),
+                Ok(_) => return None,
+                Err(_) => {
+                    return Some(v4_conditional_read_response(
+                        method,
+                        headers,
+                        &json!({
+                            "status": "unavailable",
+                            "reason": "read_failed",
+                            "readAt": now_seconds() as i64,
+                            "planQuotas": {},
+                        }),
+                        request_id,
+                    ));
+                }
+            };
+            // Subscription coding-plan provider templates (category == "subscription").
+            let plan_keys: std::collections::HashSet<&str> = all_specs()
+                .iter()
+                .filter_map(|s| {
+                    let obj = s.as_object()?;
+                    if obj.get("method").and_then(Value::as_str) == Some("api_key") {
+                        obj.get("provider_id").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let has_plan_provider =
+                doc.get("providers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|p| {
+                            p.get("provider_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|pid| plan_keys.contains(pid))
+                        })
+                    });
+            if has_plan_provider {
+                // Live vendor quota metering happens in Python.
+                return None;
+            }
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "status": "ok",
+                    "readAt": now_seconds() as i64,
+                    "planQuotas": {},
+                }),
+                request_id,
+            ))
+        }
+        _ => {
+            if let Some(raw_flow_id) = path.strip_prefix("/api/v4/oauth/accounts/flows/") {
+                if !raw_flow_id.is_empty() && !raw_flow_id.contains('/') {
+                    let Some(ctx) = principal else {
+                        return Some(v4_unauthorized(method, path, request_id));
+                    };
+                    if !ctx.has_scope("admin") {
+                        return Some(v4_forbidden(
+                            method,
+                            "Missing required scope: admin",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    if require_owner_id(principal).is_none() {
+                        return Some(v4_unauthorized(method, path, request_id));
+                    }
+                    if !parse_query_pairs(query).is_empty() {
+                        return Some(v4_bad_request(
+                            method,
+                            "Unexpected OAuth flow parameters",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    let flow_id = percent_decode_segment(raw_flow_id)?;
+                    let valid_flow = flow_id.len() == 32
+                        && flow_id
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                    if !valid_flow {
+                        return Some(v4_bad_request(
+                            method,
+                            "Invalid subscription identifier",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    if routes.has_recent_oauth_accounts_command() {
+                        return None;
+                    }
+                    return Some(v4_not_found(
+                        method,
+                        "Subscription account or flow unavailable",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            None
+        }
     }
 }

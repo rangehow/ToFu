@@ -9,17 +9,18 @@
 //! Also exports `pack_auth_catalog()` for `routes/auth_sources.rs`.
 
 use crate::routes::{
-    percent_decode_segment, v4_bad_request, v4_conditional_read_response, v4_json_response,
-    v4_not_found, NativeRoutes,
+    is_strict_int, parse_json_body, percent_decode_segment, update_json_file_atomic,
+    v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MAX_PACKS: usize = 64;
 const MAX_PACK_FILE_BYTES: u64 = 262_144;
+const MAX_INLINE_SCHEMA_CHARS: usize = 8192;
 
 #[derive(Clone, Debug)]
 pub(crate) struct LoadedSitePack {
@@ -33,6 +34,7 @@ pub(crate) struct LoadedSitePack {
     pub auth_projected: bool,
     pub auth: Option<Value>,
     pub operations: Vec<Value>,
+    pub raw_operations: Vec<Value>,
 }
 
 impl LoadedSitePack {
@@ -182,7 +184,261 @@ fn parse_pack_file(path: &Path, layer: &'static str) -> Option<LoadedSitePack> {
         auth_projected,
         auth,
         operations,
+        raw_operations: ops_arr.clone(),
     })
+}
+
+pub(crate) fn repo_root_dir(routes: &NativeRoutes) -> PathBuf {
+    repo_root_for(routes)
+}
+
+fn walk_step_objs<'a>(steps: &'a [Value], out: &mut Vec<&'a Map<String, Value>>) {
+    for step in steps {
+        let Some(obj) = step.as_object() else {
+            continue;
+        };
+        out.push(obj);
+        if obj.get("do").and_then(Value::as_str) == Some("try") {
+            if let Some(sub) = obj.get("steps").and_then(Value::as_array) {
+                walk_step_objs(sub, out);
+            }
+        }
+    }
+}
+
+fn operation_required_capabilities(raw_steps: &[Value]) -> Vec<String> {
+    let mut flat = Vec::new();
+    walk_step_objs(raw_steps, &mut flat);
+    let self_supplied = flat
+        .iter()
+        .any(|s| s.get("do").and_then(Value::as_str) == Some("research"));
+    let mut caps: Vec<String> = Vec::new();
+    for step in flat {
+        let step_caps: &[&str] = match step.get("do").and_then(Value::as_str).unwrap_or("") {
+            "navigate" => &["tabs"],
+            "ensure_auth" | "try" => &[],
+            "fill" => &["fill"],
+            "press" => &["press"],
+            "click" => &["click"],
+            "wait" => &["wait"],
+            "paginate" => &["scroll"],
+            "research" => &["deep_collect", "network_body", "research_origin_guard"],
+            "extract" => &["execute"],
+            "normalize" => {
+                if self_supplied || step.get("kind").and_then(Value::as_str) == Some("json_payload")
+                {
+                    &[]
+                } else {
+                    &["read", "snapshot"]
+                }
+            }
+            _ => &[],
+        };
+        for cap in step_caps {
+            if !caps.iter().any(|c| c == cap) {
+                caps.push((*cap).to_owned());
+            }
+        }
+    }
+    caps
+}
+
+fn project_operation_input_schema(authored: &Value, raw_steps: &[Value]) -> Value {
+    let mut schema = if authored.is_object() {
+        authored.clone()
+    } else {
+        json!({"type": "object"})
+    };
+    let mut flat = Vec::new();
+    walk_step_objs(raw_steps, &mut flat);
+    let mut constraints: Map<String, Value> = Map::new();
+    let mut apply_bound = |param_name: &str, min_val: i64, max_val: i64| {
+        let entry = constraints
+            .entry(param_name.to_owned())
+            .or_insert_with(|| json!({"type": "integer"}));
+        if let Some(obj) = entry.as_object_mut() {
+            let next_min = obj
+                .get("minimum")
+                .and_then(Value::as_i64)
+                .map_or(min_val, |prev| prev.max(min_val));
+            let next_max = obj
+                .get("maximum")
+                .and_then(Value::as_i64)
+                .map_or(max_val, |prev| prev.min(max_val));
+            obj.insert("minimum".to_owned(), Value::from(next_min));
+            obj.insert("maximum".to_owned(), Value::from(next_max));
+        }
+    };
+    for step in flat {
+        match step.get("do").and_then(Value::as_str).unwrap_or("") {
+            "research" => {
+                if let Some(p) = step
+                    .get("max_pages_from_param")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    apply_bound(p, 1, 8);
+                }
+                if let Some(p) = step
+                    .get("max_chars_from_param")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    apply_bound(p, 1000, 200_000);
+                }
+            }
+            "paginate" => {
+                if let Some(p) = step
+                    .get("times_from_param")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let max_times = step.get("max_times").and_then(Value::as_i64).unwrap_or(1);
+                    apply_bound(p, 1, max_times + 1);
+                }
+            }
+            "normalize" => match step.get("kind").and_then(Value::as_str).unwrap_or("") {
+                "search_records" => {
+                    if let Some(p) = step
+                        .get("limit_from_param")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let limit_max =
+                            step.get("limit_max").and_then(Value::as_i64).unwrap_or(100);
+                        apply_bound(p, 1, limit_max);
+                    }
+                }
+                "detail" => {
+                    let p = step
+                        .get("max_chars_from_param")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("max_chars");
+                    apply_bound(p, 1000, 200_000);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if !constraints.is_empty() {
+        if let Some(obj) = schema.as_object_mut() {
+            let arr = obj
+                .entry("allOf".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(list) = arr.as_array_mut() {
+                list.push(json!({"properties": constraints}));
+            }
+        }
+    }
+    schema
+}
+
+/// Project loaded site packs into `SiteAdapter.public_dict()` rows sorted by `id`
+/// with offline health (mirrors `lib/browser/adapters.py:adapters_payload(client_id="")`).
+pub(crate) fn load_offline_adapter_rows(routes: &NativeRoutes) -> Vec<Value> {
+    let mut packs = load_packs(routes);
+    packs.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut rows = Vec::with_capacity(packs.len());
+    for pack in packs {
+        let login_url = pack
+            .auth
+            .as_ref()
+            .and_then(|a| a.get("login_url"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let risk_notice = pack
+            .auth
+            .as_ref()
+            .and_then(|a| a.get("risk_notice"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut commands = Vec::with_capacity(pack.raw_operations.len());
+        for raw_op in &pack.raw_operations {
+            let Some(op_obj) = raw_op.as_object() else {
+                continue;
+            };
+            let Some(op_name) = op_obj.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(op_desc) = op_obj.get("description").and_then(Value::as_str) else {
+                continue;
+            };
+            let access = op_obj
+                .get("access")
+                .and_then(Value::as_str)
+                .unwrap_or("read");
+            let raw_steps = op_obj
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let authored_in = op_obj
+                .get("input_schema")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object"}));
+            let input_schema = project_operation_input_schema(&authored_in, raw_steps);
+            let output_schema = op_obj
+                .get("output_schema")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object"}));
+            let required_capabilities = operation_required_capabilities(raw_steps);
+            let session = op_obj
+                .get("session")
+                .and_then(Value::as_str)
+                .unwrap_or("ephemeral");
+            let window_mode = op_obj
+                .get("window_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("background");
+            let timeout = op_obj.get("timeout").and_then(Value::as_i64).unwrap_or(30);
+            let min_interval_s = op_obj
+                .get("min_interval_s")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let cooldown_s = op_obj
+                .get("cooldown_s")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            commands.push(json!({
+                "name": op_name,
+                "description": op_desc,
+                "access": access,
+                "input_schema": input_schema,
+                "output_schema": output_schema,
+                "required_capabilities": required_capabilities,
+                "session": session,
+                "window_mode": window_mode,
+                "timeout": timeout,
+                "min_interval_s": min_interval_s,
+                "cooldown_s": cooldown_s,
+            }));
+        }
+        rows.push(json!({
+            "id": pack.id,
+            "name": pack.name,
+            "domains": pack.domains,
+            "aliases": pack.aliases,
+            "commands": commands,
+            "login_url": login_url,
+            "risk_notice": risk_notice,
+            "builtin": false,
+            "version": pack.version,
+            "routing_hint": pack.routing_hint,
+            "health": {
+                "status": "offline",
+                "healthy": false,
+                "missing_capabilities": [],
+                "client_id": "",
+            },
+        }));
+    }
+    rows
 }
 
 pub(crate) fn load_packs(routes: &NativeRoutes) -> Vec<LoadedSitePack> {
@@ -313,7 +569,714 @@ pub(crate) fn pack_auth_catalog(routes: &NativeRoutes) -> Vec<Map<String, Value>
         .collect()
 }
 
+fn is_valid_op_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Extract `{param}`, `{param|raw}`, `{param|floor:N}` placeholders matching `lib/site_packs/_templates.py`.
+fn extract_template_params(template: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i + 1;
+            if start < bytes.len() && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+                let mut end_name = start + 1;
+                while end_name < bytes.len()
+                    && (bytes[end_name].is_ascii_alphanumeric() || bytes[end_name] == b'_')
+                {
+                    end_name += 1;
+                }
+                let name = &template[start..end_name];
+                if end_name < bytes.len() && bytes[end_name] == b'}' {
+                    out.insert(name.to_owned());
+                    i = end_name + 1;
+                    continue;
+                }
+                if template[end_name..].starts_with("|raw}") {
+                    out.insert(name.to_owned());
+                    i = end_name + 5;
+                    continue;
+                }
+                if let Some(after_floor) = template[end_name..].strip_prefix("|floor:") {
+                    let digits_len = after_floor
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    if digits_len > 0 && after_floor.as_bytes().get(digits_len) == Some(&b'}') {
+                        out.insert(name.to_owned());
+                        i = end_name + 7 + digits_len + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn validate_step(step: &Value, depth: usize) -> Result<(), String> {
+    if depth > 4 {
+        return Err("http-upload: nested try step depth exceeded".to_owned());
+    }
+    let Some(obj) = step.as_object() else {
+        return Err("http-upload: step must be an object".to_owned());
+    };
+    let Some(do_kind) = obj.get("do").and_then(Value::as_str) else {
+        return Err("http-upload: step requires 'do'".to_owned());
+    };
+    let check_keys = |allowed: &[&str]| -> Result<(), String> {
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(format!(
+                    "http-upload: step {do_kind} has unexpected property '{k}'"
+                ));
+            }
+        }
+        Ok(())
+    };
+    let check_str = |k: &str, min_l: usize, max_l: usize, required: bool| -> Result<(), String> {
+        match obj.get(k) {
+            None if !required => Ok(()),
+            Some(Value::String(s)) => {
+                let len = s.chars().count();
+                if len < min_l || len > max_l {
+                    Err(format!(
+                        "http-upload: step {do_kind}.{k} length out of range"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(format!("http-upload: step {do_kind}.{k} must be a string")),
+        }
+    };
+    let check_int = |k: &str, min_v: i64, max_v: i64| -> Result<(), String> {
+        match obj.get(k) {
+            None => Ok(()),
+            Some(v) => match is_strict_int(v) {
+                Some(n) if (min_v..=max_v).contains(&n) => Ok(()),
+                _ => Err(format!("http-upload: step {do_kind}.{k} out of range")),
+            },
+        }
+    };
+    match do_kind {
+        "navigate" => {
+            check_keys(&["do", "url"])?;
+            check_str("url", 1, 2048, true)?;
+        }
+        "ensure_auth" => {
+            check_keys(&["do"])?;
+        }
+        "fill" => {
+            check_keys(&["do", "value", "selector"])?;
+            check_str("value", 0, 4096, true)?;
+            check_str("selector", 1, 512, false)?;
+        }
+        "press" => {
+            check_keys(&["do", "keys", "selector"])?;
+            check_str("keys", 1, 64, true)?;
+            check_str("selector", 0, 512, false)?;
+        }
+        "click" => {
+            check_keys(&["do", "selector"])?;
+            check_str("selector", 1, 512, true)?;
+        }
+        "wait" => {
+            check_keys(&["do", "selector", "condition", "timeout", "optional"])?;
+            check_str("selector", 1, 512, true)?;
+            if let Some(c) = obj.get("condition") {
+                if c.as_str() != Some("visible") {
+                    return Err("http-upload: wait.condition must be 'visible'".to_owned());
+                }
+            }
+            check_int("timeout", 1, 60)?;
+            if let Some(opt) = obj.get("optional") {
+                if !opt.is_boolean() {
+                    return Err("http-upload: wait.optional must be a boolean".to_owned());
+                }
+            }
+        }
+        "paginate" => {
+            check_keys(&["do", "mode", "amount", "times_from_param", "max_times"])?;
+            if obj.get("mode").and_then(Value::as_str) != Some("scroll") {
+                return Err("http-upload: paginate.mode must be 'scroll'".to_owned());
+            }
+            check_int("amount", 100, 5000)?;
+            check_str("times_from_param", 1, 128, false)?;
+            check_int("max_times", 1, 8)?;
+        }
+        "research" => {
+            check_keys(&[
+                "do",
+                "url",
+                "max_chars",
+                "max_chars_from_param",
+                "max_scrolls",
+                "max_pages",
+                "max_pages_from_param",
+                "pagination",
+            ])?;
+            check_str("url", 1, 4096, true)?;
+            check_int("max_chars", 1000, 200_000)?;
+            check_str("max_chars_from_param", 1, 128, false)?;
+            check_int("max_scrolls", 0, 8)?;
+            check_int("max_pages", 1, 8)?;
+            check_str("max_pages_from_param", 1, 128, false)?;
+            if let Some(p) = obj.get("pagination") {
+                if !matches!(p.as_str(), Some("auto" | "none")) {
+                    return Err("http-upload: research.pagination must be auto|none".to_owned());
+                }
+            }
+        }
+        "extract" => {
+            check_keys(&["do", "js", "args_from_params", "into"])?;
+            check_str("js", 1, 8192, true)?;
+            if !matches!(
+                obj.get("into").and_then(Value::as_str),
+                Some("candidates" | "fields" | "payload")
+            ) {
+                return Err(
+                    "http-upload: extract.into must be candidates|fields|payload".to_owned(),
+                );
+            }
+            if let Some(args) = obj.get("args_from_params") {
+                let Some(arr) = args.as_array() else {
+                    return Err("http-upload: extract.args_from_params must be an array".to_owned());
+                };
+                if arr.len() > 8
+                    || arr.iter().any(|v| {
+                        !v.as_str()
+                            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 64)
+                    })
+                {
+                    return Err("http-upload: invalid extract.args_from_params".to_owned());
+                }
+            }
+        }
+        "normalize" => {
+            check_keys(&[
+                "do",
+                "kind",
+                "query_from_param",
+                "limit_from_param",
+                "limit_max",
+                "source_name",
+                "max_chars_from_param",
+                "max_chars_default",
+                "data_field",
+                "coverage_scope",
+                "max_output_bytes",
+                "fields",
+            ])?;
+            if !matches!(
+                obj.get("kind").and_then(Value::as_str),
+                Some("search_records" | "detail" | "json_payload")
+            ) {
+                return Err(
+                    "http-upload: normalize.kind must be search_records|detail|json_payload"
+                        .to_owned(),
+                );
+            }
+            check_str("query_from_param", 1, 128, false)?;
+            check_str("limit_from_param", 1, 128, false)?;
+            check_int("limit_max", 1, 100)?;
+            check_str("source_name", 0, 128, false)?;
+            check_str("max_chars_from_param", 1, 128, false)?;
+            check_int("max_chars_default", 1000, 200_000)?;
+            check_str("data_field", 0, 64, false)?;
+            check_str("coverage_scope", 0, 128, false)?;
+            check_int("max_output_bytes", 1024, 262_144)?;
+            if let Some(fields) = obj.get("fields") {
+                let Some(fmap) = fields.as_object() else {
+                    return Err("http-upload: normalize.fields must be an object".to_owned());
+                };
+                if fmap.len() > 16 {
+                    return Err("http-upload: normalize.fields exceeds 16 properties".to_owned());
+                }
+                for fv in fmap.values() {
+                    if let Some(n) = is_strict_int(fv) {
+                        if !(1..=4096).contains(&n) {
+                            return Err(
+                                "http-upload: normalize.fields length out of range".to_owned()
+                            );
+                        }
+                    } else if let Some(fo) = fv.as_object() {
+                        if fo.get("type").and_then(Value::as_str) != Some("list") {
+                            return Err(
+                                "http-upload: normalize.fields object must have type='list'"
+                                    .to_owned(),
+                            );
+                        }
+                        for fk in fo.keys() {
+                            if !matches!(fk.as_str(), "type" | "max_items" | "max_length") {
+                                return Err(format!(
+                                    "http-upload: invalid normalize.fields key '{fk}'"
+                                ));
+                            }
+                        }
+                        if let Some(mi) = fo.get("max_items") {
+                            if !is_strict_int(mi).is_some_and(|n| (1..=100).contains(&n)) {
+                                return Err(
+                                    "http-upload: invalid normalize.fields.max_items".to_owned()
+                                );
+                            }
+                        }
+                        if let Some(ml) = fo.get("max_length") {
+                            if !is_strict_int(ml).is_some_and(|n| (1..=4096).contains(&n)) {
+                                return Err(
+                                    "http-upload: invalid normalize.fields.max_length".to_owned()
+                                );
+                            }
+                        }
+                    } else {
+                        return Err("http-upload: invalid normalize.fields entry".to_owned());
+                    }
+                }
+            }
+        }
+        "try" => {
+            check_keys(&["do", "steps"])?;
+            let Some(sub) = obj.get("steps").and_then(Value::as_array) else {
+                return Err("http-upload: try.steps must be an array".to_owned());
+            };
+            if sub.is_empty() || sub.len() > 16 {
+                return Err("http-upload: try.steps must have 1..=16 items".to_owned());
+            }
+            for s in sub {
+                validate_step(s, depth + 1)?;
+            }
+        }
+        other => return Err(format!("http-upload: unknown step '{other}'")),
+    }
+    Ok(())
+}
+
+/// Validate a `tofu.site-pack/v1` manifest matching `contracts/site_pack_v1.schema.json`
+/// and `lib/site_packs/_manifest.py:_check_semantics`.
+fn validate_site_pack_manifest(raw: &Map<String, Value>) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("body must be a site pack manifest object".to_owned());
+    }
+    const TOP_KEYS: &[&str] = &[
+        "pack",
+        "id",
+        "name",
+        "version",
+        "routing_hint",
+        "domains",
+        "aliases",
+        "auth",
+        "operations",
+    ];
+    for k in raw.keys() {
+        if !TOP_KEYS.contains(&k.as_str()) {
+            return Err(format!("http-upload: unexpected property '{k}'"));
+        }
+    }
+    if raw.get("pack").and_then(Value::as_str) != Some("tofu.site-pack/v1") {
+        return Err("http-upload: 'pack' must be 'tofu.site-pack/v1'".to_owned());
+    }
+    let Some(id) = raw.get("id").and_then(Value::as_str) else {
+        return Err("http-upload: 'id' is required".to_owned());
+    };
+    if !is_valid_pack_id(id) {
+        return Err("http-upload: invalid pack 'id'".to_owned());
+    }
+    let Some(name) = raw.get("name").and_then(Value::as_str) else {
+        return Err("http-upload: 'name' is required".to_owned());
+    };
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err("http-upload: invalid pack 'name'".to_owned());
+    }
+    if let Some(v) = raw.get("version") {
+        if !is_strict_int(v).is_some_and(|n| n >= 1) {
+            return Err("http-upload: 'version' must be a positive integer".to_owned());
+        }
+    }
+    if let Some(hint) = raw.get("routing_hint") {
+        if !hint.as_str().is_some_and(|s| s.chars().count() <= 200) {
+            return Err("http-upload: invalid 'routing_hint'".to_owned());
+        }
+    }
+    let Some(domains) = raw.get("domains").and_then(Value::as_array) else {
+        return Err("http-upload: 'domains' is required".to_owned());
+    };
+    if domains.is_empty()
+        || domains.len() > 16
+        || domains.iter().any(|d| {
+            !d.as_str()
+                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 253)
+        })
+    {
+        return Err("http-upload: invalid 'domains'".to_owned());
+    }
+    if let Some(aliases) = raw.get("aliases") {
+        let Some(arr) = aliases.as_array() else {
+            return Err("http-upload: 'aliases' must be an array".to_owned());
+        };
+        if arr.len() > 16
+            || arr.iter().any(|a| {
+                !a.as_str()
+                    .is_some_and(|s| !s.is_empty() && s.chars().count() <= 64)
+            })
+        {
+            return Err("http-upload: invalid 'aliases'".to_owned());
+        }
+    }
+    let mut has_auth_login_url = false;
+    if let Some(auth_val) = raw.get("auth") {
+        let Some(auth) = auth_val.as_object() else {
+            return Err("http-upload: 'auth' must be an object".to_owned());
+        };
+        const AUTH_KEYS: &[&str] = &[
+            "login_url",
+            "label",
+            "aliases",
+            "access_strategy",
+            "domain",
+            "project",
+            "risk_notice",
+            "risk_note_key",
+            "fields",
+        ];
+        for k in auth.keys() {
+            if !AUTH_KEYS.contains(&k.as_str()) {
+                return Err(format!("http-upload: unexpected auth property '{k}'"));
+            }
+        }
+        let Some(login_url) = auth.get("login_url").and_then(Value::as_str) else {
+            return Err("http-upload: auth.login_url is required".to_owned());
+        };
+        if login_url.is_empty() || login_url.chars().count() > 2048 {
+            return Err("http-upload: invalid auth.login_url".to_owned());
+        }
+        has_auth_login_url = true;
+        if let Some(lbl) = auth.get("label") {
+            if !lbl.as_str().is_some_and(|s| s.chars().count() <= 128) {
+                return Err("http-upload: invalid auth.label".to_owned());
+            }
+        }
+        if let Some(als) = auth.get("aliases") {
+            let Some(arr) = als.as_array() else {
+                return Err("http-upload: auth.aliases must be an array".to_owned());
+            };
+            if arr.len() > 16
+                || arr.iter().any(|a| {
+                    !a.as_str()
+                        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 253)
+                })
+            {
+                return Err("http-upload: invalid auth.aliases".to_owned());
+            }
+        }
+        if let Some(strat) = auth.get("access_strategy") {
+            if !matches!(
+                strat.as_str(),
+                Some("browser_first" | "cookies_replay" | "public")
+            ) {
+                return Err("http-upload: invalid auth.access_strategy".to_owned());
+            }
+        }
+        if let Some(dom) = auth.get("domain") {
+            if !dom
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 253)
+            {
+                return Err("http-upload: invalid auth.domain".to_owned());
+            }
+        }
+        if let Some(proj) = auth.get("project") {
+            if !proj.is_boolean() {
+                return Err("http-upload: auth.project must be boolean".to_owned());
+            }
+        }
+        if let Some(rn) = auth.get("risk_notice") {
+            if !rn.as_str().is_some_and(|s| s.chars().count() <= 512) {
+                return Err("http-upload: invalid auth.risk_notice".to_owned());
+            }
+        }
+        if let Some(rnk) = auth.get("risk_note_key") {
+            if !rnk.as_str().is_some_and(|s| s.chars().count() <= 128) {
+                return Err("http-upload: invalid auth.risk_note_key".to_owned());
+            }
+        }
+        if let Some(fields) = auth.get("fields") {
+            let Some(arr) = fields.as_array() else {
+                return Err("http-upload: auth.fields must be an array".to_owned());
+            };
+            if arr.len() > 64 {
+                return Err("http-upload: auth.fields exceeds 64 items".to_owned());
+            }
+            for f in arr {
+                let Some(fo) = f.as_object() else {
+                    return Err("http-upload: auth.fields entry must be object".to_owned());
+                };
+                if fo.len() != 2
+                    || !fo
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 128)
+                    || !matches!(
+                        fo.get("importance").and_then(Value::as_str),
+                        Some("required" | "recommended" | "optional")
+                    )
+                {
+                    return Err("http-upload: invalid auth.fields entry".to_owned());
+                }
+            }
+        }
+    }
+
+    let Some(ops) = raw.get("operations").and_then(Value::as_array) else {
+        return Err("http-upload: 'operations' is required".to_owned());
+    };
+    if ops.is_empty() || ops.len() > 16 {
+        return Err("http-upload: 'operations' must have 1..=16 items".to_owned());
+    }
+    const OP_KEYS: &[&str] = &[
+        "name",
+        "description",
+        "access",
+        "input_schema",
+        "output_schema",
+        "session",
+        "window_mode",
+        "timeout",
+        "min_interval_s",
+        "cooldown_s",
+        "steps",
+    ];
+    let mut seen_ops: HashSet<String> = HashSet::new();
+    for op_val in ops {
+        let Some(op) = op_val.as_object() else {
+            return Err("http-upload: operation must be an object".to_owned());
+        };
+        for k in op.keys() {
+            if !OP_KEYS.contains(&k.as_str()) {
+                return Err(format!("http-upload: unexpected operation property '{k}'"));
+            }
+        }
+        let Some(op_name) = op.get("name").and_then(Value::as_str) else {
+            return Err("http-upload: operation.name is required".to_owned());
+        };
+        if !is_valid_op_name(op_name) {
+            return Err(format!("http-upload: invalid operation name '{op_name}'"));
+        }
+        if !seen_ops.insert(op_name.to_owned()) {
+            return Err(format!("http-upload: duplicate operation '{op_name}'"));
+        }
+        let where_op = format!("http-upload: operation '{op_name}'");
+        if !op
+            .get("description")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 512)
+        {
+            return Err(format!("{where_op}: invalid description"));
+        }
+        let access = match op.get("access") {
+            None => "read",
+            Some(Value::String(s)) if matches!(s.as_str(), "read" | "write") => s.as_str(),
+            _ => return Err(format!("{where_op}: invalid access")),
+        };
+        if let Some(sess) = op.get("session") {
+            if !matches!(sess.as_str(), Some("ephemeral" | "persistent")) {
+                return Err(format!("{where_op}: invalid session"));
+            }
+        }
+        if let Some(wm) = op.get("window_mode") {
+            if !matches!(wm.as_str(), Some("background" | "active" | "current")) {
+                return Err(format!("{where_op}: invalid window_mode"));
+            }
+        }
+        if let Some(t) = op.get("timeout") {
+            if !is_strict_int(t).is_some_and(|n| (1..=300).contains(&n)) {
+                return Err(format!("{where_op}: invalid timeout"));
+            }
+        }
+        if let Some(mi) = op.get("min_interval_s") {
+            if !is_strict_int(mi).is_some_and(|n| (0..=60).contains(&n)) {
+                return Err(format!("{where_op}: invalid min_interval_s"));
+            }
+        }
+        if let Some(cd) = op.get("cooldown_s") {
+            if !is_strict_int(cd).is_some_and(|n| (0..=600).contains(&n)) {
+                return Err(format!("{where_op}: invalid cooldown_s"));
+            }
+        }
+        if let Some(in_s) = op.get("input_schema") {
+            let Some(in_obj) = in_s.as_object() else {
+                return Err(format!("{where_op}: input_schema must be an object"));
+            };
+            if let Some(t) = in_obj.get("type") {
+                if t.as_str() != Some("object") {
+                    return Err(format!("{where_op}: input_schema.type must be 'object'"));
+                }
+            }
+            if serde_json::to_string(in_s).map_or(usize::MAX, |s| s.len()) > MAX_INLINE_SCHEMA_CHARS
+            {
+                return Err(format!(
+                    "{where_op}: input_schema exceeds the inline schema budget"
+                ));
+            }
+        }
+        if let Some(out_s) = op.get("output_schema") {
+            let Some(out_obj) = out_s.as_object() else {
+                return Err(format!("{where_op}: output_schema must be an object"));
+            };
+            if !out_obj.is_empty()
+                && !matches!(
+                    out_obj.get("type").and_then(Value::as_str),
+                    Some("object" | "array" | "string" | "number" | "integer" | "boolean")
+                )
+            {
+                return Err(format!("{where_op}: invalid output_schema"));
+            }
+            if serde_json::to_string(out_s).map_or(usize::MAX, |s| s.len())
+                > MAX_INLINE_SCHEMA_CHARS
+            {
+                return Err(format!(
+                    "{where_op}: output_schema exceeds the inline schema budget"
+                ));
+            }
+        }
+        let Some(steps) = op.get("steps").and_then(Value::as_array) else {
+            return Err(format!("{where_op}: steps is required"));
+        };
+        if steps.is_empty() || steps.len() > 32 {
+            return Err(format!("{where_op}: steps must have 1..=32 items"));
+        }
+        for s in steps {
+            validate_step(s, 0)?;
+        }
+
+        // Semantic checks matching `lib/site_packs/_manifest.py:_check_semantics`.
+        let params: HashSet<String> = op
+            .get("input_schema")
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut flat = Vec::new();
+        walk_step_objs(steps, &mut flat);
+        let kinds: HashSet<&str> = flat
+            .iter()
+            .filter_map(|s| s.get("do").and_then(Value::as_str))
+            .collect();
+        let extracted_slots: HashSet<&str> = flat
+            .iter()
+            .filter(|s| s.get("do").and_then(Value::as_str) == Some("extract"))
+            .filter_map(|s| s.get("into").and_then(Value::as_str))
+            .collect();
+        if kinds.contains("ensure_auth") && !has_auth_login_url {
+            return Err(format!(
+                "{where_op}: ensure_auth requires the pack auth section"
+            ));
+        }
+        if kinds.contains("click") && access != "write" {
+            return Err(format!(
+                "{where_op}: click is a mutation and requires access=\"write\""
+            ));
+        }
+        for step in &flat {
+            let do_kind = step.get("do").and_then(Value::as_str).unwrap_or("");
+            let mut referenced: HashSet<String> = HashSet::new();
+            if matches!(do_kind, "navigate" | "research") {
+                if let Some(u) = step.get("url").and_then(Value::as_str) {
+                    referenced.extend(extract_template_params(u));
+                }
+            } else if do_kind == "fill" {
+                if let Some(v) = step.get("value").and_then(Value::as_str) {
+                    referenced.extend(extract_template_params(v));
+                }
+            } else if do_kind == "extract" {
+                if let Some(arr) = step.get("args_from_params").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            referenced.insert(s.to_owned());
+                        }
+                    }
+                }
+            }
+            for k in [
+                "times_from_param",
+                "query_from_param",
+                "limit_from_param",
+                "max_chars_from_param",
+                "max_pages_from_param",
+            ] {
+                if let Some(p) = step
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    referenced.insert(p.to_owned());
+                }
+            }
+            let mut unknown: Vec<String> = referenced
+                .into_iter()
+                .filter(|r| !params.contains(r))
+                .collect();
+            if !unknown.is_empty() {
+                unknown.sort();
+                return Err(format!(
+                    "{where_op}: step {do_kind} references params not in input_schema: {}",
+                    unknown.join(", ")
+                ));
+            }
+            if do_kind == "normalize" {
+                match step.get("kind").and_then(Value::as_str) {
+                    Some("search_records") => {
+                        for k in ["query_from_param", "limit_from_param", "source_name"] {
+                            if !step
+                                .get(k)
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                            {
+                                return Err(format!(
+                                    "{where_op}: search_records normalize requires {k}"
+                                ));
+                            }
+                        }
+                    }
+                    Some("detail") => {
+                        if step.contains_key("fields") && !extracted_slots.contains("fields") {
+                            return Err(format!(
+                                "{where_op}: detail fields require an extract into \"fields\" step"
+                            ));
+                        }
+                    }
+                    Some("json_payload")
+                        if !extracted_slots.contains("payload") && !kinds.contains("research") =>
+                    {
+                        return Err(format!(
+                            "{where_op}: json_payload normalize requires an extract into \"payload\" or a research step"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(id.to_owned())
+}
+
 pub fn claims_mutation(method: &Method, path: &str) -> bool {
+    if *method == Method::POST && path == "/api/v4/site-packs" {
+        return true;
+    }
     if *method == Method::DELETE {
         if let Some(rest) = path.strip_prefix("/api/v4/site-packs/") {
             return !rest.is_empty() && !rest.contains('/');
@@ -327,6 +1290,7 @@ pub async fn handle(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
+    body: &[u8],
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     if path == "/api/v4/site-packs" && matches!(method, &Method::GET | &Method::HEAD) {
@@ -336,6 +1300,50 @@ pub async fn handle(
             method,
             headers,
             &json!({ "packs": packs, "count": count }),
+            request_id,
+        ));
+    }
+
+    if path == "/api/v4/site-packs" && *method == Method::POST {
+        let data = match parse_json_body(body, headers, false, false, None) {
+            Ok(m) => m,
+            Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+        };
+        let pack_id = match validate_site_pack_manifest(&data) {
+            Ok(id) => id,
+            Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+        };
+        let before = load_packs(routes).into_iter().find(|p| p.id == pack_id);
+        let overridden = before.as_ref().is_some_and(|p| p.layer != "user");
+        let target = routes
+            .config_dir()
+            .join("site_packs")
+            .join(format!("{pack_id}.json"));
+        if let Err(err) = update_json_file_atomic(
+            &target,
+            Value::Null,
+            true,
+            move |_| -> Result<(Option<Value>, ()), ()> { Ok((Some(Value::Object(data)), ())) },
+        ) {
+            return Some(v4_bad_request(
+                method,
+                &format!("could not persist pack: {err:?}"),
+                path,
+                request_id,
+            ));
+        }
+        let installed = load_packs(routes)
+            .into_iter()
+            .find(|p| p.id == pack_id)
+            .map(|p| p.to_row())
+            .unwrap_or_else(|| json!({"id": pack_id}));
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "pack": installed,
+                "overridden_core_or_bundle": overridden,
+            }),
             request_id,
         ));
     }

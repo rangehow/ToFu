@@ -1,15 +1,18 @@
 //! Native Rust handlers for config-backed and control-surface API v4 routes:
 //! - `GET` / `HEAD` `/api/v4/private-hosts` (`data/config/private_hosts.json`)
 //! - `POST` `/api/v4/database/preferences` (`data/config/database_panel.json`, admin + personal)
+//! - `GET` / `HEAD` `/api/v4/database/migration` (personal + admin; disk checkpoint or idle `null`)
+//! - `POST` `/api/v4/database/migration/cancel` (personal + admin; idle `409 no_migration`, live/checkpoint falls through)
+//! - `GET` / `HEAD` `/api/v4/feishu/status` (unconfigured fast-path; configured bot falls through)
 //! - `GET` / `HEAD` `/api/v4/update/lifecycle-approvals` (`data/lifecycle_approvals.json`, admin)
 //! - `GET` / `HEAD` `/api/v4/update/lifecycle-approvals/{approval_id}` (admin)
+//! - `POST` `/api/v4/update/lifecycle-approvals/{approval_id}/decide` (admin + human-UI provenance)
 //! - `GET` / `HEAD` `/api/v4/audio/capabilities` (`model_routing.get` empty/no-offering fast-path;
 //!   populated model-routing offerings fall through cleanly to Python's `RouteCandidateCompiler`)
 //!
 //! Intentionally kept proxied to Python:
 //! - `POST`/`DELETE /api/v4/private-hosts*` (load-once Python `_cache` + `sync_search_config_if_loaded`)
-//! - `PUT /api/v4/auth/mode` (Python `lib.auth_mode._cached` has no mtime invalidation)
-//! - `POST /api/v4/update/lifecycle-approvals/{id}/decide` (human-UI cookie provenance + flock)
+//! - `PUT /api/v4/auth/mode` (Python `lib.auth_mode._cached` has no mtime invalidation).
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -21,15 +24,23 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::Path;
 
 const DEFAULT_AUDIO_MAX_BYTES: i64 = 25 * 1024 * 1024;
 const DEFAULT_AUDIO_MAX_DURATION_S: f64 = 600.0;
+const MIGRATION_CHECKPOINT_NAME: &str = "tofudb-import-checkpoint.json";
+const MIGRATION_PROGRESS_NAME: &str = "tofudb-import-progress.json";
+const MIGRATION_SOURCE_COPY_DIR: &str = "migration";
+const MIGRATION_SOURCE_COPY_NAME: &str = "tofudb-migration-source.sqlite3";
 
 enum ConfigSurfaceRoute {
     PrivateHostsList,
     DatabasePreferencesPost,
+    DatabaseMigrationGet,
+    DatabaseMigrationCancelPost,
+    FeishuStatus,
     LifecycleApprovalsList,
     LifecycleApprovalGet(String),
     LifecycleApprovalDecide(String),
@@ -43,6 +54,15 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
         }
         (&Method::POST, "/api/v4/database/preferences") => {
             Some(ConfigSurfaceRoute::DatabasePreferencesPost)
+        }
+        (&Method::GET | &Method::HEAD, "/api/v4/database/migration") => {
+            Some(ConfigSurfaceRoute::DatabaseMigrationGet)
+        }
+        (&Method::POST, "/api/v4/database/migration/cancel") => {
+            Some(ConfigSurfaceRoute::DatabaseMigrationCancelPost)
+        }
+        (&Method::GET | &Method::HEAD, "/api/v4/feishu/status") => {
+            Some(ConfigSurfaceRoute::FeishuStatus)
         }
         (&Method::GET | &Method::HEAD, "/api/v4/update/lifecycle-approvals") => {
             Some(ConfigSurfaceRoute::LifecycleApprovalsList)
@@ -75,6 +95,7 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && (path == "/api/v4/database/preferences"
+            || path == "/api/v4/database/migration/cancel"
             || matches!(
                 match_route(method, path),
                 Some(ConfigSurfaceRoute::LifecycleApprovalDecide(_))
@@ -276,6 +297,145 @@ fn approved_ttl_sec() -> f64 {
         .unwrap_or(600) as f64
 }
 
+fn read_resumable_migration_job(data_dir: &Path) -> Option<Value> {
+    let checkpoint = data_dir.join(MIGRATION_CHECKPOINT_NAME);
+    let source_copy = data_dir
+        .join(MIGRATION_SOURCE_COPY_DIR)
+        .join(MIGRATION_SOURCE_COPY_NAME);
+    let authority = data_dir.join("tofudb-authority");
+    if !(checkpoint.is_file() && source_copy.is_file() && authority.is_dir()) {
+        return None;
+    }
+    let mut progress = json!({
+        "phase": "import",
+        "percent": 15,
+        "message": "Resume the interrupted migration",
+        "domain": "",
+        "rows": 0,
+        "total": 0,
+    });
+    let progress_path = data_dir.join(MIGRATION_PROGRESS_NAME);
+    if let Ok(text) = std::fs::read_to_string(&progress_path) {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
+            let index = map.get("index").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let domains = map
+                .get("domains")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+                .max(1);
+            let rows = map.get("rows").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let total = map.get("total").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let mut fraction = if total > 0 {
+                (rows as f64 / total as f64).min(1.0)
+            } else {
+                0.0
+            };
+            if json_truthy(map.get("complete")) {
+                fraction = 1.0;
+            }
+            let percent =
+                (15.0 + 75.0 * ((index as f64 + fraction) / domains as f64)).clamp(0.0, 100.0);
+            let domain = map
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let message = if total > 0 {
+                format!("Importing {domain} ({rows}/{total} rows)")
+            } else if rows > 0 {
+                format!("Importing {domain} ({rows} rows)")
+            } else {
+                format!("Importing {domain}")
+            };
+            progress = json!({
+                "phase": "import",
+                "percent": percent,
+                "message": message,
+                "domain": domain,
+                "rows": rows,
+                "total": total,
+                "updatedAt": now_seconds(),
+            });
+        }
+    }
+    Some(json!({
+        "id": "resumable",
+        "state": "resumable",
+        "phase": "import",
+        "startedAt": 0.0,
+        "finishedAt": 0.0,
+        "error": "",
+        "resumeSupported": true,
+        "cancelRequested": false,
+        "writesPaused": false,
+        "restartRequired": false,
+        "progress": progress,
+    }))
+}
+
+fn read_feishu_idle_state(config_dir: &Path) -> Option<Value> {
+    let mut app_id = std::env::var("FEISHU_APP_ID").unwrap_or_default();
+    let mut app_secret = std::env::var("FEISHU_APP_SECRET").unwrap_or_default();
+    let mut allowed: BTreeSet<String> = std::env::var("FEISHU_ALLOWED_USERS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    // Check server_config.json for GUI-applied Feishu configuration.
+    let sc_path = config_dir.join("server_config.json");
+    if let Ok(text) = std::fs::read_to_string(&sc_path) {
+        if let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) {
+            if let Some(feishu) = doc.get("feishu").and_then(Value::as_object) {
+                if let Some(v) = feishu.get("app_id") {
+                    app_id = v.as_str().unwrap_or("").to_owned();
+                }
+                if let Some(v) = feishu.get("app_secret") {
+                    app_secret = v.as_str().unwrap_or("").to_owned();
+                }
+                if let Some(arr) = feishu.get("allowed_users").and_then(Value::as_array) {
+                    allowed.clear();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            allowed.insert(s.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // If Feishu is configured/enabled, Python owns the live long-connection state.
+    if !app_id.is_empty() && !app_secret.is_empty() {
+        return None;
+    }
+
+    let app_id_masked = if app_id.chars().count() > 4 {
+        let tail: String = app_id
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("***{tail}")
+    } else {
+        String::new()
+    };
+
+    Some(json!({
+        "enabled": false,
+        "connected": false,
+        "status": {"state": "disabled", "detail": ""},
+        "app_id_masked": app_id_masked,
+        "has_secret": !app_secret.is_empty(),
+        "active_users": 0,
+        "allowed_users": allowed.into_iter().collect::<Vec<_>>(),
+    }))
+}
+
 fn json_truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
@@ -297,7 +457,7 @@ pub(crate) fn is_human_ui_request(
     build_human_ui_provenance(headers, query, peer_ip, ctx, owner_id).is_ok()
 }
 
-fn build_human_ui_provenance(
+pub(crate) fn build_human_ui_provenance(
     headers: &HeaderMap,
     query: Option<&str>,
     peer_ip: Option<IpAddr>,
@@ -378,6 +538,82 @@ fn build_human_ui_provenance(
         "userAgent": ua,
         "remoteAddr": remote_addr,
     }))
+}
+
+/// Mirror `routes/api_v1/auth.py:request_provenance` (`_ui_provenance`).
+pub(crate) fn build_request_provenance(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    ctx: &AuthContext,
+    owner_id: i64,
+) -> Value {
+    if let Ok(human) = build_human_ui_provenance(headers, query, peer_ip, ctx, owner_id) {
+        return human;
+    }
+    let selected = crate::credential::select_credential(headers, query);
+    let source = selected.source.as_str();
+    let site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let origin = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let browser = if !site.is_empty() {
+        if site == "same-origin" {
+            "fetch-metadata"
+        } else {
+            ""
+        }
+    } else if !origin.is_empty() {
+        let origin_netloc = url::Url::parse(&origin)
+            .ok()
+            .and_then(|u| {
+                u.host_str().map(|h| match u.port() {
+                    Some(p) => format!("{h}:{p}").to_ascii_lowercase(),
+                    None => h.to_ascii_lowercase(),
+                })
+            })
+            .unwrap_or_default();
+        if !origin_netloc.is_empty() && origin_netloc == host {
+            "origin"
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    let subject = if !ctx.key_id.is_empty() {
+        ctx.key_id.clone()
+    } else {
+        format!("user:{owner_id}")
+    };
+    let ua: String = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect();
+    let remote_addr = peer_ip.map(|ip| ip.to_string()).unwrap_or_default();
+    json!({
+        "kind": "authenticated-request",
+        "ownerUserId": owner_id,
+        "subject": subject,
+        "credential": source,
+        "browser": browser,
+        "userAgent": ua,
+        "remoteAddr": remote_addr,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -799,6 +1035,81 @@ pub(crate) async fn handle(
                     request_id,
                 )),
             }
+        }
+        ConfigSurfaceRoute::DatabaseMigrationGet => {
+            if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
+                return Some(v4_forbidden(
+                    method,
+                    "Admin scope required",
+                    path,
+                    request_id,
+                ));
+            }
+            if deployment_mode() != "personal" {
+                return Some(v4_conflict(
+                    method,
+                    "database panel is available in personal deployments only",
+                    path,
+                    request_id,
+                ));
+            }
+            if routes.has_database_migration_mutation() {
+                return None;
+            }
+            let data_dir = routes.data_dir();
+            let job = tokio::task::spawn_blocking(move || read_resumable_migration_job(&data_dir))
+                .await
+                .unwrap_or(None);
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({"job": job}),
+                request_id,
+            ))
+        }
+        ConfigSurfaceRoute::DatabaseMigrationCancelPost => {
+            if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
+                return Some(v4_forbidden(
+                    method,
+                    "Admin scope required",
+                    path,
+                    request_id,
+                ));
+            }
+            if deployment_mode() != "personal" {
+                return Some(v4_conflict(
+                    method,
+                    "database panel is available in personal deployments only",
+                    path,
+                    request_id,
+                ));
+            }
+            if routes.has_database_migration_mutation() {
+                return None;
+            }
+            let checkpoint = routes.data_dir().join(MIGRATION_CHECKPOINT_NAME);
+            if checkpoint.is_file() {
+                // Disk checkpoint cleanup also releases the migration gate on storage;
+                // delegate to Python so cleanup & gate release run identically.
+                return None;
+            }
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "no_migration",
+                "no database migration is available",
+                path,
+                request_id,
+            ))
+        }
+        ConfigSurfaceRoute::FeishuStatus => {
+            let config_dir = routes.config_dir();
+            let state = tokio::task::spawn_blocking(move || read_feishu_idle_state(&config_dir))
+                .await
+                .ok()??;
+            Some(v4_conditional_read_response(
+                method, headers, &state, request_id,
+            ))
         }
         ConfigSurfaceRoute::AudioCapabilities => {
             let mut payload = Map::new();

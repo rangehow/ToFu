@@ -50,6 +50,7 @@ enum LogsRoute {
     Aggregates,
     Digest,
     Clean,
+    ClientRelay,
     Diagnostics,
     ExtractFileChanges,
     ExtractFileChangesBatch,
@@ -61,6 +62,7 @@ fn match_route(method: &Method, path: &str) -> Option<LogsRoute> {
         (&Method::GET | &Method::HEAD, "/api/v4/logs/aggregates") => Some(LogsRoute::Aggregates),
         (&Method::GET | &Method::HEAD, "/api/v4/logs/digest") => Some(LogsRoute::Digest),
         (&Method::POST, "/api/v4/logs/clean") => Some(LogsRoute::Clean),
+        (&Method::POST, "/api/v4/logs/client") => Some(LogsRoute::ClientRelay),
         (&Method::GET | &Method::HEAD, "/api/v4/logs/diagnostics") => Some(LogsRoute::Diagnostics),
         (&Method::POST, "/api/v4/messages/extract-file-changes") => {
             Some(LogsRoute::ExtractFileChanges)
@@ -78,6 +80,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         match_route(method, path),
         Some(
             LogsRoute::Clean
+                | LogsRoute::ClientRelay
                 | LogsRoute::ExtractFileChanges
                 | LogsRoute::ExtractFileChangesBatch
                 | LogsRoute::DetectLanguage
@@ -1011,6 +1014,82 @@ pub(crate) async fn handle(
                 )),
                 Some(res) => Some(v4_json_response(method, StatusCode::OK, &res, request_id)),
             }
+        }
+        LogsRoute::ClientRelay => {
+            let disabled = std::env::var("TOFU_CLIENT_LOG_RELAY")
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off"
+                    )
+                })
+                .unwrap_or(false);
+            if disabled {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"relayed": 0, "disabled": true}),
+                    request_id,
+                ));
+            }
+            // Validate body natively; valid enabled relay appends to `logs/frontend.log` in Python.
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&["entries", "session", "url"]),
+            ) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let Some(entries) = parsed.get("entries").and_then(Value::as_array) else {
+                return Some(v4_bad_request(
+                    method,
+                    "entries must be a list",
+                    path,
+                    request_id,
+                ));
+            };
+            if let Some(session_v) = parsed.get("session") {
+                if !session_v.is_null() {
+                    let Some(s) = session_v.as_str() else {
+                        return Some(v4_bad_request(
+                            method,
+                            "session must be a string",
+                            path,
+                            request_id,
+                        ));
+                    };
+                    if s.chars().count() > 64 {
+                        return Some(v4_bad_request(
+                            method,
+                            "session too long (max 64 chars)",
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
+            }
+            if let Some(url_v) = parsed.get("url") {
+                if !url_v.is_null() && !url_v.is_string() {
+                    return Some(v4_bad_request(
+                        method,
+                        "url must be a string",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            if entries.is_empty() {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"relayed": 0, "dropped": 0}),
+                    request_id,
+                ));
+            }
+            None
         }
         LogsRoute::Diagnostics => {
             let Some(ctx) = principal else {

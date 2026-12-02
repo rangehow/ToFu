@@ -1,25 +1,157 @@
-//! Native Rust handlers for per-user browser domain access policy
-//! (mirrors `routes/api_v1/browser.py` + `lib/browser/access.py`):
+//! Native Rust handlers for browser-extension status, adapters, probe & domain access policy
+//! (mirrors `routes/api_v1/browser.py` + `lib/browser/{access,adapters,queue}.py`):
+//! - `GET` / `HEAD` `/api/v4/browser/status` (idle fast-path when no browser poll/activity seen)
+//! - `GET` / `HEAD` `/api/v4/browser/clients` (idle fast-path when no recent browser poll)
+//! - `GET` / `HEAD` `/api/v4/browser/credit-hub-quota` (idle fast-path when no recent browser poll)
+//! - `GET` / `HEAD` `/api/v4/browser/adapters` (idle fast-path over `site_packs` when no recent poll)
+//! - `GET` / `HEAD` `/api/v4/browser/test` (idle fast-path returning 400 / raw 503 JSON when no recent poll)
 //! - `GET` / `HEAD` `/api/v4/browser/access`
 //! - `PUT` `/api/v4/browser/access` (falls through to Python whenever `grant`
 //!   is present or `write_grants` introduces a new grant identity that must be
 //!   validated against Python's live `get_connected_clients` registry).
 //!
 //! Intentionally kept proxied to Python:
-//! - `/api/v4/browser/{status,clients,credit-hub-quota,adapters,test,open-extensions}`
-//!   (live browser extension bridge queues and local Chromium launch).
+//! - `POST /api/v4/browser/open-extensions` (launches local Chromium subprocess).
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_seconds, parse_json_body, require_owner_id, update_json_file_atomic, v4_bad_request,
-    v4_conditional_read_response, v4_internal_error, v4_json_response, v4_unauthorized,
-    JsonFileError, NativeRoutes,
+    now_seconds, parse_json_body, query_param, require_owner_id, site_packs,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
+    v4_json_response, v4_unauthorized, JsonFileError, NativeRoutes,
 };
-use crate::BoxBody;
+use crate::{full_body, BoxBody};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const PROTOCOL_VERSION: i64 = 2;
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+struct LocalBrowserInfo {
+    family: &'static str,
+    name: &'static str,
+    extensions_url: &'static str,
+}
+
+fn detect_local_browser_uncached() -> Option<LocalBrowserInfo> {
+    const FAMILIES: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "chrome",
+            "Chrome",
+            "chrome://extensions",
+            &["google-chrome", "google-chrome-stable", "chrome"],
+        ),
+        (
+            "edge",
+            "Edge",
+            "edge://extensions",
+            &["microsoft-edge", "microsoft-edge-stable", "msedge"],
+        ),
+        (
+            "chromium",
+            "Chromium",
+            "chrome://extensions",
+            &["chromium", "chromium-browser"],
+        ),
+    ];
+    let path_var = std::env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    for &(family, name, extensions_url, posix_names) in FAMILIES {
+        for bin in posix_names {
+            for dir in &dirs {
+                let candidate = dir.join(bin);
+                if is_executable_file(&candidate) {
+                    return Some(LocalBrowserInfo {
+                        family,
+                        name,
+                        extensions_url,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+type BrowserProbeCache = Mutex<Option<(Instant, Option<LocalBrowserInfo>)>>;
+
+fn detect_local_browser_cached() -> Option<LocalBrowserInfo> {
+    static CACHE: OnceLock<BrowserProbeCache> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some((at, ref cached)) = *guard {
+        if now.duration_since(at) < PROBE_CACHE_TTL {
+            return cached.clone();
+        }
+    }
+    let probed = detect_local_browser_uncached();
+    *guard = Some((now, probed.clone()));
+    probed
+}
+
+fn served_ext_version_cached(repo_root: &Path) -> String {
+    static CACHE: OnceLock<Mutex<Option<(Instant, PathBuf, String)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some((at, ref cached_root, ref cached)) = *guard {
+        if cached_root == repo_root && now.duration_since(at) < PROBE_CACHE_TTL {
+            return cached.clone();
+        }
+    }
+    let manifest_path = repo_root.join("browser_extension").join("manifest.json");
+    let ver = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    *guard = Some((now, repo_root.to_path_buf(), ver.clone()));
+    ver
+}
+
+fn raw_json_response(
+    method: &Method,
+    status: StatusCode,
+    payload: &Value,
+    request_id: &str,
+) -> Response<BoxBody> {
+    use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
+    let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let body = if *method == Method::HEAD {
+        full_body(bytes::Bytes::new())
+    } else {
+        full_body(bytes::Bytes::from(bytes))
+    };
+    let mut resp = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .body(body)
+        .unwrap_or_else(|_| Response::new(full_body(bytes::Bytes::new())));
+    if let Ok(val) = HeaderValue::from_str(request_id) {
+        resp.headers_mut().insert("x-request-id", val);
+    }
+    resp
+}
 
 const ACCESS_PATH: &str = "/api/v4/browser/access";
 const EXACT_FIELDS: &[&str] = &[
@@ -164,11 +296,145 @@ pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
+    peer_ip: Option<IpAddr>,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/browser/status" {
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        if routes.has_ever_seen_browser_poll_attempt() || routes.has_execution_activity() {
+            return None;
+        }
+        let repo_root = site_packs::repo_root_dir(routes);
+        let is_loopback = peer_ip.is_none_or(|ip| ip.is_loopback());
+        let (local_browser, served_ext_version, extension_path) =
+            tokio::task::spawn_blocking(move || {
+                let lb = detect_local_browser_cached();
+                let ver = served_ext_version_cached(&repo_root);
+                let ext_dir = repo_root.join("browser_extension");
+                let ext_path = if ext_dir.is_dir() && is_loopback && lb.is_some() {
+                    Some(ext_dir.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+                (lb, ver, ext_path)
+            })
+            .await
+            .ok()?;
+        let local_browser_json = local_browser.map(|lb| {
+            json!({
+                "family": lb.family,
+                "name": lb.name,
+                "extensionsUrl": lb.extensions_url,
+            })
+        });
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({
+                "connected": false,
+                "lastPoll": Value::Null,
+                "secondsAgo": Value::Null,
+                "clients": [],
+                "pendingCommands": 0,
+                "totalCommands": 0,
+                "extensionPath": extension_path,
+                "chromeMajor": 0,
+                "servedExtVersion": served_ext_version,
+                "lockedOutClients": [],
+                "incompatibleClients": [],
+                "localBrowser": local_browser_json,
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientProtocolVersion": 0,
+                "capabilities": [],
+                "profile": "",
+                "leases": [],
+                "lastFallback": Value::Null,
+            }),
+            request_id,
+        ));
+    }
+    if path == "/api/v4/browser/adapters" {
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        if routes.has_recent_browser_poll() {
+            return None;
+        }
+        if let Some(cid) = query_param(query, "clientId") {
+            if !cid.is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "clientId is not connected for this user",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        let rows = site_packs::load_offline_adapter_rows(routes);
+        let count = rows.len();
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({
+                "adapters": rows,
+                "count": count,
+                "available_count": 0,
+            }),
+            request_id,
+        ));
+    }
+    if path == "/api/v4/browser/test" {
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        if routes.has_recent_browser_poll() {
+            return None;
+        }
+        if let Some(cid) = query_param(query, "clientId") {
+            if !cid.is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "clientId is not connected for this user",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        // Matches Python `api_payload({'status': status, 'error': 'Extension not connected'}, 503)`
+        // which returns raw JSON (NOT RFC 7807 Problem Details).
+        return Some(raw_json_response(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "status": {
+                    "connected": false,
+                    "lastPoll": Value::Null,
+                    "clients": [],
+                    "pendingCommands": 0,
+                    "commandIds": [],
+                },
+                "error": "Extension not connected",
+                "ok": false,
+                "request_id": request_id,
+            }),
+            request_id,
+        ));
+    }
     if path == "/api/v4/browser/clients" {
         if !matches!(method, &Method::GET | &Method::HEAD) {
             return None;

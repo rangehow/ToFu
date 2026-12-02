@@ -1,25 +1,25 @@
-//! Native Rust handlers for API v4 Daily Report read & manual-mutation routes
-//! (mirrors `routes/api_v1/daily_report.py` + `lib/daily_report/{storage,conversations,todos}.py`):
+//! Native Rust handlers for API v4 Daily Report read & mutation routes
+//! (mirrors `routes/api_v1/daily_report.py` + `lib/daily_report/{storage,conversations,todos,calendar_overview}.py`):
 //! - `GET` / `HEAD` `/api/v4/daily-report/conv-count/{date_str}`
 //! - `GET` / `HEAD` `/api/v4/daily-report/{date_str}`
 //! - `GET` / `HEAD` `/api/v4/daily-report/status/{date_str}` (when no recent
 //!   `POST /daily-report/generate` is active)
+//! - `GET` / `HEAD` `/api/v4/daily-report/calendar/{year}/{month}` (future/empty past
+//!   month overview fast-path; current month & populated cost months fall through)
+//! - `POST` `/api/v4/daily-report` (cached report / zero-conv empty fast-path;
+//!   live LLM analysis falls through)
+//! - `POST` `/api/v4/daily-report/backfill/{date}` (cached / zero-conv fast-path)
+//! - `POST` `/api/v4/daily-report/generate` (cached fast-path when idle)
 //! - `PATCH` `/api/v4/daily-report/task-status`
 //! - `PATCH` `/api/v4/daily-report/todo-toggle`
 //! - `PATCH` `/api/v4/daily-report/inherited-todo-toggle`
 //! - `DELETE` / `POST` `/api/v4/daily-report/inherited-todo`
 //! - `POST` `/api/v4/daily-report/task`
 //! - `DELETE` `/api/v4/daily-report/task`
-//!
-//! Intentionally kept proxied to Python:
-//! - LLM-driven generation (`POST /daily-report`, `POST /daily-report/generate`,
-//!   `POST /daily-report/backfill/{date}`), calendar cost aggregation
-//!   (`GET /daily-report/calendar/{year}/{month}`), and status polling while a
-//!   background generation thread may be active.
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    civil_from_unix_secs, local_utc_offset_seconds, now_millis, parse_json_body,
+    civil_from_unix_secs, local_now, local_utc_offset_seconds, now_millis, parse_json_body,
     percent_decode_segment, random_hex, require_owner_id, sha256_hex, unix_secs_from_civil,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
     v4_json_response, v4_not_found, v4_unauthorized, CivilDateTime, JsonFileError, NativeRoutes,
@@ -69,6 +69,16 @@ fn next_cycle_status(current: &str) -> &'static str {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    if *method == Method::POST {
+        if path == "/api/v4/daily-report" || path == "/api/v4/daily-report/generate" {
+            return true;
+        }
+        if let Some(raw_date) = path.strip_prefix("/api/v4/daily-report/backfill/") {
+            if !raw_date.is_empty() && !raw_date.contains('/') {
+                return true;
+            }
+        }
+    }
     matches!(
         (method, path),
         (&Method::PATCH, "/api/v4/daily-report/task-status")
@@ -84,6 +94,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
 enum DailyReportGetRoute {
     ConvCount(String),
     Status(String),
+    Calendar { year: i32, month: i32 },
     CachedReport(String),
 }
 
@@ -108,6 +119,20 @@ fn match_get_route(path: &str) -> Option<DailyReportGetRoute> {
         }
         return None;
     }
+    if let Some(cal_rest) = rest.strip_prefix("calendar/") {
+        let (y_raw, m_raw) = cal_rest.split_once('/')?;
+        if !y_raw.is_empty()
+            && !m_raw.is_empty()
+            && !m_raw.contains('/')
+            && y_raw.bytes().all(|b| b.is_ascii_digit())
+            && m_raw.bytes().all(|b| b.is_ascii_digit())
+        {
+            let year = y_raw.parse::<i32>().ok()?;
+            let month = m_raw.parse::<i32>().ok()?;
+            return Some(DailyReportGetRoute::Calendar { year, month });
+        }
+        return None;
+    }
     if !rest.contains('/') && !RESERVED_DAILY_REPORT_SEGMENTS.contains(&rest) {
         return Some(DailyReportGetRoute::CachedReport(percent_decode_segment(
             rest,
@@ -126,7 +151,7 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !path.starts_with("/api/v4/daily-report/") {
+    if path != "/api/v4/daily-report" && !path.starts_with("/api/v4/daily-report/") {
         return None;
     }
     if matches!(method, &Method::GET | &Method::HEAD) {
@@ -143,6 +168,12 @@ pub(crate) async fn handle(
                 )
                 .await
             }
+            DailyReportGetRoute::Calendar { year, month } => {
+                handle_calendar(
+                    routes, year, month, method, path, headers, principal, request_id,
+                )
+                .await
+            }
             DailyReportGetRoute::CachedReport(date_str) => {
                 handle_cached_report(
                     routes, &date_str, method, path, headers, principal, request_id,
@@ -150,6 +181,28 @@ pub(crate) async fn handle(
                 .await
             }
         };
+    }
+    if *method == Method::POST {
+        if path == "/api/v4/daily-report" {
+            return handle_analyze_post(routes, method, path, headers, body, principal, request_id)
+                .await;
+        }
+        if path == "/api/v4/daily-report/generate" {
+            return handle_generate_post(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await;
+        }
+        if let Some(raw_date) = path.strip_prefix("/api/v4/daily-report/backfill/") {
+            if !raw_date.is_empty() && !raw_date.contains('/') {
+                let date_str = percent_decode_segment(raw_date)?;
+                return handle_backfill_post(
+                    routes, &date_str, method, path, principal, request_id,
+                )
+                .await;
+            }
+            return None;
+        }
     }
     match (method, path) {
         (&Method::PATCH, "/api/v4/daily-report/task-status") => Some(
@@ -593,6 +646,356 @@ async fn handle_cached_report(
         &Value::Object(merged),
         request_id,
     ))
+}
+
+fn scan_month_report_days(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    year: i32,
+    month: u32,
+) -> Map<String, Value> {
+    let mut days = Map::new();
+    let prefix = format!("{year:04}-{month:02}-");
+    let reports_dir = routes
+        .config_dir()
+        .join("daily_reports")
+        .join(owner_id.to_string());
+    let Ok(entries) = std::fs::read_dir(&reports_dir) else {
+        return days;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = fname.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(day_part) = rest.strip_suffix(".json") else {
+            continue;
+        };
+        let Ok(day_num) = day_part.parse::<u32>() else {
+            continue;
+        };
+        let date_key = format!("{prefix}{day_num:02}");
+        let Some(report) = load_normalized_report(routes, owner_id, &date_key) else {
+            continue;
+        };
+        let has_streams = report.contains_key("streams");
+        let has_tasks = report.contains_key("tasks");
+        if !has_streams && !has_tasks {
+            continue;
+        }
+        let streams = report
+            .get("streams")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let tasks = report
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (total, done) = if !streams.is_empty() {
+            let d = streams
+                .iter()
+                .filter(|s| s.get("status").and_then(Value::as_str) == Some("done"))
+                .count();
+            (streams.len(), d)
+        } else if !tasks.is_empty() {
+            let d = tasks
+                .iter()
+                .filter(|t| t.get("status").and_then(Value::as_str) == Some("done"))
+                .count();
+            (tasks.len(), d)
+        } else {
+            continue;
+        };
+        days.insert(
+            date_key,
+            json!({
+                "total": total,
+                "done": done,
+                "incomplete": total.saturating_sub(done),
+            }),
+        );
+    }
+    days
+}
+
+async fn month_conv_days(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    year: i32,
+    month: u32,
+) -> Option<Map<String, Value>> {
+    let ndays = days_in_month(year, month);
+    if ndays == 0 {
+        return Some(Map::new());
+    }
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let ms_start = local_midnight_ms(year, month, 1);
+    let ms_end = local_midnight_ms(next_y, next_m, 1);
+    let mut boundaries = Vec::with_capacity((ndays + 1) as usize);
+    for d in 1..=ndays {
+        boundaries.push(Value::from(local_midnight_ms(year, month, d)));
+    }
+    boundaries.push(Value::from(ms_end));
+
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("updated_at_gte".to_owned(), Value::from(ms_start));
+    payload.insert("created_at_lt".to_owned(), Value::from(ms_end));
+    payload.insert("day_boundaries_ms".to_owned(), Value::Array(boundaries));
+    payload.insert("limit".to_owned(), Value::from(10_000));
+    let Ok(Value::Object(obj)) = routes.query("conversation.activity_dates", payload).await else {
+        return None;
+    };
+    let counts = obj.get("counts").and_then(Value::as_array)?;
+    let mut out = Map::new();
+    for (idx, count_val) in counts.iter().enumerate() {
+        let count = count_val.as_i64().unwrap_or(0);
+        if count > 0 {
+            out.insert((idx + 1).to_string(), Value::from(count));
+        }
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_calendar(
+    routes: &NativeRoutes,
+    year: i32,
+    month: i32,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !(1..=12).contains(&month) {
+        return Some(v4_bad_request(method, "Invalid month", path, request_id));
+    }
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    let today = local_now();
+    let month_u32 = month as u32;
+    // Current month includes `today_token_costs` (catalog rates); delegate to Python.
+    if year == today.year && month_u32 == today.month {
+        return None;
+    }
+    let conv_days = month_conv_days(routes, owner_id, year, month_u32).await?;
+    // For past months with conversation activity, delegate cost computation & cache backfill to Python.
+    if (year, month_u32) < (today.year, today.month) && !conv_days.is_empty() {
+        return None;
+    }
+    let days = scan_month_report_days(routes, owner_id, year, month_u32);
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "year": year,
+            "month": month,
+            "days": Value::Object(days),
+            "conv_days": Value::Object(conv_days),
+            "cost_days": {},
+        }),
+        request_id,
+    ))
+}
+
+fn report_has_content(report: &Map<String, Value>) -> bool {
+    report
+        .get("streams")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        || report
+            .get("tasks")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+}
+
+fn empty_day_persona() -> Value {
+    json!({
+        "emoji": "😴",
+        "name": "休眠树懒",
+        "desc": "今天还没开始呢",
+    })
+}
+
+fn today_iso_date() -> String {
+    let t = local_now();
+    format!("{:04}-{:02}-{:02}", t.year, t.month, t.day)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_analyze_post(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["date", "force"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let target_date = match parsed.get("date") {
+        None => today_iso_date(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid date format",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let force = json_truthy(parsed.get("force"));
+    let Some((y, m, d)) = parse_report_date(&target_date) else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid date format",
+            path,
+            request_id,
+        ));
+    };
+    if !force {
+        if let Some(existing) = load_normalized_report(routes, owner_id, &target_date) {
+            if report_has_content(&existing) {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &Value::Object(existing),
+                    request_id,
+                ));
+            }
+        }
+    }
+    if count_convs_for_date(routes, owner_id, y, m, d).await == 0 {
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "tasks": [],
+                "quote": pick_quote(),
+                "persona": empty_day_persona(),
+                "stats": {"totalConversations": 0},
+            }),
+            request_id,
+        ));
+    }
+    None
+}
+
+async fn handle_backfill_post(
+    routes: &NativeRoutes,
+    date_str: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let Some((y, m, d)) = parse_report_date(date_str) else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid date format",
+            path,
+            request_id,
+        ));
+    };
+    if let Some(existing) = load_normalized_report(routes, owner_id, date_str) {
+        if report_has_content(&existing) {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &Value::Object(existing),
+                request_id,
+            ));
+        }
+    }
+    if count_convs_for_date(routes, owner_id, y, m, d).await == 0 {
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "tasks": [],
+                "quote": pick_quote(),
+                "persona": empty_day_persona(),
+                "stats": {"totalConversations": 0},
+            }),
+            request_id,
+        ));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_generate_post(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["date", "force"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let target_date = match parsed.get("date") {
+        None => today_iso_date(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid date format",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let force = json_truthy(parsed.get("force"));
+    if parse_report_date(&target_date).is_none() {
+        return Some(v4_bad_request(
+            method,
+            "Invalid date format",
+            path,
+            request_id,
+        ));
+    }
+    if !force && !routes.has_recent_daily_report_generate() {
+        if let Some(existing) = load_normalized_report(routes, owner_id, &target_date) {
+            if report_has_content(&existing) {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"status": "done", "report": Value::Object(existing)}),
+                    request_id,
+                ));
+            }
+        }
+    }
+    None
 }
 
 // ── Mutation route handlers ───────────────────────────────────────────

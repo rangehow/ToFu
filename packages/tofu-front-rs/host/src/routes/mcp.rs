@@ -18,9 +18,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    parse_json_body, percent_decode_segment, require_owner_id, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_json_response,
-    v4_not_found, v4_unauthorized, JsonFileError, NativeRoutes,
+    now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
+    v4_json_response, v4_not_found, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -309,8 +309,15 @@ fn disabled_tools_list(cfg: &Map<String, Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn owner_has_enabled_servers(routes: &NativeRoutes, owner_user_id: i64) -> Option<bool> {
+    let config = load_config(routes, owner_user_id)?;
+    Some(has_any_enabled_server(&config))
+}
+
 pub fn claims_mutation(method: &Method, path: &str) -> bool {
-    if *method == Method::POST && path == "/api/v4/mcp/servers" {
+    if *method == Method::POST
+        && (path == "/api/v4/mcp/servers" || path == "/api/v4/mcp/catalog/uninstall")
+    {
         return true;
     }
     if let Some(rest) = path.strip_prefix("/api/v4/mcp/servers/") {
@@ -331,11 +338,197 @@ pub async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    // GET /api/v4/mcp/catalog/install/status
+    if path == "/api/v4/mcp/catalog/install/status"
+        && matches!(method, &Method::GET | &Method::HEAD)
+    {
+        let Some(owner) = require_owner_id(principal) else {
+            return Some(v4_unauthorized(method, path, request_id));
+        };
+        let server_id = query_param(query, "id")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        if server_id.is_empty() {
+            return Some(v4_bad_request(
+                method,
+                "server id is required",
+                path,
+                request_id,
+            ));
+        }
+        let config = load_config(routes, owner)?;
+        if !config.contains_key(&server_id) {
+            return Some(v4_not_found(
+                method,
+                &format!("Unknown server: {server_id}"),
+                path,
+                request_id,
+            ));
+        }
+        if routes.has_recent_mcp_activity() {
+            return None;
+        }
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({ "status": "unknown", "id": server_id }),
+            request_id,
+        ));
+    }
+
+    // GET /api/v4/mcp/updates
+    if path == "/api/v4/mcp/updates" && matches!(method, &Method::GET | &Method::HEAD) {
+        let Some(owner) = require_owner_id(principal) else {
+            return Some(v4_unauthorized(method, path, request_id));
+        };
+        let config = load_config(routes, owner)?;
+        if !config.is_empty() {
+            return None;
+        }
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({ "updates": {}, "checked_at": now_seconds() }),
+            request_id,
+        ));
+    }
+
+    // POST /api/v4/mcp/catalog/uninstall
+    if path == "/api/v4/mcp/catalog/uninstall" && *method == Method::POST {
+        let Some(owner) = require_owner_id(principal) else {
+            return Some(v4_unauthorized(method, path, request_id));
+        };
+        let data = match parse_json_body(body, headers, false, false, Some(&["id", "purge"])) {
+            Ok(m) => m,
+            Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+        };
+        let server_id = data
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let purge = match data.get("purge") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64() != Some(0) && n.as_f64() != Some(0.0),
+            Some(Value::String(s)) => !s.is_empty(),
+            _ => false,
+        };
+        if server_id.is_empty() {
+            return Some(v4_bad_request(
+                method,
+                "server id is required",
+                path,
+                request_id,
+            ));
+        }
+        if is_split_execution() || routes.has_recent_mcp_activity() {
+            return None;
+        }
+        let config = load_config(routes, owner)?;
+        if let Some(existing) = config.get(&server_id).and_then(Value::as_object) {
+            if existing
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+                || is_overleaf_or_xuecheng(&server_id, existing)
+            {
+                return None;
+            }
+        }
+        let cpath = config_path(routes, owner);
+        let sid_clone = server_id.clone();
+        if purge {
+            match update_json_file_atomic(
+                &cpath,
+                Value::Object(Map::new()),
+                true,
+                move |current| -> Result<(Option<Value>, ()), String> {
+                    let mut map = match current {
+                        Value::Object(m) => m,
+                        _ => return Err("MCP config is not a JSON object".to_owned()),
+                    };
+                    if map.remove(&sid_clone).is_some() {
+                        Ok((Some(Value::Object(map)), ()))
+                    } else {
+                        Ok((None, ()))
+                    }
+                },
+            ) {
+                Ok(()) => {
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "message": format!("Uninstalled {server_id}"),
+                            "purged": true,
+                        }),
+                        request_id,
+                    ));
+                }
+                Err(_) => {
+                    return Some(v4_internal_error(
+                        method,
+                        "Failed to remove MCP server configuration",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+        }
+        match update_json_file_atomic(
+            &cpath,
+            Value::Object(Map::new()),
+            true,
+            move |current| -> Result<(Option<Value>, bool), String> {
+                let mut map = match current {
+                    Value::Object(m) => m,
+                    _ => return Err("MCP config is not a JSON object".to_owned()),
+                };
+                let Some(Value::Object(row)) = map.get_mut(&sid_clone) else {
+                    return Ok((None, false));
+                };
+                row.insert("enabled".to_owned(), Value::Bool(false));
+                Ok((Some(Value::Object(map)), true))
+            },
+        ) {
+            Ok(true) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "message": format!("{server_id} disabled (credentials kept for re-enable)"),
+                        "purged": false,
+                    }),
+                    request_id,
+                ));
+            }
+            Ok(false) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "message": format!("{server_id} was not installed"),
+                        "purged": false,
+                    }),
+                    request_id,
+                ));
+            }
+            Err(_) => {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to update MCP server configuration",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
     // GET /api/v4/mcp/servers
     if path == "/api/v4/mcp/servers" && matches!(method, &Method::GET | &Method::HEAD) {
         let Some(owner) = require_owner_id(principal) else {

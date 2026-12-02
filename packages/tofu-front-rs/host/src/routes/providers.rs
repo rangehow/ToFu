@@ -12,17 +12,24 @@
 //!   persisted on disk, aligns credential columns against `model_routing.get`
 //!   and serves directly in Rust.
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::routes::fernet::{
+    mark_model_routing_secrets_changed, open_bound_secret, seal_bound_secret, secret_hint,
+};
 use crate::routes::{
-    percent_decode_segment, require_owner_id, sha1_hex, tenant_id_str, v4_bad_request,
-    v4_conditional_read_response, NativeRoutes,
+    is_personal_deployment, is_strict_int, now_seconds, parse_json_body, percent_decode_segment,
+    random_hex, require_owner_id, sha1_hex, tenant_id_str, v4_bad_request,
+    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response, v4_not_found,
+    v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 const PROBE_SCHEMA_VERSION: i64 = 2;
+const MODEL_ROUTING_SECRET_PURPOSE: &str = "model-routing-credential";
+const MAX_MODEL_ROUTING_SECRET_BYTES: usize = 8192;
 
 fn match_provider_id(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v4/providers/")?;
@@ -31,6 +38,29 @@ fn match_provider_id(path: &str) -> Option<String> {
         return None;
     }
     percent_decode_segment(raw_id)
+}
+
+fn match_credential_secret_path(path: &str) -> Option<(String, bool)> {
+    let rest = path.strip_prefix("/api/v4/model-routing/credentials/")?;
+    if let Some(raw_id) = rest.strip_suffix("/secret/reveal") {
+        if !raw_id.is_empty() && !raw_id.contains('/') {
+            return Some((percent_decode_segment(raw_id)?, true));
+        }
+    }
+    if let Some(raw_id) = rest.strip_suffix("/secret") {
+        if !raw_id.is_empty() && !raw_id.contains('/') {
+            return Some((percent_decode_segment(raw_id)?, false));
+        }
+    }
+    None
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    match match_credential_secret_path(path) {
+        Some((_, true)) => *method == Method::POST,
+        Some((_, false)) => *method == Method::PUT,
+        None => false,
+    }
 }
 
 fn proof_by_surface(surface: &str) -> Option<&'static str> {
@@ -283,7 +313,7 @@ async fn resolve_provider_credential_ids(
     provider_id: &str,
 ) -> Option<Vec<String>> {
     let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner_user_id));
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
     payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
     let resp = routes.query("model_routing.get", payload).await.ok()?;
     let doc = resp.as_object()?.get("document")?.as_object()?;
@@ -307,14 +337,54 @@ async fn resolve_provider_credential_ids(
     Some(ids)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/providers/catpaw/local-import" {
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            return None;
+        }
+        return handle_catpaw_local_import_status(
+            routes, method, path, headers, principal, request_id,
+        )
+        .await;
+    }
+    if let Some((credential_id, is_reveal)) = match_credential_secret_path(path) {
+        if is_reveal && *method == Method::POST {
+            return Some(
+                handle_reveal_credential_secret(
+                    routes,
+                    method,
+                    path,
+                    &credential_id,
+                    principal,
+                    request_id,
+                )
+                .await,
+            );
+        }
+        if !is_reveal && *method == Method::PUT {
+            return handle_replace_credential_secret(
+                routes,
+                method,
+                path,
+                &credential_id,
+                headers,
+                body,
+                principal,
+                request_id,
+            )
+            .await;
+        }
+        return None;
+    }
     if !matches!(method, &Method::GET | &Method::HEAD) {
         return None;
     }
@@ -382,6 +452,467 @@ pub async fn handle(
         method,
         headers,
         &json!({ "status": "none" }),
+        request_id,
+    ))
+}
+
+fn has_local_credentials_bundles(routes: &NativeRoutes) -> bool {
+    let bundles_dir = routes.project_root().join("bundles");
+    let Ok(entries) = std::fs::read_dir(&bundles_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let lc_dir = entry.path().join("local_credentials");
+        if lc_dir.is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn handle_catpaw_local_import_status(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return Some(v4_bad_request(
+            method,
+            "caller has no repository owner identity",
+            path,
+            request_id,
+        ));
+    };
+    if has_local_credentials_bundles(routes) {
+        return None;
+    }
+    let tenant_id = tenant_id_str(principal);
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+    let (revision, connected, model_count) = match routes.query("model_routing.get", payload).await
+    {
+        Ok(Value::Null) => (0i64, false, 0usize),
+        Ok(Value::Object(obj)) => {
+            let rev = obj.get("revision").and_then(Value::as_i64).unwrap_or(0);
+            let doc = obj.get("document").and_then(Value::as_object);
+            let catpaw_provider_ids: Vec<&str> = doc
+                .and_then(|d| d.get("providers"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_object)
+                        .filter(|p| p.get("brand").and_then(Value::as_str) == Some("catpaw"))
+                        .filter_map(|p| p.get("provider_id").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let access_id = doc
+                .and_then(|d| d.get("provider_accesses"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().filter_map(Value::as_object).find(|a| {
+                        a.get("provider_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|pid| catpaw_provider_ids.contains(&pid))
+                    })
+                })
+                .and_then(|a| a.get("provider_access_id").and_then(Value::as_str));
+            let count = if let Some(aid) = access_id {
+                doc.and_then(|d| d.get("offerings"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_object)
+                            .filter(|o| {
+                                o.get("provider_access_id").and_then(Value::as_str) == Some(aid)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            (rev, access_id.is_some(), count)
+        }
+        Ok(_) => (0, false, 0),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "available": false,
+            "connected": connected,
+            "installed": false,
+            "model_count": model_count,
+            "revision": revision,
+        }),
+        request_id,
+    ))
+}
+
+async fn handle_reveal_credential_secret(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    credential_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return v4_not_found(method, "Credential not found", path, request_id);
+    };
+    let tenant_id = tenant_id_str(principal);
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
+    let authority = match routes.query("model_routing.get", payload).await {
+        Ok(val) => val,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let cred = authority
+        .as_object()
+        .and_then(|o| o.get("document"))
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("credentials"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .find(|c| c.get("credential_id").and_then(Value::as_str) == Some(credential_id))
+        });
+    let Some(cred) = cred else {
+        return v4_not_found(method, "Credential not found", path, request_id);
+    };
+    let secret_ref = cred
+        .get("secret_reference")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if secret_ref.starts_with("oauth_") {
+        return v4_bad_request(method, "Credential secret not available", path, request_id);
+    }
+    if secret_ref.is_empty() {
+        return v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({ "credential_id": credential_id, "secret": "" }),
+            request_id,
+        );
+    }
+    let mut sec_payload = Map::new();
+    sec_payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    sec_payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+    sec_payload.insert(
+        "secret_reference".to_owned(),
+        Value::String(secret_ref.clone()),
+    );
+    let row = match routes.query("model_routing.secret.get", sec_payload).await {
+        Ok(Value::Null) => {
+            return v4_bad_request(
+                method,
+                "credential secret reference does not exist",
+                path,
+                request_id,
+            );
+        }
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => return v4_internal_error(method, "invalid secret row", path, request_id),
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let ciphertext = row
+        .get("ciphertext")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let config_dir = routes.config_dir();
+    let opened = tokio::task::spawn_blocking(move || {
+        open_bound_secret(
+            &config_dir,
+            &ciphertext,
+            MODEL_ROUTING_SECRET_PURPOSE,
+            owner_user_id,
+            &secret_ref,
+        )
+    })
+    .await;
+    match opened {
+        Ok(Ok(secret)) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({ "credential_id": credential_id, "secret": secret }),
+            request_id,
+        ),
+        Ok(Err(msg)) => v4_internal_error(method, &msg, path, request_id),
+        Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_replace_credential_secret(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    credential_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return Some(v4_not_found(
+            method,
+            "Credential not found",
+            path,
+            request_id,
+        ));
+    };
+    // Python's LLMDispatcher stat-polls `model_routing_secrets.<uid>.stamp` for
+    // personal user id 1; fall through for non-personal multi-user owners so
+    // Python's in-process dispatcher reload runs directly.
+    if !is_personal_deployment() || owner_user_id != PERSONAL_USER_ID {
+        return None;
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["expected_revision", "secret"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let Some(expected) = parsed
+        .get("expected_revision")
+        .and_then(is_strict_int)
+        .filter(|v| *v >= 0)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "expected_revision must be a non-negative integer",
+            path,
+            request_id,
+        ));
+    };
+    let Some(secret_raw) = parsed.get("secret").and_then(Value::as_str) else {
+        return Some(v4_bad_request(
+            method,
+            "secret must be a string",
+            path,
+            request_id,
+        ));
+    };
+    let secret_val = secret_raw.trim().to_owned();
+    if secret_val.is_empty() || secret_val.len() > MAX_MODEL_ROUTING_SECRET_BYTES {
+        return Some(v4_bad_request(
+            method,
+            "secret must be a non-empty string within 8192 bytes",
+            path,
+            request_id,
+        ));
+    }
+    let tenant_id = tenant_id_str(principal);
+    let mut get_payload = Map::new();
+    get_payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    get_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
+    let authority = match routes.query("model_routing.get", get_payload).await {
+        Ok(val) => val,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let current_rev = authority
+        .as_object()
+        .and_then(|o| o.get("revision"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if current_rev != expected {
+        return Some(v4_conflict(
+            method,
+            "model-routing revision changed",
+            path,
+            request_id,
+        ));
+    }
+    let mut doc = match authority
+        .as_object()
+        .and_then(|o| o.get("document"))
+        .cloned()
+    {
+        Some(Value::Object(d)) => d,
+        _ => {
+            return Some(v4_not_found(
+                method,
+                "Credential not found",
+                path,
+                request_id,
+            ))
+        }
+    };
+    let prior_ref = {
+        let Some(creds) = doc.get("credentials").and_then(Value::as_array) else {
+            return Some(v4_not_found(
+                method,
+                "Credential not found",
+                path,
+                request_id,
+            ));
+        };
+        let Some(found) = creds
+            .iter()
+            .filter_map(Value::as_object)
+            .find(|c| c.get("credential_id").and_then(Value::as_str) == Some(credential_id))
+        else {
+            return Some(v4_not_found(
+                method,
+                "Credential not found",
+                path,
+                request_id,
+            ));
+        };
+        found
+            .get("secret_reference")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let rand_ref = match random_hex(16) {
+        Ok(h) => h,
+        Err(msg) => return Some(v4_internal_error(method, &msg, path, request_id)),
+    };
+    let new_ref = format!("mrs_{rand_ref}");
+    let key_hint = secret_hint(&secret_val);
+    let config_dir = routes.config_dir();
+    let seal_ref = new_ref.clone();
+    let seal_val = secret_val.clone();
+    let ciphertext = match tokio::task::spawn_blocking(move || {
+        seal_bound_secret(
+            &config_dir,
+            &seal_val,
+            MODEL_ROUTING_SECRET_PURPOSE,
+            owner_user_id,
+            &seal_ref,
+        )
+    })
+    .await
+    {
+        Ok(Ok(ct)) => ct,
+        Ok(Err(msg)) => return Some(v4_internal_error(method, &msg, path, request_id)),
+        Err(err) => {
+            return Some(v4_internal_error(
+                method,
+                &err.to_string(),
+                path,
+                request_id,
+            ))
+        }
+    };
+    let put_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+    let mut put_sec = Map::new();
+    put_sec.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    put_sec.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
+    put_sec.insert(
+        "secret_reference".to_owned(),
+        Value::String(new_ref.clone()),
+    );
+    put_sec.insert("ciphertext".to_owned(), Value::String(ciphertext));
+    put_sec.insert("key_hint".to_owned(), Value::String(key_hint.clone()));
+    put_sec.insert("updated_at".to_owned(), Value::from(now_seconds()));
+    if let Err(err) = routes
+        .command(
+            "model_routing.secret.put",
+            put_sec,
+            Some(format!("model_routing.secret.put:{new_ref}:{put_suffix}")),
+        )
+        .await
+    {
+        return Some(v4_storage_problem(method, &err, path, request_id, false));
+    }
+
+    if let Some(creds) = doc.get_mut("credentials").and_then(Value::as_array_mut) {
+        for row in creds.iter_mut() {
+            if let Some(obj) = row.as_object_mut() {
+                if obj.get("credential_id").and_then(Value::as_str) == Some(credential_id) {
+                    obj.insert(
+                        "secret_reference".to_owned(),
+                        Value::String(new_ref.clone()),
+                    );
+                    obj.insert("key_hint".to_owned(), Value::String(key_hint.clone()));
+                }
+            }
+        }
+    }
+    let commit_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+    let mut commit_payload = Map::new();
+    commit_payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    commit_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
+    commit_payload.insert("expected_revision".to_owned(), Value::from(expected));
+    commit_payload.insert("document".to_owned(), Value::Object(doc));
+    commit_payload.insert("updated_at".to_owned(), Value::from(now_seconds()));
+    let committed = match routes
+        .command(
+            "model_routing.commit",
+            commit_payload,
+            Some(format!(
+                "model_routing.commit:{owner_user_id}:{commit_suffix}"
+            )),
+        )
+        .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            // Reclaim staged secret best-effort on CAS failure.
+            let mut del = Map::new();
+            del.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+            del.insert("tenant_id".to_owned(), Value::String(tenant_id));
+            del.insert("secret_reference".to_owned(), Value::String(new_ref));
+            let _ = routes
+                .command("model_routing.secret.delete", del, None)
+                .await;
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
+    };
+    let next_rev = committed
+        .as_object()
+        .and_then(|o| o.get("revision"))
+        .and_then(Value::as_i64)
+        .unwrap_or(expected + 1);
+    if !prior_ref.is_empty() && prior_ref != new_ref {
+        let still_referenced = committed
+            .as_object()
+            .and_then(|o| o.get("document"))
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("credentials"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().filter_map(Value::as_object).any(|c| {
+                    c.get("secret_reference").and_then(Value::as_str) == Some(prior_ref.as_str())
+                })
+            });
+        if !still_referenced {
+            let mut del = Map::new();
+            del.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+            del.insert("tenant_id".to_owned(), Value::String(tenant_id));
+            del.insert("secret_reference".to_owned(), Value::String(prior_ref));
+            let _ = routes
+                .command("model_routing.secret.delete", del, None)
+                .await;
+        }
+    }
+    mark_model_routing_secrets_changed(&routes.config_dir(), owner_user_id);
+    routes.notify_model_routing_changed(owner_user_id);
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "credential_id": credential_id,
+            "key_hint": key_hint,
+            "revision": next_rev,
+        }),
         request_id,
     ))
 }

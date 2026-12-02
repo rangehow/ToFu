@@ -73,10 +73,16 @@ const DEFAULT_KINDS: [&str; 3] = ["computer", "server", "browser"];
 
 enum DevicesRoute {
     Defaults,
+    Ceiling(String),
     Permissions,
     DeviceWaits,
     DeviceWaitCancel(String),
+    DesktopStatus,
+    DesktopStream(String),
     DesktopNodes,
+    DesktopNode(String),
+    DesktopNodeConfirm(String),
+    DesktopNodeReject(String),
     DesktopDevices,
     DesktopPairCode,
     DesktopToken,
@@ -90,6 +96,7 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
     match path {
         "/api/v4/devices/defaults" => Some(DevicesRoute::Defaults),
         "/api/v4/devices/permissions" => Some(DevicesRoute::Permissions),
+        "/api/v4/desktop/status" => Some(DevicesRoute::DesktopStatus),
         "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
         "/api/v4/desktop/nodes" => Some(DevicesRoute::DesktopNodes),
         "/api/v4/desktop/devices" => Some(DevicesRoute::DesktopDevices),
@@ -98,6 +105,44 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/desktop/build" => Some(DevicesRoute::DesktopBuild),
         "/api/v4/desktop/client-diag" => Some(DevicesRoute::ClientDiag),
         _ => {
+            if let Some(rest) = path.strip_prefix("/api/v4/devices/") {
+                if let Some(raw_id) = rest.strip_suffix("/ceiling") {
+                    if !raw_id.is_empty() && !raw_id.contains('/') {
+                        return Some(DevicesRoute::Ceiling(percent_decode_segment(raw_id)?));
+                    }
+                }
+                return None;
+            }
+            if let Some(raw_cmd) = path.strip_prefix("/api/v4/desktop/streams/") {
+                if !raw_cmd.is_empty() && !raw_cmd.contains('/') {
+                    return Some(DevicesRoute::DesktopStream(percent_decode_segment(
+                        raw_cmd,
+                    )?));
+                }
+                return None;
+            }
+            if let Some(rest) = path.strip_prefix("/api/v4/desktop/nodes/") {
+                if let Some(raw_id) = rest.strip_suffix("/confirm") {
+                    if !raw_id.is_empty() && !raw_id.contains('/') {
+                        return Some(DevicesRoute::DesktopNodeConfirm(percent_decode_segment(
+                            raw_id,
+                        )?));
+                    }
+                    return None;
+                }
+                if let Some(raw_id) = rest.strip_suffix("/reject") {
+                    if !raw_id.is_empty() && !raw_id.contains('/') {
+                        return Some(DevicesRoute::DesktopNodeReject(percent_decode_segment(
+                            raw_id,
+                        )?));
+                    }
+                    return None;
+                }
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Some(DevicesRoute::DesktopNode(percent_decode_segment(rest)?));
+                }
+                return None;
+            }
             if let Some(raw_key_id) = path.strip_prefix("/api/v4/desktop/token/") {
                 if !raw_key_id.is_empty() && !raw_key_id.contains('/') {
                     return Some(DevicesRoute::DesktopTokenRevoke(percent_decode_segment(
@@ -130,10 +175,16 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
         Some(
             DevicesRoute::DeviceWaitCancel(_)
+            | DevicesRoute::DesktopNodeConfirm(_)
+            | DevicesRoute::DesktopNodeReject(_)
             | DevicesRoute::DesktopPairCode
             | DevicesRoute::DesktopToken
             | DevicesRoute::ClientDiag,
         ) => *method == Method::POST,
+        Some(DevicesRoute::Defaults | DevicesRoute::Ceiling(_)) => *method == Method::PUT,
+        Some(DevicesRoute::DesktopNode(_)) => {
+            matches!(*method, Method::PATCH | Method::DELETE)
+        }
         Some(DevicesRoute::DesktopTokenRevoke(_)) => *method == Method::DELETE,
         _ => false,
     }
@@ -151,11 +202,77 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
-        DevicesRoute::Defaults => {
+        DevicesRoute::Defaults => match *method {
+            Method::GET | Method::HEAD => {
+                Some(handle_defaults(routes, method, path, headers, principal, request_id).await)
+            }
+            Method::PUT => {
+                handle_defaults_put(routes, method, path, headers, body, principal, request_id)
+                    .await
+            }
+            _ => None,
+        },
+        DevicesRoute::Ceiling(node_id) => {
+            if *method != Method::PUT {
+                return None;
+            }
+            handle_ceiling_put(
+                routes, method, path, &node_id, headers, body, principal, request_id,
+            )
+            .await
+        }
+        DevicesRoute::DesktopStatus => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            Some(handle_defaults(routes, method, path, headers, principal, request_id).await)
+            handle_desktop_status(routes, method, path, query, headers, principal, request_id).await
+        }
+        DevicesRoute::DesktopStream(_cmd_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if routes.has_ever_seen_desktop_poll() || crate::routes::is_split_execution() {
+                return None;
+            }
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "unknown or expired command stream",
+                path,
+                request_id,
+            ))
+        }
+        DevicesRoute::DesktopNode(node_id) => match *method {
+            Method::PATCH => {
+                handle_desktop_node_rename(
+                    routes, method, path, &node_id, headers, body, principal, request_id,
+                )
+                .await
+            }
+            Method::DELETE => {
+                handle_desktop_node_remove(routes, method, path, &node_id, principal, request_id)
+                    .await
+            }
+            _ => None,
+        },
+        DevicesRoute::DesktopNodeConfirm(node_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_desktop_node_confirm(
+                routes, method, path, &node_id, headers, body, principal, request_id,
+            )
+            .await
+        }
+        DevicesRoute::DesktopNodeReject(node_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_desktop_node_reject(routes, method, path, &node_id, principal, request_id).await
         }
         DevicesRoute::Permissions => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -2405,4 +2522,1262 @@ async fn handle_client_diag_submit(
             request_id,
         ),
     }
+}
+
+// ── Wave 6 Desktop Status, Node Mutations & Device Policy Writes ──────
+
+fn detect_visitor_os(ua: &str) -> &'static str {
+    let lower = ua.to_ascii_lowercase();
+    if lower.is_empty() {
+        return "";
+    }
+    if lower.contains("android")
+        || lower.contains("iphone")
+        || lower.contains("ipad")
+        || lower.contains("ipod")
+    {
+        return "";
+    }
+    if lower.contains("windows") {
+        return "windows";
+    }
+    if lower.contains("mac os x") || lower.contains("macintosh") {
+        return "macos";
+    }
+    if lower.contains("linux") {
+        return "linux";
+    }
+    ""
+}
+
+fn server_bind_class() -> &'static str {
+    let raw = std::env::var("_TOFU_RUNTIME_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("BIND_HOST").ok())
+        .unwrap_or_else(|| "0.0.0.0".to_owned());
+    let host = raw.trim().to_ascii_lowercase();
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        "loopback"
+    } else if matches!(host.as_str(), "" | "0.0.0.0" | "::") {
+        "all"
+    } else {
+        "specific"
+    }
+}
+
+fn host_reachability(host_header: &str) -> &'static str {
+    let stripped = host_header.trim();
+    let h = if let Some(rest) = stripped.strip_prefix('[') {
+        rest.split(']')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    } else {
+        stripped
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    if matches!(h.as_str(), "" | "localhost" | "localhost.localdomain") {
+        return "loopback";
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() {
+            return "loopback";
+        }
+        match ip {
+            std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
+                return "private";
+            }
+            std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => {
+                return "private";
+            }
+            _ => return "public",
+        }
+    }
+    "public"
+}
+
+fn desktop_download_url() -> String {
+    let repo = std::env::var("TOFU_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "rangehow/ToFu".to_owned());
+    format!("https://github.com/{repo}/releases/latest")
+}
+
+fn read_server_version(routes: &NativeRoutes) -> String {
+    let version_file = crate::routes::site_packs::repo_root_dir(routes).join("VERSION");
+    fs::read_to_string(version_file)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0.0.0-dev".to_owned())
+}
+
+async fn collect_offline_nodes(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+) -> Result<(Vec<Value>, usize), RouteStorageError> {
+    let _ = read_device_policy(routes, owner).await?;
+    let creds_raw = list_bridge_credentials(routes, owner, tenant_id).await?;
+    let bridge_count = creds_raw.len();
+    let records = list_node_records(routes, owner).await?;
+
+    let mut cred_order: Vec<String> = Vec::new();
+    let mut cred_map: HashMap<String, Value> = HashMap::new();
+    for cred in creds_raw {
+        let Some(id) = cred.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let summary = json!({
+            "id": id,
+            "name": cred.get("name").cloned().unwrap_or(Value::Null),
+            "created_at": cred.get("created_at").cloned().unwrap_or(Value::Null),
+        });
+        if !cred_map.contains_key(id) {
+            cred_order.push(id.to_owned());
+        }
+        cred_map.insert(id.to_owned(), summary);
+    }
+
+    let by_id: HashMap<&str, &Map<String, Value>> = records
+        .iter()
+        .filter_map(|rec| {
+            rec.get("nodeId")
+                .and_then(Value::as_str)
+                .map(|id| (id, rec))
+        })
+        .collect();
+
+    let mut bound: HashSet<String> = HashSet::new();
+    let mut nodes: Vec<Value> = Vec::with_capacity(records.len());
+    for record in &records {
+        let predecessor = record
+            .get("predecessor")
+            .and_then(Value::as_str)
+            .and_then(|pred_id| by_id.get(pred_id))
+            .map(|pred| {
+                json!({
+                    "node_id": pred.get("nodeId").cloned().unwrap_or(Value::Null),
+                    "name": pred.get("name").cloned().unwrap_or(Value::Null),
+                    "online": false,
+                })
+            });
+        let cred_id = record
+            .get("credentialId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !cred_id.is_empty() {
+            bound.insert(cred_id.to_owned());
+        }
+        if let Some(rep_cred) = record
+            .get("replacement")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("credentialId"))
+            .and_then(Value::as_str)
+        {
+            bound.insert(rep_cred.to_owned());
+        }
+        let cred = cred_map.get(cred_id);
+        nodes.push(node_row_from_record(record, cred, predecessor));
+    }
+    for id in cred_order {
+        if !bound.contains(&id) {
+            if let Some(cred) = cred_map.get(&id) {
+                nodes.push(node_row_from_unbound_credential(cred));
+            }
+        }
+    }
+    Ok((nodes, bridge_count))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_desktop_status(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    _query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if routes.has_ever_seen_desktop_poll() {
+        return None;
+    }
+    let ua = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let visitor_os = detect_visitor_os(ua);
+    // When a desktop browser UA arrives, Python kicks `_dist_mirror.ensure_fresh(...)`
+    // (and possibly autobuild) unless mirroring is explicitly disabled or manifest is fresh.
+    if !visitor_os.is_empty() {
+        let mirror_off = std::env::var("TOFU_DESKTOP_DIST_MIRROR")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            });
+        let autobuild_on = std::env::var("TOFU_DESKTOP_DIST_AUTOBUILD")
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        if !mirror_off || autobuild_on {
+            return None;
+        }
+    }
+
+    let tenant_id = tenant_id_str(principal);
+    let (nodes, bridge_count) = match collect_offline_nodes(routes, owner, &tenant_id).await {
+        Ok(pair) => pair,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| *s == "http" || *s == "https")
+        .unwrap_or("http");
+    let server_url = format!("{scheme}://{host}");
+    let reachability = host_reachability(host);
+    let server_version = read_server_version(routes);
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "connected": false,
+            "last_poll": 0.0,
+            "visitor_os": visitor_os,
+            "secondsAgo": Value::Null,
+            "pending_commands": 0,
+            "agents": [],
+            "nodes": nodes,
+            "setup_state": "pair",
+            "download_url": desktop_download_url(),
+            "downloads": [],
+            "server_version": server_version,
+            "installers_refreshing": false,
+            "server_url": server_url,
+            "server_url_reachability": reachability,
+            "bridge_tokens_issued": bridge_count,
+            "server_bind": server_bind_class(),
+        }),
+        request_id,
+    ))
+}
+
+async fn read_node_row(
+    routes: &NativeRoutes,
+    owner: i64,
+    node_id: &str,
+) -> Result<Option<(Map<String, Value>, i64)>, RouteStorageError> {
+    if !valid_node_id(node_id) {
+        return Ok(None);
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(NODE_REGISTRY_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(format!("{owner}:{node_id}")),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    let raw = routes.query("record.get", payload).await?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(integrity_err("Invalid node registry record"));
+    };
+    let Some(version) = obj
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|v| *v >= 1)
+    else {
+        return Err(integrity_err("Invalid node registry record"));
+    };
+    let Some(val) = obj.get("value") else {
+        return Err(integrity_err("Invalid node registry record"));
+    };
+    let rec = validate_node_record(val, owner)?;
+    Ok(Some((rec, version)))
+}
+
+fn node_policy_witness(
+    node_id: &str,
+    row: Option<(&Map<String, Value>, i64)>,
+    active: bool,
+    next: Option<Value>,
+) -> Value {
+    let mut w = Map::new();
+    w.insert("id".to_owned(), Value::String(node_id.to_owned()));
+    w.insert(
+        "version".to_owned(),
+        Value::from(row.map(|(_, v)| v).unwrap_or(0)),
+    );
+    w.insert(
+        "credential".to_owned(),
+        row.and_then(|(rec, _)| rec.get("credentialId").cloned())
+            .unwrap_or(Value::Null),
+    );
+    w.insert("active".to_owned(), Value::Bool(active));
+    if let Some(next_val) = next {
+        w.insert("next".to_owned(), next_val);
+    }
+    Value::Object(w)
+}
+
+async fn commit_device_policy(
+    routes: &NativeRoutes,
+    owner: i64,
+    updated: &Map<String, Value>,
+    expected_version: i64,
+    nodes: Vec<Value>,
+    check_only: bool,
+) -> Result<i64, RouteStorageError> {
+    let suffix = random_hex(16).map_err(|msg| {
+        RouteStorageError::new("database_unavailable", msg, true, Some(100), None)
+    })?;
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(DEVICE_POLICY_NAMESPACE.to_owned()),
+    );
+    payload.insert("key".to_owned(), Value::String(owner.to_string()));
+    payload.insert("value".to_owned(), Value::Object(updated.clone()));
+    payload.insert("expected_version".to_owned(), Value::from(expected_version));
+    let op = if nodes.is_empty() {
+        "record.put"
+    } else {
+        payload.insert("owner".to_owned(), Value::from(owner));
+        payload.insert("nodes".to_owned(), Value::Array(nodes));
+        payload.insert("check_only".to_owned(), Value::Bool(check_only));
+        "record.device_policy_commit"
+    };
+    let receipt = routes
+        .command(op, payload, Some(format!("device-policy:{suffix}")))
+        .await?;
+    let rev = receipt
+        .get("version")
+        .and_then(Value::as_i64)
+        .unwrap_or(expected_version + 1);
+    routes.notify_devices_changed(owner);
+    Ok(rev)
+}
+
+async fn revoke_node_credentials(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    credentials: &[String],
+) {
+    let now = now_seconds();
+    for cred_id in credentials {
+        if let Ok(suffix) = random_hex(8) {
+            let mut rev_payload = Map::new();
+            rev_payload.insert("owner_user_id".to_owned(), Value::from(owner));
+            rev_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
+            rev_payload.insert("credential_id".to_owned(), Value::String(cred_id.clone()));
+            rev_payload.insert("revoked_at".to_owned(), Value::from(now));
+            let _ = routes
+                .command(
+                    "credential.revoke",
+                    rev_payload,
+                    Some(format!("credential.revoke:{owner}:{cred_id}:{suffix}")),
+                )
+                .await;
+        }
+    }
+}
+
+async fn unbind_node_credentials(routes: &NativeRoutes, owner: i64, credentials: &[String]) {
+    for cred_id in credentials {
+        let mut get_payload = Map::new();
+        get_payload.insert(
+            "namespace".to_owned(),
+            Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
+        );
+        get_payload.insert(
+            "key".to_owned(),
+            Value::String(format!("{owner}:{cred_id}")),
+        );
+        get_payload.insert("user_id".to_owned(), Value::from(owner));
+        if let Ok(Value::Object(row)) = routes.query("record.get", get_payload).await {
+            if let Some(ver) = row.get("version").and_then(Value::as_i64) {
+                if let Ok(suffix) = random_hex(16) {
+                    let mut del = Map::new();
+                    del.insert(
+                        "namespace".to_owned(),
+                        Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
+                    );
+                    del.insert(
+                        "key".to_owned(),
+                        Value::String(format!("{owner}:{cred_id}")),
+                    );
+                    del.insert("expected_version".to_owned(), Value::from(ver));
+                    let _ = routes
+                        .command(
+                            "record.delete",
+                            del,
+                            Some(format!("desktop-node-delete:{suffix}")),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+fn policy_forget_node_in_place(record: &mut Map<String, Value>, node_id: &str) {
+    if let Some(ceilings) = record.get_mut("ceilings").and_then(Value::as_object_mut) {
+        ceilings.remove(node_id);
+    }
+    if let Some(defaults) = record.get_mut("defaults").and_then(Value::as_object_mut) {
+        for v in defaults.values_mut() {
+            if v.as_str() == Some(node_id) {
+                *v = Value::Null;
+            }
+        }
+    }
+    record.remove("last_ceiling_write");
+}
+
+#[allow(clippy::result_large_err)]
+async fn execute_forget_node(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    node_id: &str,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Result<(Vec<String>, Response<BoxBody>), Response<BoxBody>> {
+    let row = match read_node_row(routes, owner, node_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return Err(v4_problem_with_code(
+                method,
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "node not found",
+                path,
+                request_id,
+            ));
+        }
+        Err(err) => return Err(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let mut credentials = Vec::new();
+    if let Some(c) = row.0.get("credentialId").and_then(Value::as_str) {
+        credentials.push(c.to_owned());
+    }
+    if let Some(rc) = row
+        .0
+        .get("replacement")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("credentialId"))
+        .and_then(Value::as_str)
+    {
+        credentials.push(rc.to_owned());
+    }
+    revoke_node_credentials(routes, owner, tenant_id, &credentials).await;
+
+    let witness = node_policy_witness(node_id, Some((&row.0, row.1)), false, Some(Value::Null));
+    for _ in 0..4 {
+        let (mut policy, version) = match read_device_policy(routes, owner).await {
+            Ok(pair) => pair,
+            Err(err) => return Err(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        let orig = policy.clone();
+        policy_forget_node_in_place(&mut policy, node_id);
+        let check_only = false;
+        let commit_doc = if policy == orig { &orig } else { &policy };
+        match commit_device_policy(
+            routes,
+            owner,
+            commit_doc,
+            version,
+            vec![witness.clone()],
+            check_only,
+        )
+        .await
+        {
+            Ok(_) => {
+                unbind_node_credentials(routes, owner, &credentials).await;
+                let resp = v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "node_id": node_id,
+                        "state": "removed",
+                        "revoked_credentials": credentials,
+                        "disconnected": [],
+                    }),
+                    request_id,
+                );
+                return Ok((credentials, resp));
+            }
+            Err(err) if err.code == "database_conflict" => {
+                if let Ok((_, next_ver)) = read_device_policy(routes, owner).await {
+                    if next_ver != version {
+                        continue;
+                    }
+                }
+                return Err(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "Device changed during removal. Refresh before trying again.",
+                    path,
+                    request_id,
+                ));
+            }
+            Err(err) => return Err(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+    Err(v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "conflict",
+        "Device changed during removal. Refresh before trying again.",
+        path,
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_desktop_node_rename(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    node_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
+        return None;
+    }
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["name"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let name = match optional_str(&parsed, "name", "", Some(80)) {
+        Ok(s) => s.trim().to_owned(),
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if name.is_empty() {
+        return Some(v4_bad_request(method, "name is required", path, request_id));
+    }
+
+    for _ in 0..4 {
+        let Some((mut rec, row_ver)) = (match read_node_row(routes, owner, node_id).await {
+            Ok(opt) => opt,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }) else {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "node not found",
+                path,
+                request_id,
+            ));
+        };
+        let state = rec
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_owned();
+        let trimmed_80: String = name.chars().take(80).collect();
+        if rec.get("name").and_then(Value::as_str) == Some(trimmed_80.as_str()) {
+            routes.notify_devices_changed(owner);
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"node_id": node_id, "state": state}),
+                request_id,
+            ));
+        }
+        let orig_rec = rec.clone();
+        rec.insert("name".to_owned(), Value::String(trimmed_80));
+        let witness = node_policy_witness(
+            node_id,
+            Some((&orig_rec, row_ver)),
+            state == "active",
+            Some(Value::Object(rec)),
+        );
+        let (policy, pol_ver) = match read_device_policy(routes, owner).await {
+            Ok(pair) => pair,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        match commit_device_policy(routes, owner, &policy, pol_ver, vec![witness], true).await {
+            Ok(_) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"node_id": node_id, "state": state}),
+                    request_id,
+                ));
+            }
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+    Some(v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "conflict",
+        "Device changed during rename. Refresh before retrying.",
+        path,
+        request_id,
+    ))
+}
+
+async fn handle_desktop_node_remove(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    node_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
+        return None;
+    }
+    let tenant_id = tenant_id_str(principal);
+    match execute_forget_node(routes, owner, &tenant_id, node_id, method, path, request_id).await {
+        Ok((creds, _)) => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "removed": node_id,
+                "credential": creds.first().cloned().unwrap_or_default(),
+                "disconnected": [],
+            }),
+            request_id,
+        )),
+        Err(resp) => Some(resp),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_desktop_node_confirm(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    node_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
+        return None;
+    }
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["name"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let name_opt = match optional_str(&parsed, "name", "", Some(80)) {
+        Ok(s) => {
+            let t = s.trim().to_owned();
+            (!t.is_empty()).then_some(t)
+        }
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let tenant_id = tenant_id_str(principal);
+
+    let Some((orig_rec, row_ver)) = (match read_node_row(routes, owner, node_id).await {
+        Ok(opt) => opt,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }) else {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "node not found",
+            path,
+            request_id,
+        ));
+    };
+
+    // Predecessor transfer retires another node record; fall through to Python for that rare flow.
+    if orig_rec
+        .get("predecessor")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+
+    let mut updated = orig_rec.clone();
+    let mut revoked: Vec<String> = Vec::new();
+    let orig_state = orig_rec
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("pending")
+        .to_owned();
+    let orig_cred = orig_rec
+        .get("credentialId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let now = now_seconds();
+
+    if orig_state == "pending" {
+        updated.insert("state".to_owned(), Value::String("active".to_owned()));
+        updated.insert("confirmedAt".to_owned(), Value::from(now));
+    } else if let Some(rep) = orig_rec.get("replacement").and_then(Value::as_object) {
+        if !orig_cred.is_empty() {
+            revoked.push(orig_cred.clone());
+        }
+        for (dst, src) in [
+            ("credentialId", "credentialId"),
+            ("fingerprint", "fingerprint"),
+            ("platform", "platform"),
+            ("kind", "kind"),
+            ("pairedAt", "pairedAt"),
+        ] {
+            if let Some(v) = rep.get(src) {
+                updated.insert(dst.to_owned(), v.clone());
+            }
+        }
+        updated.insert("confirmedAt".to_owned(), Value::from(now));
+        updated.insert("origin".to_owned(), Value::String("pairing".to_owned()));
+        updated.insert("replacement".to_owned(), Value::Null);
+        if let Some(rep_name) = rep
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            updated.insert("name".to_owned(), Value::String(rep_name.to_owned()));
+        }
+    } else if orig_rec.get("conflict").is_none_or(Value::is_null) && name_opt.is_none() {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "conflict",
+            "This node is already confirmed.",
+            path,
+            request_id,
+        ));
+    }
+    updated.insert("conflict".to_owned(), Value::Null);
+    if let Some(n) = name_opt {
+        let trimmed: String = n.chars().take(80).collect();
+        updated.insert("name".to_owned(), Value::String(trimmed));
+    }
+
+    let new_state = updated
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("active")
+        .to_owned();
+    let new_cred = updated
+        .get("credentialId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let state_or_cred_changed = orig_state != new_state || orig_cred != new_cred;
+
+    let witness = node_policy_witness(
+        node_id,
+        Some((&orig_rec, row_ver)),
+        orig_state == "active",
+        Some(Value::Object(updated)),
+    );
+    let (mut policy, pol_ver) = match read_device_policy(routes, owner).await {
+        Ok(pair) => pair,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let check_only = if state_or_cred_changed {
+        policy_forget_node_in_place(&mut policy, node_id);
+        false
+    } else {
+        true
+    };
+    match commit_device_policy(routes, owner, &policy, pol_ver, vec![witness], check_only).await {
+        Ok(_) => {
+            if !revoked.is_empty() {
+                revoke_node_credentials(routes, owner, &tenant_id, &revoked).await;
+                unbind_node_credentials(routes, owner, &revoked).await;
+            }
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "node_id": node_id,
+                    "state": new_state,
+                    "revoked_credentials": revoked,
+                    "disconnected": [],
+                }),
+                request_id,
+            ))
+        }
+        Err(err) if err.code == "database_conflict" => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "conflict",
+            "Device changed during confirmation. Refresh before retrying.",
+            path,
+            request_id,
+        )),
+        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+}
+
+async fn handle_desktop_node_reject(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    node_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
+        return None;
+    }
+    let tenant_id = tenant_id_str(principal);
+    let Some((orig_rec, row_ver)) = (match read_node_row(routes, owner, node_id).await {
+        Ok(opt) => opt,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }) else {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "node not found",
+            path,
+            request_id,
+        ));
+    };
+    let state = orig_rec
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("pending")
+        .to_owned();
+    if state == "pending" {
+        return match execute_forget_node(
+            routes, owner, &tenant_id, node_id, method, path, request_id,
+        )
+        .await
+        {
+            Ok((_, resp)) => Some(resp),
+            Err(resp) => Some(resp),
+        };
+    }
+    let Some(rep_cred) = orig_rec
+        .get("replacement")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("credentialId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "conflict",
+            "This node has no pairing waiting for confirmation.",
+            path,
+            request_id,
+        ));
+    };
+    let mut updated = orig_rec.clone();
+    updated.insert("replacement".to_owned(), Value::Null);
+    let witness = node_policy_witness(
+        node_id,
+        Some((&orig_rec, row_ver)),
+        state == "active",
+        Some(Value::Object(updated)),
+    );
+    let (policy, pol_ver) = match read_device_policy(routes, owner).await {
+        Ok(pair) => pair,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    match commit_device_policy(routes, owner, &policy, pol_ver, vec![witness], true).await {
+        Ok(_) => {
+            let revoked = vec![rep_cred];
+            revoke_node_credentials(routes, owner, &tenant_id, &revoked).await;
+            unbind_node_credentials(routes, owner, &revoked).await;
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "node_id": node_id,
+                    "state": state,
+                    "revoked_credentials": revoked,
+                    "disconnected": [],
+                }),
+                request_id,
+            ))
+        }
+        Err(err) if err.code == "database_conflict" => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "conflict",
+            "Device changed during rejection. Refresh before retrying.",
+            path,
+            request_id,
+        )),
+        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_defaults_put(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
+        return None;
+    }
+    let parsed = match parse_json_body(body, headers, false, true, Some(&DEFAULT_KINDS)) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let mut witnesses: HashMap<String, Value> = HashMap::new();
+    for (kind, val) in &parsed {
+        match val {
+            Value::Null => {}
+            Value::String(node_id) if !node_id.is_empty() && node_id.chars().count() <= 256 => {
+                if kind == "browser" {
+                    if routes.has_recent_browser_poll() {
+                        return None;
+                    }
+                    return Some(v4_not_found(
+                        method,
+                        "Device not found for browser",
+                        path,
+                        request_id,
+                    ));
+                }
+                let row = match read_node_row(routes, owner, node_id).await {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        return Some(v4_storage_problem(method, &err, path, request_id, false));
+                    }
+                };
+                let Some((rec, ver)) =
+                    row.filter(|(r, _)| r.get("state").and_then(Value::as_str) == Some("active"))
+                else {
+                    return Some(v4_not_found(
+                        method,
+                        &format!("Device not found for {kind}"),
+                        path,
+                        request_id,
+                    ));
+                };
+                witnesses
+                    .entry(node_id.clone())
+                    .or_insert_with(|| node_policy_witness(node_id, Some((&rec, ver)), true, None));
+            }
+            _ => {
+                return Some(v4_bad_request(
+                    method,
+                    &format!("Invalid device policy DefaultsRequest ({kind})"),
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+
+    let witness_list: Vec<Value> = witnesses.into_values().collect();
+    for _ in 0..4 {
+        let (mut record, version) = match read_device_policy(routes, owner).await {
+            Ok(pair) => pair,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        let orig = record.clone();
+        if let Some(defaults) = record.get_mut("defaults").and_then(Value::as_object_mut) {
+            for (kind, val) in &parsed {
+                defaults.insert(kind.clone(), val.clone());
+            }
+        }
+        let unchanged = record == orig;
+        if unchanged && witness_list.is_empty() {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "defaults": record.get("defaults").cloned().unwrap_or_else(|| json!({})),
+                    "rev": version,
+                    "execution": "not_split",
+                }),
+                request_id,
+            ));
+        }
+        let check_only = unchanged && !witness_list.is_empty();
+        if !check_only {
+            record.remove("last_ceiling_write");
+        }
+        let commit_doc = if check_only { &orig } else { &record };
+        match commit_device_policy(
+            routes,
+            owner,
+            commit_doc,
+            version,
+            witness_list.clone(),
+            check_only,
+        )
+        .await
+        {
+            Ok(rev) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "defaults": commit_doc.get("defaults").cloned().unwrap_or_else(|| json!({})),
+                        "rev": rev,
+                        "execution": "not_split",
+                    }),
+                    request_id,
+                ));
+            }
+            Err(err) if err.code == "database_conflict" => {
+                if witness_list.is_empty() {
+                    continue;
+                }
+                if let Ok((_, next_ver)) = read_device_policy(routes, owner).await {
+                    if next_ver != version {
+                        continue;
+                    }
+                }
+                return Some(v4_storage_problem(method, &err, path, request_id, false));
+            }
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ceiling_put(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    node_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
+        return None;
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["tiers", "expected_revision"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let row = match read_node_row(routes, owner, node_id).await {
+        Ok(opt) => opt,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let Some((rec, node_ver)) =
+        row.filter(|(r, _)| r.get("state").and_then(Value::as_str) == Some("active"))
+    else {
+        return Some(v4_not_found(method, "Device not found", path, request_id));
+    };
+
+    let Some(expected_rev) = parsed
+        .get("expected_revision")
+        .and_then(crate::routes::is_strict_int)
+        .filter(|&v| v >= 0)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid device policy CeilingRequest (expected_revision)",
+            path,
+            request_id,
+        ));
+    };
+    let Some(tiers_obj) = parsed.get("tiers").and_then(Value::as_object) else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid device policy CeilingRequest (tiers)",
+            path,
+            request_id,
+        ));
+    };
+    for (k, v) in tiers_obj {
+        if k == "read" {
+            if v.as_bool() != Some(true) {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid device policy CeilingRequest (tiers.read)",
+                    path,
+                    request_id,
+                ));
+            }
+        } else if CEILING_TIERS.contains(&k.as_str()) {
+            if !v.is_boolean() {
+                return Some(v4_bad_request(
+                    method,
+                    &format!("Invalid device policy CeilingRequest (tiers.{k})"),
+                    path,
+                    request_id,
+                ));
+            }
+        } else {
+            return Some(v4_bad_request(
+                method,
+                &format!("Invalid device policy CeilingRequest (tiers.{k})"),
+                path,
+                request_id,
+            ));
+        }
+    }
+
+    let mut ceiling = Map::new();
+    for tier in CEILING_TIERS {
+        let enabled = tiers_obj
+            .get(tier)
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        ceiling.insert(tier.to_owned(), Value::Bool(enabled));
+    }
+    let ceiling_val = Value::Object(ceiling);
+    let witness = node_policy_witness(node_id, Some((&rec, node_ver)), true, None);
+
+    for _ in 0..4 {
+        let (mut record, version) = match read_device_policy(routes, owner).await {
+            Ok(pair) => pair,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        if version != expected_rev {
+            let is_replay = version == expected_rev + 1
+                && record.get("last_ceiling_write").and_then(Value::as_str) == Some(node_id)
+                && record
+                    .get("ceilings")
+                    .and_then(Value::as_object)
+                    .and_then(|c| c.get(node_id))
+                    == Some(&ceiling_val);
+            if is_replay {
+                return match commit_device_policy(
+                    routes,
+                    owner,
+                    &record,
+                    version,
+                    vec![witness],
+                    true,
+                )
+                .await
+                {
+                    Ok(rev) => {
+                        let mut view = offline_permissions_view(&record, node_id, rev);
+                        if let Some(obj) = view.as_object_mut() {
+                            obj.insert(
+                                "execution".to_owned(),
+                                Value::String("not_split".to_owned()),
+                            );
+                        }
+                        Some(v4_json_response(method, StatusCode::OK, &view, request_id))
+                    }
+                    Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+                };
+            }
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "stale_device_policy",
+                "Device permissions changed; reread before saving.",
+                path,
+                request_id,
+            ));
+        }
+        let orig = record.clone();
+        if let Some(ceilings) = record.get_mut("ceilings").and_then(Value::as_object_mut) {
+            ceilings.insert(node_id.to_owned(), ceiling_val.clone());
+        }
+        let unchanged = record == orig;
+        let check_only = unchanged;
+        if !check_only {
+            record.insert(
+                "last_ceiling_write".to_owned(),
+                Value::String(node_id.to_owned()),
+            );
+        }
+        let commit_doc = if check_only { &orig } else { &record };
+        match commit_device_policy(
+            routes,
+            owner,
+            commit_doc,
+            version,
+            vec![witness.clone()],
+            check_only,
+        )
+        .await
+        {
+            Ok(rev) => {
+                let mut view = offline_permissions_view(commit_doc, node_id, rev);
+                if let Some(obj) = view.as_object_mut() {
+                    obj.insert(
+                        "execution".to_owned(),
+                        Value::String("not_split".to_owned()),
+                    );
+                }
+                return Some(v4_json_response(method, StatusCode::OK, &view, request_id));
+            }
+            Err(err) if err.code == "database_conflict" => {
+                if let Ok((_, next_ver)) = read_device_policy(routes, owner).await {
+                    if next_ver != version {
+                        continue;
+                    }
+                }
+                return Some(v4_storage_problem(method, &err, path, request_id, false));
+            }
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+    None
 }

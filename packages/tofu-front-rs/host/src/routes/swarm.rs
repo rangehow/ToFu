@@ -18,12 +18,12 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    percent_decode_segment, require_owner_id, sha256_hex, v4_bad_request,
-    v4_conditional_read_response, v4_storage_problem, v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    is_split_execution, percent_decode_segment, require_owner_id, sha256_hex, v4_bad_request,
+    v4_conditional_read_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
@@ -61,6 +61,8 @@ enum SwarmRoute {
     Config,
     UiStatus(String),
     AgentsStatus(String),
+    UiAbort,
+    AgentStop,
 }
 
 fn match_route(path: &str) -> Option<SwarmRoute> {
@@ -74,6 +76,24 @@ fn match_route(path: &str) -> Option<SwarmRoute> {
         }
         return None;
     }
+    if let Some(rest) = path.strip_prefix("/api/v4/swarm/abort/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            let _ = percent_decode_segment(rest)?;
+            return Some(SwarmRoute::UiAbort);
+        }
+        return None;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/swarm/runs/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if let [raw_swarm, "agents", raw_agent, "stop"] = parts.as_slice() {
+            if !raw_swarm.is_empty() && !raw_agent.is_empty() {
+                let _ = percent_decode_segment(raw_swarm)?;
+                let _ = percent_decode_segment(raw_agent)?;
+                return Some(SwarmRoute::AgentStop);
+            }
+        }
+        return None;
+    }
     if let Some(rest) = path.strip_prefix("/api/v4/agents/swarm/status/") {
         if !rest.is_empty() && !rest.contains('/') {
             let task_id = percent_decode_segment(rest)?;
@@ -81,6 +101,14 @@ fn match_route(path: &str) -> Option<SwarmRoute> {
         }
     }
     None
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && matches!(
+            match_route(path),
+            Some(SwarmRoute::UiAbort | SwarmRoute::AgentStop)
+        )
 }
 
 pub(crate) async fn handle(
@@ -92,31 +120,70 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !matches!(method, &Method::GET | &Method::HEAD) {
-        return None;
-    }
     match match_route(path)? {
-        SwarmRoute::Config => Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({
-                "available": true,
-                "version": "1.0.0",
-                "roles": AGENT_ROLES,
-            }),
-            request_id,
-        )),
+        SwarmRoute::Config => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "available": true,
+                    "version": "1.0.0",
+                    "roles": AGENT_ROLES,
+                }),
+                request_id,
+            ))
+        }
         SwarmRoute::UiStatus(task_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             handle_status(
                 routes, method, path, &task_id, query, headers, principal, request_id, true,
             )
             .await
         }
         SwarmRoute::AgentsStatus(task_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             handle_status(
                 routes, method, path, &task_id, query, headers, principal, request_id, false,
             )
             .await
+        }
+        SwarmRoute::UiAbort => {
+            if *method != Method::POST {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if is_split_execution() || routes.has_execution_activity() {
+                return None;
+            }
+            Some(v4_not_found(method, "Swarm not found", path, request_id))
+        }
+        SwarmRoute::AgentStop => {
+            if *method != Method::POST {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if is_split_execution() || routes.has_execution_activity() {
+                return None;
+            }
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::NOT_FOUND,
+                "swarm_agent_not_found",
+                "No live swarm agent with this run and agent ID",
+                path,
+                request_id,
+            ))
         }
     }
 }

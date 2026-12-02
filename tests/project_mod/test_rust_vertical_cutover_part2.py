@@ -384,6 +384,104 @@ def test_bridge_gc_safety_lock_not_held_during_json_and_zero_del_bridge_calls(mo
         assert 'dict(os.environ)' not in text
 
 
+def test_bridge_freshness_skips_stale_repo_binary_and_rebuilds_locked_cache(monkeypatch, tmp_path):
+    """Stale repo-local and cached binaries must be skipped/rebuilt in a repo-hashed locked cache."""
+    import hashlib
+    import os
+
+    repo_root = tmp_path / 'repo'
+    rust_dir = repo_root / 'packages' / 'tofu-project'
+    src_dir = rust_dir / 'src'
+    src_dir.mkdir(parents=True)
+    cargo_toml = rust_dir / 'Cargo.toml'
+    cargo_toml.write_text('[package]\nname = "tofu-project"\nversion = "0.1.0"\n', encoding='utf-8')
+    os.utime(cargo_toml, (2000, 2000))
+    rs_file = src_dir / 'lib.rs'
+    rs_file.write_text('// wave10d\n', encoding='utf-8')
+    os.utime(rs_file, (2000, 2000))
+
+    # Plant an older Wave 9D binary in packages/tofu-project/target/release.
+    stale_repo_bin = rust_dir / 'target' / 'release' / _rust_bridge._BIN_NAME
+    stale_repo_bin.parent.mkdir(parents=True)
+    stale_repo_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+    stale_repo_bin.chmod(0o755)
+    os.utime(stale_repo_bin, (1000, 1000))
+
+    temp_root = tmp_path / 'cold_tmp'
+    temp_root.mkdir()
+    built_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        built_cmds.append(list(cmd))
+        target_dir = Path(cmd[cmd.index('--target-dir') + 1])
+        out = target_dir / 'debug' / _rust_bridge._BIN_NAME
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text('#!/bin/sh\n', encoding='utf-8')
+        out.chmod(0o755)
+        ts = 1000 + len(built_cmds) * 2000
+        os.utime(out, (ts, ts))
+        return subprocess.CompletedProcess(cmd, 0, '', '')
+
+    monkeypatch.setattr(_rust_bridge, '_REPO_ROOT', repo_root)
+    monkeypatch.setattr(_rust_bridge, '_RUST_DIR', rust_dir)
+    monkeypatch.setattr(_rust_bridge, '_PKG_DIR', repo_root / 'lib' / 'project_mod')
+    monkeypatch.setattr(_rust_bridge, '_explicit_bin', '')
+    monkeypatch.setattr(_rust_bridge, '_initial_path_bin', '')
+    monkeypatch.setattr(_rust_bridge, '_cached_auto_bin', '')
+    monkeypatch.setattr(_rust_bridge.tempfile, 'gettempdir', lambda: str(temp_root))
+    monkeypatch.setattr(
+        _rust_bridge.shutil,
+        'which',
+        lambda name: '/usr/bin/cargo' if name == 'cargo' else None,
+    )
+    monkeypatch.setattr(_rust_bridge.subprocess, 'run', _fake_run)
+
+    # 1. Stale repo-local binary is skipped; fresh binary is built into repo-hashed locked cache.
+    resolved_first = Path(_rust_bridge.resolve_cli_bin())
+    expected_hash = hashlib.sha256(str(rust_dir).encode('utf-8')).hexdigest()[:12]
+    expected_cache = temp_root / f'tofu-project-cli-rust-cache-{expected_hash}'
+    assert len(built_cmds) == 1
+    assert resolved_first == expected_cache / 'debug' / _rust_bridge._BIN_NAME
+    assert (expected_cache / '.tofu-project-build.lock').is_file()
+    assert resolved_first.stat().st_mtime >= rs_file.stat().st_mtime
+
+    # 2. Second resolution reuses the fresh cached binary without rebuilding.
+    assert Path(_rust_bridge.resolve_cli_bin()) == resolved_first
+    assert len(built_cmds) == 1
+
+    # 3. Updating a Rust source invalidates both `_cached_auto_bin` and disk cache and rebuilds.
+    os.utime(rs_file, (4000, 4000))
+    resolved_second = Path(_rust_bridge.resolve_cli_bin())
+    assert len(built_cmds) == 2
+    assert resolved_second == resolved_first
+    assert resolved_second.stat().st_mtime >= rs_file.stat().st_mtime
+
+    # 4. Explicit set_cli_bin override is still honored regardless of source mtime.
+    _rust_bridge.set_cli_bin(stale_repo_bin)
+    try:
+        assert Path(_rust_bridge.resolve_cli_bin()) == stale_repo_bin
+    finally:
+        _rust_bridge.set_cli_bin(None)
+
+    # 5. Fresh PATH override is honored directly without triggering a rebuild.
+    fresh_path_bin = tmp_path / 'path_bin' / _rust_bridge._BIN_NAME
+    fresh_path_bin.parent.mkdir(parents=True)
+    fresh_path_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+    fresh_path_bin.chmod(0o755)
+    os.utime(fresh_path_bin, (6000, 6000))
+    monkeypatch.setattr(
+        _rust_bridge.shutil,
+        'which',
+        lambda name: (
+            str(fresh_path_bin)
+            if name == 'tofu-project-cli'
+            else ('/usr/bin/cargo' if name == 'cargo' else None)
+        ),
+    )
+    assert Path(_rust_bridge.resolve_cli_bin()) == fresh_path_bin
+    assert len(built_cmds) == 2
+
+
 def test_part2_binary_zero_libpython_linkage():
     ldd = shutil.which('ldd')
     if not ldd:

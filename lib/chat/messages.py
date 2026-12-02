@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from lib.log import get_logger
-
+from lib.server_boot._tail_bridge import call as _tail_call
 
 logger = get_logger(__name__)
 
@@ -15,33 +15,23 @@ def resolve_conv_refs(conv_refs, *, user_id):
     from lib.conv_ref import get_conversation
     from lib.identity import require_user_id
 
-    owner_user_id = require_user_id(
-        user_id, context='resolve conversation references')
-
+    owner_user_id = require_user_id(user_id, context='resolve conversation references')
+    requests = _tail_call(
+        'chat.extract_conv_ref_requests',
+        {'conv_refs': list(conv_refs)},
+        sanitize=True,
+        strict=False,
+    )
     results = []
-    for reference in conv_refs:
-        reference_id = reference.get("id", "")
-        reference_title = reference.get("title", "")
-        if not reference_id:
-            continue
+    for ref in requests:
+        ref_id, ref_title = ref['id'], ref['title']
         try:
             resolved_text = get_conversation(
-                conversation_id=reference_id,
-                include_tool_details=False,
-                user_id=owner_user_id,
-            )
+                conversation_id=ref_id, include_tool_details=False, user_id=owner_user_id)
         except Exception as exc:
-            logger.warning(
-                "[Send] Failed to resolve conv ref %s: %s",
-                reference_id[:12],
-                exc,
-            )
+            logger.warning("[Send] Failed to resolve conv ref %s: %s", ref_id[:12], exc)
             resolved_text = f"[Error loading conversation: {exc}]"
-        results.append({
-            "id": reference_id,
-            "title": reference_title,
-            "text": resolved_text,
-        })
+        results.append({"id": ref_id, "title": ref_title, "text": resolved_text})
     logger.info("[Send] Resolved %d conv refs", len(results))
     return results
 

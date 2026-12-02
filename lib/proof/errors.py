@@ -1,19 +1,23 @@
-"""Typed proof-domain failures. One closed code set, no parallel taxonomy."""
+"""Typed proof-domain failures and Rust bridge error translator."""
+
+from __future__ import annotations
+
+from lib.server_boot._tail_bridge import call as _tail_call
 
 
 class ProofError(Exception):
-    """Raised when a proof bundle or an assembly input is invalid.
-
-    ``code`` is one of:
-
-    - ``proof_contract`` — a bundle violates the wire authority schema.
-    - ``proof_owner`` — assembly was requested without a positive owner.
-    - ``proof_assembly`` — an evidence authority returned a malformed fact
-      (a bug or corruption upstream, not missing evidence; missing evidence
-      is a coverage reason, never an exception).
-    """
+    """Raised when a proof bundle or an assembly input is invalid."""
 
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def _call_proof(op: str, payload: dict):
+    try:
+        return _tail_call(op, payload, sanitize=True, strict=False)
+    except RuntimeError as exc:
+        if getattr(exc, 'error_type', None) == 'ProofError':
+            raise ProofError(exc.extra.get('code', 'proof_contract'), exc.message) from None
+        raise

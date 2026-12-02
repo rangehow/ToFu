@@ -1,20 +1,14 @@
-"""Search-owned rule reads and deferred repair effects.
-
-search_knowledge_scope captures an explicit task principal and browser decision.
-Bound providers carry that scope into search workers; drift callbacks only record
-observations. Only the admitted handler's successful exit runs repairs, borrowing
-its live cancellation/account ports. Speculative reads never receive that port.
-"""
+"""Search-owned rule reads and deferred repair effects."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 import threading
-from urllib.parse import urlsplit
 
 from lib.identity import PrincipalContext
 from lib.log import get_logger
+from lib.server_boot._tail_bridge import call as _tail_call
 from lib.site_knowledge.repository import SiteKnowledgeRepository
 
 logger = get_logger(__name__)
@@ -40,10 +34,13 @@ class SearchKnowledgeScope:
         from lib.tasks_pkg.manager import task_user_id
         owner = task_user_id(task)
         principal = PrincipalContext.from_payload(task['_principalContext'])
-        if str(owner) != binding.user_id or not binding.client_id:
-            raise ValueError('Site knowledge requires the exact task browser')
-        self.repository = SiteKnowledgeRepository(principal,
-            client_id=binding.client_id, profile=binding.profile)
+        _tail_call('site_doctor.validate_scope_binding', {
+            'owner': str(owner),
+            'binding_user_id': binding.user_id,
+            'client_id': binding.client_id or '',
+        })
+        self.repository = SiteKnowledgeRepository(
+            principal, client_id=binding.client_id, profile=binding.profile)
         self.task = task
         self.principal_payload = deepcopy(task['_principalContext'])
         self.budget = task.get('_executionBudget')
@@ -60,11 +57,9 @@ class SearchKnowledgeScope:
             self.binding.user_id, self.binding.client_id, self.binding.profile)
 
     def observe(self, site, url, evidence, browser):
-        from .catalog import SITE_BRIEFS
-        host = urlsplit(url).hostname or ''
-        if (site not in SITE_BRIEFS
-                or not (host == site or host.endswith('.' + site))
-                or evidence.get('transport') == 'native'):
+        if not _tail_call('site_doctor.should_observe_drift', {
+            'site': site, 'url': url, 'evidence': evidence or {},
+        }, sanitize=True, strict=False):
             return
         with self._lock:
             if not self._closed:

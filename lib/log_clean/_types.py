@@ -1,8 +1,4 @@
-"""lib/log_clean/_types.py — Output dataclasses (mirrors the JS shape).
-
-``CleaningOp`` and ``CleaningResult`` mirror the JS object shape so
-``static/js/log-clean.js`` can render the detection result directly.
-"""
+"""lib/log_clean/_types.py — Output dataclasses (mirrors the JS shape)."""
 
 from __future__ import annotations
 
@@ -14,8 +10,6 @@ from lib.log import get_logger
 logger = get_logger(__name__)
 
 
-# ── Output dataclasses (mirrors the JS shape) ──────────────────────
-
 @dataclass
 class CleaningOp:
     name: str
@@ -24,8 +18,7 @@ class CleaningOp:
 
 @dataclass
 class CleaningResult:
-    """Structured cleaning report. Mirrors the JS object shape so
-    ``static/js/log-clean.js`` can render it directly."""
+    """Structured cleaning report mirroring the JS object shape."""
     originalText: str
     cleanedText: str
     ops: List[CleaningOp]

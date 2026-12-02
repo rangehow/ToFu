@@ -1,17 +1,10 @@
-"""lib/doc_parser/_dispatch.py — Format-routing entrypoints.
-
-Public API:
-  - is_supported_document(filename) -> bool
-  - extract_document_text(file_bytes, filename, max_chars=0) -> dict
-
-This module owns the supported-extension table and routes each format to the
-appropriate extractor.  Dependency direction is acyclic: dispatch imports the
-extractor modules (_office, _legacy, _plain), never the reverse.
-"""
+"""lib/doc_parser/_dispatch.py — Format-routing entrypoints (Rust-backed)."""
 
 import os
+import sys
 
 from lib.log import get_logger
+from lib.server_boot._tail_bridge import call as _tail_call
 
 from lib.doc_parser._legacy import (
     _extract_doc_legacy,
@@ -23,68 +16,34 @@ from lib.doc_parser._plain import _extract_plaintext
 
 logger = get_logger(__name__)
 
-# ── Supported extensions by category ──
-_DOCX_EXTS = {'.docx', '.doc'}
-_PPTX_EXTS = {'.pptx', '.ppt'}
-_XLSX_EXTS = {'.xlsx', '.xls'}
-_PLAIN_TEXT_EXTS = {
-    '.txt', '.md', '.markdown', '.csv', '.tsv',
-    '.json', '.jsonl', '.xml', '.html', '.htm',
-    '.log', '.yaml', '.yml', '.toml', '.ini', '.cfg',
-    '.rst', '.tex', '.bib', '.srt', '.vtt',
-    '.py', '.js', '.ts', '.java', '.c', '.cpp', '.h', '.hpp',
-    '.go', '.rs', '.rb', '.php', '.sh', '.bash', '.zsh',
-    '.css', '.scss', '.less', '.sql', '.r', '.m', '.swift',
-}
-
-_ALL_SUPPORTED = _DOCX_EXTS | _PPTX_EXTS | _XLSX_EXTS | _PLAIN_TEXT_EXTS
-
-
 
 def is_supported_document(filename: str) -> bool:
     """Check if a filename has a supported document extension."""
     ext = os.path.splitext(filename)[1].lower()
-    return ext in _ALL_SUPPORTED
+    return bool(_tail_call('doc_parser.is_supported_ext', {'ext': ext}))
 
 
 def extract_document_text(file_bytes: bytes, filename: str, max_chars: int = 0,
                           *, robust: bool = False) -> dict:
-    """Extract text from a document file.
-
-    Args:
-        file_bytes: Raw file bytes.
-        filename: Original filename (used to determine format).
-        max_chars: Explicit output character budget (0 = complete extraction).
-        robust: Label defined Excel tables and separated blocks for persistent
-            ingestion. Both modes traverse complete worksheet content.
-
-    Returns:
-        Dict with text, textLength, totalPages, isScanned, method, warnings.
-    """
-    ext = os.path.splitext(filename)[1].lower()
-    import sys
-    limit = max_chars if max_chars > 0 else sys.maxsize
-
-    if ext == '.docx':
+    """Extract text from a document file."""
+    route = _tail_call('doc_parser.route_filename', {
+        'filename': filename,
+        'max_chars': int(max_chars or 0),
+    })
+    limit = route['limit'] if route['limit'] is not None else sys.maxsize
+    handler = route['handler']
+    if handler == 'docx':
         return _extract_docx(file_bytes, limit)
-    elif ext == '.doc':
+    if handler == 'doc':
         return _extract_doc_legacy(file_bytes, limit)
-    elif ext == '.pptx':
+    if handler == 'pptx':
         return _extract_pptx(file_bytes, limit)
-    elif ext == '.ppt':
+    if handler == 'ppt':
         return _extract_ppt_legacy(file_bytes, limit)
-    elif ext == '.xlsx':
+    if handler == 'xlsx':
         return _extract_xlsx(file_bytes, limit, robust=robust)
-    elif ext == '.xls':
+    if handler == 'xls':
         return _extract_xls_legacy(file_bytes, limit)
-    elif ext in _PLAIN_TEXT_EXTS:
+    if handler == 'plaintext':
         return _extract_plaintext(file_bytes, filename, limit)
-    else:
-        return {
-            'text': f'[Unsupported format: {ext}]',
-            'textLength': 0,
-            'totalPages': 0,
-            'isScanned': False,
-            'method': 'unsupported',
-            'warnings': [f'Unsupported format: {ext}'],
-        }
+    return route['unsupported_result']

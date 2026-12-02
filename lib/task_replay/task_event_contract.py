@@ -1,12 +1,8 @@
-"""Canonical storage vocabulary for durable task-event streams.
-
-This module is dependency-free so producers, the Sidecar schema operations,
-maintenance, and read projections all consume the same machine-readable
-classification instead of duplicating retention policy.
-"""
+"""Canonical storage vocabulary for durable task-event streams."""
 
 from __future__ import annotations
 
+from lib.server_boot._tail_bridge import call as _tail_call
 
 EVENT_READ_GUARD_CONTRACT = 'event-read-guard/v1'
 EVENT_READ_GUARD_SCOPED_CONTRACT = 'event-read-guard/v2'
@@ -14,66 +10,31 @@ EVENT_READ_GUARD_MAX_TYPES = 64
 TASK_STREAM_KIND = 'task'
 PROJECT_BRAIN_STREAM_KIND = 'project_brain'
 TASK_EVENT_STREAMING_RETENTION_MS = 6 * 60 * 60 * 1000
-# Structural evidence (full messages_snapshot request/state frames,
-# tool_wire_projection, round_usage, round_start/end, flow_iteration) only has
-# to outlive the conversation-sync replay window it explains. The former
-# 30-day window retained full-context snapshots (~1.6 GiB/day here) long after
-# replay ended; align it exactly with CONVERSATION_SYNC_POLICY.replayRetentionMs
-# (now 1 day) so attempt transport can be pruned once its sync references age
-# out instead of being pinned for a week.
 TASK_EVENT_STRUCTURAL_RETENTION_MS = 1 * 24 * 60 * 60 * 1000
-
-STREAM_KINDS = frozenset({
-    TASK_STREAM_KIND,
-    PROJECT_BRAIN_STREAM_KIND,
-})
-
+STREAM_KINDS = frozenset({TASK_STREAM_KIND, PROJECT_BRAIN_STREAM_KIND})
 STRUCTURAL_EVENT_TYPES = frozenset({
-    'messages_snapshot',
-    'tool_wire_projection',
-    'round_usage',
-    'round_start',
-    'round_end',
-    'flow_iteration',
+    'messages_snapshot', 'tool_wire_projection', 'round_usage',
+    'round_start', 'round_end', 'flow_iteration',
 })
-
-TERMINAL_EVENT_TYPES = frozenset({
-    'done',
-    'error',
-    'aborted',
-    'interrupted',
-})
-
-# An attempt event whose diagnostic evidence frame is held by the task-event row
-# committed in the same transaction names that row under this key instead of
-# storing the frame again: ``{'taskId': str, 'sequence': int}``. Only rows of the
-# structural retention class are named, because they outlive conversation
-# replay (TASK_EVENT_STRUCTURAL_RETENTION_MS >= the sync replay retention).
+TERMINAL_EVENT_TYPES = frozenset({'done', 'error', 'aborted', 'interrupted'})
 ATTEMPT_EVIDENCE_REFERENCE_KEY = 'eventRef'
 
 
 def attempt_evidence_reference(body):
     """``(task_id, sequence)`` named by an attempt-event payload, or ``None``."""
-    reference = body.get(ATTEMPT_EVIDENCE_REFERENCE_KEY) if isinstance(body, dict) else None
-    if not isinstance(reference, dict):
+    if not isinstance(body, dict):
         return None
-    task_id, sequence = reference.get('taskId'), reference.get('sequence')
-    if not isinstance(task_id, str) or not task_id or type(sequence) is not int or sequence < 0:
+    ref = body.get(ATTEMPT_EVIDENCE_REFERENCE_KEY)
+    if not isinstance(ref, dict):
         return None
-    return task_id, sequence
+    res = _tail_call('task_replay.attempt_evidence_reference', {'ref': ref}, sanitize=True, strict=False)
+    return (res[0], res[1]) if res is not None else None
 
 
 __all__ = [
-    'ATTEMPT_EVIDENCE_REFERENCE_KEY',
-    'EVENT_READ_GUARD_CONTRACT',
-    'EVENT_READ_GUARD_SCOPED_CONTRACT',
-    'EVENT_READ_GUARD_MAX_TYPES',
-    'PROJECT_BRAIN_STREAM_KIND',
-    'STREAM_KINDS',
-    'STRUCTURAL_EVENT_TYPES',
-    'TASK_EVENT_STREAMING_RETENTION_MS',
-    'TASK_EVENT_STRUCTURAL_RETENTION_MS',
-    'TASK_STREAM_KIND',
-    'TERMINAL_EVENT_TYPES',
-    'attempt_evidence_reference',
+    'ATTEMPT_EVIDENCE_REFERENCE_KEY', 'EVENT_READ_GUARD_CONTRACT',
+    'EVENT_READ_GUARD_SCOPED_CONTRACT', 'EVENT_READ_GUARD_MAX_TYPES',
+    'PROJECT_BRAIN_STREAM_KIND', 'STREAM_KINDS', 'STRUCTURAL_EVENT_TYPES',
+    'TASK_EVENT_STREAMING_RETENTION_MS', 'TASK_EVENT_STRUCTURAL_RETENTION_MS',
+    'TASK_STREAM_KIND', 'TERMINAL_EVENT_TYPES', 'attempt_evidence_reference',
 ]

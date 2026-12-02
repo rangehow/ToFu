@@ -1,33 +1,28 @@
-"""Read-only decoding for persisted task-result metadata.
-
-Conversation transcript writes live exclusively in the Turn/Attempt command
-and lifecycle services. This module intentionally has no conversation writer.
-"""
+"""Read-only decoding for persisted task-result metadata (Rust-backed)."""
 
 from __future__ import annotations
 
-import json
-
 from lib.log import get_logger
-
+from lib.server_boot._tail_bridge import call as _tail_call
 
 logger = get_logger(__name__)
 
 
 def extract_db_meta(row) -> dict:
     """Decode the metadata document stored with one task-result row."""
-    if not row["metadata"]:
+    raw = row["metadata"]
+    if not raw:
         return {}
-    try:
-        return json.loads(row["metadata"])
-    except (json.JSONDecodeError, TypeError) as exc:
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    res = _tail_call("chat.extract_db_meta", {"metadata": raw}, sanitize=True, strict=False)
+    if res["error"] is not None:
         logger.warning(
             "[Chat] Failed to parse task metadata JSON (task_id=%s): %s",
-            row["task_id"],
-            exc,
-            exc_info=True,
+            row["task_id"], res["error"],
         )
         return {}
+    return res["meta"]
 
 
 __all__ = ["extract_db_meta"]

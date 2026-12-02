@@ -1,55 +1,31 @@
-#!/usr/bin/env python3
-"""Cross-DC detection — shared state + all functions that rebind/read it.
-
-CRITICAL: every process-wide detection singleton lives HERE, and so does
-every function that ``global``-rebinds or reads it.  This keeps the
-``global`` declarations and their target variables in a single module so
-detection state never diverges.  The threshold/multiplier constants are
-also here because ``_apply_config`` rebinds them and ``_benchmark_clusters``
-/ ``get_latency_class`` read them.
-"""
-
+"""Cross-DC detection state backed by Rust parsing, indexing, and classification."""
 import json
 import os
 import threading
 import time
 
-from lib.log import get_logger
-
 from lib.cross_dc._probe import _probe_latency
+from lib.log import get_logger
+from lib.server_boot._tail_bridge import call as _tail_call
 
 logger = get_logger(__name__)
-
-
-# ═══════════════════════════════════════════════════════════════════════
-#  Configuration — all overridable via data/config/cross_dc.json
-# ═══════════════════════════════════════════════════════════════════════
-
-# Default env var names to probe for cluster mount info
 _DEFAULT_CLUSTER_MOUNTS_ENVS = ['CROSS_DC_CLUSTER_MOUNTS', 'LIBBGFS_CLUSTERMOUNTPATHS']
 _DEFAULT_LOCAL_IDC_ENVS = ['CROSS_DC_LOCAL_IDC', 'HULK_IDC']
-
-# If stat(nonexistent) takes longer than this, the cluster is "slow" (likely cross-DC)
-_SLOW_THRESHOLD_S = 0.010    # 10ms
-
-# If stat(nonexistent) takes longer than this, it's "very slow" (definitely cross-DC)
-_VERY_SLOW_THRESHOLD_S = 0.030  # 30ms
-
-# Timeout multipliers for cross-DC paths
-_SLOW_TIMEOUT_MULTIPLIER = 3       # 3× timeout for moderately slow clusters
-_VERY_SLOW_TIMEOUT_MULTIPLIER = 5  # 5× timeout for very slow clusters
-
-# Cache duration — re-benchmark if older than this
-_BENCHMARK_TTL_S = 3600  # 1 hour
-
+_SLOW_THRESHOLD_S, _VERY_SLOW_THRESHOLD_S = 0.010, 0.030
+_SLOW_TIMEOUT_MULTIPLIER, _VERY_SLOW_TIMEOUT_MULTIPLIER = 3, 5
+_BENCHMARK_TTL_S = 3600
 _CONFIG_FILE = os.path.join('data', 'config', 'cross_dc.json')
+
+_lock, _benchmark_event = threading.Lock(), threading.Event()
+_clusters: dict = {}
+_path_to_cluster: dict = {}
+_local_idc: str = ''
+_local_clusters: set = set()
+_last_benchmark: float = 0.0
+_initialized = _benchmark_done = False
 
 
 def _load_config():
-    """Load optional config overrides from data/config/cross_dc.json.
-
-    Returns empty dict if file doesn't exist (the common case).
-    """
     try:
         if os.path.isfile(_CONFIG_FILE):
             with open(_CONFIG_FILE, 'r') as f:
@@ -62,416 +38,141 @@ def _load_config():
 
 
 def _apply_config(cfg):
-    """Apply config overrides to module-level settings."""
-    global _SLOW_THRESHOLD_S, _VERY_SLOW_THRESHOLD_S
-    global _SLOW_TIMEOUT_MULTIPLIER, _VERY_SLOW_TIMEOUT_MULTIPLIER
+    global _SLOW_THRESHOLD_S, _VERY_SLOW_THRESHOLD_S, _SLOW_TIMEOUT_MULTIPLIER, _VERY_SLOW_TIMEOUT_MULTIPLIER
+    res = _tail_call('cross_dc.apply_config', {
+        'cfg': cfg or {}, 'slow_threshold_s': _SLOW_THRESHOLD_S, 'very_slow_threshold_s': _VERY_SLOW_THRESHOLD_S,
+        'slow_timeout_multiplier': _SLOW_TIMEOUT_MULTIPLIER, 'very_slow_timeout_multiplier': _VERY_SLOW_TIMEOUT_MULTIPLIER,
+        'default_cluster_envs': _DEFAULT_CLUSTER_MOUNTS_ENVS, 'default_idc_envs': _DEFAULT_LOCAL_IDC_ENVS,
+    })
+    _SLOW_THRESHOLD_S, _VERY_SLOW_THRESHOLD_S = res['slow_threshold_s'], res['very_slow_threshold_s']
+    _SLOW_TIMEOUT_MULTIPLIER, _VERY_SLOW_TIMEOUT_MULTIPLIER = res['slow_timeout_multiplier'], res['very_slow_timeout_multiplier']
+    return res
 
-    if 'slow_threshold_ms' in cfg:
-        _SLOW_THRESHOLD_S = cfg['slow_threshold_ms'] / 1000.0
-    if 'very_slow_threshold_ms' in cfg:
-        _VERY_SLOW_THRESHOLD_S = cfg['very_slow_threshold_ms'] / 1000.0
-    if 'slow_timeout_multiplier' in cfg:
-        _SLOW_TIMEOUT_MULTIPLIER = cfg['slow_timeout_multiplier']
-    if 'very_slow_timeout_multiplier' in cfg:
-        _VERY_SLOW_TIMEOUT_MULTIPLIER = cfg['very_slow_timeout_multiplier']
-
-
-# ═══════════════════════════════════════════════════════════════════════
-#  State
-# ═══════════════════════════════════════════════════════════════════════
-
-_lock = threading.Lock()
-
-# cluster_name → { 'paths': ['/mnt/...', ...], 'latency_s': float|None }
-_clusters: dict = {}
-
-# path_prefix → cluster_name (longest-prefix match table)
-_path_to_cluster: dict = {}
-
-# The local IDC identifier (from env var)
-_local_idc: str = ''
-
-# The cluster name(s) that are local (determined by benchmark)
-_local_clusters: set = set()
-
-# When the last benchmark was run
-_last_benchmark: float = 0.0
-
-# Whether initialization has been done
-_initialized: bool = False
-
-# Whether benchmarking is complete (may lag behind _initialized)
-_benchmark_done: bool = False
-
-# Event signaled when benchmark finishes (for callers that want to wait)
-_benchmark_event = threading.Event()
-
-
-# ═══════════════════════════════════════════════════════════════════════
-#  Initialization — discover cluster mounts from environment
-# ═══════════════════════════════════════════════════════════════════════
 
 def _find_env_value(env_names: list[str]) -> str:
-    """Try each env var name in order, return first non-empty value."""
-    for name in env_names:
-        val = os.environ.get(name, '').strip()
-        if val:
-            return val
-    return ''
+    return next((v for n in env_names if (v := os.environ.get(n, '').strip())), '')
 
 
 def _parse_cluster_mounts(cluster_mounts_envs: list[str] | None = None):
-    """Parse cluster mount paths from environment variables.
-
-    Expected format: ``cluster1:/path/a,cluster1:/path/b,cluster2:/path/c,...``
-
-    The env var name is configurable — tries each name in order until one
-    is found.  This makes the module work with any FUSE filesystem that
-    exposes a similar env var, not just BeeGFS.
-
-    Returns:
-        dict: cluster_name → list of mount paths
-    """
-    envs = cluster_mounts_envs or _DEFAULT_CLUSTER_MOUNTS_ENVS
-    raw = _find_env_value(envs)
-    if not raw:
-        return {}
-
-    clusters = {}
-    for entry in raw.split(','):
-        entry = entry.strip()
-        if ':' not in entry:
-            continue
-        # Split on first ':' — cluster name does not contain ':'
-        # but paths always start with '/'
-        colon_idx = entry.index(':')
-        cluster_name = entry[:colon_idx].strip()
-        mount_path = entry[colon_idx + 1:].strip()
-
-        if not cluster_name or not mount_path:
-            continue
-
-        if cluster_name not in clusters:
-            clusters[cluster_name] = []
-        if mount_path not in clusters[cluster_name]:
-            clusters[cluster_name].append(mount_path)
-
-    return clusters
+    return _tail_call('cross_dc.parse_cluster_mounts', {'raw': _find_env_value(cluster_mounts_envs or _DEFAULT_CLUSTER_MOUNTS_ENVS)})
 
 
 def _build_path_index(clusters):
-    """Build a path-prefix → cluster lookup table.
-
-    Sorted by path length descending for longest-prefix matching.
-    """
-    index = {}
-    for cluster_name, paths in clusters.items():
-        for path in paths:
-            # Normalize: ensure trailing slash for prefix matching
-            key = path.rstrip('/') + '/'
-            index[key] = cluster_name
-    return dict(sorted(index.items(), key=lambda x: -len(x[0])))
+    return _tail_call('cross_dc.build_path_index', {'clusters': clusters})
 
 
 def _benchmark_clusters(clusters):
-    """Benchmark all known clusters and classify as local/remote.
-
-    Returns:
-        dict: cluster_name → latency_s (float)
-        set: local cluster names
-    """
-    latencies = {}
-    local = set()
-
-    for cluster_name, paths in clusters.items():
-        # Pick the first path that exists for benchmarking
-        test_path = None
-        for p in paths:
-            if os.path.exists(p):
-                test_path = p
-                break
-
+    probes = {}
+    for name, paths in clusters.items():
+        test_path = next((p for p in paths if os.path.exists(p)), None)
         if not test_path:
-            logger.debug('[CrossDC] No accessible path for cluster %s, skipping', cluster_name)
+            logger.debug('[CrossDC] No accessible path for cluster %s, skipping', name)
             continue
-
-        # Run 3 probes and take the median
-        probes = []
-        for _ in range(3):
-            lat = _probe_latency(test_path, timeout=5.0)
-            if lat is not None:
-                probes.append(lat)
-
-        if not probes:
-            logger.warning('[CrossDC] All probes failed for cluster %s', cluster_name)
-            latencies[cluster_name] = None
-            continue
-
-        median_lat = sorted(probes)[len(probes) // 2]
-        latencies[cluster_name] = median_lat
-
-        if median_lat < _SLOW_THRESHOLD_S:
-            local.add(cluster_name)
-            logger.info('[CrossDC] Cluster %-20s → %.1fms (LOCAL)', cluster_name, median_lat * 1000)
-        elif median_lat < _VERY_SLOW_THRESHOLD_S:
-            logger.info('[CrossDC] Cluster %-20s → %.1fms (SLOW — likely cross-DC)',
-                        cluster_name, median_lat * 1000)
-        else:
-            logger.info('[CrossDC] Cluster %-20s → %.1fms (VERY SLOW — cross-DC)',
-                        cluster_name, median_lat * 1000)
-
-    return latencies, local
+        probes[name] = [lat for _ in range(3) if (lat := _probe_latency(test_path, timeout=5.0)) is not None]
+    res = _tail_call('cross_dc.evaluate_benchmark', {
+        'probes': probes, 'slow_threshold_s': _SLOW_THRESHOLD_S, 'very_slow_threshold_s': _VERY_SLOW_THRESHOLD_S,
+    })
+    for entry in res['logs']:
+        getattr(logger, entry['level'])('%s', entry['message'])
+    return res['latencies'], set(res['local'])
 
 
 def _init():
-    """Initialize cross-DC detection (idempotent, thread-safe).
-
-    Two-phase design for non-blocking startup:
-      Phase 1 (fast): Parse env vars, build path index, mark _initialized=True.
-      Phase 2 (slow): Benchmark clusters in a background thread.
-
-    Between Phase 1 and Phase 2 completion, public APIs return conservative
-    defaults (unknown latency class, 1.0× multiplier, no warnings).
-    """
-    global _clusters, _path_to_cluster, _local_idc, _local_clusters
-    global _last_benchmark, _initialized, _benchmark_done
-
+    global _clusters, _path_to_cluster, _local_idc, _local_clusters, _last_benchmark, _initialized, _benchmark_done
     with _lock:
         if _initialized and _benchmark_done and (time.monotonic() - _last_benchmark) < _BENCHMARK_TTL_S:
             return
-
-        # Load optional config overrides
-        cfg = _load_config()
-        if cfg.get('enabled') is False:
+        applied = _apply_config(_load_config())
+        if not applied['enabled']:
             logger.info('[CrossDC] Disabled via config')
-            _initialized = True
-            _benchmark_done = True
+            _initialized = _benchmark_done = True
             _benchmark_event.set()
             return
-
-        _apply_config(cfg)
-
-        # Determine which env vars to read
-        cluster_envs = _DEFAULT_CLUSTER_MOUNTS_ENVS
-        idc_envs = _DEFAULT_LOCAL_IDC_ENVS
-
-        if cfg.get('cluster_mounts_env'):
-            cluster_envs = [cfg['cluster_mounts_env']] + cluster_envs
-        if cfg.get('local_idc_env'):
-            idc_envs = [cfg['local_idc_env']] + idc_envs
-
-        _local_idc = _find_env_value(idc_envs)
-
-        raw_clusters = _parse_cluster_mounts(cluster_envs)
+        _local_idc = _find_env_value(applied['idc_envs'])
+        raw_clusters = _parse_cluster_mounts(applied['cluster_envs'])
         if not raw_clusters:
             logger.debug('[CrossDC] No cluster mount env vars found — cross-DC detection disabled')
-            _initialized = True
-            _benchmark_done = True
+            _initialized = _benchmark_done = True
             _benchmark_event.set()
             return
-
-        # ── Phase 1 (fast): build path index, mark initialized ──────────
         _path_to_cluster = _build_path_index(raw_clusters)
-
-        # Pre-populate clusters with no latency data yet (keep existing
-        # latency data if this is a TTL re-benchmark, so public APIs
-        # continue returning the old values until the new benchmark finishes)
-        for cluster_name, paths in raw_clusters.items():
-            if cluster_name not in _clusters:
-                _clusters[cluster_name] = {
-                    'paths': paths,
-                    'latency_s': None,  # unknown until benchmark completes
-                }
-
-        _benchmark_done = False  # reset for the new benchmark round
+        for name, paths in raw_clusters.items():
+            _clusters.setdefault(name, {'paths': paths, 'latency_s': None})
+        _benchmark_done, _initialized = False, True
         _benchmark_event.clear()
-        _initialized = True  # public APIs now work (return 'unknown' / 1.0×)
+        logger.info('[CrossDC] Phase 1 complete: %d clusters indexed, local IDC=%s. Benchmarking in background...',
+                    len(raw_clusters), _local_idc or '(unknown)')
 
-        logger.info('[CrossDC] Phase 1 complete: %d clusters indexed, local IDC=%s. '
-                     'Benchmarking in background...',
-                     len(raw_clusters), _local_idc or '(unknown)')
-
-    # ── Phase 2 (slow): benchmark in background thread ──────────────
-    def _bg_benchmark():
+    def _bg():
         global _local_clusters, _last_benchmark, _benchmark_done
         try:
             latencies, local = _benchmark_clusters(raw_clusters)
             with _lock:
-                for cluster_name, paths in raw_clusters.items():
-                    _clusters[cluster_name] = {
-                        'paths': paths,
-                        'latency_s': latencies.get(cluster_name),
-                    }
-                _local_clusters = local
-                _last_benchmark = time.monotonic()
-                _benchmark_done = True
+                for name, paths in raw_clusters.items():
+                    _clusters[name] = {'paths': paths, 'latency_s': latencies.get(name)}
+                _local_clusters, _last_benchmark, _benchmark_done = local, time.monotonic(), True
             logger.info('[CrossDC] Benchmark complete: %d clusters, %d local (%s), %d remote',
-                         len(_clusters), len(local),
-                         ', '.join(sorted(local)) or 'none',
-                         len(_clusters) - len(local))
+                        len(_clusters), len(local), ', '.join(sorted(local)) or 'none', len(_clusters) - len(local))
         except Exception as e:
             logger.error('[CrossDC] Background benchmark failed: %s', e, exc_info=True)
             with _lock:
-                _benchmark_done = True  # mark done even on failure to avoid retrying in hot loop
+                _benchmark_done = True
         finally:
             _benchmark_event.set()
 
-    t = threading.Thread(target=_bg_benchmark, daemon=True, name='cross-dc-benchmark')
-    t.start()
+    threading.Thread(target=_bg, daemon=True, name='cross-dc-benchmark').start()
 
 
 def _ensure_initialized():
-    """Ensure init has run. Called lazily on first use."""
     if not _initialized:
         _init()
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  Public API
-# ═══════════════════════════════════════════════════════════════════════
+def _classify(path: str) -> dict:
+    _ensure_initialized()
+    return _tail_call('cross_dc.classify_path', {
+        'abs_path': os.path.abspath(path) if path else '', 'path_to_cluster': _path_to_cluster,
+        'clusters': _clusters, 'local_clusters': list(_local_clusters), 'local_idc': _local_idc,
+        'slow_threshold_s': _SLOW_THRESHOLD_S, 'very_slow_threshold_s': _VERY_SLOW_THRESHOLD_S,
+        'slow_timeout_multiplier': _SLOW_TIMEOUT_MULTIPLIER, 'very_slow_timeout_multiplier': _VERY_SLOW_TIMEOUT_MULTIPLIER,
+    })
+
 
 def get_cluster_for_path(path: str) -> str | None:
-    """Return the storage cluster name serving the given path, or None.
-
-    Uses longest-prefix matching against known mount paths.
-    """
     _ensure_initialized()
-
-    if not path or not _path_to_cluster:
-        return None
-
-    abs_path = os.path.abspath(path).rstrip('/') + '/'
-
-    for prefix, cluster_name in _path_to_cluster.items():
-        if abs_path.startswith(prefix):
-            return cluster_name
-
-    return None
+    return _tail_call('cross_dc.match_cluster', {'abs_path': os.path.abspath(path), 'path_to_cluster': _path_to_cluster}) if path and _path_to_cluster else None
 
 
 def is_cross_dc(path: str) -> bool:
-    """Check if a path is served by a remote (cross-datacenter) cluster.
-
-    Returns:
-        True if the path is on a known remote cluster.
-        False if local, unknown, or cross-DC detection is not available.
-    """
-    _ensure_initialized()
-
-    cluster = get_cluster_for_path(path)
-    if cluster is None:
-        return False
-
-    return cluster not in _local_clusters
+    return bool(_classify(path)['is_cross_dc'])
 
 
 def get_latency_s(path: str) -> float | None:
-    """Get the measured latency (seconds) for the cluster serving this path.
-
-    Returns None if unknown.
-    """
-    _ensure_initialized()
-
-    cluster = get_cluster_for_path(path)
-    if cluster is None or cluster not in _clusters:
-        return None
-
-    return _clusters[cluster].get('latency_s')
+    return _classify(path)['latency_s']
 
 
 def get_latency_class(path: str) -> str:
-    """Classify a path's latency as 'local', 'slow', or 'very_slow'.
-
-    Returns:
-        'local' — same datacenter, fast I/O
-        'slow' — cross-DC, moderate latency
-        'very_slow' — cross-DC, high latency
-        'unknown' — not a known FUSE-mounted path
-    """
-    _ensure_initialized()
-
-    lat = get_latency_s(path)
-    if lat is None:
-        return 'unknown'
-
-    if lat < _SLOW_THRESHOLD_S:
-        return 'local'
-    elif lat < _VERY_SLOW_THRESHOLD_S:
-        return 'slow'
-    else:
-        return 'very_slow'
+    return _classify(path)['latency_class']
 
 
 def get_timeout_multiplier(path: str) -> float:
-    """Get timeout multiplier for operations on this path.
-
-    Returns:
-        1.0 for local paths (no adjustment needed)
-        3.0 for slow (moderately cross-DC) paths  (configurable)
-        5.0 for very slow (highly cross-DC) paths  (configurable)
-    """
-    cls = get_latency_class(path)
-    if cls == 'slow':
-        return _SLOW_TIMEOUT_MULTIPLIER
-    elif cls == 'very_slow':
-        return _VERY_SLOW_TIMEOUT_MULTIPLIER
-    return 1.0
+    return _classify(path)['timeout_multiplier']
 
 
 def cross_dc_warning(path: str) -> str:
-    """Generate a user-facing warning string if path is cross-DC.
-
-    Returns an empty string if the path is local or unknown.
-    """
-    _ensure_initialized()
-
-    cluster = get_cluster_for_path(path)
-    if cluster is None or cluster in _local_clusters:
-        return ''
-
-    lat = get_latency_s(path)
-    lat_str = f'{lat * 1000:.0f}ms' if lat is not None else '?ms'
-
-    return (
-        f'⚠️ Cross-datacenter path detected: cluster={cluster}, '
-        f'latency={lat_str}, local_idc={_local_idc}. '
-        f'File operations will be slower than usual.'
-    )
+    return _classify(path)['warning']
 
 
 def get_status() -> dict:
-    """Return current cross-DC detection status for diagnostics."""
     _ensure_initialized()
+    return _tail_call('cross_dc.format_status', {
+        'local_idc': _local_idc, 'clusters': _clusters, 'local_clusters': list(_local_clusters),
+        'initialized': _initialized, 'benchmark_done': _benchmark_done,
+        'last_benchmark': _last_benchmark, 'now_monotonic': time.monotonic(),
+    })
 
-    return {
-        'local_idc': _local_idc,
-        'clusters': {
-            name: {
-                'paths': info['paths'],
-                'latency_ms': round(info['latency_s'] * 1000, 1) if info['latency_s'] else None,
-                'is_local': name in _local_clusters,
-            }
-            for name, info in _clusters.items()
-        },
-        'local_clusters': sorted(_local_clusters),
-        'initialized': _initialized,
-        'benchmark_done': _benchmark_done,
-        'last_benchmark_ago_s': round(time.monotonic() - _last_benchmark, 0) if _last_benchmark else None,
-    }
-
-
-# ═══════════════════════════════════════════════════════════════════════
-#  Startup hook — called from server.py
-# ═══════════════════════════════════════════════════════════════════════
 
 def init_cross_dc_detection():
-    """Initialize cross-DC detection.
-
-    Phase 1 (path index) runs inline (fast).  Phase 2 (benchmarking) runs
-    in a background thread spawned by _init(), so this call returns quickly.
-
-    On machines without the relevant env vars, this is a fast no-op.
-    """
     try:
         _init()
     except Exception as e:

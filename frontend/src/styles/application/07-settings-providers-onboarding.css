@@ -60,6 +60,11 @@
 
 /* Revoke / destructive action — flat semantic danger grammar across all themes. */
 .settings-panel .btn-danger {
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-xs);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
   background: var(--error-bg);
   color: var(--error-text);
   border: 1px solid var(--error-border);
@@ -67,12 +72,12 @@
   transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
 }
 .settings-panel .btn-danger:hover {
-  background: var(--error);
+  background: var(--error-text);
   color: var(--text-on-accent);
-  border-color: var(--error);
+  border-color: var(--error-text);
 }
 .settings-panel .btn-danger:active {
-  background: var(--error);
+  background: var(--error-text);
   color: var(--text-on-accent);
 }
 
@@ -91,7 +96,7 @@
 .stg-btn-add:hover {
   color: var(--s-gold-dim);
   border-color: var(--s-gold-dim);
-  background: var(--s-gold-tint);
+  background: var(--s-gold-glow);
 }
 .stg-btn-add:disabled { opacity: 0.4; cursor: wait; }
 .stg-btn-ico {

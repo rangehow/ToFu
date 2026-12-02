@@ -211,31 +211,46 @@
     const chatInner = document.getElementById('chatInner');
     if (!chatInner) return;
     chatInner.innerHTML = `
-      <div class="message user" data-turn-id="t-1" data-surface="conversation-turn">
-        <div class="message-content">
-          <div class="message-header"><span class="message-role">${lang === 'en' ? 'You' : '你'}</span><span class="message-time">17:42</span></div>
-          <div class="md-content user-content"><p>${lang === 'en' ? 'Audit Tofu frontend design and architecture, then elevate it to top-tier craft.' : '帮我系统性审计 Tofu 的前端设计与架构，并把整体视觉和可调试性提升到顶级产品水准。'}</p></div>
-          <div class="message-actions">
-            <button class="msg-action-btn" title="Copy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
-            <button class="msg-action-btn" title="Edit"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg></button>
-          </div>
-        </div>
-      </div>
-      <div class="message assistant" data-turn-id="t-2" data-surface="conversation-turn">
-        <div class="message-avatar"><img src="/static/icons/tofu-welcome.svg" width="24" height="24" alt="Tofu"></div>
-        <div class="message-content">
-          <div class="message-header"><span class="message-role">Tofu</span><span class="message-time">17:42</span></div>
-          <div class="md-content">
-            <h1>${lang === 'en' ? 'Warm Editorial Craftsmanship' : '温润克制的编辑室体验'}</h1>
-            <p>${lang === 'en' ? 'Every surface shares one semantic token vocabulary, calm chrome, and crisp typographic rhythm across Tofu, Dark, and Light themes.' : '全站所有界面共享同一套语义 Token、安静克制的壳层导航与清晰稳定的排版节奏，在豆腐、暗色与亮色三种主题下完全统一。'}</p>
-            <ul>
-              <li>${lang === 'en' ? 'Zero competing button styles or leftover neon accents.' : '彻底统一按钮、开关与弹窗语言，消除多代风格混搭。'}</li>
-              <li>${lang === 'en' ? 'True dark mode parity across Settings, Onboarding, and Composer.' : '暗色模式下设置、引导与输入框全链路统一暖炭色阶。'}</li>
-            </ul>
-            <pre><code>npm run check:styles &amp;&amp; python3 scripts/ui_inspect.py</code></pre>
-          </div>
-          <div class="message-actions">
-            <button class="msg-action-btn" title="Copy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+      <div class="conversation-surface" data-surface="conversation-surface">
+        <div class="conversation-lane conversation-lane--main">
+          <div class="conversation-lane-turns">
+            <div class="conversation-turn message user-msg" data-turn-id="t-1" data-surface="conversation-turn">
+              <div class="message-avatar"></div>
+              <div class="conversation-turn-content message-content">
+                <div class="conversation-turn-header message-header"><span class="message-role">${lang === 'en' ? 'You' : '你'}</span><span class="message-time">17:42</span></div>
+                <div class="conversation-turn-blocks">
+                  <div class="conversation-block conversation-block--text">
+                    <div class="md-content user-content"><p>${lang === 'en' ? 'Audit Tofu frontend design and architecture, then elevate it to top-tier craft.' : '帮我系统性审计 Tofu 的前端设计与架构，并把整体视觉和可调试性提升到顶级产品水准。'}</p></div>
+                  </div>
+                </div>
+                <div class="conversation-turn-actions message-actions">
+                  <button class="msg-action-btn" title="Copy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                  <button class="msg-action-btn" title="Edit"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="conversation-turn message assistant" data-turn-id="t-2" data-surface="conversation-turn">
+              <div class="message-avatar"><img src="/static/icons/tofu-welcome.svg" width="24" height="24" alt="Tofu"></div>
+              <div class="conversation-turn-content message-content">
+                <div class="conversation-turn-header message-header"><span class="message-role">Tofu</span><span class="message-time">17:42</span></div>
+                <div class="conversation-turn-blocks">
+                  <div class="conversation-block conversation-block--text">
+                    <div class="md-content">
+                      <h1>${lang === 'en' ? 'Warm Editorial Craftsmanship' : '温润克制的编辑室体验'}</h1>
+                      <p>${lang === 'en' ? 'Every surface shares one semantic token vocabulary, calm chrome, and crisp typographic rhythm across Tofu, Dark, and Light themes.' : '全站所有界面共享同一套语义 Token、安静克制的壳层导航与清晰稳定的排版节奏，在豆腐、暗色与亮色三种主题下完全统一。'}</p>
+                      <ul>
+                        <li>${lang === 'en' ? 'Zero competing button styles or leftover neon accents.' : '彻底统一按钮、开关与弹窗语言，消除多代风格混搭。'}</li>
+                        <li>${lang === 'en' ? 'True dark mode parity across Settings, Onboarding, and Composer.' : '暗色模式下设置、引导与输入框全链路统一暖炭色阶。'}</li>
+                      </ul>
+                      <pre><code>npm run check:styles &amp;&amp; python3 designs/ui-lab/audit.py --fail-on-warnings</code></pre>
+                    </div>
+                  </div>
+                </div>
+                <div class="conversation-turn-actions message-actions">
+                  <button class="msg-action-btn" title="Copy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -357,9 +372,46 @@
               <div style="font-size:12px;color:var(--s-ink-soft)">${lang === 'en' ? 'Should inherit theme surfaces in Dark, Light, and Tofu.' : '在暗色、亮色和豆腐模式下均应继承语义表面色。'}</div>
             </div>
             <div class="stg-local-deploy">
-              <button type="button" class="stg-local-preset" style="width:100%;display:flex">
-                <span>Ollama · Qwen 2.5 Coder 32B</span>
-              </button>
+              <div class="stg-ld-hw">
+                <span class="stg-ld-hw-item">GPU · RTX 4090 24 GB</span>
+                <span class="stg-ld-hw-item">RAM · 64 GB</span>
+                <span class="stg-ld-hw-item stg-ld-hw-warn">${lang === 'en' ? 'Disk · 18 GB free' : '磁盘 · 剩余 18 GB'}</span>
+              </div>
+              <div class="stg-ld-purposes">
+                <button type="button" class="stg-ld-purpose is-active">${lang === 'en' ? 'Coding' : '编程主力'}</button>
+                <button type="button" class="stg-ld-purpose">${lang === 'en' ? 'Reasoning' : '深度推理'}</button>
+                <button type="button" class="btn-small btn-danger" style="margin-left:auto">${lang === 'en' ? 'Reset instance' : '重置实例'}</button>
+              </div>
+              <div class="stg-ld-recs">
+                <div class="stg-ld-rec">
+                  <div class="stg-ld-rec-icon">⚡</div>
+                  <div class="stg-ld-rec-main">
+                    <div class="stg-ld-rec-title">
+                      <strong>Qwen 2.5 Coder 32B</strong>
+                      <span class="stg-ld-fit is-comfortable">${lang === 'en' ? 'COMFORTABLE' : '流畅运行'}</span>
+                      <span class="stg-ld-fit is-tight">${lang === 'en' ? 'TIGHT' : '略紧'}</span>
+                      <span class="stg-ld-fit is-extreme">${lang === 'en' ? 'EXTREME' : '极限'}</span>
+                    </div>
+                    <div class="stg-ld-rec-sub">Ollama · Q4_K_M · 19.8 GB VRAM</div>
+                    <div class="stg-ld-rec-cmd">
+                      <code>ollama run qwen2.5-coder:32b</code>
+                      <button type="button" class="stg-ld-copy">${lang === 'en' ? 'Copy' : '复制'}</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="stg-ld-instances">
+                <div class="stg-ld-inst">
+                  <div class="stg-ld-inst-main">
+                    <div class="stg-ld-rec-title">
+                      <strong>local-ollama-coder</strong>
+                      <span class="stg-ld-state is-running">${lang === 'en' ? 'RUNNING' : '运行中'}</span>
+                      <span class="stg-ld-state is-failed">${lang === 'en' ? 'FAILED' : '异常'}</span>
+                    </div>
+                    <div class="stg-ld-rec-note">http://127.0.0.1:11434 · 64k ctx</div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         `;

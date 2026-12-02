@@ -4,7 +4,7 @@
    ═══════════════════════════════════════════════════════════════════ */
 
 .project-brain-overlay{
-  --pb-radius:var(--radius-md); --pb-radius-sm:var(--radius-sm); --pb-radius-chip:999px;
+  --pb-radius:var(--radius); --pb-radius-sm:var(--radius-sm); --pb-radius-chip:999px;
   --pb-card-bg:color-mix(in srgb,var(--bg-tertiary) 82%,var(--bg-secondary));
   --pb-card-hover:color-mix(in srgb,var(--bg-hover) 70%,var(--bg-tertiary));
   --pb-green:var(--success-text); --pb-red:var(--error-text); --pb-amber:var(--warning-text);

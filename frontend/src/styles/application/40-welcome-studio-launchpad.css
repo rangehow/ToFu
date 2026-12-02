@@ -33,16 +33,17 @@
   font-family: var(--font-ui);
   text-align: left;
   cursor: pointer;
-  box-shadow: var(--shadow-sm, none);
+  box-shadow: var(--s-shadow-xs);
   transition: border-color var(--motion-fast) var(--ease-standard),
     background-color var(--motion-fast) var(--ease-standard),
     transform var(--motion-fast) var(--ease-standard),
     box-shadow var(--motion-fast) var(--ease-standard);
 }
 .welcome-studio-card:hover {
-  border-color: var(--accent);
-  background: var(--bg-primary);
-  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+  transform: translateY(-1px);
 }
 .welcome-studio-card:focus-visible {
   outline: none;
@@ -90,6 +91,7 @@
   color: var(--text-secondary);
   font-size: var(--font-size-xs);
   line-height: var(--leading-body);
+  text-wrap: pretty;
 }
 .welcome-studio-card__arrow {
   align-self: center;

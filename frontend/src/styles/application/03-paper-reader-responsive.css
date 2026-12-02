@@ -30,7 +30,7 @@
   .paper-body[data-paper-view="reader"] .paper-left{display:none}
   .paper-divider{display:none}
 
-  .paper-mobile-switch{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:25;height:var(--paper-switch-h);padding-bottom:env(safe-area-inset-bottom,0px);background:var(--bg-secondary);border-top:1px solid var(--border);box-shadow:var(--shadow-md)}
+  .paper-mobile-switch{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:25;height:var(--paper-switch-h);padding-bottom:env(safe-area-inset-bottom,0px);background:var(--bg-secondary);border-top:1px solid var(--border);box-shadow:var(--shadow-popover)}
   .paper-mobile-switch-btn{flex:1;display:flex;align-items:center;justify-content:center;gap:var(--space-2);border:none;background:none;color:var(--text-tertiary);font-family:inherit;font-size:var(--font-size-md);font-weight:600;cursor:pointer;-webkit-tap-highlight-color:transparent;border-top:2px solid transparent;transition:color .15s,background .15s}
   .paper-mobile-switch-btn svg{flex-shrink:0}
   .paper-mobile-switch-btn.active{color:var(--accent);background:var(--bg-hover);border-top-color:var(--accent)}

@@ -4,7 +4,7 @@
  * model-readable ownership budget. */
 
 /* ── Correction banner (false-premise) ── */
-.paper-correction{display:flex;gap:var(--space-3);padding:var(--space-4);border:1px solid var(--warning-border);border-radius:var(--radius-lg);background:var(--warning-bg)}
+.paper-correction{display:flex;gap:var(--space-3);padding:var(--space-4);border:1px solid var(--warning-border);border-radius:var(--s-radius-lg);background:var(--warning-bg)}
 .paper-correction-icon{flex:0 0 auto;color:var(--warning-text);margin-top:0}
 .paper-correction-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:var(--space-2)}
 .paper-correction-title{font-size:var(--font-size-md);font-weight:700;color:var(--text-primary)}

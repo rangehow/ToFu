@@ -75,7 +75,7 @@
 .conversation-bar-panel,.ctx-bar-popover,.turn-jump-panel {
   box-sizing:border-box;z-index:10000;width:310px;min-width:0;overflow:auto;overscroll-behavior:contain;
   margin:0;padding:var(--space-3);background:var(--bg-secondary);color:var(--text-primary);
-  border:1px solid var(--border);border-radius:var(--radius-sm);box-shadow:var(--shadow-lg);
+  border:1px solid var(--border);border-radius:var(--radius-sm);box-shadow:var(--shadow-popover);
   font:400 12px/1.5 var(--sans-body,system-ui,sans-serif);
 }
 .conversation-bar-panel h3,.ctx-bar-popover h3 {margin:0 0 var(--space-3);font:600 12px/1.4 var(--sans-body,system-ui,sans-serif)}

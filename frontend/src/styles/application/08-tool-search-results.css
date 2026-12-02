@@ -10,7 +10,7 @@
 .ptool-results-block.expanded {
   margin: var(--space-1) 0;
   border-color: var(--warning-border);
-  background: var(--surface-subtle);
+  background: var(--surface-panel);
 }
 .ptool-results-header {
   cursor: pointer;
